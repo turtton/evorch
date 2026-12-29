@@ -994,10 +994,11 @@ fn a_question_answer_is_bounded_on_every_received_path() {
     assert!(incoherent.validate().is_err());
 }
 
-// Given: a question title the core stores (up to 2,048 bytes), ending in a Japanese word
+// Given: a question title the core stores (up to 4,096 bytes), ending in a Japanese word
 // When: it travels in a query reply, a snapshot or an event, at and past the limit
-// Then: titles beyond the 1,024-byte general title limit up to 2,048 bytes are carried
-//       whole on every path, and 2,049 bytes is refused on every path
+// Then: titles beyond the 1,024-byte general title limit up to 4,096 bytes are carried
+//       whole on every path, and 4,097 bytes is refused on every path. A body is carried
+//       up to 4,096 bytes too
 #[test]
 fn a_question_title_up_to_the_stored_maximum_is_carried_on_every_received_path() {
     let limits = WireLimits::default();
@@ -1027,9 +1028,11 @@ fn a_question_title_up_to_the_stored_maximum_is_carried_on_every_received_path()
     for len in [MAX_TITLE_BYTES + 1, MAX_QUESTION_TITLE_BYTES] {
         let ascii = format!("{}{word}", "x".repeat(len - word.len()));
         // Mostly Japanese, three bytes a character, ending in an ASCII ID and the word.
+        let tail = format!("ID{word}");
         let japanese = format!(
-            "{}ID{word}",
-            "あ".repeat((len - "ID".len() - word.len()) / 3)
+            "{}{}{tail}",
+            "あ".repeat((len - tail.len()) / 3),
+            "x".repeat((len - tail.len()) % 3)
         );
         for title in [ascii, japanese] {
             assert_eq!(title.len(), len);
@@ -1044,6 +1047,23 @@ fn a_question_title_up_to_the_stored_maximum_is_carried_on_every_received_path()
     );
     for frame in frames(titled(too_long)) {
         assert!(frame.validate(&limits).is_err());
+    }
+    let bodied = |body: String| {
+        let mut q = question(QuestionTarget::User);
+        q.body = body;
+        q
+    };
+    for body in [
+        "x".repeat(MAX_QUESTION_BODY_BYTES),
+        "あ".repeat(MAX_QUESTION_BODY_BYTES / 3) + "a",
+    ] {
+        assert_eq!(body.len(), 4096);
+        for frame in frames(bodied(body.clone())) {
+            frame.validate(&limits).unwrap();
+        }
+        for frame in frames(bodied(body + "a")) {
+            assert!(frame.validate(&limits).is_err());
+        }
     }
 }
 

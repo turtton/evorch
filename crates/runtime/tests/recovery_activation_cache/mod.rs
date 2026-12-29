@@ -12,6 +12,11 @@ pub(super) fn question_tools_put_back(wire: Wire, tools: &mut Value) -> Value {
     ask_user_schema::put_back_predecessor_wire(wire, tools)
 }
 
+/// See [`question_text_limits::take_rewritten_wire`].
+pub(super) fn take_raised_question_limits(tools: &mut Value) -> usize {
+    question_text_limits::take_rewritten_wire(tools)
+}
+
 mod candidate_send_description;
 mod category_schema;
 mod child_completion;
@@ -49,6 +54,7 @@ mod plan_schema;
 mod planner_delegate_description;
 mod planner_scratch;
 mod question_listing_schema;
+mod question_text_limits;
 #[cfg(target_os = "linux")]
 mod quota_hold;
 mod reasoning_replay;

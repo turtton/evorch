@@ -238,12 +238,12 @@ mod tests {
             "run",
             "run",
             "lane",
-            &text(2048),
+            &text(4096),
             0,
             (0..5)
                 .map(|_| event_bus::QuestionPrompt {
                     heading: text(heading_bytes),
-                    body: text(2048),
+                    body: text(4096),
                     options: vec![text(256); 3],
                     blocking: false,
                 })

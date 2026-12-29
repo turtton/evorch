@@ -600,7 +600,7 @@ pub(super) fn answer(state: &LoopState, runtime: &AgentRuntime, input: Value) ->
 }
 
 /// The most a `lane_questions` success may weigh: the whole body, as it is written.
-const QUESTIONS_PAGE_BYTES: usize = 16 * 1024;
+const QUESTIONS_PAGE_BYTES: usize = storage::lane_delivery::LANE_QUESTIONS_PAGE_BYTES;
 const QUESTIONS_PAGE_ENTRIES: usize = 20;
 
 /// The body of one `lane_questions` page.
@@ -631,7 +631,7 @@ fn federated_questions(
 
 /// The unanswered questions the lead holds for lanes on cluster cores, appended to a page that
 /// already holds `page`, so that the body actually returned, with its cursor and its unreadable
-/// list, is within 20 entries and 16 KiB. `fetch(limit, budget, after, force_first)` reads
+/// list, is within 20 entries and 24 KiB. `fetch(limit, budget, after, force_first)` reads
 /// candidates after a question id; the budget only narrows them, the written body decides. What
 /// does not fit waits for the next page, whose cursor (`fed:<last question id returned>`) never
 /// passes a question not yet returned. A question that does not fit even a page of its own is an
@@ -748,7 +748,7 @@ pub(super) fn report_spec(name: &str) -> providers::ToolSpec {
 pub(super) fn questions_spec(name: &str) -> providers::ToolSpec {
     object(
         name,
-        "List unanswered lead-addressed questions from currently managed lanes, at most 20 entries/16 KiB. Each entry carries group_id, group_title, group_index and group_size of its ask_user call: decide a group as a whole with lane_answer, though a large group may continue on the next page. unreadable_pending (first page only) lists lanes whose pending questions were stored before groups and can no longer be read or answered; ask those lanes to ask again. Independent of this run's user_answers and finish gate. Continue with next_cursor; stale_cursor requires a fresh listing. Each page rechecks management. Do not poll.",
+        "List unanswered lead-addressed questions from currently managed lanes, at most 20 entries/24 KiB. Each entry carries group_id, group_title, group_index and group_size of its ask_user call: decide a group as a whole with lane_answer, though a large group may continue on the next page. unreadable_pending (first page only) lists lanes whose pending questions were stored before groups and can no longer be read or answered; ask those lanes to ask again. Independent of this run's user_answers and finish gate. Continue with next_cursor; stale_cursor requires a fresh listing. Each page rechecks management. Do not poll.",
         json!({"cursor":{"type":"string","maxLength":2048}}),
         &[],
     )
@@ -1031,7 +1031,7 @@ mod question_page_tests {
     }
 
     // Given: a page holding a local question and remote candidates that together weigh more than
-    //        16 KiB once written, though each is within the limits
+    //        24 KiB once written, though each is within the limits
     // When: the page is fitted, then the next one from the cursor it returned
     // Then: the first keeps what fits and its cursor stops at the last question returned; the
     //       question that did not fit comes whole on the next page, and the cursor ends there
@@ -1039,7 +1039,7 @@ mod question_page_tests {
     fn a_question_that_misses_this_page_comes_whole_on_the_next() {
         let remote = vec![question("q-a", 3000), question("q-b", 3000)];
         let (first, next) = fit_federated_questions(
-            vec![question("local", 12_000)],
+            vec![question("local", 20_000)],
             &json!([]),
             None,
             |_, _, _, _| Ok((remote.clone(), None)),
@@ -1073,7 +1073,7 @@ mod question_page_tests {
     #[test]
     fn a_full_page_leaves_the_remote_questions_to_a_cursor_that_has_passed_none() {
         let (first, next) = fit_federated_questions(
-            vec![question("local", 15_500)],
+            vec![question("local", 23_500)],
             &json!([]),
             None,
             |_, _, _, _| Ok((vec![question("q-a", 3000)], None)),
@@ -1095,7 +1095,7 @@ mod question_page_tests {
     #[test]
     fn a_question_that_fits_no_page_is_an_explicit_error() {
         let error = fit_federated_questions(Vec::new(), &json!([]), None, |_, _, _, _| {
-            Ok((vec![question("q-big", 17_000)], None))
+            Ok((vec![question("q-big", 25_000)], None))
         })
         .unwrap_err();
         assert_eq!(error.code, "question_exceeds_page_bytes");

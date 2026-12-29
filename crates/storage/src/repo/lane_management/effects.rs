@@ -1,5 +1,5 @@
 use super::*;
-use crate::lane_delivery::LANE_DELIVERY_PAGE_BYTES;
+use crate::lane_delivery::LANE_QUESTIONS_PAGE_BYTES;
 use crate::repo::lane_delivery::OutboxNotice;
 use event_bus::UserQuestion;
 use event_bus::lane::{
@@ -113,7 +113,7 @@ pub(super) fn questions(
         if moves_to_new_lead {
             // The new lead lists it in its first page slot, which must hold it.
             if crate::repo::lane_delivery::question_page_first_slot_bytes(&q)?
-                > LANE_DELIVERY_PAGE_BYTES - 1024
+                > LANE_QUESTIONS_PAGE_BYTES - 1024
             {
                 return Err(err(LaneManagementError::QuestionExceedsPageBytes));
             }

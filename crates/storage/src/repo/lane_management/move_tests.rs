@@ -400,14 +400,14 @@ fn a_waiting_report_after_a_move_is_covered_by_the_new_leads_notice() {
 fn a_question_that_no_longer_fits_the_new_leads_page_slot_refuses_the_whole_move() {
     let f = Fixture::new(LanePolicy::Attached);
     f.root("tgt1", "tgt1-root", "project");
-    let limit = LANE_DELIVERY_PAGE_BYTES - 1024;
+    let limit = LANE_QUESTIONS_PAGE_BYTES - 1024;
     let prompt = |body: &str| QuestionPrompt {
         heading: "h".into(),
         body: body.into(),
         options: vec!["\u{1}".repeat(256); 3],
         blocking: true,
     };
-    let body = "\u{1}".repeat(1600);
+    let body = "\u{1}".repeat(2965);
     let size = |root_name: &str| {
         let mut q =
             UserQuestion::new_group("big", "run", "run", root_name, "t", 0, vec![prompt(&body)])

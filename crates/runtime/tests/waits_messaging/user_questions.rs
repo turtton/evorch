@@ -586,7 +586,7 @@ async fn invalid_second_question_creates_nothing_and_optional_batch_does_not_blo
         Ok(tool_response(
             "invalid",
             "ask_user",
-            serde_json::json!({"title":"Valid alone","questions":[{"heading":"Valid alone","body":"Valid alone"}, {"heading":"界","body":"界".repeat(683)}
+            serde_json::json!({"title":"Valid alone","questions":[{"heading":"Valid alone","body":"Valid alone"}, {"heading":"界","body":"界".repeat(1366)}
             ]}),
         )),
         Ok(tool_response(

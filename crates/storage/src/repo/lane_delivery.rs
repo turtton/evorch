@@ -581,7 +581,7 @@ fn insert_question_route(
     // Raw UTF-8 limits do not bound JSON escaping. A successfully created
     // question must fit the first slot of a lane_questions page; rejecting here
     // rolls back the question and route before an outbox notice can be queued.
-    if question_page_first_slot_bytes(question)? > LANE_DELIVERY_PAGE_BYTES - 1024 {
+    if question_page_first_slot_bytes(question)? > LANE_QUESTIONS_PAGE_BYTES - 1024 {
         return Err(conflict("question_exceeds_page_bytes"));
     }
     save_projection(conn, question)?;
@@ -866,13 +866,14 @@ pub(crate) fn questions(
         question.recipient_run_ids.clear();
         let bytes = json(&(&page.questions, &question))?.len();
         if page.questions.is_empty()
-            && question_page_first_slot_bytes(&question)? > LANE_DELIVERY_PAGE_BYTES - 1024
+            && question_page_first_slot_bytes(&question)? > LANE_QUESTIONS_PAGE_BYTES - 1024
         {
             // Escaping may expand otherwise-valid UTF-8 source fields. Never
             // return an empty has_more page without a usable continuation.
             return Err(conflict("question_exceeds_page_bytes"));
         }
-        if page.questions.len() >= LANE_DELIVERY_PAGE_MAX || bytes > LANE_DELIVERY_PAGE_BYTES - 1024
+        if page.questions.len() >= LANE_DELIVERY_PAGE_MAX
+            || bytes > LANE_QUESTIONS_PAGE_BYTES - 1024
         {
             page.has_more = true;
             break;

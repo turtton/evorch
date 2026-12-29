@@ -94,7 +94,7 @@ pub(crate) fn forward(
             recipient_run_ids: vec![],
             ..q.clone()
         };
-        if json(&projection)?.len() > crate::lane_delivery::LANE_DELIVERY_PAGE_BYTES - 1024 {
+        if json(&projection)?.len() > crate::lane_delivery::LANE_QUESTIONS_PAGE_BYTES - 1024 {
             return Err(err(LaneOperationError::InvalidInput));
         }
         tx.execute("INSERT INTO lane_question_routes(question_id,lane_id,requester_run_id,requester_root_run_id,requester_thread_id,responder_thread_id,management_revision,routing_revision,payload) VALUES (?1,?2,?3,?4,?5,?6,?7,1,?8)",params![q.id,l.lane_id,q.run_id,q.root_run_id,l.thread_id,lead,l.management_revision,bounded(&route,4096)?])?;

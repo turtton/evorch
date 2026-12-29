@@ -1286,7 +1286,7 @@ fn an_escaped_question_over_page_budget_rolls_back_before_acceptance() {
     let f = Fixture::new();
     f.lane(1, LanePolicy::Attached);
     let mut q = question(1, 0);
-    q.group_title = "x".to_owned() + &"\u{0001}".repeat(2047);
+    q.group_title = "x".to_owned() + &"\u{0001}".repeat(4095);
     q.root_name = "x".to_owned() + &"\u{0001}".repeat(1023);
     q.options = vec!["x".to_owned() + &"\u{0001}".repeat(255); 3];
     let error = f

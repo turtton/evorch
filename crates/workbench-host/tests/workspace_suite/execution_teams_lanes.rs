@@ -1934,3 +1934,60 @@ mod unreadable_rows {
         f.stop().await;
     }
 }
+
+/// A lane's question group at every `ask_user` limit reaches the client views whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lane_question_group_at_the_limits_is_shown_whole() {
+    use workbench_protocol::namespaces::{QuestionsQuery, QuestionsReply};
+    use workbench_protocol::queries::PendingQuery;
+
+    let mut f = Fixture::new(1).await;
+    let lane = f.lanes[0].lane_id.clone();
+    let revision = f.lane_detail(&lane).summary.management_revision.0;
+    let text = |bytes: usize| "あ".repeat(bytes / 3) + &"a".repeat(bytes % 3);
+    let (title, heading, body, option) = (text(4096), text(128), text(4096), text(256));
+    let prompt = event_bus::QuestionPrompt {
+        heading: heading.clone(),
+        body: body.clone(),
+        options: vec![option.clone(); 3],
+        blocking: true,
+    };
+    f.runtime
+        .request_user_questions(f.lanes[0].root_run_id, title.clone(), vec![prompt; 5])
+        .unwrap();
+
+    // Detaching the lane routes its questions to the person.
+    f.host
+        .handle_command(
+            f.manage(0, "detach", revision, LaneManagementAction::Detach),
+            common::web(),
+        )
+        .unwrap();
+
+    let mut projects = StaticProjects::default();
+    projects.insert(&common::project(), f.dir.path().to_path_buf());
+    let host = host_for(&f.runtime, f.dir.path()).with_projects(projects);
+    let page = match host
+        .handle_query(
+            &SessionId::new("wire").unwrap(),
+            &Query::Questions(QuestionsQuery::ListQuestions(PendingQuery {
+                thread: None,
+                pending_only: true,
+                page: PageRequest::default(),
+            })),
+            &workbench_host::provenance::local_desktop(),
+        )
+        .unwrap()
+    {
+        QueryReply::Questions(QuestionsReply::Questions(page)) => page,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(page.items.len(), 5);
+    for view in &page.items {
+        assert_eq!(view.group.title, title);
+        assert_eq!(view.heading, heading);
+        assert_eq!(view.body, body);
+        assert_eq!(view.options, vec![option.clone(); 3]);
+    }
+    f.stop().await;
+}

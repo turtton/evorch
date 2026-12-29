@@ -117,7 +117,8 @@ async fn prime(base_url: &str, body: &Value) -> u64 {
 // two calls and a final answer, each with the reasoning the previous build recorded without a
 // replay marker
 // When: this build resumes it with its default configuration and runs two more turns
-// Then: the first request is the previous build's last request byte for byte (settings, tools,
+// Then: the first request is the previous build's last request byte for byte (settings, tools
+// (but for the raised ask_user text limits, a tools-only boundary),
 // every message, with `reasoning_content` only where that build sent it), followed by the final
 // answer and the new message; nothing the previous build sent is added to or removed from;
 // what DeepSeek generates after the resume is sent from the next request on; the whole chain
@@ -130,7 +131,14 @@ async fn a_chat_saved_before_the_marker_resumes_on_the_same_wire_prefix() {
             serde_json::from_slice(&std::fs::read(fixture(dir, "requests.json")).unwrap()).unwrap();
         assert_eq!(old.len(), 2);
         assert_eq!(old[1]["model"], model);
-        let old_last = &old[1];
+        // The ask_user limits were raised since: that wording is the only tool difference.
+        let mut updated = old[1].clone();
+        assert_eq!(
+            super::take_raised_question_limits(&mut updated["tools"]),
+            2,
+            "{dir}"
+        );
+        let old_last = &updated;
         let old_messages = old_last["messages"].as_array().unwrap();
         assert_eq!(
             thoughts(old_last),

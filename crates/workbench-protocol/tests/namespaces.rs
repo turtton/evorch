@@ -581,9 +581,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // a version 75 client refuses a version 74 core at the handshake.
 // Version 76 added `HandshakeReply::Starting`. A core sends it only to a client of its own version, so an earlier
 // client gets the rejection and never a frame it cannot decode.
+// Version 77 raised the bounds of a question view's group title and body, which a version 76 peer refuses, so a
+// version 77 client refuses a version 76 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(76));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(77));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),

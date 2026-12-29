@@ -185,7 +185,9 @@ impl ProtocolVersion {
     /// peer cannot decode (it denies unknown variants).
     /// Version 76 adds `HandshakeReply::Starting` (`StartupStep`), which a core that is still starting sends
     /// before its final answer and an earlier client cannot decode.
-    pub const CURRENT: Self = Self(76);
+    /// Version 77 raises the bounds of a question view's group title and body to 4,096 bytes, which
+    /// an earlier peer refuses (its bound is 2,048 bytes).
+    pub const CURRENT: Self = Self(77);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
