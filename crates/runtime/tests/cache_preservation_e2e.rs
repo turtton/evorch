@@ -721,6 +721,8 @@ fn prompts_with_baseline(baseline: &str) -> Arc<SystemPromptCatalog> {
         Role::Worker,
         Role::Reviewer,
         Role::Planner,
+        Role::Advisor,
+        Role::MultimodalLooker,
         Role::Evaluator,
     ] {
         prompts = prompts.role_baseline(role, baseline);
@@ -3103,7 +3105,9 @@ async fn compaction_restarts_cache_keeping(
             read_response(2),
             text_response("done"),
         ],
-        if automatic { 64_000 } else { 1_000_000 },
+        // Half of this window must lie between the requests after the replacement, whose tool
+        // catalog alone is over 20,000 tokens, and the oversized reply above.
+        if automatic { 72_000 } else { 1_000_000 },
         Arc::new(BulkRead),
         Vec::new(),
         None,
