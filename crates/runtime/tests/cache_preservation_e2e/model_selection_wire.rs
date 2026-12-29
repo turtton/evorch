@@ -129,6 +129,7 @@ async fn routing_to_another_model_changes_only_the_model_of_the_http_payload() {
         .filter(|request| request.path == "/v1/chat/completions")
         .collect();
     assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body["model"], json!("model-a"));
     let mut expected = requests[0].body.clone();
     expected["model"] = json!("model-b");
     assert_eq!(

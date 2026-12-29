@@ -92,7 +92,18 @@ async fn a_restored_history_sends_each_recorded_reasoning_under_its_own_decision
     let requests = chat_requests_of(&mock);
     assert_eq!(requests.len(), 4);
     let continuation = &requests[1..];
-    assert_chain(continuation, &completed(&events));
+    let usage = completed(&events);
+    assert_chain(continuation, &usage);
+    for index in 1..usage.len() {
+        let (input, cached) = usage[index];
+        assert_eq!(cached, usage[index - 1].0, "request {index}: {usage:?}");
+        assert!(input > cached && cached > 0, "request {index}: {usage:?}");
+    }
+    for event in &events {
+        if let EventKind::Diagnostic(diagnostic) = &event.kind {
+            assert_ne!(diagnostic.code, "CacheRegression", "{diagnostic:?}");
+        }
+    }
     support::assert_no_unexpected_input(&events);
 
     let messages = continuation[0]["messages"].as_array().unwrap();

@@ -1021,7 +1021,7 @@ settings, affinity key). The worker's location appears in no request. No new cac
 
 ### Tests
 
-The tests moved with the code. `crates/evorch-offline/tests/{maintenance,inspect,lane_inspect,benchmark}_e2e.rs` are
+The tests moved with the code. `crates/evorch-offline/tests/{maintenance,inspect,lane_inspect}_e2e.rs` are
 the former `evorch` tests of those names (the online `backfill-events` parser test stayed in
 `crates/evorch/tests/backfill_e2e.rs`); `crates/evorch-js-worker/tests/run_js_e2e.rs` is the former
 `run_js_e2e` (its test about the CLI under a bundle became the entrance tests). The entrance tests,
