@@ -9,8 +9,14 @@
 //! while the thread is still marked, so a rename by the user is never
 //! overwritten. The request is a separate call with its own run identity: it
 //! never enters the thread's provider input.
+//!
+//! A lane is titled the same way from its objective when its first start is
+//! announced (`LaneCreated`), while it still carries the title it was created
+//! with. A handoff lane keeps its fixed title.
 use super::{Arc, Service, WorkspaceArea};
-use runtime::{AgentInvocationContext, AgentModel, Role};
+use crate::areas::StopSignal;
+use runtime::{AgentInvocationContext, AgentModel, AgentRuntime, Role};
+use std::path::Path;
 use std::time::Duration;
 use workspace_state::{StoreError, ThreadId};
 
@@ -80,15 +86,17 @@ enum Saved {
 }
 
 impl Service {
-    /// Whether the saved record of `thread` still awaits its generated title.
-    fn awaits_title(&self, thread: &str) -> bool {
+    /// Whether the saved record of `thread` still awaits its generated title; `unlisted`
+    /// answers for a thread the sidebar does not list yet.
+    fn awaits_title(&self, thread: &str, unlisted: bool) -> bool {
         let id = ThreadId::new(thread);
         self.store.read_unlocked().is_ok_and(|document| {
             document
                 .sidebar
                 .threads
                 .iter()
-                .any(|t| t.id == id && t.title_is_placeholder)
+                .find(|t| t.id == id)
+                .map_or(unlisted, |t| t.title_is_placeholder)
         })
     }
 
@@ -109,6 +117,7 @@ impl Service {
         };
         let mut document = self.store.read(&lock).map_err(|e| e.to_string())?;
         document.prune_threads(&*deleted);
+        self.adopt_lane_threads(&mut document.sidebar)?;
         let Some(record) = document
             .sidebar
             .threads
@@ -129,7 +138,109 @@ impl Service {
         self.project_saved(&lock, &mut document, snapshot);
         drop(lock);
         self.publish();
+        // No bus event follows a title, so an idle conversation would keep the old one.
+        self.refresh_sidebar_summaries();
         Ok(Saved::Titled)
+    }
+}
+
+/// Asks `model` for the title of `text` and saves it while `thread` still awaits one.
+/// A stop or a failed save ends it without a retry.
+async fn settle(
+    service: Arc<Service>,
+    runtime: AgentRuntime,
+    thread: String,
+    text: String,
+    model: Arc<dyn AgentModel>,
+    mut stop: StopSignal,
+) {
+    let answer = tokio::select! {
+        biased;
+        () = stop.stopped() => return,
+        answer = ask(&model, &thread, &text) => answer,
+    };
+    let title = generated_title(answer, &text);
+    for attempt in 0..SAVE_ATTEMPTS {
+        if attempt > 0 {
+            tokio::select! {
+                biased;
+                () = stop.stopped() => return,
+                () = tokio::time::sleep(SAVE_RETRY) => {}
+            }
+        }
+        let (saving, runtime, name, title, halt) = (
+            service.clone(),
+            runtime.clone(),
+            thread.clone(),
+            title.clone(),
+            stop.clone(),
+        );
+        let saved = tokio::task::spawn_blocking(move || {
+            let _admission = runtime.retention_workspace_admission();
+            saving.retitle(&name, &title, || halt.is_stopped())
+        })
+        .await;
+        match saved {
+            Ok(Ok(Saved::Busy)) => {}
+            Ok(Ok(_)) => return,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the generated thread title was not saved");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the thread title save did not finish");
+                return;
+            }
+        }
+    }
+    tracing::warn!("the sidebar stayed locked; the generated thread title was not saved");
+}
+
+/// The objective to title `thread` from and the quick model to ask, when `thread` is a lane
+/// that still awaits its title and its project has that model. Blocks.
+fn lane_request(
+    service: &Service,
+    runtime: &AgentRuntime,
+    thread: &str,
+) -> Option<(String, Arc<dyn AgentModel>)> {
+    let lane = match service.lane_materialization(thread) {
+        Ok(lane) => lane.filter(|lane| lane.title_is_generated)?,
+        Err(error) => {
+            tracing::warn!(%error, "the lane title was not requested");
+            return None;
+        }
+    };
+    let root = lane.project_root.as_deref()?;
+    let model = WorkspaceArea::quick_model(runtime.project_model_snapshot(Path::new(root)))?;
+    service
+        .awaits_title(thread, true)
+        .then_some((lane.objective, model))
+}
+
+/// Titles the lane of `thread` from its objective. Never waits; a task stopped or failed is
+/// not retried.
+pub(super) fn title_lane(service: &Arc<Service>, thread: String) {
+    let (Some(tasks), Some(runtime)) = (service.tasks.clone(), service.runtime.clone()) else {
+        return;
+    };
+    let service = Arc::clone(service);
+    let started = tasks.spawn_counted("lane-title", move |stop| async move {
+        let request = {
+            let (service, runtime, thread) = (service.clone(), runtime.clone(), thread.clone());
+            tokio::task::spawn_blocking(move || lane_request(&service, &runtime, &thread))
+                .await
+                .ok()
+                .flatten()
+        };
+        if let Some((objective, model)) = request
+            && !stop.is_stopped()
+        {
+            settle(service, runtime, thread, objective, model, stop).await;
+        }
+        Ok(())
+    });
+    if let Err(error) = started {
+        tracing::warn!(%error, "the lane title was not requested");
     }
 }
 
@@ -159,56 +270,16 @@ impl WorkspaceArea {
         }
         let service = Arc::clone(service);
         let (thread, text) = (thread.to_owned(), text.to_owned());
-        let started = tasks.spawn_counted("thread-title", move |mut stop| async move {
+        let started = tasks.spawn_counted("thread-title", move |stop| async move {
             let waiting = {
                 let (service, thread) = (service.clone(), thread.clone());
-                tokio::task::spawn_blocking(move || service.awaits_title(&thread))
+                tokio::task::spawn_blocking(move || service.awaits_title(&thread, false))
                     .await
                     .unwrap_or(false)
             };
-            if !waiting || stop.is_stopped() {
-                return Ok(());
+            if waiting && !stop.is_stopped() {
+                settle(service, runtime, thread, text, model, stop).await;
             }
-            let answer = tokio::select! {
-                biased;
-                () = stop.stopped() => return Ok(()),
-                answer = ask(&model, &thread, &text) => answer,
-            };
-            let title = generated_title(answer, &text);
-            for attempt in 0..SAVE_ATTEMPTS {
-                if attempt > 0 {
-                    tokio::select! {
-                        biased;
-                        () = stop.stopped() => return Ok(()),
-                        () = tokio::time::sleep(SAVE_RETRY) => {}
-                    }
-                }
-                let (saving, runtime, name, title, halt) = (
-                    service.clone(),
-                    runtime.clone(),
-                    thread.clone(),
-                    title.clone(),
-                    stop.clone(),
-                );
-                let saved = tokio::task::spawn_blocking(move || {
-                    let _admission = runtime.retention_workspace_admission();
-                    saving.retitle(&name, &title, || halt.is_stopped())
-                })
-                .await;
-                match saved {
-                    Ok(Ok(Saved::Busy)) => {}
-                    Ok(Ok(_)) => return Ok(()),
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "the generated thread title was not saved");
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "the thread title save did not finish");
-                        return Ok(());
-                    }
-                }
-            }
-            tracing::warn!("the sidebar stayed locked; the generated thread title was not saved");
             Ok(())
         });
         if let Err(error) = started {
@@ -268,8 +339,10 @@ mod tests {
         let (_temp, area) = area_with(&[("auto", true), ("renamed", false)]);
         let service = area.inner.as_ref().unwrap();
 
-        assert!(service.awaits_title("auto"));
-        assert!(!service.awaits_title("renamed"));
+        assert!(service.awaits_title("auto", false));
+        assert!(!service.awaits_title("renamed", true));
+        assert!(!service.awaits_title("unlisted", false));
+        assert!(service.awaits_title("unlisted", true));
         assert_eq!(
             service.retitle("auto", "Release plan", || false),
             Ok(Saved::Titled)
@@ -319,6 +392,86 @@ mod tests {
         );
 
         assert_eq!(saved(&area, "auto"), ("first line".to_owned(), true));
+    }
+
+    struct Unasked;
+
+    #[async_trait::async_trait]
+    impl AgentModel for Unasked {
+        async fn complete(
+            &self,
+            _: &AgentInvocationContext,
+            _: Role,
+            _: &[providers::Message],
+            _: &[providers::ToolSpec],
+        ) -> Result<providers::ChatResponse, runtime::RuntimeError> {
+            unreachable!("no run is started")
+        }
+        fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+            "unasked".into()
+        }
+    }
+
+    // Given: a subscriber of the projection, and no run whose events would refresh it
+    // When: a generated title is saved
+    // Then: the subscriber gets the thread under that title
+    #[test]
+    fn a_saved_title_refreshes_the_projection_without_any_run_event() {
+        use workbench_protocol::events::{Subscribe, SubscriptionScope, UiEvent};
+        use workbench_protocol::namespaces::WorkspaceEvent;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (temp, area) = area_with(&[("auto", true)]);
+        let config = storage::StorageConfig {
+            db_path: temp.path().join("host.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let bus = Arc::new(event_bus::EventBus::new(256));
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            Arc::new(Unasked),
+        )
+        .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap());
+        let projection =
+            crate::projection::Projection::staged(runtime, rt.handle(), Default::default(), None);
+        projection.configure(vec![(
+            workbench_protocol::ids::ProjectId::new("p").unwrap(),
+            temp.path().to_path_buf(),
+        )]);
+        let mut events = projection
+            .subscribe_with_snapshot(&Subscribe {
+                scope: SubscriptionScope::All,
+                after: None,
+            })
+            .unwrap();
+        projection.start_background();
+        let area = WorkspaceArea::with_store(
+            area.inner.as_ref().unwrap().store.clone(),
+            None,
+            vec![],
+            Some(projection.source("workspace").unwrap()),
+            |_| false,
+        )
+        .with_mirror(storage.handle());
+
+        let service = area.inner.as_ref().unwrap();
+        assert_eq!(
+            service.retitle("auto", "Release plan", || false),
+            Ok(Saved::Titled)
+        );
+
+        loop {
+            let event = rt.block_on(events.recv()).unwrap().event;
+            if matches!(
+                event,
+                UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread })
+                    if thread.title == "Release plan"
+            ) {
+                break;
+            }
+        }
     }
 
     // Given: answers that are not a single short line, or a failed call
