@@ -30,10 +30,11 @@ The native workbench uses a dock. The Web workbench reuses its theme and permitt
 
 ネイティブ（`style.rs` の `ThemePreset`、`visuals_for`、`install_preset`）:
 
-- プリセットは **Graphite / HighContrast / TokyoNight** の 3 つ。既定は Graphite。
+- プリセットは **Graphite / HighContrast / TokyoNight / CatppuccinMocha** の 4 つ。既定は Graphite。
 - **HighContrast は Graphite と同じ `Palette`** を使い、テキスト選択の色だけが違う（§2.2）。名前に反して高コントラスト化された配色ではなく、選択ハイライト以外は Graphite と同一。Theme settings のラジオに hover で "Same colors as Graphite; only the selection highlight differs" と出る。選択文字のコントラストは既知の未解決事項（§11.1 N6）。
-- 3 つとも暗色の `Visuals::dark()` を土台にする。`Theme::Light` 側にも同じ暗色スタイルを設定する（ライト配色は存在しない）。
-- パレットは `tokens.rs` の `Palette`（`Palette::graphite()` / `Palette::tokyo_night()`）。描画側は `palette()` 経由で現在の値を読む。
+- 4 つとも暗色の `Visuals::dark()` を土台にする。`Theme::Light` 側にも同じ暗色スタイルを設定する（ライト配色は存在しない）。
+- パレットは `tokens.rs` の `Palette`（`Palette::graphite()` / `Palette::tokyo_night()` / `Palette::catppuccin_mocha()`）。描画側は `palette()` 経由で現在の値を読む。
+- **CatppuccinMocha** uses only the official Mocha colours ([palette](https://github.com/catppuccin/palette)) in the roles of the official [style guide](https://github.com/catppuccin/catppuccin/blob/main/docs/style-guide.md), or one of them at a stated opacity over Base. Its `OVERLAY` is Mantle, a secondary pane darker than the canvas, not a lighter step above `SURFACE_RAISED`: muted and red text would fall under 4.5:1 on Surface 1. Every text colour reaches 4.5:1 on every ground (`catppuccin_mocha_text_reaches_aa_on_every_ground`); keep it so when changing a colour.
 
 The Web UI uses the same dark presets; it does not switch to a separate light theme when the OS does.
 
@@ -43,9 +44,9 @@ The Web UI uses the same dark presets; it does not switch to a separate light th
 
 - **面の階層**: `CANVAS`（ペイン背景）< `SURFACE` < `SURFACE_RAISED`（コード・通常ボタン・タブ active）< `OVERLAY`（ウィンドウ・モーダル背景）。入力欄は `INPUT`。`visuals_for` の割当: panel_fill=`CANVAS`、window_fill=`OVERLAY`、faint_bg=`SURFACE`、code_bg=`SURFACE_RAISED`、extreme_bg / text_edit_bg=`INPUT`。
 - **文字**: 通常 `TEXT`、弱い `TEXT_MUTED`。アクセント面上は `ACCENT_FG`。リンクは `ACCENT`。
-- **行の状態**: hover `HOVER_ROW`、active `ACTIVE_ROW`、選択 `SELECTED_ROW`（使われる箇所は限定的: TokyoNight のテキスト選択背景（§2.2）、plan の選択行、model picker の選択行。値は §9.1）。
+- **行の状態**: hover `HOVER_ROW`、active `ACTIVE_ROW`、選択 `SELECTED_ROW`（使われる箇所は限定的: TokyoNight・CatppuccinMocha のテキスト選択背景（§2.2）、plan の選択行、model picker の選択行。値は §9.1）。
 - **意味色**: error / warning / success / info / running / waiting。error と warning は「基本色（`ERROR` `WARNING`）」「前景（`*_FG`）」「面（`*_SURFACE`）」の 3 段を持つ。状態を文字・アイコン・進捗の色で伝えるときは**前景（`*_FG`）と `SUCCESS` / `RUNNING` / `WAITING`** を使い、状態の割当は §7.1・§7.2 を参照する。基本色は状態語の色の基準ではなく、認証状態が `ERROR`、添付失敗の枠が `WARNING` のように一部の枠・強調に残っている。実際の画面は主に `*_FG` と `*_SURFACE` の組を使う。
-- **値ではなく役割でトークンを分ける**: 2 つのトークンが片方のテーマで偶然同値でも、役割が違えば別トークンのまま残す（例: `INFO` と `WAITING` は両テーマで同値だが「情報」と「待機」は別の意味。`BORDER` は Graphite では `OVERLAY`、TokyoNight では `SURFACE_RAISED` と同値になるだけ）。統合してよいのは、利用先が同じで将来も独立に選ぶ理由がないときだけ。かつてあった `SIDEBAR` は、サイドバーの面が dock のタブ本体と同じ `CANVAS` で、どこからも読まれていなかったため削除した。
+- **値ではなく役割でトークンを分ける**: 2 つのトークンが片方のテーマで偶然同値でも、役割が違えば別トークンのまま残す（例: `INFO` と `WAITING` は Graphite と TokyoNight で同値だが「情報」と「待機」は別の意味。`BORDER` は Graphite では `OVERLAY`、TokyoNight では `SURFACE_RAISED` と同値になるだけ）。統合してよいのは、利用先が同じで将来も独立に選ぶ理由がないときだけ。かつてあった `SIDEBAR` は、サイドバーの面が dock のタブ本体と同じ `CANVAS` で、どこからも読まれていなかったため削除した。
 - **同じ意味は同じトークン**: Running は `RUNNING`、成功・完了は `SUCCESS`、停止・中断は `WARNING_FG`、失敗は `ERROR_FG`（シェルジョブ・run フェーズ・plan・レーン・PR で共通。§7.2）。意味が違う語は同じ見た目にしない。plan / run の Pending は未着手なので `TEXT_MUTED`、PR の Pending は未完了の CI check があるという判定なので `RUNNING` を使う。
 - **注意行の専用ペア**: `QUESTION_*`、`UNREAD_*`、`EXTERNAL_WORKING_*`（それぞれ FG と SURFACE）。マージ済み PR は `MERGED_FG`。
 - **テキスト選択**（`visuals_for`）:
@@ -55,6 +56,7 @@ The Web UI uses the same dark presets; it does not switch to a separate light th
 | Graphite | `ACCENT` | `ACCENT_FG` |
 | HighContrast | `WARNING_FG` | `ACCENT` |
 | TokyoNight | `SELECTED_ROW` | `ACCENT` |
+| CatppuccinMocha | `SELECTED_ROW` | `ACCENT` |
 
 - 他: hyperlink=`ACCENT`、error_fg=`ERROR_FG`、warn_fg=`WARNING_FG`、weak_text=`TEXT_MUTED`、dock 区切り線は idle `BORDER` / hover `TEXT_MUTED` / drag `ACCENT`。
 
@@ -235,7 +237,7 @@ Use the shared run, question, approval, and notice widgets. Keep connection and 
 | Diff | 色の混合は §2.3。gutter 幅は unified 112（`DIFF_GUTTER_UNIFIED`）/ それ以外 64（`DIFF_GUTTER_SPLIT`）、行番号は等幅 12 で右寄せ・右余白 `SP_1`、本文は選択可能・本文の Y オフセット 5（`DIFF_TEXT_TOP`。光学値でグリッド対象外）、行高 24（`DIFF_ROW_HEIGHT`。仮想化と描画が同じ定数を読む） | `panes/diff.rs` |
 | Usage | 凡例の swatch 10×10・角丸 2、share bar の区間間隔 2・角丸 4、sparkline 線幅 2 | `panes/usage_widgets.rs` `legend_item` / `share_bar` / `sparkline` |
 | ターミナル | 色は §2.3 | `terminal/colors.rs` |
-| テーマ設定 | Graphite / HighContrast / TokyoNight のラジオ。HighContrast の hover に「Graphite と同じ色で選択ハイライトだけが違う」英語 tooltip（§2.1） | `panes/theme_widgets.rs` |
+| テーマ設定 | Graphite / TokyoNight / CatppuccinMocha / HighContrast のラジオ。HighContrast の hover に「Graphite と同じ色で選択ハイライトだけが違う」英語 tooltip（§2.1） | `panes/theme_widgets.rs` |
 
 ### 8.2 Web
 
@@ -245,46 +247,46 @@ Use the shared run, question, approval, and notice widgets. Keep connection and 
 
 ## 9. トークン表
 
-「定義」列のパスは実在するファイル。ネイティブの色は `Palette` のフィールド名がそのままトークン名で、`Palette::graphite()` と `Palette::tokyo_night()`（いずれも `crates/gui/src/theme/tokens.rs`）が値を定義する。HighContrast は Graphite と同じパレット。値が同じでも役割が違うトークンは別のまま残す（基準と例は §2.2）。
+「定義」列のパスは実在するファイル。ネイティブの色は `Palette` のフィールド名がそのままトークン名で、`Palette::graphite()`、`Palette::tokyo_night()`、`Palette::catppuccin_mocha()`（いずれも `crates/gui/src/theme/tokens.rs`）が値を定義する。HighContrast は Graphite と同じパレット。値が同じでも役割が違うトークンは別のまま残す（基準と例は §2.2）。
 
 ### 9.1 ネイティブ: 色（`tokens.rs` の `Palette.<名前>`）
 
-| トークン | Graphite（= HighContrast） | TokyoNight | 役割 |
-|---|---|---|---|
-| `CANVAS` | `#0a0a0a` | `#1a1b26` | ペイン背景（panel_fill） |
-| `SURFACE` | `#111111` | `#1f2335` | 面（faint_bg） |
-| `SURFACE_RAISED` | `#141414` | `#292e42` | 一段上の面（コード・通常ボタン・タブ active） |
-| `OVERLAY` | `#191919` | `#323850` | ウィンドウ・モーダルの背景 |
-| `TEXT` | `#f5f5f5` | `#c0caf5` | 通常文字 |
-| `TEXT_MUTED` | `#818181` | `#737aa2` | 弱い文字 |
-| `BORDER` | `#191919` | `#292e42` | 境界線 |
-| `INPUT` | `#1e1e1e` | `#16161e` | 入力背景 |
-| `ACCENT` | `#346bf1` | `#7aa2f7` | アクセント・リンク |
-| `ACCENT_FG` | `#ffffff` | `#1a1b26` | アクセント上の文字 |
-| `HOVER_ROW` | `#131313` | `#1f2335` | hover 行 |
-| `ACTIVE_ROW` | `#1a1b1b` | `#283457` | active 行・フォーカス中タブ |
-| `SELECTED_ROW` | `#111111` | `#283457` | 選択行 |
-| `ERROR` | `#fb414a` | `#db4b4b` | エラー基本色（状態語の基準ではない。認証状態など一部の枠・強調。§2.2） |
-| `ERROR_FG` | `#ff6467` | `#f7768e` | エラー前景（失敗。§7.2） |
-| `ERROR_SURFACE` | `#301214` | `#37222c` | エラー面 |
-| `WARNING` | `#fe9a00` | `#ff9e64` | 警告基本色（状態語の基準ではない。添付失敗の枠など一部の枠・強調。§2.2） |
-| `WARNING_FG` | `#ffb900` | `#ffc777` | 警告前景（停止・中断・ユーザー対応が必要。§7.2） |
-| `WARNING_SURFACE` | `#312108` | `#3c2f2f` | 警告面 |
-| `SUCCESS` | `#34d399` | `#9ece6a` | 成功・完了（run Done、シェルジョブ exit 0、plan Completed、PR Passing） |
-| `INFO` | `#60a5fa` | `#2ac3de` | 情報 |
-| `RUNNING` | `#22d3ee` | `#7dcfff` | 実行中（run、シェルジョブ、plan、レーン、PR の未完了 check。§7.2） |
-| `WAITING` | `#60a5fa` | `#2ac3de` | 待機 |
-| `QUESTION_FG` | `#f472b6` | `#ff8ac7` | 未回答質問の前景 |
-| `QUESTION_SURFACE` | `#2b1320` | `#3a2537` | 未回答質問の面 |
-| `UNREAD_FG` | `#60a5fa` | `#7aa2f7` | 未読レポートの前景 |
-| `UNREAD_SURFACE` | `#121f35` | `#252e48` | 未読レポートの面 |
-| `EXTERNAL_WORKING_FG` | `#a78bfa` | `#bb9af7` | 外部作業の前景 |
-| `EXTERNAL_WORKING_SURFACE` | `#1f1635` | `#302c4b` | 外部作業の面 |
-| `MERGED_FG` | `#a371f7` | `#bb9af7` | マージ済み PR |
+| トークン | Graphite（= HighContrast） | TokyoNight | CatppuccinMocha | 役割 |
+|---|---|---|---|---|
+| `CANVAS` | `#0a0a0a` | `#1a1b26` | `#1e1e2e` | ペイン背景（panel_fill） |
+| `SURFACE` | `#111111` | `#1f2335` | `#181825` | 面（faint_bg） |
+| `SURFACE_RAISED` | `#141414` | `#292e42` | `#313244` | 一段上の面（コード・通常ボタン・タブ active） |
+| `OVERLAY` | `#191919` | `#323850` | `#181825` | ウィンドウ・モーダルの背景 |
+| `TEXT` | `#f5f5f5` | `#c0caf5` | `#cdd6f4` | 通常文字 |
+| `TEXT_MUTED` | `#818181` | `#737aa2` | `#a6adc8` | 弱い文字 |
+| `BORDER` | `#191919` | `#292e42` | `#45475a` | 境界線 |
+| `INPUT` | `#1e1e1e` | `#16161e` | `#11111b` | 入力背景 |
+| `ACCENT` | `#346bf1` | `#7aa2f7` | `#89b4fa` | アクセント・リンク |
+| `ACCENT_FG` | `#ffffff` | `#1a1b26` | `#1e1e2e` | アクセント上の文字 |
+| `HOVER_ROW` | `#131313` | `#1f2335` | `#282839` | hover 行 |
+| `ACTIVE_ROW` | `#1a1b1b` | `#283457` | `#3b3d4f` | active 行・フォーカス中タブ |
+| `SELECTED_ROW` | `#111111` | `#283457` | `#3b3d4f` | 選択行 |
+| `ERROR` | `#fb414a` | `#db4b4b` | `#f38ba8` | エラー基本色（状態語の基準ではない。認証状態など一部の枠・強調。§2.2） |
+| `ERROR_FG` | `#ff6467` | `#f7768e` | `#f38ba8` | エラー前景（失敗。§7.2） |
+| `ERROR_SURFACE` | `#301214` | `#37222c` | `#3e2e40` | エラー面 |
+| `WARNING` | `#fe9a00` | `#ff9e64` | `#f9e2af` | 警告基本色（状態語の基準ではない。添付失敗の枠など一部の枠・強調。§2.2） |
+| `WARNING_FG` | `#ffb900` | `#ffc777` | `#f9e2af` | 警告前景（停止・中断・ユーザー対応が必要。§7.2） |
+| `WARNING_SURFACE` | `#312108` | `#3c2f2f` | `#3f3b41` | 警告面 |
+| `SUCCESS` | `#34d399` | `#9ece6a` | `#a6e3a1` | 成功・完了（run Done、シェルジョブ exit 0、plan Completed、PR Passing） |
+| `INFO` | `#60a5fa` | `#2ac3de` | `#74c7ec` | 情報 |
+| `RUNNING` | `#22d3ee` | `#7dcfff` | `#89dceb` | 実行中（run、シェルジョブ、plan、レーン、PR の未完了 check。§7.2） |
+| `WAITING` | `#60a5fa` | `#2ac3de` | `#b4befe` | 待機 |
+| `QUESTION_FG` | `#f472b6` | `#ff8ac7` | `#f5c2e7` | 未回答質問の前景 |
+| `QUESTION_SURFACE` | `#2b1320` | `#3a2537` | `#3e374a` | 未回答質問の面 |
+| `UNREAD_FG` | `#60a5fa` | `#7aa2f7` | `#89b4fa` | 未読レポートの前景 |
+| `UNREAD_SURFACE` | `#121f35` | `#252e48` | `#2e354d` | 未読レポートの面 |
+| `EXTERNAL_WORKING_FG` | `#a78bfa` | `#bb9af7` | `#cba6f7` | 外部作業の前景 |
+| `EXTERNAL_WORKING_SURFACE` | `#1f1635` | `#302c4b` | `#38324c` | 外部作業の面 |
+| `MERGED_FG` | `#a371f7` | `#bb9af7` | `#cba6f7` | マージ済み PR |
 
 ### 9.2 ネイティブ: テーマ別の選択色（`style.rs` `visuals_for`）
 
-§2.2 の表（Graphite / HighContrast / TokyoNight で `selection.bg_fill` と `selection.stroke` が異なる）。HighContrast の違いはこの選択色だけで、Palette は Graphite と同じ。`WARNING_FG` 背景×`ACCENT` 線の選択文字は 4.5:1 を満たさず、`selected_text_contrasts_with_the_selection_fill` の検査対象から外している（未解決。§11.1 N6）。選択 stroke は入力欄だけでなく選択ボタンなどにも効くため、この色だけを変えて解決済みとはしない。
+§2.2 の表（Graphite / HighContrast / TokyoNight / CatppuccinMocha で `selection.bg_fill` と `selection.stroke` が異なる）。HighContrast の違いはこの選択色だけで、Palette は Graphite と同じ。`WARNING_FG` 背景×`ACCENT` 線の選択文字は 4.5:1 を満たさず、`selected_text_contrasts_with_the_selection_fill` の検査対象から外している（未解決。§11.1 N6）。選択 stroke は入力欄だけでなく選択ボタンなどにも効くため、この色だけを変えて解決済みとはしない。
 
 ### 9.3 ネイティブ: 寸法・文字・時間
 

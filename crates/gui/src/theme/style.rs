@@ -12,13 +12,22 @@ pub enum ThemePreset {
     Graphite,
     HighContrast,
     TokyoNight,
+    CatppuccinMocha,
 }
 
 impl ThemePreset {
+    pub const ALL: [Self; 4] = [
+        Self::Graphite,
+        Self::HighContrast,
+        Self::TokyoNight,
+        Self::CatppuccinMocha,
+    ];
+
     pub const fn palette(self) -> Palette {
         match self {
             Self::Graphite | Self::HighContrast => Palette::graphite(),
             Self::TokyoNight => Palette::tokyo_night(),
+            Self::CatppuccinMocha => Palette::catppuccin_mocha(),
         }
     }
 }
@@ -56,13 +65,15 @@ pub fn visuals_for(preset: ThemePreset) -> Visuals {
     visuals.selection.bg_fill = match preset {
         ThemePreset::Graphite => p.ACCENT,
         ThemePreset::HighContrast => p.WARNING_FG,
-        ThemePreset::TokyoNight => p.SELECTED_ROW,
+        ThemePreset::TokyoNight | ThemePreset::CatppuccinMocha => p.SELECTED_ROW,
     };
     visuals.selection.stroke = Stroke::new(
         1.0,
         match preset {
             ThemePreset::Graphite => p.ACCENT_FG,
-            ThemePreset::HighContrast | ThemePreset::TokyoNight => p.ACCENT,
+            ThemePreset::HighContrast | ThemePreset::TokyoNight | ThemePreset::CatppuccinMocha => {
+                p.ACCENT
+            }
         },
     );
     visuals.hyperlink_color = p.ACCENT;
@@ -245,7 +256,11 @@ mod tests {
     // (its own contrast is a known colour issue outside this check)
     #[test]
     fn selected_text_contrasts_with_the_selection_fill() {
-        for preset in [ThemePreset::Graphite, ThemePreset::TokyoNight] {
+        for preset in [
+            ThemePreset::Graphite,
+            ThemePreset::TokyoNight,
+            ThemePreset::CatppuccinMocha,
+        ] {
             let visuals = visuals_for(preset);
             assert!(
                 contrast_ratio(visuals.selection.stroke.color, visuals.selection.bg_fill) >= 4.5,
@@ -303,6 +318,60 @@ mod tests {
         }
     }
 
+    // Given: Catppuccin Mocha
+    // Then: every text colour reaches WCAG AA (4.5:1) on every ground, and each foreground on
+    // the surface or accent it is paired with
+    #[test]
+    fn catppuccin_mocha_text_reaches_aa_on_every_ground() {
+        let p = Palette::catppuccin_mocha();
+        let texts = [
+            ("TEXT", p.TEXT),
+            ("TEXT_MUTED", p.TEXT_MUTED),
+            ("ACCENT", p.ACCENT),
+            ("ERROR_FG", p.ERROR_FG),
+            ("WARNING_FG", p.WARNING_FG),
+            ("SUCCESS", p.SUCCESS),
+            ("INFO", p.INFO),
+            ("RUNNING", p.RUNNING),
+            ("WAITING", p.WAITING),
+            ("QUESTION_FG", p.QUESTION_FG),
+            ("EXTERNAL_WORKING_FG", p.EXTERNAL_WORKING_FG),
+            ("MERGED_FG", p.MERGED_FG),
+        ];
+        let grounds = [
+            ("CANVAS", p.CANVAS),
+            ("SURFACE", p.SURFACE),
+            ("SURFACE_RAISED", p.SURFACE_RAISED),
+            ("OVERLAY", p.OVERLAY),
+            ("INPUT", p.INPUT),
+            ("HOVER_ROW", p.HOVER_ROW),
+            ("ACTIVE_ROW", p.ACTIVE_ROW),
+            ("SELECTED_ROW", p.SELECTED_ROW),
+        ];
+        for (text, color) in texts {
+            for (ground, fill) in grounds {
+                let ratio = contrast_ratio(color, fill);
+                assert!(ratio >= 4.5, "{text} on {ground}: {ratio}");
+            }
+        }
+        for (pair, color, fill) in [
+            ("accent", p.ACCENT_FG, p.ACCENT),
+            ("sync band", p.ACCENT_FG, p.INFO),
+            ("error", p.ERROR_FG, p.ERROR_SURFACE),
+            ("warning", p.WARNING_FG, p.WARNING_SURFACE),
+            ("question", p.QUESTION_FG, p.QUESTION_SURFACE),
+            ("unread", p.UNREAD_FG, p.UNREAD_SURFACE),
+            (
+                "external",
+                p.EXTERNAL_WORKING_FG,
+                p.EXTERNAL_WORKING_SURFACE,
+            ),
+        ] {
+            let ratio = contrast_ratio(color, fill);
+            assert!(ratio >= 4.5, "{pair}: {ratio}");
+        }
+    }
+
     fn contrast_ratio(foreground: Color32, background: Color32) -> f32 {
         fn luminance(color: Color32) -> f32 {
             fn linearize(channel: u8) -> f32 {
@@ -332,11 +401,7 @@ mod tests {
     // floor that detects a regression of the current colours, not WCAG AA for body text.
     #[test]
     fn every_preset_keeps_its_text_readable_on_the_fills_it_is_drawn_over() {
-        for preset in [
-            ThemePreset::Graphite,
-            ThemePreset::HighContrast,
-            ThemePreset::TokyoNight,
-        ] {
+        for preset in ThemePreset::ALL {
             let v = visuals_for(preset);
             assert!(v.dark_mode, "{preset:?}");
             let widgets = [
@@ -357,10 +422,9 @@ mod tests {
                     );
                 }
             }
-            let link_least = if preset == ThemePreset::TokyoNight {
-                4.5
-            } else {
-                3.0
+            let link_least = match preset {
+                ThemePreset::TokyoNight | ThemePreset::CatppuccinMocha => 4.5,
+                ThemePreset::Graphite | ThemePreset::HighContrast => 3.0,
             };
             for (what, color, least) in [
                 ("hyperlink", v.hyperlink_color, link_least),

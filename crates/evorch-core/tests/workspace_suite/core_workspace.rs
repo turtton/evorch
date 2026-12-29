@@ -204,11 +204,21 @@ impl World {
     }
 
     fn start_conversation(&self, project: &str, thread: &str, text: &str) {
+        self.send_chat(project, thread, ComposerRole::Worker, text);
+    }
+
+    fn send_chat(
+        &self,
+        project: &str,
+        thread: &str,
+        role: ComposerRole,
+        text: &str,
+    ) -> runtime::RunId {
         let send = SendChat {
             project: ProjectId::new(project).unwrap(),
             thread: ThreadId::new(thread).unwrap(),
             submission_id: SubmissionId::new(format!("sub-{thread}-{}", text.len())).unwrap(),
-            composer_role: ComposerRole::Worker,
+            composer_role: role,
             text: text.into(),
             skills: vec![],
             attachments: vec![],
@@ -222,7 +232,12 @@ impl World {
             Command::Conversation(ConversationCommand::SendChat(send)),
             local_desktop(),
         )
-        .unwrap();
+        .unwrap()
+        .run_id
+        .unwrap()
+        .as_str()
+        .parse()
+        .unwrap()
     }
 
     fn saved(&self) -> SidebarDocument {
@@ -377,6 +392,7 @@ struct Titler {
     entered: tokio::sync::Notify,
     release: Option<tokio::sync::Notify>,
     titles: std::sync::Mutex<Vec<(Option<String>, bool, String)>>,
+    title_runs: std::sync::Mutex<Vec<String>>,
     conversations: std::sync::Mutex<Vec<String>>,
 }
 
@@ -388,6 +404,7 @@ impl Titler {
             entered: Default::default(),
             release: held.then(Default::default),
             titles: Default::default(),
+            title_runs: Default::default(),
             conversations: Default::default(),
         })
     }
@@ -412,6 +429,10 @@ impl AgentModel for Titler {
                 matches!(role, Role::Worker),
                 text_of(messages),
             ));
+            self.title_runs
+                .lock()
+                .unwrap()
+                .push(invocation.run_id.clone());
             self.entered.notify_one();
             if let Some(release) = &self.release {
                 release.notified().await;
@@ -646,6 +667,246 @@ async fn a_follow_up_after_a_restart_does_not_title_the_conversation() {
 
     assert!(second.titles.lock().unwrap().is_empty());
     assert_eq!(thread_record(&w, "fresh").title, "Plan the release");
+}
+
+const LANE_OBJECTIVE: &str = "Make the lane list readable by summarizing the long objective of \
+    every lane that a lead opens, so the sidebar tree never has to cut it\n\
+    Keep the first line until the answer arrives";
+
+fn lane_brief(objective: &str) -> event_bus::LaneBrief {
+    serde_json::from_value(serde_json::json!({
+        "objective": objective, "inputs": [], "deliverables": ["patch"],
+        "acceptance_criteria": ["review"], "constraints": [], "workspace": {},
+        "report_policy": "attached"
+    }))
+    .unwrap()
+}
+
+async fn until_waiting(events: &mut event_bus::EventReceiver, run: runtime::RunId) {
+    loop {
+        let event = events.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: event_bus::AgentRunPhase::Waiting,
+                ..
+            }) if run_id == run.to_string()
+        ) {
+            break;
+        }
+    }
+}
+
+/// A lead that is idle. Its own message was accepted while `quick` was not defined, so that
+/// only its lanes are titled; `quick` is defined from here on when `quick` says so.
+async fn idle_lead(w: &World, titler: &Titler, quick: bool) -> runtime::RunId {
+    let mut events = w.core.runtime.event_bus().subscribe();
+    let lead = w.send_chat("p", "lead", ComposerRole::Orchestrator, "Lead the work");
+    until_waiting(&mut events, lead).await;
+    titler
+        .configured
+        .store(quick, std::sync::atomic::Ordering::SeqCst);
+    lead
+}
+
+// Given: an idle lead of a project whose applied model defines `quick`
+// When: it opens a lane, and the title is answered after the lane itself is idle
+// Then: the quick Worker is asked once about the objective, and its title reaches
+//       the sidebar and the subscribers without any further input
+#[tokio::test(flavor = "multi_thread")]
+async fn the_quick_model_titles_a_lane_from_its_objective() {
+    let titler = Titler::new("Readable lane titles", false, true);
+    let mut w = world_with(&[], titler.clone()).await;
+    let lead = idle_lead(&w, &titler, true).await;
+    let mut runs = w.core.runtime.event_bus().subscribe();
+    let mut events = w
+        .core
+        .host
+        .lock()
+        .unwrap()
+        .projection()
+        .subscribe_with_snapshot(&workbench_protocol::events::Subscribe {
+            scope: workbench_protocol::events::SubscriptionScope::All,
+            after: None,
+        })
+        .unwrap();
+
+    let lane = w
+        .core
+        .runtime
+        .open_lane(lead, "title-lane", lane_brief(LANE_OBJECTIVE))
+        .unwrap();
+    titler.entered.notified().await;
+    w.families();
+    let record = thread_record(&w, &lane.thread_id);
+    assert_eq!(
+        (record.title, record.title_is_placeholder),
+        (runtime::thread_title::fallback_title(LANE_OBJECTIVE), true)
+    );
+    until_waiting(&mut runs, lane.root_run_id).await;
+    titler.release.as_ref().unwrap().notify_one();
+    loop {
+        let envelope = events.recv().await.expect("the subscription is open");
+        if matches!(
+            &envelope.event,
+            workbench_protocol::events::UiEvent::Workspace(WorkspaceEvent::ThreadChanged {
+                thread,
+            }) if thread.id.as_str() == lane.thread_id && thread.title == "Readable lane titles"
+        ) {
+            break;
+        }
+    }
+    let record = thread_record(&w, &lane.thread_id);
+    assert_eq!(
+        (record.title.as_str(), record.title_is_placeholder),
+        ("Readable lane titles", false)
+    );
+    w.core.shutdown().await.unwrap();
+
+    let titles = titler.titles.lock().unwrap();
+    assert_eq!(titles.len(), 1, "{titles:?}");
+    let (category, worker, request) = &titles[0];
+    assert_eq!(category.as_deref(), Some("quick"));
+    assert!(worker);
+    assert!(request.contains("Keep the first line until the answer arrives"));
+    assert_eq!(
+        *titler.title_runs.lock().unwrap(),
+        [format!("auto-title:{}", lane.thread_id)]
+    );
+    assert!(
+        titler
+            .conversations
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|sent| !sent.contains("concise thread title")),
+        "the title request must not reach a conversation"
+    );
+}
+
+// Given: a lane title request that is still waiting for its answer
+// When: the user renames the lane, and only then is the answer given
+// Then: the rename stands
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_made_while_a_lane_title_is_generated_is_kept() {
+    let titler = Titler::new("Generated title", false, true);
+    let mut w = world_with(&[], titler.clone()).await;
+    let lead = idle_lead(&w, &titler, true).await;
+    let work = w.core.area_work_notify();
+
+    let lane = w
+        .core
+        .runtime
+        .open_lane(lead, "title-lane", lane_brief(LANE_OBJECTIVE))
+        .unwrap();
+    titler.entered.notified().await;
+    let detail = w.detail(&lane.thread_id);
+    w.applied(WorkspaceCommand::RenameThread(RenameThread {
+        thread: ThreadId::new(&lane.thread_id).unwrap(),
+        title: "My own name".into(),
+        expected_revision: detail.revision,
+    }));
+    titler.release.as_ref().unwrap().notify_one();
+    work.notified().await;
+
+    let record = thread_record(&w, &lane.thread_id);
+    assert_eq!(
+        (record.title.as_str(), record.title_is_placeholder),
+        ("My own name", false)
+    );
+    w.core.shutdown().await.unwrap();
+}
+
+// Given: an applied model without the `quick` category
+// When: a lane is opened
+// Then: no model is asked for a title and the first line stays
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_quick_category_a_lane_keeps_its_first_line_title() {
+    let titler = Titler::new("Never used", false, false);
+    let mut w = world_with(&[], titler.clone()).await;
+    let lead = idle_lead(&w, &titler, false).await;
+    let work = w.core.area_work_notify();
+
+    let lane = w
+        .core
+        .runtime
+        .open_lane(lead, "title-lane", lane_brief(LANE_OBJECTIVE))
+        .unwrap();
+    work.notified().await;
+    w.families();
+
+    assert_eq!(
+        thread_record(&w, &lane.thread_id).title,
+        runtime::thread_title::fallback_title(LANE_OBJECTIVE)
+    );
+    w.core.shutdown().await.unwrap();
+    assert!(titler.titles.lock().unwrap().is_empty());
+}
+
+// Given: a quick model that answers with two lines
+// When: a lane is opened
+// Then: the first line of the objective stays and the title is settled
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusable_lane_title_answer_keeps_the_first_line() {
+    let titler = Titler::new("two\nlines", false, false);
+    let mut w = world_with(&[], titler.clone()).await;
+    let lead = idle_lead(&w, &titler, true).await;
+    let work = w.core.area_work_notify();
+
+    let lane = w
+        .core
+        .runtime
+        .open_lane(lead, "title-lane", lane_brief(LANE_OBJECTIVE))
+        .unwrap();
+    work.notified().await;
+
+    let record = thread_record(&w, &lane.thread_id);
+    assert_eq!(
+        (record.title, record.title_is_placeholder),
+        (runtime::thread_title::fallback_title(LANE_OBJECTIVE), false)
+    );
+    assert_eq!(titler.titles.lock().unwrap().len(), 1);
+    w.core.shutdown().await.unwrap();
+}
+
+// Given: a titled lane that the user renamed afterwards
+// When: the lead opens it again with the same creation key
+// Then: it is the same lane, nothing more is asked and the rename stands
+#[tokio::test(flavor = "multi_thread")]
+async fn a_creation_key_retry_keeps_the_lane_title_and_asks_nothing() {
+    let titler = Titler::new("Readable lane titles", false, true);
+    let mut w = world_with(&[], titler.clone()).await;
+    let lead = idle_lead(&w, &titler, true).await;
+    let work = w.core.area_work_notify();
+
+    let lane = w
+        .core
+        .runtime
+        .open_lane(lead, "title-lane", lane_brief(LANE_OBJECTIVE))
+        .unwrap();
+    titler.entered.notified().await;
+    titler.release.as_ref().unwrap().notify_one();
+    work.notified().await;
+    let detail = w.detail(&lane.thread_id);
+    assert_eq!(detail.title, "Readable lane titles");
+    w.applied(WorkspaceCommand::RenameThread(RenameThread {
+        thread: ThreadId::new(&lane.thread_id).unwrap(),
+        title: "My own name".into(),
+        expected_revision: detail.revision,
+    }));
+
+    let retried = w
+        .core
+        .runtime
+        .open_lane(lead, "title-lane", lane_brief(LANE_OBJECTIVE))
+        .unwrap();
+    assert!(!retried.created);
+    assert_eq!(retried.thread_id, lane.thread_id);
+    w.core.shutdown().await.unwrap();
+
+    assert_eq!(titler.titles.lock().unwrap().len(), 1);
+    assert_eq!(thread_record(&w, &lane.thread_id).title, "My own name");
 }
 
 impl World {

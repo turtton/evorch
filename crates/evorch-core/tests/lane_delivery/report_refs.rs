@@ -20,6 +20,8 @@ use workbench_protocol::namespaces::questions::QuestionGroupContextQuery;
 use workbench_protocol::namespaces::{LanesQuery, QuestionsQuery};
 use workbench_web::{WebSession, WorkbenchBackend};
 
+#[path = "ask_supersede.rs"]
+mod ask_supersede;
 #[path = "report_refs/scenarios.rs"]
 mod scenarios;
 

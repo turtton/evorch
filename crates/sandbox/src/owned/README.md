@@ -119,7 +119,7 @@ none is an unclassified Linux product-core owner entry.
 | L01–05, L07–10, L12–13, L15–16 (tools, sandbox, eval groups, renderer, PR source, git reads) | Typed owners, ledger as in prework. **L02 PTY is now typed** (B3-03); neither its slave nor raw group enters the ledger. |
 | L14 `browser/agent/chromium.rs` | **Migrated B3-04**, owned child without ledger; chromiumoxide connects only. CEF/Chromium native descendants still need B3-08 group traces. |
 | L06 LSP; L11 quota app-server | Typed, test-only core callers; do not count as product callers. |
-| L17–19 eval verify/git, benchmark snapshot git | Typed, owner is eval CLI/benchmark, not core. Nested owner-death evidence is still pending. |
+| L17–19 eval verify/git | Typed, owner is eval CLI, not core. Nested owner-death evidence is still pending. |
 | L20 GUI slash | Typed, GUI-owned, not a core guarantee. |
 | L21 `gui/src/pty/mod.rs` | **Unmigrated, separate follow-up** (parent C); GUI-owned embedded terminal. Not edited by B3-05. |
 | L22–25 `gui/{diff/git_cli.rs,model/composer_mention.rs,bin/evorch-gui.rs,theme/fonts.rs}` | **Unmigrated, separate follow-up** (parent C): short GUI git/demo and fc-match commands, not intentional lifecycle exemptions. `runtime_sink.rs` git spawn is test-only. |

@@ -173,7 +173,10 @@ async fn a_chat_saved_before_the_marker_resumes_on_the_same_wire_prefix() {
             !saved.contains("\"replay\""),
             "{dir}: saved before the marker existed"
         );
-        let primed = prime(&h.mock.base_url(), old_last).await;
+        // What that request is with this build's `ask_user`, the one tool changed since.
+        let mut expected = old_last.clone();
+        super::ask_user_refs::take_current(Wire::ChatCompletions, &mut expected["tools"]);
+        let primed = prime(&h.mock.base_url(), &expected).await;
 
         let storage = storage::Storage::open(config.clone()).unwrap();
         let (runtime, _, mut events) =
@@ -208,7 +211,7 @@ async fn a_chat_saved_before_the_marker_resumes_on_the_same_wire_prefix() {
             .keys()
             .filter(|key| *key != "messages")
         {
-            assert_eq!(first[key], old_last[key], "{dir}: {key} is unchanged");
+            assert_eq!(first[key], expected[key], "{dir}: {key} is unchanged");
         }
         let first_messages = first["messages"].as_array().unwrap();
         assert_eq!(

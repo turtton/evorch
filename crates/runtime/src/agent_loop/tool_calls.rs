@@ -797,10 +797,6 @@ impl LoopState {
         invocation: &crate::AgentInvocationContext,
         invocation_model: &dyn crate::AgentModel,
     ) -> bool {
-        if let Err(error) = self.benchmark_tools_supported(&tool_uses) {
-            self.finish_error(error.to_string());
-            return false;
-        }
         self.verification_dispatch(
             tool_uses
                 .iter()
@@ -827,7 +823,7 @@ impl LoopState {
             // A run that was offered video reading lets its `read` open a video; any other
             // run refuses a video `read` the model makes, with a reason.
             video: video_access.clone().filter(|_| self.video.declared),
-            refuse_video: !self.video.declared && !self.video.benchmark,
+            refuse_video: !self.video.declared,
             // The executor sets both on every call.
             host_access_denied: false,
             web_destination_checks: tools::DestinationChecks::Enforced,
@@ -926,8 +922,18 @@ impl LoopState {
                     && let Some(spec) = self.tool_specs.iter().find(|spec| spec.name == name)
                 {
                     permission = permission.and_then(|()| {
-                        tools::ToolExecutor::validate_schema(&name, &spec.input_schema, &input)
-                            .map_err(|error| error.to_string())
+                        // A ref names a target, so a refused one is not echoed back.
+                        if name == "ask_user" && input.get("refs").is_some() {
+                            tools::ToolExecutor::validate_schema_paths(
+                                &name,
+                                &spec.input_schema,
+                                &input,
+                            )
+                            .map_err(|paths| meta::ask_schema_refusal(&paths))
+                        } else {
+                            tools::ToolExecutor::validate_schema(&name, &spec.input_schema, &input)
+                                .map_err(|error| error.to_string())
+                        }
                     });
                 }
                 // A confirmed native call is none of the tools the executor knows.

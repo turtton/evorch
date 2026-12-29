@@ -58,7 +58,6 @@ pub use runtime::{
     ActivatedReservation, ActivationFailure, ActivationReservation, ActivationReservationProblem,
     AutomaticActivationReservation, ManualActivationReservation,
 };
-pub mod benchmark;
 mod cache_boot;
 mod conversation_plan;
 pub mod discord_candidates;
@@ -106,7 +105,6 @@ pub mod self_improvement;
 pub mod setup;
 pub mod skill;
 pub mod skill_source;
-pub mod snapshot;
 pub mod state;
 mod thread_context;
 pub mod thread_goals;
@@ -213,3 +211,9 @@ pub use prompt::model_preset::{FrozenModelSystem, InitialPromptSelection, ModelP
 mod codex_nullable_catalog_tests;
 #[cfg(test)]
 mod golden;
+
+#[cfg(test)]
+use config::types::provider as corpus_defaults;
+#[cfg(test)]
+#[path = "../../config/shared-test-support/model_id_corpus.rs"]
+mod model_id_corpus;

@@ -1,5 +1,5 @@
 //! The local tools that run in `evorch-offline` (ADR 0045 19b-C): `evorch maintenance`
-//! (all but `backfill-events`), `evorch inspect`, `evorch eval clean` and `evorch benchmark`.
+//! (all but `backfill-events`), `evorch inspect`, `evorch eval clean` and `evorch cloud`.
 //!
 //! `evorch` does not link them. It replaces itself with the `evorch-offline` executable
 //! beside it (`exec`, not spawn-and-wait), so the arguments, the working directory, the

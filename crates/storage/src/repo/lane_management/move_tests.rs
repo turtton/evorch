@@ -2,6 +2,7 @@
 //! again (Reattach): the strict operations, which hand every record of the lane to the new
 //! lead or change nothing at all.
 use super::*;
+use crate::question_refs::{AskExtras, AskRef, QuestionRefOrigin};
 use event_bus::lane::{QuestionResponder, QuestionRouting};
 use event_bus::{AnswerOrigin, QuestionPrompt, UserQuestion};
 
@@ -235,6 +236,7 @@ fn a_move_hands_the_leads_questions_to_the_new_lead_and_keeps_the_users() {
             },
             LaneDeliveryBinding::Unbound,
             2,
+            None,
         )
         .unwrap();
         crate::repo::user_questions::get(f.c(), "question-u-0")
@@ -341,6 +343,7 @@ fn a_move_hands_a_group_to_the_new_lead_with_one_notice() {
         },
         LaneDeliveryBinding::Bound,
         2,
+        None,
     )
     .unwrap();
 
@@ -395,11 +398,36 @@ fn a_waiting_report_after_a_move_is_covered_by_the_new_leads_notice() {
 
 // Given: a question that fills the lead's page slot to the byte with the old lead's ID
 // When: the lane moves to a lead with the same, or a longer, thread ID
-// Then: the same length moves; one more byte is refused whole, with nothing changed
+// Then: the same length moves; one more byte is refused whole, with nothing changed, and the
+// refs of its group change neither the limit nor the page the new lead reads
 #[test]
 fn a_question_that_no_longer_fits_the_new_leads_page_slot_refuses_the_whole_move() {
+    let without = move_at_the_page_limit(None);
+    let with = move_at_the_page_limit(Some(AskExtras {
+        asking_thread: "thread".into(),
+        caller_run: "run".into(),
+        refs: vec![(
+            AskRef::Run {
+                run_id: "run".into(),
+            },
+            QuestionRefOrigin::Lead,
+        )],
+        supersedes: None,
+    }));
+    assert_eq!(with, without);
+}
+
+/// The page the new lead reads, as JSON.
+fn move_at_the_page_limit(extras: Option<AskExtras>) -> String {
     let f = Fixture::new(LanePolicy::Attached);
     f.root("tgt1", "tgt1-root", "project");
+    // What makes the `run` ref resolve to the asking lane's thread.
+    f.c()
+        .execute(
+            "INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth) VALUES ('run','thread','run',0)",
+            [],
+        )
+        .unwrap();
     let limit = LANE_DELIVERY_PAGE_BYTES - 1024;
     let prompt = |body: &str| QuestionPrompt {
         heading: "h".into(),
@@ -434,8 +462,16 @@ fn a_question_that_no_longer_fits_the_new_leads_page_slot_refuses_the_whole_move
         },
         LaneDeliveryBinding::Bound,
         2,
+        extras.as_ref(),
     )
     .unwrap();
+    let refs: i64 = f
+        .c()
+        .query_row("SELECT count(*) FROM user_question_refs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(refs, i64::from(extras.is_some()));
     f.control_state();
     f.refused(err(LaneManagementError::QuestionExceedsPageBytes), |f| {
         f.try_move("too-long", 1, "target", None, false)
@@ -446,6 +482,7 @@ fn a_question_that_no_longer_fits_the_new_leads_page_slot_refuses_the_whole_move
     // The page the new lead reads lists it.
     let page = crate::repo::lane_delivery::questions(f.c(), "tgt1", None).unwrap();
     assert_eq!(page.questions.len(), 1);
+    serde_json::to_string(&page.questions).unwrap()
 }
 
 // Given: records of the lane that cannot be read, proven or trusted
@@ -497,6 +534,7 @@ fn damaged_question_records_refuse_move_and_reattach_whole() {
                     },
                     LaneDeliveryBinding::Unbound,
                     2,
+                    None,
                 )
                 .unwrap();
             } else {
@@ -550,6 +588,7 @@ fn an_incomplete_group_refuses_the_move() {
         },
         LaneDeliveryBinding::Bound,
         2,
+        None,
     )
     .unwrap();
     // A member that is gone leaves a group nothing may be done to part of.

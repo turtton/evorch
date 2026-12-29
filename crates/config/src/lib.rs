@@ -8,6 +8,8 @@
 pub mod agent_categories;
 pub mod agent_roles;
 pub mod binding_change;
+#[cfg(test)]
+mod capability_parity_tests;
 pub mod discord_contract;
 pub mod discord_epoch;
 pub mod discord_trust;
@@ -21,6 +23,7 @@ pub mod mcp;
 mod merge;
 mod merged_diag;
 mod migrate;
+pub mod model_capabilities;
 pub mod model_tool_descriptions;
 pub mod presets;
 pub mod prompt_sources;

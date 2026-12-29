@@ -104,6 +104,7 @@ impl Fixture {
             },
             LaneDeliveryBinding::Bound,
             2,
+            None,
         )
         .unwrap();
         crate::repo::user_questions::get(self.c(), "question-q-0")

@@ -615,6 +615,8 @@ pub(crate) enum HookPoint {
     LiveMessagePrepared,
     ContinuationSnapshotPrepared,
     QuestionMailboxClosing,
+    AskBeforeCommit,
+    AskAfterCommit,
     QuestionChildPrepared,
     RecoveryBeforeActivation,
     RecoveryActivated,

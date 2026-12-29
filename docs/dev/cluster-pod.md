@@ -24,7 +24,7 @@ is its sha256, and the config has the expected `User`, `Env` and `Cmd`.
   `evorch-pod-cli … --user-config ~/.config/evorch`. `evorch-pod-cli inspect …` and
   `maintenance …` run the `evorch-offline` linked beside the copy (it stays in the
   core's store, with its process guard bundle). The wrapper does not wait for the core
-  before these local tools (`inspect`, `benchmark`, `eval clean`, `maintenance` except
+  before these local tools (`inspect`, `eval clean`, `maintenance` except
   `backfill-events`), because database maintenance needs the core to be stopped; every
   other command still refuses a core that is not ready.
 - No Nix daemon and no socket are installed. `/etc/nix/nix.conf` has

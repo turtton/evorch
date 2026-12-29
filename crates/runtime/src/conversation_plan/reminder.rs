@@ -311,13 +311,8 @@ impl LoopState {
     /// Observation never fails a request: whatever cannot be read (no store, a writer that is
     /// gone, a deleted conversation, a root that was replaced) simply adds nothing and is not
     /// read as an empty or a stalled plan.
-    pub(crate) fn append_plan_reminder(
-        &mut self,
-        benchmark: bool,
-        estimated: u64,
-        window: u64,
-    ) -> bool {
-        if benchmark || !self.plan_reminder_applies() {
+    pub(crate) fn append_plan_reminder(&mut self, estimated: u64, window: u64) -> bool {
+        if !self.plan_reminder_applies() {
             return false;
         }
         let Some(runtime) = self.runtime() else {

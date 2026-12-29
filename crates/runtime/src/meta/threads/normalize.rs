@@ -113,11 +113,15 @@ pub(crate) fn is_plan_io(result: bool, tool_name: Option<&str>) -> bool {
     tool_name.map_or(result, |name| PLAN_TOOLS.contains(&name))
 }
 
-/// Whether a saved `delegate` or `lane_open` result is the refusal of a `plan_task_id`, which
-/// says what the plan could not take.
+/// Whether a saved result is the refusal of a named plan task, by a `delegate` or `lane_open`
+/// `plan_task_id` or an `ask_user` ref, which says what the plan could not take.
 pub(crate) fn is_plan_refusal(tool_name: Option<&str>, text: &str) -> bool {
-    matches!(tool_name, Some("delegate" | "lane_open"))
-        && text.starts_with(crate::conversation_plan::link::PLAN_LINK_REFUSAL)
+    let refusal = match tool_name {
+        Some("delegate" | "lane_open") => crate::conversation_plan::link::PLAN_LINK_REFUSAL,
+        Some("ask_user") => crate::meta::ASK_PLAN_REF_REFUSAL,
+        _ => return false,
+    };
+    text.starts_with(refusal)
 }
 
 /// Decode only canonical messages. System, reasoning, all Anthropic replay data

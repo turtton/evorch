@@ -341,7 +341,7 @@ async fn explicit_model_change_resummarizes_once_and_summaries_do_not_reset_it()
 }
 
 #[tokio::test]
-async fn selected_edit_tool_follows_the_run_pin_and_frozen_benchmark_route() {
+async fn selected_edit_tool_follows_the_run_pin() {
     let (mut model, _) = super::fallback::fixture(vec![None, None]);
     model
         .providers
@@ -367,21 +367,6 @@ async fn selected_edit_tool_follows_the_run_pin_and_frozen_benchmark_route() {
     assert_eq!(
         model.edit_tool_for_run("pinned", Role::Worker, None),
         Some(EditToolConfig::Edit)
-    );
-    let model = Arc::new(model);
-    let settings = model
-        .benchmark_settings(
-            &AgentInvocationContext::default(),
-            Role::Worker,
-            &edit_specs(),
-        )
-        .await
-        .unwrap();
-    let frozen = model.freeze_for_benchmark(settings).unwrap();
-    assert!(frozen.narrows_edit_tools());
-    assert_eq!(
-        frozen.edit_tool_for_run("pinned", Role::Worker, None),
-        Some(EditToolConfig::ApplyPatch)
     );
 }
 
@@ -474,7 +459,7 @@ async fn compatible_model_entry_can_select_apply_patch() {
 }
 
 #[tokio::test]
-async fn fast_candidate_uses_its_slugs_edit_tool_for_requests_preview_and_frozen_benchmarks() {
+async fn fast_candidate_uses_its_slugs_edit_tool_for_requests_and_preview() {
     let (mut model, requests) = routed_model_with_speed(
         Ok(response()),
         "gpt-5.5",
@@ -505,7 +490,7 @@ async fn fast_candidate_uses_its_slugs_edit_tool_for_requests_preview_and_frozen
             bus,
             Arc::new(sandbox::DirectSandbox::new_unchecked()),
         )),
-        model.clone(),
+        model,
     );
     let preview = runtime
         .preview_base_context(crate::base_context::BaseContextRequest::new(Role::Worker))
@@ -513,19 +498,6 @@ async fn fast_candidate_uses_its_slugs_edit_tool_for_requests_preview_and_frozen
         .unwrap();
     assert!(preview.tools.iter().any(|tool| tool.name == "edit"));
     assert!(!preview.tools.iter().any(|tool| tool.name == "apply_patch"));
-    let settings = model
-        .benchmark_settings(
-            &AgentInvocationContext::default(),
-            Role::Worker,
-            &edit_specs(),
-        )
-        .await
-        .unwrap();
-    let frozen = model.freeze_for_benchmark(settings).unwrap();
-    assert_eq!(
-        frozen.edit_tool_for_run("fast", Role::Worker, None),
-        Some(EditToolConfig::Edit)
-    );
 }
 
 #[tokio::test]

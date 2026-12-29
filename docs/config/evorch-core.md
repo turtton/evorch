@@ -182,7 +182,7 @@ Gaps against the Linux sandbox:
 9. **Deprecated, undocumented interface.** Each macOS release is supported only after the macOS CI
    suite passes on it.
 10. **No CPU limit** (`cpu_limit` uses systemd and cgroups).
-11. **Fewer features.** The Planner's own scratch, evaluation and benchmarks are unavailable on
+11. **Fewer features.** The Planner's own scratch and evaluation are unavailable on
     macOS. The Claude Agent SDK child runs on Apple Silicon only, with its own gaps (below).
 12. **`run_js` has its own, narrower sandbox.** The JavaScript worker sees only its own file, its
     libraries and a fresh temporary directory removed when it ends; it gets no project, no network,
@@ -788,7 +788,7 @@ For shell calls the reviewer judges only environmental danger and actions you ex
 
 Even with `yolo`, a tool policy `Deny` is refused, and `Ask` in the Web/MCP scope stays a user confirmation.
 The persistent approval of MCP servers, starting evaluations and applying settings, and the user's own answers to `ask_user` are also independent.
-In a `yolo` run, `web_fetch` and `web_search` skip those two NetworkGuard checks on every route (review, policy `Ask`, auto-allow), decided from the call's settings after any approval wait: plain HTTP, link-local addresses (cloud metadata included), CGNAT and `fe80::/10` are reachable. The `http`/`https` scheme restriction, DNS pinning, the redirect, body size and time limits and not using environment proxies remain. The browser proxy and the MCP guard are unchanged, and other modes, eval replay and benchmarks keep the full guard.
+In a `yolo` run, `web_fetch` and `web_search` skip those two NetworkGuard checks on every route (review, policy `Ask`, auto-allow), decided from the call's settings after any approval wait: plain HTTP, link-local addresses (cloud metadata included), CGNAT and `fe80::/10` are reachable. The `http`/`https` scheme restriction, DNS pinning, the redirect, body size and time limits and not using environment proxies remain. The browser proxy and the MCP guard are unchanged, and other modes and eval replay keep the full guard.
 NetworkGuard allows loopback / RFC1918 in every mode, and with `yolo` the reviewer does not stop such destinations or sending files that the request did not ask for. For WebResearcher, which has no shell, this becomes a new unreviewed sending path. Thread replay in evaluations keeps `off`, and only `web_fetch` specified internally by the runner gets the automatic URL review.
 Each decision is recorded in a diagnostic event with the run ID, the call ID, the arguments and the source of the decision.
 

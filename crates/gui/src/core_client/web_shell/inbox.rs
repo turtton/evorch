@@ -8,7 +8,7 @@ use workbench_protocol::views::ApprovalState;
 
 use crate::core_client::cache::Cache;
 use crate::core_client::conversation::{self, ConversationPane};
-use crate::core_client::features::Navigation;
+use crate::core_client::features::{Navigation, Selection};
 use crate::core_client::questions::{self, GroupState, card::CardView, card::group_card};
 use crate::core_client::shell::Effect;
 use crate::theme::text::h3;
@@ -81,6 +81,7 @@ pub(in crate::core_client) fn show(
     pane: &mut ConversationPane,
     cache: &Cache,
     connected: bool,
+    selection: &Selection,
     effects: &mut Vec<Effect>,
 ) -> Option<Navigation> {
     pane.questions.forget_settled(cache);
@@ -110,6 +111,7 @@ pub(in crate::core_client) fn show(
                         connected,
                         details: false,
                         place: "inbox",
+                        selected: selection.project.as_ref().zip(selection.thread.as_ref()),
                     };
                     if let Some(link) = thread_link(ui, cache, group.thread(), touch) {
                         navigation.get_or_insert(link);

@@ -29,6 +29,7 @@ cat >"$work/fixture/bin/cargo" <<'SH'
 set -euo pipefail
 [[ "${CARGO_BUILD_GC_ENABLED:-}" == false ]]
 printf '%s\n' "$*" >>"$FIXTURE_WORK/cargo-calls"
+printf '%s|%s|%s|%s\n' "$1 $2" "${CARGO_FORK_GC_PIN_OWNER:-none}" "$PPID" "$$" >>"$FIXTURE_WORK/pin-calls"
 case "$1 $2" in
   "tree --color") printf '%s\n' "$EXPECTED_TREE" | tr ' ' '\n' | sed 's/@/ v/';;
   "metadata --locked") printf '{}\n';;
@@ -36,6 +37,13 @@ case "$1 $2" in
   "nextest run")
     [[ "$*" == *--cargo-metadata* && "$*" == *--binaries-metadata* ]]
     [[ -f "$FIXTURE_WORK/fixture/target/debug/guard-bundle.json" ]]
+    # Lifetime cases: report this pid, then wait for the test (fds 8 and 9).
+    if [[ -n "${FIXTURE_RUN_BLOCKS:-}" ]]; then
+      printf '%s\n' "$$" >&8
+      read -r _ <&9
+      echo done >&8
+    fi
+    exit "${FIXTURE_RUN_EXIT:-0}"
     ;;
   *) echo 'unexpected Cargo invocation' >&2;exit 1;;
 esac
@@ -57,6 +65,99 @@ manifest="$work/fixture/target/debug/guard-bundle.json"
 "$repo/scripts/guard-artifact.sh" verify "$manifest"
 jq -e '.purpose=="development" and .callers[0].role=="core"
   and .callers[0].file=="evorch-core" and (.helper.file|startswith(".evorch-guard/"))' "$manifest" >/dev/null
+
+# GC pin owner hint (turtton cargo fork): which process the guard names, on
+# which command, and that this process becomes the test runner.
+unset CARGO_FORK_GC_PIN_OWNER __CARGO_FORK_DEFAULTS_OPT_OUT
+mkdir -p "$work/home-on/targets" "$work/home-off/targets" "$work/darwin-bin" "$work/guard-tmp"
+touch "$work/home-on/targets/.cargo-gc-early-release"
+printf '#!/usr/bin/env bash\necho Darwin\n' >"$work/darwin-bin/uname"
+chmod +x "$work/darwin-bin/uname"
+guard="$work/fixture/scripts/guard-cargo.sh"
+guard_run=("$guard" run --locked -p evorch-core --test fixture)
+# Runs `env <args...>` in the background so that the pid of the guard is known.
+guard_call() {
+  : >"$work/pin-calls"
+  local status=0
+  env TMPDIR="$work/guard-tmp" PATH="$work/fixture/bin:$PATH" "$@" &
+  guard_pid=$!
+  wait "$guard_pid" || status=$?
+  return "$status"
+}
+# call <command> <field>: 2 = hint, 3 = parent pid, 4 = pid
+call() { awk -F'|' -v command="$1" -v field="$2" '$1 == command { print $field }' "$work/pin-calls"; }
+calls() { cut -d'|' -f1 "$work/pin-calls" | paste -sd,; }
+hints() { cut -d'|' -f2 "$work/pin-calls" | paste -sd,; }
+run_calls='metadata --locked,nextest list,nextest run'
+# The runner is the guard's direct child that listed: the listing was its child
+# and the run has its pid.
+assert_runner() {
+  local runner
+  runner=$(call 'nextest list' 3)
+  [[ "$(calls)" == "$run_calls" ]] || fail "unexpected calls: $(calls)"
+  [[ "$runner" != "$guard_pid" && "$(call 'nextest run' 4)" == "$runner" && "$(call 'nextest run' 3)" == "$guard_pid" ]] ||
+    fail 'the listing shell must exec the runner under the guard'
+}
+# The fork decides about the opt-out; the guard passes the same hint for any value.
+for opt_out in unset 0 1; do
+  setting=()
+  [[ $opt_out == unset ]] || setting=("__CARGO_FORK_DEFAULTS_OPT_OUT=$opt_out")
+  guard_call CARGO_HOME="$work/home-on" "${setting[@]}" "${guard_run[@]}"
+  assert_runner
+  [[ "$(hints)" == "none,$(call 'nextest list' 3),none" ]] ||
+    fail "the hint must name the runner, on the listing only (opt-out $opt_out): $(hints)"
+done
+[[ -z "$(ls -A "$work/guard-tmp")" ]] || fail 'the guard left its temporary metadata behind'
+# Without the marker, or off Linux: no hint.
+guard_call CARGO_HOME="$work/home-off" "${guard_run[@]}"
+assert_runner
+[[ "$(hints)" == none,none,none ]] || fail "hint without the marker: $(hints)"
+guard_call CARGO_HOME="$work/home-on" PATH="$work/darwin-bin:$work/fixture/bin:$PATH" "${guard_run[@]}"
+assert_runner
+[[ "$(hints)" == none,none,none ]] || fail "hint off Linux: $(hints)"
+# The status of the runner is the status of the guard.
+status=0
+guard_call CARGO_HOME="$work/home-on" FIXTURE_RUN_EXIT=100 "${guard_run[@]}" || status=$?
+[[ $status == 100 ]] || fail "runner status was not passed on: $status"
+# A lone prepare and caller-provided metadata stay in the guard's shell, without
+# a hint (also when the environment has a variable of the guard's own name).
+guard_call CARGO_HOME="$work/home-on" pin_owner=1 "$guard" prepare "$work/prepared" --locked -p evorch-core
+[[ "$(calls)" == 'metadata --locked,nextest list' && "$(hints)" == none,none ]] || fail "prepare changed: $(calls) $(hints)"
+[[ "$(call 'nextest list' 3)" == "$guard_pid" ]] || fail 'prepare must list from the guard shell'
+guard_call CARGO_HOME="$work/home-on" pin_owner=1 "$guard" run \
+  --cargo-metadata "$work/prepared/cargo.json" --binaries-metadata "$work/prepared/default-binaries.json"
+[[ "$(calls)" == 'nextest run' && "$(hints)" == none ]] || fail "external metadata path changed: $(calls) $(hints)"
+[[ "$(call 'nextest run' 3)" == "$guard_pid" ]] || fail 'external metadata must not replace the guard shell'
+
+# Lifetime: the runner outlives a killed guard, and a kill of the whole job ends
+# everything. Every process below the guard holds fd 8, so its end of file means
+# that they are all gone.
+mkfifo "$work/runner-out" "$work/runner-in"
+start_blocked_run() { # start_blocked_run [setsid]
+  : >"$work/pin-calls"
+  env TMPDIR="$work/guard-tmp" PATH="$work/fixture/bin:$PATH" CARGO_HOME="$work/home-on" FIXTURE_RUN_BLOCKS=1 \
+    "$@" "${guard_run[@]}" >/dev/null 8>"$work/runner-out" 9<"$work/runner-in" &
+  guard_pid=$!
+  exec 6<"$work/runner-out" 7>"$work/runner-in"
+  read -r runner <&6 || fail 'the guard ended before the run'
+  [[ "$runner" == "$(call 'nextest list' 2)" ]] || fail 'the runner is not the process named to the listing'
+}
+kill_and_reap() { # kill_and_reap <kill target>
+  kill -KILL -- "$1"
+  local status=0
+  wait "$guard_pid" 2>/dev/null || status=$? # bash reports the kill on stderr
+  [[ $status == 137 ]] || fail "guard was not killed: $status"
+}
+start_blocked_run
+kill_and_reap "$guard_pid"
+echo go >&7
+read -r word <&6 && [[ $word == done ]] || fail 'the runner did not survive the guard'
+if read -r _ <&6; then fail 'a process outlived the run'; fi
+exec 6<&- 7>&-
+start_blocked_run setsid
+kill_and_reap "-$guard_pid"
+if read -r _ <&6; then fail 'the runner survived the kill of its job'; fi
+exec 6<&- 7>&-
 # Compiler-artifact JSON-lines bind the exact same executable path too.
 jq -cn --arg app "$app" '{reason:"compiler-artifact",target:{name:"evorch-core",kind:["bin"]},profile:{test:false},executable:$app}' >"$work/compiler.json"
 "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$bundle" --build-metadata "$work/compiler.json"
@@ -189,4 +290,4 @@ printf '%s\n' 'scripts/guard-cargo.sh run -p evorch-core --test fixture --run-ig
 must_reject ci_selects_ignored fixture
 printf '%s\n' 'scripts/guard-cargo.sh run -p evorch-core --test other --run-ignored only --no-tests fail' >"$ci"
 must_reject ci_selects_ignored fixture
-echo 'guard delivery, receipt drift, metadata reuse and ignored-selection negatives: passed'
+echo 'guard delivery, receipt drift, metadata reuse, GC pin owner and ignored-selection negatives: passed'

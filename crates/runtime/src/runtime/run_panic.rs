@@ -20,21 +20,13 @@ impl AgentRuntime {
                 .quiesce
                 .fail(format!("run {run_id} panicked before a safe point"));
         }
-        let executor = self
-            .shared
-            .benchmark_executors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&run_id)
-            .unwrap_or_else(|| {
-                Arc::clone(
-                    &self
-                        .shared
-                        .executor
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                )
-            });
+        let executor = Arc::clone(
+            &self
+                .shared
+                .executor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         executor.cancel_shell_jobs(&id);
         executor.end_run(&id);
         self.close_artifact_page(&id);

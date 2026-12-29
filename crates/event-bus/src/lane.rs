@@ -308,7 +308,11 @@ impl LaneArtifactRef {
         }
     }
 
-    fn validate(&self) -> Result<(), LaneValidationError> {
+    /// Checks the fields of one reference.
+    ///
+    /// # Errors
+    /// The text is empty or too long, or the identifier or address is malformed.
+    pub fn validate(&self) -> Result<(), LaneValidationError> {
         let invalid = |reason: &'static str| {
             LaneValidationError::new("artifact_refs", LaneValidationKind::Invalid(reason))
         };

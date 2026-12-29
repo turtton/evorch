@@ -164,7 +164,7 @@ pod_script cli maintenance > "$work/out" 2>&1 || rc=$?
 [[ $rc -eq 1 ]] || fail "8: maintenance exited $rc: $(cat "$work/out")"
 grep -q '^usage: evorch maintenance' "$work/out" || fail "8: maintenance did not reach the offline tool with the core stopped: $(cat "$work/out")"
 grep -q 'not ready' "$work/out" && fail "8: maintenance waited for the core"
-for args in "inspect" "benchmark --help" "eval clean"; do
+for args in "inspect" "eval clean"; do
   # shellcheck disable=SC2086
   pod_script cli $args > "$work/out" 2>&1 || true
   grep -q 'not ready' "$work/out" && fail "8: '$args' waited for the core"

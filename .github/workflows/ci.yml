@@ -1482,6 +1482,8 @@ jobs:
           cargo build -p browser-cef --features cef --bin evorch-cef-helper
           export EVORCH_RENDERER_EXE="$PWD/target/ci-shared/debug/evorch-renderer"
           scripts/guard-cargo.sh run -p core-client-e2e --test preview_cef --run-ignored only --success-output immediate --no-tests fail
+          # A lane report's page on the lane and question cards, taken by the window's helper.
+          scripts/guard-cargo.sh run -p core-client-e2e --test execution_teams_lanes --run-ignored only -E 'test(/^report_refs::/)' --success-output immediate --no-tests fail
       # Registered by I0 for F4-E, O-V3 and O-V2, and V0-reg for public restart.
       # The placeholders prove only that
       # the targets are selected (--no-tests fail) and that the sealed product

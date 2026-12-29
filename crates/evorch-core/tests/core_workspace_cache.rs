@@ -567,28 +567,19 @@ async fn completed(
     }
 }
 
-/// A new conversation whose applied model defines `quick`: the title is asked of the quick
-/// model in a request of its own, so the conversation's requests stay append-only with the same
-/// model, settings, tools and cache affinity, and the turn after the title reuses the provider's
-/// input-derived cache. Everything is read from the requests the provider recorded.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_quick_title_request_leaves_the_conversation_prefix_and_affinity_intact_on_the_production_wire()
- {
-    let project = cache::Project::new();
-    let provider = cache::Provider::new().await;
-    let quick_model = "mock-quick";
-    let mut config = cache::configuration(&provider);
+/// Defines the `quick` category of the Worker role, served by `model` of the fixture provider.
+fn add_quick(config: &mut config::Config, model: &str) {
     config
         .providers
         .get_mut("fixture")
         .unwrap()
         .models
-        .push(config::ModelEntryConfig::enabled(quick_model));
+        .push(config::ModelEntryConfig::enabled(model));
     config.routing.routes.insert(
         "quick".into(),
         vec![config::RouteCandidateConfig {
             profile: "fixture".into(),
-            model: Some(quick_model.into()),
+            model: Some(model.into()),
             ..Default::default()
         }],
     );
@@ -600,6 +591,20 @@ async fn a_quick_title_request_leaves_the_conversation_prefix_and_affinity_intac
         }
         .into(),
     );
+}
+
+/// A new conversation whose applied model defines `quick`: the title is asked of the quick
+/// model in a request of its own, so the conversation's requests stay append-only with the same
+/// model, settings, tools and cache affinity, and the turn after the title reuses the provider's
+/// input-derived cache. Everything is read from the requests the provider recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_title_request_leaves_the_conversation_prefix_and_affinity_intact_on_the_production_wire()
+ {
+    let project = cache::Project::new();
+    let provider = cache::Provider::new().await;
+    let quick_model = "mock-quick";
+    let mut config = cache::configuration(&provider);
+    add_quick(&mut config, quick_model);
     let root = project.root().canonicalize().unwrap();
     let user = root.join("user");
     std::fs::create_dir_all(&user).unwrap();
@@ -770,5 +775,197 @@ async fn a_quick_title_request_leaves_the_conversation_prefix_and_affinity_intac
         .stop(run, runtime::StopScope::SelfOnly)
         .unwrap();
     core.runtime.wait(run).await.unwrap();
+    core.shutdown().await.unwrap();
+}
+
+/// A lane whose project defines `quick`: its title is asked of the quick model in a request of
+/// its own, so the lane root's requests stay append-only with the same model, settings and tools,
+/// and the lane's turn after the title reuses the provider's input-derived cache. This wire
+/// carries no affinity field, so affinity is the run each request is reported under.
+/// The lead's own message is titled too, so requests are told apart by content and run identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_lane_title_request_leaves_the_lane_roots_prefix_and_affinity_intact_on_the_production_wire()
+ {
+    let project = cache::Project::new();
+    let provider = cache::Provider::new().await;
+    let quick_model = "mock-quick";
+    let objective = "Keep the sent prefix";
+    let mut config = cache::configuration(&provider);
+    let route = config.routing.routes["worker"].clone();
+    config.routing.routes.insert("orchestrator".into(), route);
+    add_quick(&mut config, quick_model);
+    let root = project.root().canonicalize().unwrap();
+    let user = root.join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    let store = SidebarStore::new(user.join("sidebar.json"));
+    let mut document = SidebarDocument::default();
+    document
+        .sidebar
+        .add_project(StateProject::new("p"), "repo", &root)
+        .unwrap();
+    document.sidebar.refresh_derived();
+    {
+        let lock = store.lock().unwrap();
+        store.write(&lock, &document).unwrap();
+    }
+    project
+        .secrets
+        .set(
+            "claude",
+            &sandbox::Secret::from(
+                serde_json::json!({
+                    "access_token": "fixture-mcp-token",
+                    "refresh_token": "fixture-refresh",
+                    "expires_at": 4_102_444_800u64
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    let provider_bus = Arc::new(event_bus::EventBus::new(4096));
+    let mut provider_events = provider_bus.subscribe();
+    let model = workbench_host::bootstrap::models::compose_production_model(
+        &config,
+        &workbench_host::bootstrap::models::ProductionModel {
+            load_options: config::LoadOptions {
+                user_config_dir: Some(user.clone()),
+                ..Default::default()
+            },
+            credential_store: project.secrets.clone(),
+            bus: provider_bus.clone(),
+            env: Arc::new(routing::MapEnv::from_iter([(
+                "MCP_CACHE_KEY",
+                "fixture-key",
+            )])),
+            model_catalog_dir: Some(test_support::model_catalog_dir()),
+        },
+    )
+    .unwrap();
+    let mut core = BootstrappedHost::open_with_test_seams(
+        BootstrapOptions {
+            config_dir: user.clone(),
+            project_root: root.clone(),
+            ownership_root: project.sockets().to_path_buf(),
+        },
+        TestSeams {
+            model,
+            sandbox: Arc::new(Unisolated),
+        },
+    )
+    .await
+    .unwrap();
+    let mut h = cache::Harness {
+        runtime: core.runtime.clone(),
+        receiver: core.runtime.event_bus().subscribe(),
+    };
+
+    // One answer for the lead's turn and one for its title, whichever is asked first.
+    provider.enqueue(vec![cache::answer(), cache::answer()]);
+    let lead: runtime::RunId = {
+        let send = SendChat {
+            project: ProjectId::new("p").unwrap(),
+            thread: ThreadId::new("lead").unwrap(),
+            submission_id: SubmissionId::new("00000000-0000-4000-8000-000000000031").unwrap(),
+            composer_role: ComposerRole::Orchestrator,
+            text: cache::GOAL.into(),
+            skills: vec![],
+            attachments: vec![],
+            model_preference: None,
+            fork_seed: None,
+            thread_review: None,
+        };
+        let mut host = core.host.lock().unwrap();
+        host.reserve_new_chat_thread(&send).unwrap();
+        host.handle_command(
+            Command::Conversation(
+                workbench_protocol::namespaces::ConversationCommand::SendChat(send),
+            ),
+            local_desktop(),
+        )
+        .unwrap()
+        .run_id
+        .unwrap()
+        .as_str()
+        .parse()
+        .unwrap()
+    };
+    cache::through(&mut h.receiver, lead, AgentRunPhase::Waiting).await;
+    let mut completions = Vec::new();
+    completed(&mut provider_events, &mut completions, "auto-title:lead", 1).await;
+
+    // The lane's turn and its title, plus a turn the lane's start may wake the lead for.
+    provider.enqueue(vec![cache::answer(), cache::answer(), cache::answer()]);
+    let lane = core
+        .runtime
+        .open_lane(
+            lead,
+            "cache-lane",
+            serde_json::from_value(serde_json::json!({
+                "objective": objective, "inputs": [], "deliverables": ["patch"],
+                "acceptance_criteria": ["review"], "constraints": [], "workspace": {},
+                "report_policy": "attached"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    cache::through(&mut h.receiver, lane.root_run_id, AgentRunPhase::Waiting).await;
+    let title_run = format!("auto-title:{}", lane.thread_id);
+    completed(&mut provider_events, &mut completions, &title_run, 1).await;
+
+    provider.enqueue(vec![cache::answer(), cache::answer()]);
+    core.runtime
+        .send_message(lane.root_run_id, "Continue after the title".into())
+        .unwrap();
+    cache::through(&mut h.receiver, lane.root_run_id, AgentRunPhase::Waiting).await;
+    let lane_run = lane.root_run_id.to_string();
+    completed(&mut provider_events, &mut completions, &lane_run, 2).await;
+
+    let (lane_requests, titles): (Vec<_>, Vec<_>) = provider
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            let text = request.to_string();
+            text.contains("Agent-authored lane brief from")
+                || (text.contains("concise thread title") && text.contains(objective))
+        })
+        .partition(|request| {
+            request["messages"]
+                .to_string()
+                .contains("Agent-authored lane brief from")
+        });
+    assert_eq!(titles.len(), 1, "{titles:?}");
+    assert_eq!(titles[0]["model"], quick_model);
+    assert!(
+        titles[0]
+            .get("tools")
+            .and_then(|tools| tools.as_array())
+            .is_none_or(Vec::is_empty),
+        "the title request offers no tools"
+    );
+    assert_eq!(lane_requests.len(), 2);
+    for request in &lane_requests {
+        assert_eq!(request["model"], provider.model());
+        assert!(!request.to_string().contains("concise thread title"));
+    }
+    cache::assert_frozen(&provider, &lane_requests);
+    let of_run = |id: &str| -> Vec<_> {
+        completions
+            .iter()
+            .filter(|(run, ..)| run.as_deref() == Some(id))
+            .collect()
+    };
+    assert_eq!(of_run(&title_run).len(), 1);
+    let lane_usage = of_run(&lane_run);
+    assert_eq!(lane_usage.len(), 2);
+    assert!(
+        lane_usage[1].2 >= lane_usage[0].1,
+        "the turn after the title reuses the entire prior input: {lane_usage:?}"
+    );
+    for run in [lane.root_run_id, lead] {
+        core.runtime
+            .stop(run, runtime::StopScope::SelfOnly)
+            .unwrap();
+        core.runtime.wait(run).await.unwrap();
+    }
     core.shutdown().await.unwrap();
 }
