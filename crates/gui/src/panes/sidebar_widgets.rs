@@ -799,8 +799,9 @@ pub struct TrailingView {
     pub own: Attention,
     /// What its collapsed descendants hide.
     pub hidden: Hidden,
-    /// The row is a root of the displayed tree: only roots pin and archive.
-    pub display_root: bool,
+    /// The row pins and archives itself: a root of the displayed tree, or a lane without a
+    /// lead.
+    pub own_controls: bool,
     /// A member of the row's family runs, so it cannot be archived.
     pub family_running: bool,
     pub pinned: bool,
@@ -825,7 +826,7 @@ pub fn trailing_controls(ui: &mut Ui, view: TrailingView) -> TrailingClicks {
         status,
         own,
         hidden,
-        display_root,
+        own_controls,
         family_running,
         pinned,
         archive_progress,
@@ -840,7 +841,7 @@ pub fn trailing_controls(ui: &mut Ui, view: TrailingView) -> TrailingClicks {
     // The slot before Pin holds Archive, or the running spinner in its
     // place, so Pin stays put when a run starts or ends. A running family
     // cannot be archived, so the two never compete for the slot.
-    if archive_progress.is_some() || (display_root && !family_running) {
+    if archive_progress.is_some() || (own_controls && !family_running) {
         clicks.archive = archive_button(ui, !pinned, archive_progress).clicked();
     } else if matches!(status, RowStatus::Running) {
         if own.external {
@@ -865,10 +866,10 @@ pub fn trailing_controls(ui: &mut Ui, view: TrailingView) -> TrailingClicks {
     } else {
         ui.add_space(ACTION_SIZE);
     }
-    // A child hangs under its parent, so pinning it would do nothing: only
-    // the displayed root has a Pin button. Children keep the slot empty so
-    // the trailing columns stay aligned.
-    if display_root {
+    // A child follows its parent, so pinning it would do nothing: only a row with
+    // its own controls has a Pin button. The others keep the slot empty so the
+    // trailing columns stay aligned.
+    if own_controls {
         clicks.pin = pin_button(ui, pinned, pin_progress).clicked();
     } else {
         ui.add_space(ACTION_SIZE);
@@ -1723,7 +1724,7 @@ mod tests {
                                 attention: hidden,
                                 ..Hidden::default()
                             },
-                            display_root: true,
+                            own_controls: true,
                             family_running: false,
                             pinned: false,
                             ..Default::default()
@@ -2035,7 +2036,7 @@ mod tests {
     fn trailing_controls_put_the_spinner_in_the_archive_slot() {
         // A running display root whose family runs cannot be archived: the spinner takes
         // the Archive slot, right of Pin. A running child row shows it the same way.
-        for display_root in [true, false] {
+        for own_controls in [true, false] {
             let mut harness = Harness::builder()
                 .allow_missing_glyphs()
                 .with_size(egui::vec2(320.0, 60.0))
@@ -2048,7 +2049,7 @@ mod tests {
                                 status: RowStatus::Running,
                                 own: Attention::default(),
                                 hidden: Hidden::default(),
-                                display_root,
+                                own_controls,
                                 family_running: true,
                                 pinned: false,
                                 ..Default::default()
@@ -2061,7 +2062,7 @@ mod tests {
 
             let spinner = harness.get_by_label("Thread status: Running").rect();
             assert!(harness.query_by_label("Archive").is_none());
-            if display_root {
+            if own_controls {
                 let pin = harness.get_by_label("☆").rect();
                 assert!(
                     pin.right() <= spinner.left(),
