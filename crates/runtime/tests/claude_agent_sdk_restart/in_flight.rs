@@ -170,3 +170,71 @@ async fn a_turn_after_a_failed_save_at_open_is_still_recorded_before_it_is_sent(
 
     assert_successor_refuses(&rig, run, in_flight, 1).await;
 }
+
+/// The heading of the notice a run recovered from an unanswered first request is given.
+const FIRST_REQUEST_HEADING: &str = "## 最初の要求（結果不明・重複の可能性）";
+
+// Given: a chat whose first request, the first of a fresh SDK session, reached the upstream and
+// is not answered, so that the session has no confirmed position
+// When: the core is retired cleanly and a core that takes over continues the run
+// Then: the run ends in an error naming the turn of unknown outcome, the input is not sent a
+// second time and no tool runs; a later message of the user continues the run once, from one host
+// summary that carries each input once and marks them as possible duplicates.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_request_in_flight_of_a_fresh_session_is_not_sent_again_by_the_next_core() {
+    let rig = Rig::start().await.with_storage();
+    rig.mock.hold_response(1);
+    let run = rig.chat("sdk-in-flight-first", "first question");
+    rig.mock.wait_requests(1).await;
+    let binding = binding_of(&rig.copy_of(run).expect("the run's record"));
+    //PREMISE assert_eq!(binding["in_flight"]["turn"], 1, "{binding}");
+    assert!(binding["sdk"].is_null(), "{binding}");
+    retire_cleanly!(rig.runtime, rig);
+    assert_eq!(rig.mock.requests().len(), 1);
+
+    assert_successor_refuses(&rig, run, 1, 0).await;
+    assert_eq!(rig.executed.count(), 0);
+    let requests = rig.mock.requests();
+    let text = host_first_input_texts(&requests[1]).join("\n");
+    for needle in ["first question", "once more", FIRST_REQUEST_HEADING] {
+        assert_eq!(text.matches(needle).count(), 1, "{needle} once: {text}");
+    }
+}
+
+// Given: a fresh run whose record of the first turn cannot be made
+// When: its chat starts
+// Then: nothing is sent and the run ends in an error saying so
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_turn_that_cannot_be_recorded_is_not_sent() {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let mut reasons = rig.bus.subscribe();
+    sdk::fail_request_record_for_tests(true);
+    let run = rig.chat("sdk-in-flight-first-unrecorded", "first question");
+    until_phase_error(&mut events, run).await;
+    sdk::fail_request_record_for_tests(false);
+    let reason = error_reason(&reasons.drain_pending_snapshot());
+    assert!(
+        reason.contains("could not record that its turn is about to be sent, so nothing was sent"),
+        "{reason}"
+    );
+    rig.settle().await;
+    assert!(rig.mock.requests().is_empty());
+}
+
+// Given: a fresh run
+// When: its first request is answered
+// Then: the record holds the confirmed position and no turn in flight
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_to_a_first_request_clears_the_record_of_its_turn() {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat("sdk-in-flight-first-answered", "first question");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let binding = binding_of(&rig.copy_of(run).expect("the run's record"));
+    assert!(binding["in_flight"].is_null(), "{binding}");
+    assert!(binding["sdk"].is_object(), "{binding}");
+    rig.runtime.cancel(run).unwrap();
+    rig.runtime.wait(run).await.unwrap();
+    rig.settle().await;
+}

@@ -1865,13 +1865,14 @@ async fn run_step(
         }
     };
     let first_request = unsent.is_some();
-    // A normal turn of a session with a confirmed position is recorded durably before anything of
-    // it is written: a stop after this leaves a record that is never resumed or summarized, so
-    // the turn is never sent a second time. A failure here sends nothing.
+    // A normal turn of a session with a position (a confirmed one, or the empty one of a session
+    // started from nothing) is recorded durably before anything of it is written: a stop after
+    // this leaves a record that is never resumed or summarized, so the turn is never sent a
+    // second time. A failure here sends nothing.
     if records_turn(
         first_request,
         release.is_some(),
-        session.sdk.is_some(),
+        session.turn_base().is_some(),
         matches!(plan.input, Input::Turn { .. }),
     ) {
         if let Err(error) = record_turn(&mut session) {
@@ -1937,7 +1938,13 @@ async fn run_step(
                 .bridge()
                 .send_turn_blocks(&turn_id, &content)
                 .await
-                .map_err(|error| write_failure(unsent.as_ref(), InputKind::Turn, error))?;
+                .map_err(|error| {
+                    let failure = write_failure(unsent.as_ref(), InputKind::Turn, error);
+                    if failure.unknown.is_none() {
+                        forget_unprocessed_first_turn(&session);
+                    }
+                    failure
+                })?;
             images.expect(&turn_id, &sent);
         }
         Input::Results { results, queued } => {
@@ -1993,6 +2000,9 @@ async fn run_step(
             });
         }
         Err(failure) => {
+            if failure.rejection.is_some() || failure.api_refused {
+                forget_unprocessed_first_turn(&session);
+            }
             return Err(mark_unknown(
                 after_refusal(step, session, unsent, ground, failure).await,
                 input,
@@ -2020,8 +2030,9 @@ async fn run_step(
 }
 
 /// Whether a request is recorded durably as about to be sent (see [`RunSession::begin_turn`]): an
-/// ordinary turn (not a boundary's first request, a release or a tool result) of a session whose
-/// record holds a confirmed SDK position that a restart could resume from.
+/// ordinary turn (not a boundary's first request, a release or a tool result) of a session with a
+/// position ([`RunSession::turn_base`]): a confirmed one, or the empty one of a session started
+/// from nothing, whose first request would otherwise leave no record for the next core.
 const fn records_turn(
     first_request: bool,
     releasing: bool,
@@ -2039,6 +2050,22 @@ fn record_turn(session: &mut RunSession) -> std::io::Result<()> {
         ));
     }
     session.begin_turn()
+}
+
+/// Removes the record a session started from nothing made of its first turn, for a turn known not
+/// to have been processed: the next attempt or role-chain member of the run then starts as if
+/// this session had never been. A record that cannot be removed stays, and nothing is sent again.
+fn forget_unprocessed_first_turn(session: &RunSession) {
+    if session.in_flight.is_none() || session.sdk.is_some() {
+        return;
+    }
+    if let Err(error) = session.record_dir().remove_record() {
+        tracing::warn!(
+            %error,
+            run = %session.identity.run_id,
+            "the record of a refused first turn could not be removed"
+        );
+    }
 }
 
 const REJECTION_NOT_RELEASED: &str = "holds an SDK rejection that has not been released";
@@ -5369,13 +5396,13 @@ mod tests {
         }
     }
 
-    // Given: an ordinary turn of a session with a confirmed position, and the same request as a
-    //        boundary's first request, a release, or a tool result, and without a position
+    // Given: an ordinary turn of a session with a position (a confirmed one, or the empty one of
+    //        a session started from nothing), and the same request as a boundary's first request,
+    //        a release, or a tool result, and without a position
     // When: it is asked whether the request is recorded durably before it is sent
     // Then: only the ordinary turn with a position is
     #[test]
-    fn only_an_ordinary_turn_of_a_session_with_a_confirmed_position_is_recorded_before_it_is_sent()
-    {
+    fn only_an_ordinary_turn_of_a_session_with_a_position_is_recorded_before_it_is_sent() {
         assert!(records_turn(false, false, true, true));
         assert!(
             !records_turn(true, false, true, true),
@@ -5384,7 +5411,7 @@ mod tests {
         assert!(!records_turn(false, true, true, true), "a release");
         assert!(
             !records_turn(false, false, false, true),
-            "no position to resume from"
+            "a resumed session without a position"
         );
         assert!(!records_turn(false, false, true, false), "a tool result");
     }

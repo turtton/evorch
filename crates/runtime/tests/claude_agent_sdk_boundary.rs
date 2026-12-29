@@ -110,6 +110,13 @@ async fn host_role_chain_transition_after_a_429_on_the_results_step_continues_on
         .await;
 }
 
+/// #1937: a 429 on the first request of a fresh session still moves to the next member.
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_falls_back_after_a_429_on_the_first_request_of_a_fresh_session() {
+    boundary_member_summary::product_member_fallback_after_429_on_the_first_request_of_a_fresh_session()
+        .await;
+}
+
 /// 7a: a real route/member transition between completed turns resumes the run's confirmed
 /// copy on the same SDK session under the new member (P1); see `boundary_member`.
 #[tokio::test(flavor = "multi_thread")]
