@@ -334,8 +334,88 @@
             "explicit": true,
             "lane_thread": "thr-1",
             "placement": "before",
+            "refs": [
+              {
+                "claim": {
+                  "id": "artifact-0123456789abcdef0123456789abcdef",
+                  "kind": "artifact"
+                },
+                "resolution": {
+                  "reason": "not_found",
+                  "state": "unavailable"
+                }
+              },
+              {
+                "claim": {
+                  "kind": "pull_request",
+                  "number": "7",
+                  "repo": "turtton/evorch"
+                },
+                "resolution": {
+                  "reason": "unlinked",
+                  "state": "unavailable"
+                }
+              },
+              {
+                "claim": {
+                  "id": "artifact-0123456789abcdef0123456789abcdef",
+                  "kind": "artifact"
+                },
+                "resolution": {
+                  "reason": "denied",
+                  "state": "unavailable"
+                }
+              },
+              {
+                "claim": {
+                  "id": "artifact-0123456789abcdef0123456789abcdef",
+                  "kind": "artifact"
+                },
+                "resolution": {
+                  "reason": "unverified",
+                  "state": "unavailable"
+                }
+              },
+              {
+                "claim": {
+                  "kind": "pull_request",
+                  "number": "8",
+                  "repo": "turtton/evorch"
+                },
+                "resolution": {
+                  "reason": "unreadable",
+                  "state": "unavailable"
+                }
+              },
+              {
+                "claim": {
+                  "kind": "pull_request",
+                  "number": "9",
+                  "repo": "turtton/evorch"
+                },
+                "resolution": {
+                  "card": {
+                    "link_revision": "1",
+                    "pull_request": {
+                      "host": "github.com",
+                      "number": "9",
+                      "provider": "github",
+                      "repository": "turtton/evorch"
+                    }
+                  },
+                  "state": "pull_request"
+                }
+              },
+              {
+                "claim": {
+                  "kind": "path",
+                  "path": "out/report.html"
+                }
+              }
+            ],
             "seq": "3",
-            "summary": "Two environments exist"
+            "summary": "Two environments exist",
+            "unreadable_refs": 1
           }
         ],
         "unreadable_reports": 2

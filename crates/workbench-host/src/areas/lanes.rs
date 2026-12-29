@@ -44,8 +44,7 @@ use workbench_protocol::namespaces::lanes::{
     LaneReportView, LaneStartState, LaneSummary, ListLanes, ListLeadAttention,
     MAX_CLOSE_PREVIEW_ARTIFACT_REFS, MAX_CLOSE_PREVIEW_CRITERIA, MAX_CLOSE_PREVIEW_ITEM_BYTES,
     MAX_CLOSE_PREVIEW_OBJECTIVE_BYTES, MAX_LANE_EVENT_THREADS, MAX_LANE_REPORT_REF_BYTES,
-    MAX_LANE_REPORT_REFS, MAX_LATEST_REPORT_PREVIEW_BYTES, MAX_UNREADABLE_LANES,
-    ResumeLaneDeliveries, UnreadableLanes,
+    MAX_LATEST_REPORT_PREVIEW_BYTES, MAX_UNREADABLE_LANES, ResumeLaneDeliveries, UnreadableLanes,
 };
 use workbench_protocol::namespaces::{LanesEvent, LanesQuery, LanesReply};
 use workbench_protocol::queries::{Query, QueryReply};
@@ -54,6 +53,7 @@ use workbench_protocol::wire::{Revision, Sequence, UnixMillis};
 use super::{AreaHandles, ProjectionSource};
 use crate::bootstrap::BootstrapError;
 use crate::queries::{Pager, error, revision, storage_error, text};
+use crate::refs::{RefRead, ReportRefs};
 
 /// The `lanes` service, reached from `ingress/namespaces/lanes.rs` as
 /// `self.areas.lanes`.
@@ -100,6 +100,19 @@ impl LanesArea {
         }
     }
 
+    /// The detail of a lane up to the check of its report's artifact files.
+    pub(crate) fn detail_parts(
+        &self,
+        lane_id: &LaneId,
+        request: &mut RefRead<'_>,
+    ) -> Result<(LaneDetail, Option<ReportRefs>), WorkbenchError> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| error(ErrorCode::NotFound, "the lanes service is not wired"))?;
+        lane_detail(runtime, lane_id, request)
+    }
+
     /// Answer a query of the lanes namespace that the lane management adapter
     /// does not.
     ///
@@ -119,8 +132,12 @@ impl LanesArea {
                 ));
             }
             LanesQuery::ListLanes(list) => LanesReply::Lanes(self.list(runtime, query, list)?),
-            LanesQuery::GetLane { lane_id } => {
-                LanesReply::Lane(Box::new(lane_detail(runtime, lane_id)?))
+            // Reads artifact files, so the host prepares it with `prepare_ref_query`.
+            LanesQuery::GetLane { .. } => {
+                return Err(error(
+                    ErrorCode::Internal,
+                    "a lane detail runs outside the host lock",
+                ));
             }
             LanesQuery::GetLaneClosePreview { lane_id } => {
                 LanesReply::LaneClosePreview(Box::new(close_preview(runtime, lane_id)?))
@@ -837,17 +854,27 @@ type DetailRead = (
     Option<LaneCurrentClose>,
     Option<bool>,
     BTreeSet<LaneAttentionSource>,
+    Option<ReportRefs>,
 );
 
-fn lane_detail(runtime: &AgentRuntime, lane_id: &LaneId) -> Result<LaneDetail, WorkbenchError> {
+fn lane_detail(
+    runtime: &AgentRuntime,
+    lane_id: &LaneId,
+    request: &mut RefRead<'_>,
+) -> Result<(LaneDetail, Option<ReportRefs>), WorkbenchError> {
     let read = runtime
         .with_storage_reader(|db| {
-            // One snapshot: the lane, its report, its attention and its close are one commit.
+            // One snapshot: the lane, its report, what the report refers to, its attention and
+            // its close are one commit.
             db.read_snapshot(|db| -> Result<Option<DetailRead>, storage::StorageError> {
                 let Some(lane) = db.lane(lane_id.as_str())? else {
                     return Ok(None);
                 };
                 let (report, report_unreadable) = latest_report(db, &lane)?;
+                let refs = report
+                    .as_ref()
+                    .map(|report| request.report(db, &lane.thread_id, &report.artifact_refs))
+                    .transpose()?;
                 let group = db.lane_attention_group(lane_id.as_str(), &attention_item)?;
                 let mut unreadable = BTreeSet::new();
                 let close = close_read(db, &lane, &mut unreadable)?;
@@ -860,13 +887,22 @@ fn lane_detail(runtime: &AgentRuntime, lane_id: &LaneId) -> Result<LaneDetail, W
                     close,
                     lead_stopped,
                     unreadable,
+                    refs,
                 )))
             })
         })
         .map_err(storage_error)?
         .ok_or_else(|| error(ErrorCode::StorageUnavailable, "storage is unavailable"))?;
-    let Some((lane, report, unreadable, group, close, lead_stopped, mut attention_unreadable)) =
-        read
+    let Some((
+        lane,
+        report,
+        unreadable,
+        group,
+        close,
+        lead_stopped,
+        mut attention_unreadable,
+        refs,
+    )) = read
     else {
         return Err(error(ErrorCode::NotFound, "unknown lane"));
     };
@@ -888,12 +924,9 @@ fn lane_detail(runtime: &AgentRuntime, lane_id: &LaneId) -> Result<LaneDetail, W
         status: report_status(report.status),
         summary: text(&report.summary, 1024),
         needs_human: report.needs_human,
-        artifact_refs: report
-            .artifact_refs
-            .iter()
-            .take(MAX_LANE_REPORT_REFS)
-            .map(report_ref_view)
-            .collect(),
+        // Filled once the artifact files were checked.
+        artifact_refs: Vec::new(),
+        unreadable_refs: 0,
         management_revision: Revision(report.management_revision),
         brief_revision: Revision(report.brief_revision),
         created_at: millis(report.created_at_ns),
@@ -909,7 +942,7 @@ fn lane_detail(runtime: &AgentRuntime, lane_id: &LaneId) -> Result<LaneDetail, W
                 .map(readiness)
                 .unwrap_or(LaneReadyState::NoEvidence),
         });
-    Ok(LaneDetail {
+    let detail = LaneDetail {
         detached_since_management_revision: lane.detached_since_management_revision.map(Revision),
         latest_report: latest,
         ready,
@@ -929,7 +962,8 @@ fn lane_detail(runtime: &AgentRuntime, lane_id: &LaneId) -> Result<LaneDetail, W
             .collect(),
         attention_unreadable: attention_unreadable.into_iter().collect(),
         summary,
-    })
+    };
+    Ok((detail, refs))
 }
 
 /// Whether a run of the lane's thread is working now. A run idle between turns (waiting for
@@ -1029,8 +1063,11 @@ fn close_preview(
     })
 }
 
-/// A report reference as the lane reported it. It is shown, never opened, resolved or fetched.
-fn report_ref_view(reference: &event_bus::lane::LaneReportArtifactRef) -> LaneReportRefView {
+/// A report reference as the lane reported it, cut to what one view carries. A path, url or text
+/// is only ever shown; `refs` resolves artifacts and pull requests.
+pub(crate) fn report_ref_view(
+    reference: &event_bus::lane::LaneReportArtifactRef,
+) -> LaneReportRefView {
     use event_bus::lane::{LaneArtifactRef, LaneReportArtifactRef};
     let shown = |value: &str| text(value, MAX_LANE_REPORT_REF_BYTES);
     match reference {

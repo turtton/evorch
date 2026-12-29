@@ -13,6 +13,7 @@ use crate::{
     },
     limits::{MAX_PAGE_SIZE, MAX_TITLE_BYTES},
     queries::PageRequest,
+    refs::{ReportRefView, check_report_refs},
     validation::{ValidationError, check_bytes, check_count},
     views::Page,
     wire::{Revision, Sequence, UnixMillis},
@@ -180,8 +181,9 @@ pub const MAX_LANE_REPORT_REFS: usize = 8;
 /// Longest text of one [`LaneReportRefView`], in bytes.
 pub const MAX_LANE_REPORT_REF_BYTES: usize = 512;
 
-/// An artifact reference of a lane's report, as the lane reported it: a claim, never resolved,
-/// opened or fetched here (a later change resolves them).
+/// An artifact reference of a lane's report, as the lane reported it: a claim. Nothing opens or
+/// fetches it; [`ReportRefView`] carries what the core verified about an artifact or a pull
+/// request claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LaneReportRefView {
@@ -206,14 +208,17 @@ pub enum LaneReportRefView {
 }
 
 impl LaneReportRefView {
-    fn texts(&self) -> [&str; 1] {
-        match self {
-            Self::Artifact { id } => [id],
-            Self::PullRequest { repo, .. } => [repo],
-            Self::Path { path } => [path],
-            Self::Url { url } => [url],
-            Self::Text { text } => [text],
-        }
+    /// The wire's rule for a claim: its text is not empty and at most
+    /// [`MAX_LANE_REPORT_REF_BYTES`].
+    pub fn check(&self) -> Result<(), ValidationError> {
+        let text = match self {
+            Self::Artifact { id } => id,
+            Self::PullRequest { repo, .. } => repo,
+            Self::Path { path } => path,
+            Self::Url { url } => url,
+            Self::Text { text } => text,
+        };
+        check_bytes("artifact_refs", text, MAX_LANE_REPORT_REF_BYTES, false)
     }
 }
 
@@ -225,9 +230,14 @@ pub struct LaneReportView {
     pub status: LaneReportStatus,
     pub summary: String,
     pub needs_human: bool,
-    /// The references the lane reported, in order; at most [`MAX_LANE_REPORT_REFS`].
+    /// The references the lane reported, in order; with `unreadable_refs` at most
+    /// [`MAX_LANE_REPORT_REFS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub artifact_refs: Vec<LaneReportRefView>,
+    pub artifact_refs: Vec<ReportRefView>,
+    /// Stored references of this report that cannot be shown as they were written, so they
+    /// are left out of `artifact_refs`.
+    #[serde(default, skip_serializing_if = "crate::views::is_zero")]
+    pub unreadable_refs: u32,
     /// The management revision the lane had when it reported.
     pub management_revision: Revision,
     /// The brief revision the lane had *received* when it reported. A Ready
@@ -312,16 +322,7 @@ impl LaneDetail {
         self.summary.validate()?;
         if let Some(report) = &self.latest_report {
             check_bytes("summary", &report.summary, MAX_TITLE_BYTES, true)?;
-            check_count(
-                "artifact_refs",
-                report.artifact_refs.len(),
-                MAX_LANE_REPORT_REFS,
-            )?;
-            for reference in &report.artifact_refs {
-                for text in reference.texts() {
-                    check_bytes("artifact_refs", text, MAX_LANE_REPORT_REF_BYTES, false)?;
-                }
-            }
+            check_report_refs(&report.artifact_refs, report.unreadable_refs)?;
         }
         check_count("attention", self.attention.len(), MAX_LANE_DETAIL_ATTENTION)?;
         for item in &self.attention {
@@ -643,14 +644,15 @@ pub enum LanesReply {
 }
 
 impl LanesReply {
-    pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
+    pub fn validate(&self, limits: &WireLimits) -> Result<(), ValidationError> {
         match self {
             Self::LaneManagement(_) => Ok(()),
             Self::Lanes(page) => page.validate(),
             Self::Lane(lane) => lane.validate(),
             Self::LaneClosePreview(preview) => preview.validate(),
             Self::LeadAttention(page) => page.validate(),
-        }
+        }?;
+        super::browser::validate_wire_size(self, limits)
     }
 }
 

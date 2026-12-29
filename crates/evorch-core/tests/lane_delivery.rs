@@ -1,7 +1,7 @@
 //! Lane notifications through the production core: the real `BootstrappedHost` wiring (owner,
 //! storage, command service and its delivery host) behind `HostBackend`. No test binds a
 //! delivery destination; whatever binds it is the bootstrap. Only the model is scripted.
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use workbench_protocol::namespaces::{ConversationCommand, WorkspaceQuery, WorkspaceReply};
 
@@ -38,6 +38,10 @@ struct Model {
     /// call is made (the run is then Running) and goes on when `release` is notified.
     held: Mutex<HashMap<String, Held>>,
     scripted: Mutex<HashMap<String, ContentBlock>>,
+    /// Calls for a run that does not exist yet (a delegated child): the first run whose first
+    /// request carries the marker takes them, one per model call.
+    unstarted: Mutex<Vec<(String, VecDeque<ContentBlock>)>>,
+    queued: Mutex<HashMap<String, VecDeque<ContentBlock>>>,
     /// Every message each run was sent, serialized, in request order.
     texts: Mutex<HashMap<String, Vec<String>>>,
 }
@@ -51,12 +55,24 @@ impl AgentModel for Model {
         messages: &[Message],
         _: &[ToolSpec],
     ) -> Result<ChatResponse, RuntimeError> {
+        let sent = serde_json::to_string(messages).unwrap();
+        if !self.texts.lock().unwrap().contains_key(&invocation.run_id) {
+            let mut unstarted = self.unstarted.lock().unwrap();
+            if let Some(at) = unstarted
+                .iter()
+                .position(|(marker, _)| sent.contains(marker))
+            {
+                let (_, calls) = unstarted.remove(at);
+                let run = invocation.run_id.clone();
+                self.queued.lock().unwrap().insert(run, calls);
+            }
+        }
         self.texts
             .lock()
             .unwrap()
             .entry(invocation.run_id.clone())
             .or_default()
-            .push(serde_json::to_string(messages).unwrap());
+            .push(sent);
         let held = self.held.lock().unwrap().remove(&invocation.run_id);
         if let Some(held) = held {
             held.entered.notify_one();
@@ -68,6 +84,12 @@ impl AgentModel for Model {
             });
         }
         let scripted = self.scripted.lock().unwrap().remove(&invocation.run_id);
+        let scripted = scripted.or_else(|| {
+            let mut queued = self.queued.lock().unwrap();
+            queued
+                .get_mut(&invocation.run_id)
+                .and_then(VecDeque::pop_front)
+        });
         let finish = self.finishing.lock().unwrap().contains(&invocation.run_id);
         let tool = scripted.or_else(|| {
             finish.then(|| ContentBlock::ToolUse {
@@ -126,6 +148,8 @@ struct Core {
     events: EventReceiver,
     /// Questions the bus announced, in order.
     questions: Vec<event_bus::UserQuestion>,
+    /// What each completed tool call returned, by call id, and whether it failed.
+    outputs: HashMap<String, (bool, String)>,
     _dir: test_socket_dir::SplitDir,
 }
 
@@ -148,6 +172,10 @@ impl Core {
         )
         .await
         .unwrap();
+        Self::over(dir, boot, model)
+    }
+
+    fn over(dir: test_socket_dir::SplitDir, boot: BootstrappedHost, model: Arc<Model>) -> Self {
         let backend = HostBackend::new(boot.host.clone(), "core-lane-delivery".into());
         let events = boot.runtime.event_bus().subscribe();
         Self {
@@ -156,6 +184,7 @@ impl Core {
             model,
             events,
             questions: Vec::new(),
+            outputs: HashMap::new(),
             _dir: dir,
         }
     }
@@ -229,6 +258,16 @@ impl Core {
         }
         if let EventKind::Tool(ToolEvent::UserQuestionUpdated { question }) = &event.kind {
             self.questions.push(question.clone());
+        }
+        if let EventKind::Tool(ToolEvent::ToolCompleted {
+            call_id,
+            is_error,
+            output,
+            ..
+        }) = &event.kind
+        {
+            let output = output.clone().unwrap_or_default();
+            self.outputs.insert(call_id.clone(), (*is_error, output));
         }
         event
     }
@@ -325,6 +364,8 @@ mod automatic_wake_stop;
 #[cfg(target_os = "linux")]
 #[path = "lane_delivery/ref_access.rs"]
 mod ref_access;
+#[path = "lane_delivery/report_refs.rs"]
+mod report_refs;
 
 fn brief() -> event_bus::LaneBrief {
     event_bus::LaneBrief {
