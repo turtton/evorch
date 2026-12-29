@@ -30,6 +30,7 @@ use crate::areas::ProjectionSource;
 use crate::bootstrap::BootstrapError;
 use crate::queries::{Pager, revision};
 use crate::send_lock::{self, SendLockBudget, SendLockSite};
+use event_bus::{EventKind, LedgerEvent, RecvError};
 pub(crate) use online_retention::OnlineSnapshot;
 pub(crate) use review::ReviewCreation;
 use runtime::AgentRuntime;
@@ -101,6 +102,10 @@ struct LaneMaterial {
     project_root: Option<String>,
     /// The thread whose setting a lane that did not run yet copies.
     origin_thread: String,
+    /// What the quick model is asked to title.
+    objective: String,
+    /// The title is still the one the lane was created with, so a generated one may replace it.
+    title_is_generated: bool,
 }
 
 impl LaneMaterial {
@@ -117,12 +122,24 @@ impl LaneMaterial {
             .map(|row| row.created_at_ns)
             .filter(|at| *at > 0)
             .unwrap_or(lane.created_at_ns);
+        // A handoff lane has a fixed title of its own, which an objective may happen to
+        // match. Both sides are trimmed: the cut of the first line may end in a space.
+        let title_is_generated = row.is_none_or(|row| row.escalation_source_run_id.is_none())
+            && row
+                .and_then(|row| row.title.as_deref())
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .is_none_or(|title| {
+                    title == runtime::thread_title::fallback_title(&lane.brief.objective).trim()
+                });
         Self {
             title,
             created_at: created_ns.max(0) / 1_000_000_000,
             project_id: row.and_then(|row| row.project_id.clone()),
             project_root: row.and_then(|row| row.project_root.clone()),
             origin_thread: lane.origin_thread_id.clone(),
+            objective: lane.brief.objective.clone(),
+            title_is_generated,
         }
     }
 }
@@ -339,6 +356,37 @@ impl WorkspaceArea {
         handles
             .runtime
             .set_lane_review_authority(Arc::new(review::HostLaneReview::new(&service)));
+        let mut events = handles.bus.subscribe();
+        // The service owns the registry this task is in: a strong handle would keep both alive
+        // when a failed start-up drops them without a shutdown.
+        let weak = Arc::downgrade(&service);
+        handles
+            .tasks
+            .spawn("lane-titles", move |mut stop| async move {
+                loop {
+                    let event = tokio::select! {
+                        () = stop.stopped() => break,
+                        event = events.recv() => event,
+                    };
+                    match event {
+                        Ok(event) => {
+                            if let EventKind::Ledger(LedgerEvent::LaneCreated {
+                                thread_id, ..
+                            }) = &event.kind
+                            {
+                                let Some(service) = weak.upgrade() else {
+                                    break;
+                                };
+                                title::title_lane(&service, thread_id.clone());
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|error| BootstrapError::from(error.to_string()))?;
         Ok(Self {
             inner: Some(service),
         })
@@ -801,7 +849,7 @@ impl Service {
             .create_thread(id.clone(), project, title)
             .map_err(|e| e.to_string())?;
         if let Some(record) = sidebar.threads.iter_mut().find(|t| t.id == id) {
-            record.title_is_placeholder = false;
+            record.title_is_placeholder = lane.title_is_generated;
             record.created_at = lane.created_at;
             record.chat_role = Some(ThreadChatRole::Orchestrator);
             // The copy is made once, with the lane's first record. A lane that already ran under
@@ -965,8 +1013,10 @@ impl Service {
                 });
                 record.setup = Some(binding);
             }
-            record.title_is_placeholder =
-                lane.is_none() && (new.title_by_model || title.is_empty());
+            record.title_is_placeholder = match &lane {
+                Some(lane) => lane.title_is_generated,
+                None => new.title_by_model || title.is_empty(),
+            };
             record.created_at = now;
             record.chat_role = Some(if lane.is_some() || new.orchestrator {
                 ThreadChatRole::Orchestrator
@@ -2331,5 +2381,92 @@ mod projection_tests {
         assert_eq!(service.store.read(&lock).unwrap(), document);
         drop(lock);
         storage.close();
+    }
+}
+
+#[cfg(test)]
+mod lane_title_tests {
+    use super::*;
+
+    fn lane(objective: &str) -> storage::lanes::LaneRecord {
+        serde_json::from_value(serde_json::json!({
+            "lane_id": "lane", "thread_id": "lane-thread", "origin_thread_id": "lead",
+            "origin_run_id": "run", "creation_key": "key", "scope": "lane",
+            "lead_thread_id": "lead", "policy": "attached", "management_revision": 1,
+            "detached_since_management_revision": null,
+            "brief": {
+                "objective": objective, "inputs": [], "deliverables": [],
+                "acceptance_criteria": [], "constraints": [], "report_policy": "attached"
+            },
+            "brief_revision": 1, "start_seed": "{}", "start_blocked_reason": null,
+            "root_run_id": null, "generation": 0, "latest_report_seq": 0,
+            "created_at_ns": 0, "updated_at_ns": 0, "last_activity_at_ns": 0
+        }))
+        .unwrap()
+    }
+
+    fn row(title: &str, escalation_source_run_id: Option<&str>) -> storage::threads::ThreadRow {
+        storage::threads::ThreadRow {
+            thread_id: "lane-thread".into(),
+            project_id: None,
+            project_root: None,
+            title: Some(title.into()),
+            root_run_id: None,
+            chat_role: None,
+            parent_thread_id: None,
+            lineage_kind: None,
+            fork_point_run_id: None,
+            fork_point_context_len: None,
+            escalation_source_run_id: escalation_source_run_id.map(str::to_owned),
+            archived: false,
+            superseded: false,
+            archived_at_ns: None,
+            pinned: false,
+            archive_revision: None,
+            pin_revision: None,
+            created_at_ns: 0,
+            updated_at_ns: 0,
+            source: storage::threads::ThreadSource::Runtime,
+        }
+    }
+
+    fn generated(objective: &str, row: Option<&storage::threads::ThreadRow>) -> bool {
+        LaneMaterial::of(&lane(objective), row).title_is_generated
+    }
+
+    // Given: a lane whose thread has no title, its creation title, or another one
+    // When: its title is judged
+    // Then: only another title is not the one the lane was created with
+    #[test]
+    fn only_the_creation_title_may_be_replaced() {
+        let objective = "Plan the release\nwith details";
+
+        assert!(generated(objective, None));
+        assert!(generated(objective, Some(&row("  ", None))));
+        assert!(generated(objective, Some(&row("Plan the release", None))));
+        assert!(!generated(objective, Some(&row("My own name", None))));
+    }
+
+    // Given: an objective whose first line is cut right after a space
+    // When: the creation title is judged, as stored or trimmed
+    // Then: both are recognized
+    #[test]
+    fn a_creation_title_cut_at_a_space_may_be_replaced() {
+        let objective = format!("{} and more", "x".repeat(99));
+        let title = runtime::thread_title::fallback_title(&objective);
+        assert!(title.ends_with(' '));
+
+        assert!(generated(&objective, Some(&row(&title, None))));
+        assert!(generated(&objective, Some(&row(title.trim(), None))));
+    }
+
+    // Given: a handoff lane whose objective happens to read like its fixed title
+    // When: its title is judged
+    // Then: it is kept
+    #[test]
+    fn a_handoff_lane_keeps_its_fixed_title() {
+        let title = "Handoff · Orchestrator";
+
+        assert!(!generated(title, Some(&row(title, Some("run-1")))));
     }
 }
