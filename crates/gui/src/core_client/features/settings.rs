@@ -55,6 +55,7 @@ mod openrouter;
 mod provider_form;
 mod provider_policy;
 mod providers;
+mod reorder;
 mod request_limit;
 mod resident_limit;
 mod roles;

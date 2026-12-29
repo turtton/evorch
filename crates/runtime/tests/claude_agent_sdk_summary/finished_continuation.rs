@@ -321,34 +321,16 @@ pub(super) fn intent_bytes(rig: &Rig) -> Vec<u8> {
     std::fs::read(dir.join("intent.json")).expect("the mark is on disk")
 }
 
-// Given: a stopped SDK root that accepted a message (a pending mark) and whose core stopped
-//        before the message reached its new session
-// When: its user presses Continue with an empty composer, then sends another message
-// Then: Continue cannot deliver it (no refusal was shown for it in this core) and is refused
-//       with the reason, nothing is sent; the next message takes the mark up again and is
-//       delivered once, as the only input
+// Given: a stopped SDK root whose pending mark names a message its history does not hold (the
+//        earlier core stopped before saving it), with the evidence of the old session's stop
+// When: its user presses Continue with an empty composer
+// Then: the fixed input takes the mark over and is sent once; the absent message is not restored
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pending_mark_from_an_earlier_core_is_taken_up_again_by_the_next_message() {
-    let (rig, _, run) = stopped_chat().await;
+async fn a_continue_takes_up_a_pending_mark_from_an_earlier_core() {
+    let (rig, mut events, run) = stopped_chat().await;
     sdk::write_finished_mark_for_tests(&run.to_string(), None, marked_input()).unwrap();
-    let mut events = rig.bus.subscribe();
-    let start = Start::of(&rig, run);
 
-    let pressed = rig.runtime.resume_chat_observed(
-        run,
-        run_config(),
-        rig.runtime.observe_chat_resume(run).confirming_stop(),
-    );
-    assert!(
-        pressed.is_err(),
-        "Continue has nothing to deliver: {pressed:?}"
-    );
-    assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
-
-    continue_with(&rig, run, "a new message").unwrap();
-    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
-    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, true).await;
-    assert_eq!(occurrences(&texts, "a new message"), 1, "{texts:?}");
+    let texts = assert_continue_continues(&rig, &mut events, run, run_config(), true).await;
     assert_eq!(occurrences(&texts, "carry on"), 0, "{texts:?}");
 }
 
@@ -700,10 +682,10 @@ async fn a_finished_sdk_root_near_the_window_threshold_gives_host_notices_by_ref
 }
 
 // Given: the same history, and a next core whose window even the referenced summary does not fit
-// When: the user sends the message there, and then presses Continue with an empty composer
-// Then: it is refused with the window as the reason while the mark is still pending: nothing is
-//       sent, no checkpoint is made, the accepted input stays in the conversation once, and
-//       Continue delivers nothing
+// When: the user sends the message there, and then presses Continue with an empty composer twice
+// Then: each is refused with the window as the reason while the mark is still pending: nothing is
+//       sent and no checkpoint is made; the message and the fixed input of the first Continue
+//       each stay in the conversation once, and the second Continue takes that input up again
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finished_sdk_root_whose_summary_exceeds_the_window_is_refused_without_a_boundary() {
     let (rig, _, run) = mixed_errored_chat().await;
@@ -711,33 +693,43 @@ async fn a_finished_sdk_root_whose_summary_exceeds_the_window_is_refused_without
     rig.restart_sdk_host();
     let process = rig.next_process_with(false, |runtime| runtime.with_compaction(window_of(64)));
     let mut events = process.bus.subscribe();
+    let refused_for_the_window = |reason: String| {
+        assert!(reason.contains("context window"), "{reason}");
+        assert!(reason.contains("nothing was sent"), "{reason}");
+    };
 
     process
         .runtime
         .continue_goal(run, "after the error".into(), run_config())
         .unwrap();
-    let reason = served_or_refused(&mut events, run)
-        .await
-        .expect_err("the summary does not fit the window");
-    assert!(reason.contains("context window"), "{reason}");
-    assert!(reason.contains("nothing was sent"), "{reason}");
+    refused_for_the_window(
+        served_or_refused(&mut events, run)
+            .await
+            .expect_err("the summary does not fit the window"),
+    );
     rig.settle().await;
     assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
     assert_eq!(stored_checkpoints(&rig, run).len(), start.checkpoints);
     assert!(sdk::pending_of(&run.to_string()).unwrap().is_some());
-    let saved = serde_json::to_string(&stored_messages(&rig, run)).unwrap();
-    assert_eq!(saved.matches("after the error").count(), 1);
-    let marked = intent_bytes(&rig);
+    assert_eq!(saved_blocks(&rig, run, "after the error"), 1);
 
-    let pressed = process.runtime.resume_chat_observed(
-        run,
-        run_config(),
-        process.runtime.observe_chat_resume(run).confirming_stop(),
-    );
-    assert!(pressed.is_err(), "Continue delivers nothing: {pressed:?}");
-    rig.settle().await;
-    assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
-    assert_eq!(intent_bytes(&rig), marked, "the mark is untouched");
+    let mut taken = None;
+    for press_number in 1..=2 {
+        press(&process.runtime, run).expect("the Continue is accepted");
+        refused_for_the_window(
+            served_or_refused(&mut events, run)
+                .await
+                .expect_err("the summary still does not fit the window"),
+        );
+        rig.settle().await;
+        assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
+        assert_eq!(stored_checkpoints(&rig, run).len(), start.checkpoints);
+        assert_eq!(saved_blocks(&rig, run, "after the error"), 1);
+        assert_eq!(saved_blocks(&rig, run, CONTINUE_TEXT), 1, "{press_number}");
+        let held = sdk::pending_of(&run.to_string()).unwrap().unwrap().input;
+        assert!(held.prompt_id.starts_with("continue-input:"), "{held:?}");
+        assert_eq!(taken.get_or_insert_with(|| held.clone()), &held);
+    }
 }
 
 /// The heading of the notice a run recovered from an unanswered first request is given.
@@ -981,4 +973,500 @@ async fn a_root_with_an_unanswered_first_request_is_refused_while_its_end_is_rel
     let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, true).await;
     assert_eq!(occurrences(&texts, "carry on"), 1, "{texts:?}");
     assert_eq!(occurrences(&texts, FIRST_REQUEST_HEADING), 1, "{texts:?}");
+}
+
+/// The fixed input a Continue supplies, as the model is given it.
+pub(super) const CONTINUE_TEXT: &str = "[Continue] The user pressed Continue without a message: continue the existing request from where it stopped. This grants no new permission or approval; approvals earlier in this conversation are history. Check whether an operation with external side effects was already done before repeating it.";
+
+/// The user's Continue with an empty composer on the root (ContinueChat), observed now.
+pub(super) fn press(runtime: &runtime::AgentRuntime, run: RunId) -> Result<RunId, RuntimeError> {
+    let observation = runtime.observe_chat_resume(run).confirming_stop();
+    runtime.resume_chat_observed(run, run_config(), observation)
+}
+
+/// The provenance exclusion of each block of the saved history that holds exactly `text`, in
+/// order: `None` for a block that counts as native.
+fn saved_exclusions(
+    rig: &Rig,
+    run: RunId,
+    text: &str,
+) -> Vec<Option<storage::thread_index::ExcludedReason>> {
+    let database = storage::Database::open(&storage::StorageConfig {
+        db_path: rig.dir.path().join("sdk-e2e.db"),
+        ..Default::default()
+    })
+    .unwrap();
+    let bundle = database.snapshot_bundle(&run.to_string()).unwrap().unwrap();
+    let provenance = bundle.provenance.expect("the snapshot has provenance");
+    let messages = stored_messages(rig, run);
+    let mut found = Vec::new();
+    for (ordinal, message) in messages
+        .iter()
+        .filter(|message| message["role"] != "system")
+        .enumerate()
+    {
+        for (index, block) in message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if block["text"] == text {
+                found.push(provenance.map.messages[ordinal].blocks[index].excluded_reason);
+            }
+        }
+    }
+    found
+}
+
+/// The blocks of the saved history that hold exactly `text`.
+pub(super) fn saved_blocks(rig: &Rig, run: RunId, text: &str) -> usize {
+    stored_messages(rig, run)
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|block| block["text"] == text)
+        .count()
+}
+
+fn receipts(rig: &Rig, run: RunId) -> Vec<storage::HostInputReceipt> {
+    rig.db
+        .as_ref()
+        .unwrap()
+        .handle()
+        .host_input_receipts_for_run(&run.to_string())
+        .unwrap()
+}
+
+/// What only a message of the user writes: its receipt, its evidence, its place in the run's
+/// host inputs and the request turn it opens.
+#[derive(Debug, PartialEq)]
+pub(super) struct UserWrites {
+    receipts: usize,
+    evidence: i64,
+    host_inputs: String,
+    turn: Value,
+}
+
+impl UserWrites {
+    pub(super) fn of(rig: &Rig, run: RunId) -> Self {
+        let record = stored(rig, run);
+        let descriptor: Value = serde_json::from_str(&record.config_json).unwrap();
+        Self {
+            receipts: receipts(rig, run).len(),
+            evidence: rusqlite::Connection::open(rig.dir.path().join("sdk-e2e.db"))
+                .unwrap()
+                .query_row("SELECT count(*) FROM review_evidence", [], |row| row.get(0))
+                .unwrap(),
+            host_inputs: record.host_inputs_json,
+            turn: descriptor["turn"].clone(),
+        }
+    }
+}
+
+/// Presses Continue on the finished `run` and checks the one continuation it makes under the
+/// full cache gate: the fixed input once, sent without waiting for another input first (B is
+/// there at the first Waiting), and written as no input of the user.
+async fn assert_continue_continues(
+    rig: &Rig,
+    events: &mut event_bus::EventReceiver,
+    run: RunId,
+    authority: runtime::RunConfig,
+    unknown: bool,
+) -> Vec<String> {
+    let start = Start::of(rig, run);
+    let user = UserWrites::of(rig, run);
+    let observation = rig.runtime.observe_chat_resume(run).confirming_stop();
+    rig.runtime
+        .resume_chat_observed(run, authority, observation)
+        .expect("the Continue is accepted");
+    until_phase(events, run, AgentRunPhase::Waiting).await;
+    assert_eq!(UserWrites::of(rig, run), user);
+    assert_eq!(
+        saved_exclusions(rig, run, CONTINUE_TEXT),
+        [Some(
+            storage::thread_index::ExcludedReason::GeneratedBoundary
+        )]
+    );
+    let texts = assert_continued(rig, &rig.runtime, events, run, &start, unknown).await;
+    assert_eq!(occurrences(&texts, CONTINUE_TEXT), 1, "{texts:?}");
+    assert!(texts.last().unwrap().ends_with(CONTINUE_TEXT), "{texts:?}");
+    texts
+}
+
+// Given: a root run the SDK answered that ended Done
+// When: its user presses Continue with an empty composer
+// Then: it continues in place from one host summary whose current input is the fixed one, with
+//       no notice of a possible duplicate
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continue_on_a_done_sdk_root_sends_the_fixed_input_once() {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let done = rig.spawn(GOAL);
+    rig.finish(done).await;
+    rig.settle().await;
+    let mut events = rig.bus.subscribe();
+
+    let texts = assert_continue_continues(&rig, &mut events, done, goal_config(), false).await;
+    assert_eq!(occurrences(&texts, "結果不明"), 0, "{texts:?}");
+}
+
+// Given: a root chat the SDK answered, that was stopped and whose old session is gone
+// When: its user presses Continue
+// Then: the same
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continue_on_a_stopped_sdk_root_sends_the_fixed_input_once() {
+    let (rig, mut events, run) = stopped_chat().await;
+
+    let texts = assert_continue_continues(&rig, &mut events, run, run_config(), false).await;
+    assert_eq!(occurrences(&texts, "結果不明"), 0, "{texts:?}");
+}
+
+// Given: a root run that ended in Error while a tool batch was open
+// When: its user presses Continue
+// Then: the same, with the request marked as a possible duplicate
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continue_on_an_errored_sdk_root_sends_the_fixed_input_once() {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = chat_with_two_calls(&rig);
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(&rig, &mut events, run, &read_a()).await;
+    rig.runtime.send_message(run, read_a()).expect("accepted");
+    until_phase(&mut events, run, AgentRunPhase::Error).await;
+    rig.settle().await;
+
+    let texts = assert_continue_continues(&rig, &mut events, run, run_config(), true).await;
+    assert!(texts.join("\n").contains("結果不明"), "{texts:?}");
+}
+
+// Given: a stopped SDK root whose old session's stop cannot be confirmed (no launch record)
+// When: its user presses Continue, and then presses Continue on the refusal they saw
+// Then: the first accepts the fixed input and sends nothing, with the guidance to press
+//       Continue; the second confirms the stop and sends that input once, under the full cache
+//       gate, with no second input
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continue_whose_stop_is_not_confirmed_sends_only_after_the_refusal_is_confirmed() {
+    let (rig, _, run) = stopped_chat().await;
+    lose_the_old_sessions_records(&rig, run, false);
+    let mut events = rig.bus.subscribe();
+    let start = Start::of(&rig, run);
+
+    press(&rig.runtime, run).expect("the Continue is accepted");
+    assert_refused_with_continue_guidance(&error_reason(&mut events, run).await);
+    rig.settle().await;
+    assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
+    let held = sdk::pending_of(&run.to_string()).unwrap().unwrap().input;
+    assert!(held.prompt_id.starts_with("continue-input:"), "{held:?}");
+    assert_eq!(saved_blocks(&rig, run, CONTINUE_TEXT), 1);
+    let refusal = sdk::current_refusal(&run.to_string()).expect("the refusal is held");
+
+    assert_eq!(press_continue(&rig, run), Some(refusal));
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    assert_eq!(saved_blocks(&rig, run, CONTINUE_TEXT), 1);
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, false).await;
+    assert_eq!(occurrences(&texts, CONTINUE_TEXT), 1, "{texts:?}");
+}
+
+// Given: a refused Continue whose refusal was observed, and a message that is refused after it
+// When: the Continue of that observation reaches the run
+// Then: it confirms nothing: it is refused and neither the mark, the history nor the model is
+//       touched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continue_over_a_refusal_that_is_no_longer_held_changes_nothing() {
+    let (rig, _, run) = stopped_chat().await;
+    lose_the_old_sessions_records(&rig, run, false);
+    let mut events = rig.bus.subscribe();
+    let start = Start::of(&rig, run);
+    press(&rig.runtime, run).expect("the Continue is accepted");
+    error_reason(&mut events, run).await;
+    rig.settle().await;
+    // A runtime that holds no execution of the run, so that its observation stays current.
+    let observer = rig.next_process(false);
+    let stale = observer.runtime.observe_chat_resume(run).confirming_stop();
+    continue_with(&rig, run, "carry on").unwrap();
+    error_reason(&mut events, run).await;
+    rig.settle().await;
+    assert!(stale.observed_refusal().is_some());
+    assert_ne!(
+        stale.observed_refusal(),
+        sdk::current_refusal(&run.to_string())
+    );
+    let marked = intent_bytes(&rig);
+    let saved = stored_messages(&rig, run);
+
+    let refused = observer
+        .runtime
+        .resume_chat_observed(run, run_config(), stale)
+        .expect_err("the observed refusal is not the one held");
+
+    let reason = refused.to_string();
+    assert!(
+        reason.contains("no longer the one the root holds"),
+        "{reason}"
+    );
+    assert_eq!(intent_bytes(&rig), marked);
+    assert_eq!(stored_messages(&rig, run), saved);
+    assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
+}
+
+// Given: a refused Continue whose core then restarts: the Pending input is resumable
+// When: its user presses Continue, and then confirms the refusal that one shows
+// Then: the input is taken up again, not added a second time, and is sent once, under the full
+//       cache gate
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_continue_input_is_taken_up_again_after_a_core_restart() {
+    let (rig, _, run) = stopped_chat().await;
+    lose_the_old_sessions_records(&rig, run, false);
+    let mut events = rig.bus.subscribe();
+    let start = Start::of(&rig, run);
+    press(&rig.runtime, run).expect("the Continue is accepted");
+    error_reason(&mut events, run).await;
+    rig.settle().await;
+    let first = sdk::pending_of(&run.to_string()).unwrap().unwrap().input;
+
+    rig.restart_sdk_host();
+    let process = rig.next_process(false);
+    let mut events = process.bus.subscribe();
+    assert_eq!(press_continue_on(&process.runtime, run), None);
+    assert_refused_with_continue_guidance(&error_reason(&mut events, run).await);
+    rig.settle().await;
+    assert_eq!(
+        sdk::pending_of(&run.to_string()).unwrap().unwrap().input,
+        first
+    );
+    assert_eq!(saved_blocks(&rig, run, CONTINUE_TEXT), 1);
+    assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
+    let refusal = sdk::current_refusal(&run.to_string()).expect("the new refusal is held");
+
+    assert_eq!(press_continue_on(&process.runtime, run), Some(refusal));
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    assert_eq!(saved_blocks(&rig, run, CONTINUE_TEXT), 1);
+    let texts = assert_continued(&rig, &process.runtime, &mut events, run, &start, false).await;
+    assert_eq!(occurrences(&texts, CONTINUE_TEXT), 1, "{texts:?}");
+}
+
+// Given: a Continue whose admission snapshot stays consumed: the host cannot save the run as
+//        restorable again after the stage refuses it
+// When: its user presses Continue or sends a message, before and after a core restart
+// Then: each is refused for the consumed snapshot: the mark, the history and the checkpoints
+//       stay as they are and nothing is sent
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consumed_snapshot_after_a_continue_is_refused_as_before() {
+    let (rig, _, run) = stopped_chat().await;
+    lose_the_old_sessions_records(&rig, run, false);
+    let mut events = rig.bus.subscribe();
+    let start = Start::of(&rig, run);
+    rusqlite::Connection::open(rig.dir.path().join("sdk-e2e.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_restorable BEFORE UPDATE ON run_contexts \
+             WHEN NEW.restorable = 1 BEGIN SELECT RAISE(ABORT, 'snapshot failure'); END;",
+        )
+        .unwrap();
+    press(&rig.runtime, run).expect("the Continue is accepted");
+    error_reason(&mut events, run).await;
+    rig.settle().await;
+    assert!(!stored(&rig, run).restorable);
+    let marked = intent_bytes(&rig);
+    let saved = stored_messages(&rig, run);
+    assert_eq!(saved_blocks(&rig, run, CONTINUE_TEXT), 1);
+    let consumed = |result: Result<RunId, RuntimeError>| match result {
+        Err(RuntimeError::RunRestoreFailed {
+            reason: runtime::RunRestoreFailure::UnsupportedConfig(reason),
+            ..
+        }) => assert_eq!(reason, "snapshot_consumed"),
+        other => panic!("expected the consumed snapshot, got {other:?}"),
+    };
+
+    consumed(press(&rig.runtime, run));
+    consumed(continue_with(&rig, run, "carry on"));
+    rig.restart_sdk_host();
+    let process = rig.next_process(false);
+    consumed(press(&process.runtime, run));
+    consumed(
+        process
+            .runtime
+            .continue_goal(run, "carry on".into(), run_config()),
+    );
+
+    rig.settle().await;
+    assert_eq!(intent_bytes(&rig), marked);
+    assert_eq!(stored_messages(&rig, run), saved);
+    assert_eq!(stored_checkpoints(&rig, run).len(), start.checkpoints);
+    assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
+}
+
+// Given: a stopped SDK root
+// When: its user presses Continue twice in a row
+// Then: one fixed input is recorded and one request is sent
+#[tokio::test(flavor = "multi_thread")]
+async fn a_double_continue_records_one_input() {
+    let (rig, mut events, run) = stopped_chat().await;
+    let start = Start::of(&rig, run);
+
+    press(&rig.runtime, run).expect("the Continue is accepted");
+    let _ = press(&rig.runtime, run);
+
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    assert_eq!(saved_blocks(&rig, run, CONTINUE_TEXT), 1);
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, false).await;
+    assert_eq!(occurrences(&texts, CONTINUE_TEXT), 1, "{texts:?}");
+}
+
+// Given: a stopped SDK root
+// When: four Continues observed together are pressed at once
+// Then: one fixed input is recorded and one request is sent
+#[tokio::test(flavor = "multi_thread")]
+async fn racing_continues_on_a_finished_sdk_root_record_one_input() {
+    let (rig, mut events, run) = stopped_chat().await;
+    let start = Start::of(&rig, run);
+    let barrier = std::sync::Barrier::new(4);
+    let handle = tokio::runtime::Handle::current();
+
+    let accepted = std::thread::scope(|scope| {
+        let presses: Vec<_> = (0..4)
+            .map(|_| {
+                let observation = rig.runtime.observe_chat_resume(run).confirming_stop();
+                let (barrier, handle, rig) = (&barrier, handle.clone(), &rig);
+                scope.spawn(move || {
+                    let _entered = handle.enter();
+                    barrier.wait();
+                    rig.runtime
+                        .resume_chat_observed(run, run_config(), observation)
+                        .is_ok()
+                })
+            })
+            .collect();
+        presses
+            .into_iter()
+            .map(|press| press.join().unwrap())
+            .filter(|accepted| *accepted)
+            .count()
+    });
+    assert!(accepted >= 1, "one Continue is taken");
+
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    assert_eq!(saved_blocks(&rig, run, CONTINUE_TEXT), 1);
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, false).await;
+    assert_eq!(occurrences(&texts, CONTINUE_TEXT), 1, "{texts:?}");
+}
+
+// Given: a Done root and a stopped root the SDK answered, with no input of a lane for them
+// When: a wake and an internal resume reach them
+// Then: nothing is recorded, accepted or sent
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_or_an_internal_resume_supplies_no_continue_input() {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let done = rig.spawn(GOAL);
+    rig.finish(done).await;
+    rig.settle().await;
+    let saved = stored_messages(&rig, done);
+    let user = UserWrites::of(&rig, done);
+    let sent = rig.mock.requests().len();
+
+    let woken = rig
+        .runtime
+        .wake_chat(done, run_config())
+        .expect_err("a wake continues nothing");
+    assert!(woken.to_string().contains("nothing was sent"), "{woken}");
+    let resumed = rig
+        .runtime
+        .resume_chat(done, run_config())
+        .expect_err("an internal resume continues nothing");
+    assert!(
+        resumed.to_string().contains("was not your Continue"),
+        "{resumed}"
+    );
+
+    rig.settle().await;
+    assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+    assert_eq!(stored_messages(&rig, done), saved);
+    assert_eq!(UserWrites::of(&rig, done), user);
+    assert!(matches!(sdk::pending_of(&done.to_string()), Ok(None)));
+
+    let (rig, _, stopped) = stopped_chat().await;
+    let saved = stored_messages(&rig, stopped);
+    let sent = rig.mock.requests().len();
+    assert!(rig.runtime.wake_chat(stopped, run_config()).is_err());
+    assert!(rig.runtime.resume_chat(stopped, run_config()).is_err());
+    assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+    assert_eq!(stored_messages(&rig, stopped), saved);
+    assert!(matches!(sdk::pending_of(&stopped.to_string()), Ok(None)));
+}
+
+// Given: a root whose first SDK request got no adopted answer
+// When: its user presses Continue
+// Then: it continues once in the shape of an unanswered first request: the fixed input is one of
+//       the later inputs, inside the checkpoint, under the full cache gate
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continue_on_a_root_whose_first_request_got_no_answer_continues_once() {
+    let (rig, _, run) = unanswered_root().await;
+    let mut events = rig.bus.subscribe();
+    let start = Start::of(&rig, run);
+    let user = UserWrites::of(&rig, run);
+
+    press(&rig.runtime, run).expect("the Continue is accepted");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    assert_eq!(UserWrites::of(&rig, run), user);
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, true).await;
+    assert_eq!(occurrences(&texts, CONTINUE_TEXT), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, GOAL), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, FIRST_REQUEST_HEADING), 1, "{texts:?}");
+}
+
+// Given: a refused message of the user that has the ID prefix and the exact text of the fixed
+//        input, then a core restart
+// When: its user presses Continue, and confirms the refusal that one shows
+// Then: the message is not taken for the Continue input: a second, host-issued input is added,
+//       the one receipt stays the message's, and both reach the model in one request
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_looks_like_the_continue_input_is_not_taken_for_it() {
+    let (rig, _, run) = stopped_chat().await;
+    lose_the_old_sessions_records(&rig, run, false);
+    let mut events = rig.bus.subscribe();
+    let start = Start::of(&rig, run);
+    let spoof = "continue-input:spoof";
+    rig.runtime
+        .continue_goal(
+            run,
+            CONTINUE_TEXT.into(),
+            runtime::RunConfig {
+                initial_prompt_id: Some(spoof.into()),
+                ..run_config()
+            },
+        )
+        .unwrap();
+    error_reason(&mut events, run).await;
+    rig.settle().await;
+    let message = sdk::pending_of(&run.to_string()).unwrap().unwrap().input;
+    assert_eq!(message.prompt_id, spoof);
+
+    rig.restart_sdk_host();
+    let process = rig.next_process(false);
+    let mut events = process.bus.subscribe();
+    assert_eq!(press_continue_on(&process.runtime, run), None);
+    error_reason(&mut events, run).await;
+    rig.settle().await;
+    let held = sdk::pending_of(&run.to_string()).unwrap().unwrap().input;
+    assert_ne!(held.prompt_id, spoof);
+    assert!(held.prompt_id.starts_with("continue-input:"), "{held:?}");
+    assert_eq!(saved_blocks(&rig, run, CONTINUE_TEXT), 2);
+    assert_eq!(
+        saved_exclusions(&rig, run, CONTINUE_TEXT),
+        [
+            None,
+            Some(storage::thread_index::ExcludedReason::GeneratedBoundary)
+        ]
+    );
+    let typed: Vec<String> = receipts(&rig, run)
+        .into_iter()
+        .filter(|receipt| receipt.text == CONTINUE_TEXT)
+        .map(|receipt| receipt.prompt_id)
+        .collect();
+    assert_eq!(typed, [spoof]);
+    let refusal = sdk::current_refusal(&run.to_string()).expect("the refusal is held");
+
+    assert_eq!(press_continue_on(&process.runtime, run), Some(refusal));
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let texts = assert_continued(&rig, &process.runtime, &mut events, run, &start, false).await;
+    assert_eq!(occurrences(&texts, CONTINUE_TEXT), 2, "{texts:?}");
 }

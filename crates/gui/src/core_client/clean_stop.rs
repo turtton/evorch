@@ -7,7 +7,7 @@ use std::{
 use workbench_client::{ClientError, StopUpdate, WorkbenchClient, restart::session::RestartAdmin};
 use workbench_protocol::namespaces::lifecycle::{
     AdminId,
-    restart::{RequestCleanStop, StopFact, StopObservation, StopTerminal},
+    restart::{RequestCleanStop, StopFact, StopObservation, StopTerminal, StopTerminalReason},
 };
 use workbench_protocol::wire::InstanceEpoch;
 
@@ -71,8 +71,12 @@ pub(super) enum StopStatus {
     Asking,
     /// The core accepted it: it is stopping.
     Accepted,
+    /// The stop ended with a confirmed seal.
+    Sealed,
+    /// The stop ended without a seal.
+    Unsealed(StopTerminalReason),
     Refused(String),
-    /// The connection closed before the core answered.
+    /// The connection closed before the outcome was known, or the core could not confirm it.
     Unconfirmed,
 }
 
@@ -135,9 +139,13 @@ impl Panel {
         match &self.phase {
             Phase::Ready => StopStatus::Ready,
             Phase::Queued | Phase::Waiting => StopStatus::Asking,
-            Phase::Stopping(_) | Phase::Cutting | Phase::Finished(_) => StopStatus::Accepted,
+            Phase::Stopping(_) | Phase::Cutting => StopStatus::Accepted,
+            Phase::Finished(StopTerminal::Sealed { .. }) => StopStatus::Sealed,
+            Phase::Finished(StopTerminal::Unsealed { reason }) => StopStatus::Unsealed(*reason),
             Phase::Refused(reason) => StopStatus::Refused(reason.clone()),
-            Phase::Unknown => StopStatus::Unconfirmed,
+            Phase::Finished(StopTerminal::Unconfirmed { .. }) | Phase::Unknown => {
+                StopStatus::Unconfirmed
+            }
         }
     }
 

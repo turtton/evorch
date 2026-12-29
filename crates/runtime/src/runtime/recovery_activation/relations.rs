@@ -449,6 +449,11 @@ impl PreparedRelations {
             .unwrap_or_default();
         let result = crate::agent_loop::final_assistant_text(&messages);
         let (_, result_rx) = watch::channel(result);
+        let saved_cause = descriptor
+            .as_ref()
+            .and_then(|d| d.end_cause.as_ref())
+            .filter(|_| phase == AgentRunPhase::Error)
+            .map(crate::end_cause::EndCause::shown_reason);
         let mut entry = RunEntry {
             terminal_reason: if source.intent.terminal_replay_revoked() {
                 Some(storage::resume_intent::REPLAY_SECRET_REASON.into())
@@ -459,7 +464,7 @@ impl PreparedRelations {
                 // did not survive the restart, so the reason is restored here.
                 Some(event_bus::CANCELLED_REASON.into())
             } else {
-                None
+                saved_cause
             },
             idle_turn: None,
             waiting: None,

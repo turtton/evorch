@@ -24,8 +24,8 @@ pub(super) struct CloseFacts {
 #[derive(Default)]
 pub(super) struct CloseConfirm {
     open: bool,
-    /// "Stop core and close" was pressed in this question: the window closes when the core
-    /// accepts the stop.
+    /// "Stop core and close" was pressed in this question: the window closes when the stop
+    /// ends with a confirmed seal.
     asked: bool,
     /// The window is closing: the next close request is let through.
     closing: bool,
@@ -58,6 +58,13 @@ impl CloseConfirm {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
+    /// Closes the window once the stop asked here is sealed. No other outcome closes it.
+    pub fn close_when_stopped(&mut self, ctx: &Context, panel: &Panel) {
+        if self.open && self.asked && panel.status() == StopStatus::Sealed {
+            self.close_window(ctx);
+        }
+    }
+
     fn dismiss(&mut self) {
         self.open = false;
         self.asked = false;
@@ -70,15 +77,16 @@ impl CloseConfirm {
         facts: CloseFacts,
         tx: &tokio::sync::mpsc::Sender<Action>,
     ) {
+        self.close_when_stopped(ctx, panel);
         if !self.open {
             return;
         }
         let status = panel.status();
-        if self.asked && status == StopStatus::Accepted {
-            self.close_window(ctx);
-            return;
-        }
-        let asking = self.asked && status == StopStatus::Asking;
+        let progress = match status {
+            StopStatus::Asking if self.asked => Some("Asking the core to stop\u{2026}"),
+            StopStatus::Accepted if self.asked => Some("Stopping the core\u{2026}"),
+            _ => None,
+        };
         let mut stop = false;
         let mut close_only = false;
         let mut cancel = false;
@@ -89,13 +97,13 @@ impl CloseConfirm {
             .show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 48.0).clamp(0.0, 460.0));
                 ui.heading("Close the evorch window?");
-                if asking {
+                if let Some(progress) = progress {
                     ui.add_space(SP_1);
                     ui.horizontal(|ui| {
                         spinner_with(ui, 14.0, None);
-                        ui.label("Asking the core to stop\u{2026}");
+                        ui.label(progress);
                     });
-                    ui.label(muted("This window closes when the core accepts the stop."));
+                    ui.label(muted("This window closes when the core confirms the stop."));
                     ui.add_space(SP_2);
                     if ui
                         .button(icons::with_icon(
@@ -109,24 +117,29 @@ impl CloseConfirm {
                     ui.label(muted("The stop request stays with the core."));
                     return;
                 }
-                let refused = match (&status, self.asked) {
-                    (StopStatus::Refused(reason), true) => Some(reason.clone()),
-                    (StopStatus::Unconfirmed, true) => {
-                        Some("the connection closed before the core answered".to_owned())
+                // A core that took a stop (from the Core dialog's Stop tab) is not left running.
+                let taken = matches!(status, StopStatus::Accepted | StopStatus::Sealed);
+                let failure = match &status {
+                    StopStatus::Refused(reason) if self.asked => {
+                        let reason = reason.trim_end_matches('.');
+                        Some(format!("The core did not stop: {reason}."))
                     }
+                    StopStatus::Unsealed(reason) => Some(format!(
+                        "Clean stop was not sealed ({reason:?}). Check recovery on the next start."
+                    )),
+                    StopStatus::Unconfirmed => Some(
+                        "The core stop is unconfirmed. Check recovery on the next start."
+                            .to_owned(),
+                    ),
                     _ => None,
                 };
-                if let Some(reason) = &refused {
+                if let Some(failure) = &failure {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(icons::WARNING).color(palette().WARNING_FG));
-                        let reason = reason.trim_end_matches('.');
-                        ui.label(
-                            RichText::new(format!("The core did not stop: {reason}."))
-                                .color(palette().WARNING_FG),
-                        );
+                        ui.label(RichText::new(failure).color(palette().WARNING_FG));
                     });
                 } else {
-                    ui.label(muted(if status == StopStatus::Accepted {
+                    ui.label(muted(if taken {
                         "The core accepted the stop request."
                     } else {
                         "The core keeps running unless you stop it."
@@ -135,8 +148,7 @@ impl CloseConfirm {
                 }
                 let unavailable = stop_unavailable(&facts, &status, self.asked);
                 ui.add_space(SP_2);
-                // A core that took a stop (from the Core dialog's Stop tab) is not left running.
-                let close_label = if status == StopStatus::Accepted {
+                let close_label = if taken {
                     "Close window"
                 } else {
                     "Close window only"
@@ -147,7 +159,7 @@ impl CloseConfirm {
                         only.request_focus();
                     }
                     close_only = only.clicked();
-                    if refused.is_none() {
+                    if failure.is_none() {
                         let button = egui::Button::new(
                             RichText::new(icons::with_icon(icons::POWER, "Stop core and close"))
                                 .color(palette().ERROR_FG),
@@ -167,6 +179,8 @@ impl CloseConfirm {
                     });
                 });
             });
+        // A lost connection opens the Core dialog, which must not cover the question.
+        ctx.move_to_top(modal.response.layer_id);
         if close_only {
             self.close_window(ctx);
         } else if stop {

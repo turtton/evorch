@@ -3,13 +3,16 @@
 //! durably, before the host writes anything for the input.
 
 use super::*;
-use crate::sdk_finished::{self as finished, Basis, FinishedPlan, LaneAccept, RedoPlan};
+use crate::sdk_finished::{
+    self as finished, Basis, ContinueInput, FinishedPlan, LaneAccept, RedoPlan,
+};
 use providers::provider::claude_agent_sdk::{
     AcceptedInput, accept_input, confirm_stopped, grant_continue, pending_of, run_end_pending,
     staged_of,
 };
 
-/// The message (and its host ID) of the user whose continuation is accepted.
+/// The message of the user (or the fixed input of their Continue) whose continuation is
+/// accepted, and its host ID.
 pub(super) struct Accepted<'a> {
     pub(super) prompt_id: &'a str,
     pub(super) text: &'a str,
@@ -101,7 +104,8 @@ impl AgentRuntime {
         let phase = finished::phase_of(&record.terminal_phase)
             .ok_or_else(|| refuse(finished::inconsistent("it is not in a finished state")))?;
         if basis == Basis::Redo {
-            return finished_redo(run, phase, unanswered_first, restored)
+            return self
+                .finished_redo(run, phase, unanswered_first, restored)
                 .map_err(|detail| refuse(finished::inconsistent(&detail)));
         }
         let pending = pending_of(run).map_err(|detail| refuse(finished::inconsistent(&detail)))?;
@@ -121,11 +125,26 @@ impl AgentRuntime {
         // Nothing proves that a first request which got no adopted answer was not processed.
         let unknown = unanswered_first
             || match basis {
-                Basis::Input | Basis::Lane => finished::last_request_unknown(run, completed),
+                Basis::Input | Basis::Continue | Basis::Lane => {
+                    finished::last_request_unknown(run, completed)
+                }
                 Basis::Confirmed(_) => pending.as_ref().is_some_and(|held| held.unknown),
                 Basis::Redo => true,
             };
         let mut lane = LaneAccept::None;
+        let mut continue_input = None;
+        // Where the current input starts in the history as it is before this restore adds any.
+        let current_input = || {
+            let carry = finished::carry_start(
+                &restored.messages,
+                restored
+                    .checkpoints
+                    .last()
+                    .map(|checkpoint| checkpoint.range.1),
+                completed,
+            );
+            finished::raw_from(&restored.messages, carry)
+        };
         match basis {
             Basis::Input => {
                 let accepted = accepted.ok_or_else(|| {
@@ -139,24 +158,43 @@ impl AgentRuntime {
                 accept_input(run, input, unknown, completed)
                     .map_err(|detail| refuse(finished::inconsistent(&detail)))?;
             }
+            Basis::Continue => {
+                let accepted = accepted
+                    .ok_or_else(|| refuse(finished::inconsistent("no Continue input to accept")))?;
+                let mut held = None;
+                if let Some(pending) = pending
+                    && self
+                        .continue_input_proven(restored, &pending.input, current_input())
+                        .map_err(|_| refuse(finished::inconsistent(RECEIPTS_UNREADABLE)))?
+                {
+                    held = Some(pending.input);
+                }
+                continue_input = Some(if held.is_some() {
+                    ContinueInput::Retake
+                } else {
+                    ContinueInput::Append
+                });
+                let input = held.unwrap_or_else(|| AcceptedInput {
+                    prompt_id: accepted.prompt_id.to_owned(),
+                    position: crate::restore::conversation_len(&restored.messages),
+                    text_digest: AcceptedInput::digest_of(accepted.text),
+                });
+                accept_input(run, input, unknown, completed)
+                    .map_err(|detail| refuse(finished::inconsistent(&detail)))?;
+            }
             Basis::Confirmed(refusal) => {
                 let unconfirmed = || refuse(finished::UNCONFIRMED_CONTINUE.into());
                 let held = pending.ok_or_else(unconfirmed)?;
-                let carry = finished::carry_start(
-                    &restored.messages,
-                    restored
-                        .checkpoints
-                        .last()
-                        .map(|checkpoint| checkpoint.range.1),
-                    completed,
-                );
-                let raw_from = finished::raw_from(&restored.messages, carry);
+                let raw_from = current_input();
                 let thread = descriptor
                     .thread_id
                     .clone()
                     .or_else(|| run.parse().ok().and_then(|run_id| self.goal_thread(run_id)))
                     .unwrap_or_default();
                 let accepted = recorded_input(restored, &held.input)
+                    || self
+                        .continue_input_proven(restored, &held.input, raw_from)
+                        .map_err(|_| refuse(finished::inconsistent(RECEIPTS_UNREADABLE)))?
                     || self
                         .lane_input_proven(run, &thread, &held.input)
                         .map_err(|_| unconfirmed())?;
@@ -194,57 +232,105 @@ impl AgentRuntime {
             completed,
             lane,
             redo: None,
+            continue_input,
+            unanswered_first,
+        })
+    }
+
+    /// Whether `input` is provably the Continue input this host generated, still where it was
+    /// accepted. It has no receipt and no place in `host_inputs`; an ordinary message, whose
+    /// client chose an ID and text of the same form, has both, written with it. Its block is
+    /// not proven native; provenance that is unknown does not count against it.
+    pub(super) fn continue_input_proven(
+        &self,
+        restored: &RestoredState,
+        input: &AcceptedInput,
+        raw_from: usize,
+    ) -> Result<bool, storage::StorageError> {
+        if !finished::is_continue_text(input) || recorded_input(restored, input) {
+            return Ok(false);
+        }
+        let Some(store) = self.shared.run_store.get() else {
+            return Ok(false);
+        };
+        if !store
+            .handle
+            .host_input_receipts(std::slice::from_ref(&input.prompt_id))?
+            .is_empty()
+            || !finished::input_in_place(&restored.messages, input, raw_from)
+        {
+            return Ok(false);
+        }
+        let native = restored
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.role != providers::Role::System)
+            .nth(input.position)
+            .and_then(|(raw_index, _)| {
+                restored
+                    .provenance
+                    .is_native_input(&restored.messages, raw_index, 0)
+            });
+        Ok(native != Some(true))
+    }
+
+    /// What the redo of a started continuation needs, proved from the saved record. Nothing is
+    /// written: the started mark changes only at the stage, inside the run's recovery gate.
+    fn finished_redo(
+        &self,
+        run: &str,
+        phase: providers::sdk_boundary::FinishedPhase,
+        unanswered_first: bool,
+        restored: &RestoredState,
+    ) -> Result<FinishedPlan, String> {
+        let staged = staged_of(run)?
+            .filter(|staged| !staged.redone)
+            .ok_or("the run holds no started continuation to redo")?;
+        if let Some(completed) = staged.completed
+            && !finished::completion_holds(&restored.messages, completed)
+        {
+            return Err("the point its turn was proved complete at is not in its history".into());
+        }
+        let aborted = finished::aborted_checkpoint(&restored.checkpoints, &staged.checkpoint)?;
+        let before = &restored.checkpoints[..aborted.unwrap_or(restored.checkpoints.len())];
+        let carry = finished::carry_start(
+            &restored.messages,
+            before.last().map(|checkpoint| checkpoint.range.1),
+            staged.completed,
+        );
+        let raw_from = finished::raw_from(&restored.messages, carry);
+        if aborted.is_some_and(|index| restored.checkpoints[index].range.1 != raw_from) {
+            return Err("the checkpoint of the started boundary does not end at its input".into());
+        }
+        let accepted = recorded_input(restored, &staged.input)
+            || self
+                .continue_input_proven(restored, &staged.input, raw_from)
+                .map_err(|_| RECEIPTS_UNREADABLE)?;
+        if !accepted || !finished::input_in_place(&restored.messages, &staged.input, raw_from) {
+            return Err(
+                "the input of the started continuation is not where it was accepted".into(),
+            );
+        }
+        Ok(FinishedPlan {
+            phase,
+            unknown: true,
+            completed: staged.completed,
+            lane: LaneAccept::None,
+            redo: Some(RedoPlan {
+                aborted,
+                evidence: staged.evidence,
+            }),
+            continue_input: None,
             unanswered_first,
         })
     }
 }
 
+/// Why nothing can tell whether a held input is the host's own.
+const RECEIPTS_UNREADABLE: &str = "its input receipts cannot be read";
+
 /// The host holds the receipt of the input the user sent.
 fn recorded_input(restored: &RestoredState, input: &AcceptedInput) -> bool {
     restored.host_inputs.contains(&input.prompt_id)
-}
-
-/// What the redo of a started continuation needs, proved from the saved record. Nothing is
-/// written: the started mark changes only at the stage, inside the run's recovery gate.
-fn finished_redo(
-    run: &str,
-    phase: providers::sdk_boundary::FinishedPhase,
-    unanswered_first: bool,
-    restored: &RestoredState,
-) -> Result<FinishedPlan, String> {
-    let staged = staged_of(run)?
-        .filter(|staged| !staged.redone)
-        .ok_or("the run holds no started continuation to redo")?;
-    if let Some(completed) = staged.completed
-        && !finished::completion_holds(&restored.messages, completed)
-    {
-        return Err("the point its turn was proved complete at is not in its history".into());
-    }
-    let aborted = finished::aborted_checkpoint(&restored.checkpoints, &staged.checkpoint)?;
-    let before = &restored.checkpoints[..aborted.unwrap_or(restored.checkpoints.len())];
-    let carry = finished::carry_start(
-        &restored.messages,
-        before.last().map(|checkpoint| checkpoint.range.1),
-        staged.completed,
-    );
-    let raw_from = finished::raw_from(&restored.messages, carry);
-    if aborted.is_some_and(|index| restored.checkpoints[index].range.1 != raw_from) {
-        return Err("the checkpoint of the started boundary does not end at its input".into());
-    }
-    if !recorded_input(restored, &staged.input)
-        || !finished::input_in_place(&restored.messages, &staged.input, raw_from)
-    {
-        return Err("the input of the started continuation is not where it was accepted".into());
-    }
-    Ok(FinishedPlan {
-        phase,
-        unknown: true,
-        completed: staged.completed,
-        lane: LaneAccept::None,
-        redo: Some(RedoPlan {
-            aborted,
-            evidence: staged.evidence,
-        }),
-        unanswered_first,
-    })
 }

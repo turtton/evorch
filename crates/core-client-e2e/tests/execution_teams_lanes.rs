@@ -25,6 +25,7 @@ use workbench_protocol::namespaces::{
     execution::{GoalPhase, RunDetailsQuery, RunScope},
     lanes::ListLanes,
 };
+use workbench_protocol::views::RunSummary;
 use workbench_protocol::{envelope::*, ids::*, queries::*};
 
 /// Every turn only says it is idle, so a conversation run saves its context and waits. While
@@ -38,6 +39,8 @@ struct HeldModel(
     /// A script for a lane's question and its lead's answer, when a test wants the model's
     /// tool calls and not a call into the runtime.
     Mutex<Option<Arc<QuestionScript>>>,
+    /// A script that plans, opens lanes and delegates for the lead's board.
+    Mutex<Option<Arc<lead_board::BoardScript>>>,
 );
 
 #[async_trait]
@@ -60,6 +63,12 @@ impl runtime::AgentModel for HeldModel {
         let script = self.4.lock().unwrap().clone();
         if let Some(script) = script
             && let Some(response) = script.respond(&invocation.run_id, messages).await
+        {
+            return Ok(response);
+        }
+        let script = self.5.lock().unwrap().clone();
+        if let Some(script) = script
+            && let Some(response) = script.respond(&invocation.run_id, messages)
         {
             return Ok(response);
         }
@@ -306,6 +315,8 @@ impl runtime::SandboxFactory for Unisolated {
 
 #[path = "execution_teams_lanes/lane_move.rs"]
 mod lane_move;
+#[path = "execution_teams_lanes/lead_board.rs"]
+mod lead_board;
 
 const LEAD: &str = "lead";
 const OBJECTIVE: &str = "e2e objective";
@@ -608,6 +619,7 @@ async fn start_with_config(config: Option<&str>) -> World {
         std::sync::atomic::AtomicUsize::new(0),
         Mutex::new(None),
         Mutex::new(None),
+        Mutex::new(None),
     ));
     let boot = BootstrappedHost::open_with_test_seams(
         BootstrapOptions {
@@ -775,6 +787,8 @@ struct Desktop {
     /// Whether a Stop the page asked for reaches the actor; otherwise it is kept in `held_stops`.
     forward_stops: bool,
     held_stops: Vec<Action>,
+    /// The lead's board: whether it is shown, and a check of every drawn frame.
+    board: Arc<lead_board::BoardWatch>,
 }
 
 impl Desktop {
@@ -814,6 +828,7 @@ impl Desktop {
             held_page: None,
             forward_stops: false,
             held_stops: Vec::new(),
+            board: Default::default(),
         }
     }
 
@@ -825,8 +840,10 @@ impl Desktop {
         let thread = Arc::new(Mutex::new(None::<String>));
         let asked = Arc::new(Mutex::new(Vec::new()));
         shared.lock().unwrap().skip_first_run_onboarding();
+        let board = Arc::new(lead_board::BoardWatch::default());
         let harness = {
             let (shared, thread, asked) = (shared.clone(), thread.clone(), asked.clone());
+            let board = board.clone();
             Harness::builder()
                 // egui_dock 0.23 draws its separators as unnamed splitters.
                 .with_accessibility_check(false)
@@ -844,6 +861,7 @@ impl Desktop {
                     };
                     let mut state = shared.lock().unwrap();
                     let state = &mut *state;
+                    board.before_frame(&mut state.features, ui.ctx());
                     let view = FeatureView {
                         reads_held: false,
                         connected: state.connected,
@@ -852,6 +870,7 @@ impl Desktop {
                         selection: &selection,
                     };
                     let frame = state.features.render(ui, view);
+                    board.after_frame(&state.features, &state.cache);
                     asked.lock().unwrap().extend(frame.actions);
                 })
         };
@@ -868,6 +887,7 @@ impl Desktop {
             held_page: None,
             forward_stops: false,
             held_stops: Vec::new(),
+            board,
         }
     }
 

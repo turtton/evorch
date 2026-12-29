@@ -377,10 +377,11 @@ impl AgentRuntime {
     /// session, or the SDK backend does not serve it), an ordinary restore as the first-request
     /// gate judges it. A finished run whose SDK answered it and whose session is gone, and one
     /// that got no adopted answer to its first request, are continued that way. A refusal is
-    /// the one of the entry: a message of the root's user or the user's confirmation of a stop
-    /// continue the run; a lane delivery that carries an input of the lane root's lead continues
-    /// only one the SDK backend answered; every other delivery (another lane wake, a retained
-    /// wait, a Continue that confirms nothing) is refused with what the user can do instead.
+    /// the one of the entry: a message of the root's user, the user's own Continue or the user's
+    /// confirmation of a stop continue the run; a lane delivery that carries an input of the lane
+    /// root's lead continues only one the SDK backend answered; every other delivery (another
+    /// lane wake, a retained wait, an internal or deferred resume that confirms nothing) is
+    /// refused with what the user can do instead.
     ///
     /// `deferred` is the refusal an input over a staged boundary got before this: it stands
     /// unless the run is continued as a message of its user, because only that takes up the
@@ -449,6 +450,7 @@ impl AgentRuntime {
                 }
                 match refusal {
                     Some(refusal) => Ok(finished(Basis::Confirmed(refusal))),
+                    None if confirms => Ok(finished(Basis::Continue)),
                     None => Err(failed(crate::sdk_finished::UNCONFIRMED_CONTINUE.into())),
                 }
             }

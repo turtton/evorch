@@ -1,6 +1,8 @@
 use super::*;
 #[path = "audit_tests.rs"]
 mod audit;
+#[path = "end_cause_tests.rs"]
+mod end_cause;
 #[path = "federation_tests.rs"]
 mod federation;
 #[path = "intent_cause_tests.rs"]
