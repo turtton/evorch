@@ -646,7 +646,9 @@ async fn changed_record_is_refused(change: Change) {
 //       the run again
 // Then: the admission had already used up the evidence, before anything ran; the later core takes
 //       no batch summary, and sends and runs nothing
-#[tokio::test(flavor = "multi_thread")]
+// One thread: the stop's synchronous calls then give the waiting run no turn in which to
+// acknowledge the quiesce, which would write a new checkpoint.
+#[tokio::test]
 async fn the_admission_uses_up_the_evidence_before_anything_runs() {
     let held = held().await;
     let mut stopped = stopped_after_batch(held).await;
