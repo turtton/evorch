@@ -31,6 +31,7 @@ pub mod model_attributes;
 pub mod namespaces;
 pub mod operation;
 pub mod queries;
+pub mod refs;
 pub mod validation;
 pub mod views;
 pub mod wire;
@@ -38,3 +39,6 @@ pub mod wire;
 pub use errors::{ErrorCode, RetryAdvice, WorkbenchError};
 pub use handshake::{Capability, ProtocolVersion};
 pub use namespaces::conversation;
+pub use refs::{
+    MAX_REF_LABEL_BYTES, PullRequestCardView, RefResolution, RefUnavailableReason, ReportRefView,
+};

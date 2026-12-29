@@ -5,9 +5,9 @@
 //! run on the blocking pool and are awaited in place, so the task handles nothing else
 //! meanwhile. Provider calls are tasks of a [`JoinSet`] the actor owns.
 //!
-//! It restores the ledger and applies one complete list before it sends any change. Nothing
-//! here creates or wakes an environment yet, so no request reaches the queue of the cap and
-//! no slot is reserved.
+//! It restores the ledger and applies one complete list before it sends any change. Every
+//! decision of the cap is delivered before the next message is handled, and each lane has at
+//! most one request waiting, one slot reserved or one call in flight.
 //!
 //! # Caller contract
 //! Two actors of one database must not run at once: the storage fences only the writes of an
@@ -17,29 +17,77 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cloud::{CloudError, CloudProvider, EnvironmentId, EnvironmentInfo};
+use cloud::{CloudError, CloudProvider, EnvState, EnvironmentId, EnvironmentInfo, EnvironmentName};
 use config::CloudProviderKind;
 use storage::cloud_ledger::{
     CloudBindingRead, EndCause, EnvEndRefusal, Epoch, LedgerNames, NewEnvEnd, ProviderTag,
+    StartKey, WakeAbsentRefusal,
 };
 use storage::{StorageError, StorageHandle};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{self, JoinError, JoinSet};
 
-use super::classify::sleep_result;
+use super::classify::{create_result, sleep_result, wake_result};
 use super::observe::{ListContext, plan_list};
 use super::ownership::{EndedBy, Ownership, OwnershipTable, derive};
 use super::{Condition, NoOpCause, OpResult};
 use crate::cap::{
-    CapBook, CapLimits, CapSnapshot, Decision, EnvKey, Event, ObligationId, RunKey, ThreadKey,
-    WaiveError, WaiveReport,
+    Attribution, CapBook, CapLimits, CapSnapshot, Decision, EnvKey, Event, Evidence, ObligationId,
+    OpRef, Refusal, ReservationId, RunKey, StartKind, ThreadKey, TicketId, WaiveError, WaiveReport,
 };
 use crate::ledger::{HumanWaiver, LedgerIssue, apply_restore, plan_restore, record_waiver};
+
+mod start;
+
+#[cfg(test)]
+pub(super) use start::START_OP;
+use start::{Flight, Start, StartReply, refusal_of};
+pub use start::{OpenOutcome, WakeStep};
 
 /// Ends the sessions that reach one environment.
 pub trait SessionRetire: Send + Sync {
     /// Called on the actor: it must not block.
     fn close(&self, env: &EnvironmentId, incarnation: u32);
+}
+
+/// Names the environment of a lane that has none.
+pub trait NameSource {
+    /// Called on the actor: it must not block.
+    fn next(&mut self) -> EnvironmentName;
+}
+
+const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+const NAME_SUFFIX_CHARS: usize = 16;
+
+/// `prefix` followed by 16 random base32 characters. The prefix of the product is
+/// `ev-<install>-`.
+#[derive(Debug, Clone)]
+pub struct RandomNames {
+    prefix: String,
+}
+
+impl RandomNames {
+    /// # Errors
+    /// Names with this prefix would not be environment names.
+    pub fn new(prefix: impl Into<String>) -> Result<Self, CloudError> {
+        let prefix = prefix.into();
+        // With a digit: the suffix may start with one, and a name may not.
+        EnvironmentName::new(format!("{prefix}{}", "2".repeat(NAME_SUFFIX_CHARS)))?;
+        Ok(Self { prefix })
+    }
+}
+
+impl NameSource for RandomNames {
+    fn next(&mut self) -> EnvironmentName {
+        let mut bytes = [0; NAME_SUFFIX_CHARS];
+        // The standard library panics on the same failure when it seeds a hash map.
+        getrandom::fill(&mut bytes).expect("random source unavailable");
+        let suffix: String = bytes
+            .iter()
+            .map(|byte| char::from(BASE32[usize::from(byte % 32)]))
+            .collect();
+        EnvironmentName::new(format!("{}{suffix}", self.prefix)).expect("checked by new")
+    }
 }
 
 /// What one actor works on.
@@ -48,6 +96,7 @@ pub struct ControlDeps {
     pub provider: Arc<dyn CloudProvider>,
     pub limits: Box<dyn CapLimits + Send>,
     pub retire: Arc<dyn SessionRetire>,
+    pub names: Box<dyn NameSource + Send>,
     /// The number of requests that may wait for the actor.
     pub mailbox: usize,
 }
@@ -72,7 +121,7 @@ pub enum Gate {
     Halted(HaltCause),
 }
 
-/// Why a request was not carried out. Nothing was sent for it.
+/// Why a request, or one step of it, was not carried out. Nothing was sent for that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlRefusal {
     NotReady,
@@ -89,6 +138,13 @@ pub enum ControlRefusal {
     Ended,
     Quarantined,
     Busy,
+    /// The record of a create could not be written yet, so nothing may follow it.
+    PendingWrite,
+    AtCap,
+    SettingsUnavailable,
+    /// The lane already waits for a slot or holds one.
+    Duplicate,
+    NameTaken,
     Waive(WaiveError),
     Storage,
 }
@@ -108,6 +164,14 @@ pub struct ControlSnapshot {
 type Reply<T> = oneshot::Sender<Result<T, ControlRefusal>>;
 
 enum Message {
+    Open {
+        thread_id: String,
+        reply: Reply<OpenOutcome>,
+    },
+    Wake {
+        thread_id: String,
+        reply: Reply<OpResult>,
+    },
     Sleep {
         thread_id: String,
         reply: Reply<OpResult>,
@@ -155,6 +219,7 @@ impl CloudControl {
             gate: Gate::AwaitingList,
             owned: OwnershipTable::default(),
             names: LedgerNames::default(),
+            name_source: deps.names,
             issues: Vec::new(),
             conditions: Vec::new(),
             unattributed: Vec::new(),
@@ -162,9 +227,11 @@ impl CloudControl {
             pending: VecDeque::new(),
             seq: 0,
             changed: BTreeMap::new(),
-            outbox: Vec::new(),
+            outbox: VecDeque::new(),
+            waiting: BTreeMap::new(),
             tasks: JoinSet::new(),
             sleeps: BTreeMap::new(),
+            starts: BTreeMap::new(),
             list: None,
         };
         tokio::spawn(actor.run(requests, stopping, finished));
@@ -173,6 +240,23 @@ impl CloudControl {
             stop,
             done,
         }
+    }
+
+    /// Creates the environment of a lane that has none and leaves it awake, or wakes the
+    /// one it owns. It waits while the cap is reached.
+    ///
+    /// # Errors
+    /// Nothing was sent. Once a create was sent the answer is an [`OpenOutcome`].
+    pub async fn open(&self, thread_id: String) -> Result<OpenOutcome, ControlRefusal> {
+        self.call(|reply| Message::Open { thread_id, reply }).await
+    }
+
+    /// Wakes the environment the lane owns. It waits while the cap is reached.
+    ///
+    /// # Errors
+    /// Nothing was sent.
+    pub async fn wake(&self, thread_id: String) -> Result<OpResult, ControlRefusal> {
+        self.call(|reply| Message::Wake { thread_id, reply }).await
     }
 
     /// Puts the environment of the lane to sleep.
@@ -218,6 +302,12 @@ impl CloudControl {
         let _ = self.done.clone().wait_for(|done| *done).await;
     }
 
+    /// Whether the actor ran to its end, rather than panicking on the way.
+    #[cfg(test)]
+    pub(super) fn ended_cleanly(&self) -> bool {
+        *self.done.borrow()
+    }
+
     async fn call<T>(
         &self,
         message: impl FnOnce(Reply<T>) -> Message,
@@ -235,6 +325,8 @@ impl CloudControl {
 
 /// What a provider task returns.
 enum Answer {
+    Create(Result<EnvironmentInfo, CloudError>),
+    Wake(Result<(), CloudError>),
     Sleep(Result<(), CloudError>),
     List(Result<Vec<EnvironmentInfo>, CloudError>),
 }
@@ -252,12 +344,38 @@ struct ListFlight {
     waiting: Vec<Reply<()>>,
 }
 
-/// An end of ownership to record. The environment stays counted until it is recorded.
-struct PendingEnd {
+/// A record of what a provider showed. While the storage fails it, it is held back: its
+/// environment stays busy and the cap is not told.
+struct Held {
     thread: ThreadKey,
     incarnation: u32,
     env: EnvKey,
-    cause: EndCause,
+    write: Write,
+}
+
+enum Write {
+    /// The lane no longer owns the environment.
+    End(EndCause),
+    /// What a create or wake did.
+    Outcome { op: OpRef, result: OpResult },
+    /// A wake that found no environment: its outcome and the end, in one record.
+    WakeAbsent(OpRef),
+}
+
+/// What became of a [`Held`] record.
+#[derive(Debug, Clone, Copy)]
+enum Written {
+    /// Recorded, or refused for good.
+    Done,
+    Held,
+    Halted(HaltCause),
+}
+
+/// The answer of the ledger to a [`Held`] record.
+enum Recorded {
+    Committed,
+    Refused,
+    StaleEpoch,
 }
 
 struct Actor {
@@ -272,21 +390,25 @@ struct Actor {
     gate: Gate,
     owned: OwnershipTable,
     names: LedgerNames,
+    name_source: Box<dyn NameSource + Send>,
     issues: Vec<LedgerIssue>,
     /// Those that arose while running; the writes held back are shown from `pending`.
     conditions: Vec<Condition>,
     unattributed: Vec<RunKey>,
     /// The incarnations whose sessions were closed.
     retired: BTreeSet<(ThreadKey, u32)>,
-    pending: VecDeque<PendingEnd>,
+    pending: VecDeque<Held>,
     /// The number of lists sent.
     seq: u64,
     /// The number of the latest list already sent when an environment last changed.
     changed: BTreeMap<EnvKey, u64>,
     /// The decisions of the cap that are still to be delivered.
-    outbox: Vec<Decision>,
+    outbox: VecDeque<Decision>,
+    /// The requests in the queue of the cap, including those granted and not yet delivered.
+    waiting: BTreeMap<TicketId, Start>,
     tasks: JoinSet<Answer>,
     sleeps: BTreeMap<task::Id, Sleep>,
+    starts: BTreeMap<task::Id, Flight>,
     list: Option<ListFlight>,
 }
 
@@ -298,7 +420,7 @@ impl Actor {
         finished: watch::Sender<bool>,
     ) {
         self.restore().await;
-        self.settle();
+        self.settle().await;
         loop {
             tokio::select! {
                 biased;
@@ -306,11 +428,15 @@ impl Actor {
                 _ = async { stop.wait_for(|stop| *stop).await.is_ok() } => break,
                 Some(joined) = self.tasks.join_next_with_id() => self.joined(joined).await,
                 request = requests.recv() => match request {
-                    Some(request) => self.handle(request).await,
+                    Some(request) => {
+                        // What was given up on while idle must not stand before it.
+                        self.settle().await;
+                        self.handle(request).await;
+                    }
                     None => break,
                 },
             }
-            self.settle();
+            self.settle().await;
         }
         requests.close();
         self.abandon(ControlRefusal::Stopped).await;
@@ -362,6 +488,16 @@ impl Actor {
 
     async fn handle(&mut self, request: Message) {
         match request {
+            Message::Open { thread_id, reply } => {
+                let reply = StartReply::Open {
+                    reply,
+                    created: None,
+                };
+                self.begin(thread_id, reply).await;
+            }
+            Message::Wake { thread_id, reply } => {
+                self.begin(thread_id, StartReply::Wake(reply)).await;
+            }
             Message::Sleep { thread_id, reply } => self.sleep(thread_id, reply).await,
             Message::Waive { by, id, reply } => {
                 let waived = self.waive(by, id).await;
@@ -386,6 +522,13 @@ impl Actor {
                 _ => None,
             };
             self.listed(flight, listed).await;
+        } else if let Some(flight) = self.starts.remove(&task) {
+            let result = match answer {
+                Some(Answer::Create(answer)) => create_result(answer.as_ref()),
+                Some(Answer::Wake(answer)) => wake_result(answer.as_ref().map(|&()| ())),
+                _ => OpResult::Unknown,
+            };
+            self.started(flight, result).await;
         } else if let Some(sleep) = self.sleeps.remove(&task) {
             let answer = match answer {
                 Some(Answer::Sleep(answer)) => Some(answer),
@@ -431,44 +574,19 @@ impl Actor {
         thread_id: String,
     ) -> Result<(ThreadKey, u32, EnvKey), ControlRefusal> {
         self.open_gate()?;
-        let thread = ThreadKey(thread_id.clone());
-        let binding = blocking(&self.store, move |store| store.cloud_binding(thread_id)).await;
-        let binding = match binding {
-            Ok(None) => return Err(ControlRefusal::NotCloud),
-            Ok(Some(CloudBindingRead::Unreadable { .. })) => {
-                return Err(ControlRefusal::Quarantined);
-            }
-            Ok(Some(CloudBindingRead::Bound(binding))) => binding,
-            Err(error) => return Err(self.storage_failed(&error).await),
-        };
-        if binding.provider != provider_tag(self.kind) {
-            return Err(ControlRefusal::OtherProvider);
-        }
-        if binding.destroy.is_some() {
-            self.retire_closed(vec![thread]);
-            return Err(ControlRefusal::Closed);
-        }
-        if self.owned.quarantined_threads.contains(&thread) {
-            return Err(ControlRefusal::Quarantined);
-        }
-        let ((_, incarnation), entry) = self
-            .owned
-            .incarnations
-            .range((thread.clone(), 0)..=(thread.clone(), u32::MAX))
-            .next_back()
-            .ok_or(ControlRefusal::NotOpened)?;
-        if self.busy().contains(&entry.env) {
+        let thread = ThreadKey(thread_id);
+        self.lane_binding(&thread).await?;
+        let (incarnation, entry) = self.latest(&thread).ok_or(ControlRefusal::NotOpened)?;
+        let queued = || self.waiting.values().any(|start| start.env == entry.env);
+        if self.busy().contains(&entry.env) || queued() {
             return Err(ControlRefusal::Busy);
         }
-        match entry.state {
-            Ownership::Owned => Ok((thread, *incarnation, entry.env.clone())),
-            Ownership::OtherProvider => Err(ControlRefusal::OtherProvider),
-            Ownership::Ended(_) => Err(ControlRefusal::Ended),
-            // A later incarnation is the last one, so it is never the superseded one.
-            Ownership::Quarantined | Ownership::Superseded => Err(ControlRefusal::Quarantined),
-            Ownership::Closed => Err(ControlRefusal::Closed),
-            Ownership::Unproven => Err(ControlRefusal::OwnershipUnproven),
-            Ownership::Unestablished => Err(ControlRefusal::NotOpened),
+        match refusal_of(entry.state) {
+            None => {
+                let env = entry.env.clone();
+                Ok((thread, incarnation, env))
+            }
+            Some(refusal) => Err(refusal),
         }
     }
 
@@ -480,13 +598,15 @@ impl Actor {
         match result {
             OpResult::Effect { .. } => self.apply(vec![not_running(&sleep.env)]),
             OpResult::NoOp(NoOpCause::Absent) => {
-                self.end(PendingEnd {
+                let held = Held {
                     thread: sleep.thread,
                     incarnation: sleep.incarnation,
                     env: sleep.env,
-                    cause: EndCause::NotFound,
-                })
-                .await;
+                    write: Write::End(EndCause::NotFound),
+                };
+                let mut events = Vec::new();
+                self.write(held, &mut events).await;
+                self.apply(events);
             }
             OpResult::NoOp(_) | OpResult::Unknown => {}
         }
@@ -526,8 +646,10 @@ impl Actor {
             let _ = reply.send(Err(ControlRefusal::Halted(cause)));
             return;
         }
-        for end in std::mem::take(&mut self.pending) {
-            self.end(end).await;
+        for held in std::mem::take(&mut self.pending) {
+            let mut events = Vec::new();
+            self.write(held, &mut events).await;
+            self.apply(events);
             if let Gate::Halted(cause) = self.gate {
                 let _ = reply.send(Err(ControlRefusal::Halted(cause)));
                 return;
@@ -555,6 +677,13 @@ impl Actor {
     fn send_list(&mut self, reply: Option<Reply<()>>) {
         if let Some(flight) = &mut self.list {
             flight.waiting.extend(reply);
+            return;
+        }
+        // The stop may have arrived while the bindings were read.
+        if *self.stop.borrow() {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(ControlRefusal::Stopped));
+            }
             return;
         }
         self.seq += 1;
@@ -602,18 +731,19 @@ impl Actor {
         );
         self.unattributed = plan.unattributed;
         let mut events = plan.events;
+        // One batch for the whole list, ends included: a waiting request must not be granted
+        // a slot on a part of it.
         for ended in plan.ended {
-            // Applied only once the end is recorded.
-            let held = not_running(&ended.env);
-            events.retain(|event| *event != held);
-            self.end(PendingEnd {
+            // Added back once the end is recorded.
+            let held_back = not_running(&ended.env);
+            events.retain(|event| *event != held_back);
+            let held = Held {
                 thread: ended.thread,
                 incarnation: ended.incarnation,
                 env: ended.env,
-                cause: EndCause::Absent,
-            })
-            .await;
-            if matches!(self.gate, Gate::Halted(_)) {
+                write: Write::End(EndCause::Absent),
+            };
+            if let Written::Halted(_) = self.write(held, &mut events).await {
                 return;
             }
         }
@@ -621,56 +751,206 @@ impl Actor {
         self.gate = Gate::Open;
     }
 
-    /// Records the end of an ownership and only then stops counting the environment. A write
-    /// the storage fails is held back; one the ledger refuses quarantines the environment.
-    async fn end(&mut self, end: PendingEnd) {
-        let record = NewEnvEnd {
-            thread_id: end.thread.0.clone(),
-            incarnation: end.incarnation,
-            cause: end.cause,
-            epoch: self.epoch,
-            at_ns: now_ns(),
-        };
-        let recorded = blocking(&self.store, move |store| store.record_cloud_env_end(record)).await;
-        match recorded {
-            Ok(Ok(_)) => {
-                self.changed.insert(end.env.clone(), self.seq);
-                self.apply(vec![not_running(&end.env)]);
-                self.retire(
-                    &end.thread,
-                    end.incarnation,
-                    Ownership::Ended(EndedBy::EndRecorded(end.cause)),
-                );
+    /// Records what a provider showed and only then updates the ownership table. `events`
+    /// receives what the cap is to be told, which the caller applies: that pass also decides
+    /// about the requests left after a retirement. A write the storage fails is held back;
+    /// one the ledger refuses quarantines the environment.
+    async fn write(&mut self, held: Held, events: &mut Vec<Event>) -> Written {
+        match self.record(&held).await {
+            Ok(Recorded::Committed) => {
+                self.changed.insert(held.env.clone(), self.seq);
+                self.committed(held, events);
+                Written::Done
             }
-            Ok(Err(EnvEndRefusal::StaleEpoch)) => self.halt(HaltCause::StaleEpoch).await,
-            Ok(Err(_)) => {
-                self.changed.insert(end.env.clone(), self.seq);
-                // The environment was found absent, whatever the ledger says.
-                self.apply(vec![not_running(&end.env)]);
-                if let Some(entry) = self
-                    .owned
-                    .incarnations
-                    .get_mut(&(end.thread.clone(), end.incarnation))
-                {
-                    entry.state = entry.state.with(Ownership::Quarantined);
-                }
-                self.conditions.push(Condition::WriteRefused {
-                    thread: end.thread,
-                    incarnation: end.incarnation,
-                    env: end.env,
-                });
+            Ok(Recorded::Refused) => {
+                self.changed.insert(held.env.clone(), self.seq);
+                self.refused(held, events);
+                Written::Done
             }
-            Err(StorageError::WriterClosed) => self.halt(HaltCause::StorageClosed).await,
-            Err(_) => self.pending.push_back(end),
+            Ok(Recorded::StaleEpoch) => {
+                self.halt(HaltCause::StaleEpoch).await;
+                Written::Halted(HaltCause::StaleEpoch)
+            }
+            Err(StorageError::WriterClosed) => {
+                self.halt(HaltCause::StorageClosed).await;
+                Written::Halted(HaltCause::StorageClosed)
+            }
+            Err(_) => {
+                self.pending.push_back(held);
+                Written::Held
+            }
         }
     }
 
+    // `&mut` although nothing changes: the actor is `Send` and not `Sync`.
+    async fn record(&mut self, held: &Held) -> Result<Recorded, StorageError> {
+        let (epoch, at_ns) = (self.epoch, now_ns());
+        let key = |op: &OpRef| StartKey {
+            thread_id: op.thread.0.clone(),
+            incarnation: op.incarnation,
+            op_id: op.op.0,
+        };
+        match &held.write {
+            Write::End(cause) => {
+                let end = NewEnvEnd {
+                    thread_id: held.thread.0.clone(),
+                    incarnation: held.incarnation,
+                    cause: *cause,
+                    epoch,
+                    at_ns,
+                };
+                blocking(&self.store, move |store| store.record_cloud_env_end(end))
+                    .await
+                    .map(|recorded| match recorded {
+                        Ok(_) => Recorded::Committed,
+                        Err(EnvEndRefusal::StaleEpoch) => Recorded::StaleEpoch,
+                        Err(_) => Recorded::Refused,
+                    })
+            }
+            Write::Outcome { op, result } => {
+                let (key, outcome) = (key(op), result.outcome());
+                blocking(&self.store, move |store| {
+                    store.record_cloud_start_outcome(key, outcome, at_ns)
+                })
+                .await
+                .map(|recorded| match recorded {
+                    Ok(_) => Recorded::Committed,
+                    Err(_) => Recorded::Refused,
+                })
+            }
+            Write::WakeAbsent(op) => {
+                let key = key(op);
+                blocking(&self.store, move |store| {
+                    store.record_cloud_wake_absent(key, epoch, at_ns)
+                })
+                .await
+                .map(|recorded| match recorded {
+                    Ok(_) => Recorded::Committed,
+                    Err(WakeAbsentRefusal::StaleEpoch) => Recorded::StaleEpoch,
+                    Err(_) => Recorded::Refused,
+                })
+            }
+        }
+    }
+
+    fn committed(&mut self, held: Held, events: &mut Vec<Event>) {
+        let Held {
+            thread,
+            incarnation,
+            env,
+            write,
+        } = held;
+        let cause = match write {
+            Write::End(cause) => {
+                events.push(not_running(&env));
+                cause
+            }
+            Write::WakeAbsent(op) => {
+                events.push(Event::StartOutcome {
+                    op,
+                    evidence: Evidence::ProvenNoOp,
+                });
+                events.push(not_running(&env));
+                EndCause::NotFound
+            }
+            Write::Outcome { op, result } => {
+                let created = op.kind == StartKind::Create;
+                events.push(Event::StartOutcome {
+                    op,
+                    evidence: result.evidence(),
+                });
+                let Some(entry) = self.owned.incarnations.get_mut(&(thread, incarnation)) else {
+                    return;
+                };
+                if created {
+                    let shown = Ownership::of_create(Some(result.outcome()));
+                    entry.state = entry.state.with(shown);
+                }
+                if matches!(result, OpResult::Effect { state } if state != EnvState::Asleep) {
+                    let attribution = entry
+                        .project
+                        .clone()
+                        .map_or(Attribution::Uncertain, Attribution::Project);
+                    events.push(Event::Running {
+                        key: RunKey::Env(env),
+                        attribution,
+                    });
+                }
+                return;
+            }
+        };
+        let evidence = Ownership::Ended(EndedBy::EndRecorded(cause));
+        self.retire(&thread, incarnation, evidence);
+    }
+
+    fn refused(&mut self, held: Held, events: &mut Vec<Event>) {
+        // The environment was found absent, whatever the ledger says. A start stays counted.
+        if !matches!(held.write, Write::Outcome { .. }) {
+            events.push(not_running(&held.env));
+        }
+        if let Some(entry) = self
+            .owned
+            .incarnations
+            .get_mut(&(held.thread.clone(), held.incarnation))
+        {
+            entry.state = entry.state.with(Ownership::Quarantined);
+        }
+        self.conditions.push(Condition::WriteRefused {
+            thread: held.thread,
+            incarnation: held.incarnation,
+            env: held.env,
+        });
+    }
+
     /// Adds the evidence that a lane is done with an environment and closes its sessions.
+    /// What the lane waits for is withdrawn when its ownership ended; a close is applied to
+    /// the cap instead. The caller passes over the queue afterwards.
     fn retire(&mut self, thread: &ThreadKey, incarnation: u32, evidence: Ownership) {
         let key = (thread.clone(), incarnation);
         if let Some(entry) = self.owned.incarnations.get_mut(&key) {
             entry.state = entry.state.with(evidence);
+            if matches!(evidence, Ownership::Ended(_)) {
+                for ticket in self.tickets_of(thread) {
+                    // False once the cap granted it: `revoke_grants` answers those.
+                    if self.book.cancel(ticket)
+                        && let Some(start) = self.waiting.remove(&ticket)
+                    {
+                        start.reply.refuse(ControlRefusal::Ended);
+                    }
+                }
+                self.revoke_grants(thread, ControlRefusal::Ended);
+            }
             self.close_sessions(key.0, incarnation);
+        }
+    }
+
+    fn tickets_of(&self, thread: &ThreadKey) -> Vec<TicketId> {
+        self.waiting
+            .iter()
+            .filter(|(_, start)| start.thread == *thread)
+            .map(|(ticket, _)| *ticket)
+            .collect()
+    }
+
+    /// Releases the slots granted to the lane and not yet used.
+    fn revoke_grants(&mut self, thread: &ThreadKey, refusal: ControlRefusal) {
+        let tickets = self.tickets_of(thread);
+        let mut revoked = Vec::new();
+        self.outbox.retain(|decision| match *decision {
+            Decision::Granted {
+                ticket,
+                reservation,
+            } if tickets.contains(&ticket) => {
+                revoked.push((ticket, reservation));
+                false
+            }
+            _ => true,
+        });
+        for (ticket, reservation) in revoked {
+            self.release(reservation);
+            if let Some(start) = self.waiting.remove(&ticket) {
+                start.reply.refuse(refusal);
+            }
         }
     }
 
@@ -690,9 +970,13 @@ impl Actor {
         }
         if !threads.is_empty() {
             let closed = threads
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|thread| Event::ThreadClosed { thread });
             self.apply(closed.collect());
+            for thread in &threads {
+                self.revoke_grants(thread, ControlRefusal::Closed);
+            }
         }
     }
 
@@ -712,7 +996,8 @@ impl Actor {
     fn apply(&mut self, events: Vec<Event>) {
         match self.book.apply(events, &*self.limits) {
             Ok(decisions) => self.outbox.extend(decisions),
-            // No running, not-running or thread-closed event is refused.
+            // A start is recorded under its own reservation and resolved once; nothing else
+            // the actor applies is refused.
             Err(error) => debug_assert!(false, "{error}"),
         }
     }
@@ -731,20 +1016,43 @@ impl Actor {
         self.abandon(ControlRefusal::Halted(cause)).await;
     }
 
-    /// Ends every provider call and drops what was waiting. No answer that arrives from now on
-    /// is used and nothing is recorded.
+    /// Ends every provider call and withdraws what waits or holds a slot. No answer that
+    /// arrives from now on is used, nothing is recorded and nothing more is sent.
     async fn abandon(&mut self, refusal: ControlRefusal) {
         self.tasks.shutdown().await;
         for sleep in std::mem::take(&mut self.sleeps).into_values() {
             let _ = sleep.reply.send(Ok(OpResult::Unknown));
+        }
+        for flight in std::mem::take(&mut self.starts).into_values() {
+            flight.abandon();
         }
         if let Some(flight) = self.list.take() {
             for reply in flight.waiting {
                 let _ = reply.send(Err(refusal));
             }
         }
+        // Grants are not resumed; the other decisions keep their own reason.
+        for decision in std::mem::take(&mut self.outbox) {
+            let (ticket, reason) = match decision {
+                Decision::Granted { ticket, .. } => (ticket, refusal),
+                Decision::Refused { ticket, reason } => (ticket, cap_refusal(reason)),
+                Decision::Cancelled { ticket } => (ticket, ControlRefusal::Closed),
+            };
+            if let Some(start) = self.waiting.remove(&ticket) {
+                start.reply.refuse(reason);
+            }
+        }
+        for (ticket, start) in std::mem::take(&mut self.waiting) {
+            self.book.cancel(ticket);
+            start.reply.refuse(refusal);
+        }
+        // Nothing waits any more, so these releases grant nothing.
+        for reservation in self.book.snapshot().reservations.into_keys() {
+            self.release(reservation);
+        }
         self.pending.clear();
-        self.settle();
+        #[cfg(debug_assertions)]
+        self.check_invariants();
     }
 
     fn open_gate(&self) -> Result<(), ControlRefusal> {
@@ -758,17 +1066,18 @@ impl Actor {
     /// The environments with a call in flight or a write held back.
     fn busy(&self) -> BTreeSet<EnvKey> {
         let sleeping = self.sleeps.values().map(|sleep| &sleep.env);
-        let held = self.pending.iter().map(|end| &end.env);
-        sleeping.chain(held).cloned().collect()
+        let starting = self.starts.values().map(|flight| &flight.start.env);
+        let held = self.pending.iter().map(|held| &held.env);
+        sleeping.chain(starting).chain(held).cloned().collect()
     }
 
     fn snapshot(&self) -> ControlSnapshot {
         let mut conditions = self.owned.conditions.clone();
         conditions.extend(self.conditions.iter().cloned());
-        conditions.extend(self.pending.iter().map(|end| Condition::PendingWrite {
-            thread: end.thread.clone(),
-            incarnation: end.incarnation,
-            env: end.env.clone(),
+        conditions.extend(self.pending.iter().map(|held| Condition::PendingWrite {
+            thread: held.thread.clone(),
+            incarnation: held.incarnation,
+            env: held.env.clone(),
         }));
         ControlSnapshot {
             gate: self.gate,
@@ -780,22 +1089,72 @@ impl Actor {
         }
     }
 
-    /// Runs after each step. No request reaches the queue of the cap before open and wake
-    /// exist, so there is no decision to deliver and no ticket or reservation to own.
-    fn settle(&mut self) {
-        debug_assert!(self.outbox.is_empty(), "{:?}", self.outbox);
-        self.outbox.clear();
+    /// Withdraws the queued requests whose caller is gone: one of them would keep its place
+    /// and hold up those behind it. A granted one is left to `resume`.
+    fn withdraw_abandoned(&mut self) {
+        let abandoned: Vec<TicketId> = self
+            .waiting
+            .iter()
+            .filter(|(_, start)| start.reply.is_closed())
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        let mut withdrawn = false;
+        for ticket in abandoned {
+            if self.book.cancel(ticket) {
+                self.waiting.remove(&ticket);
+                withdrawn = true;
+            }
+        }
+        if withdrawn {
+            let decisions = self.book.reevaluate(&*self.limits);
+            self.outbox.extend(decisions);
+        }
+    }
+
+    /// Delivers every decision of the cap. Runs around each step.
+    async fn settle(&mut self) {
+        self.withdraw_abandoned();
+        while let Some(decision) = self.outbox.pop_front() {
+            match decision {
+                Decision::Granted {
+                    ticket,
+                    reservation,
+                } => match self.waiting.remove(&ticket) {
+                    Some(start) => self.resume(start, reservation).await,
+                    None => self.release(reservation),
+                },
+                Decision::Refused { ticket, reason } => {
+                    if let Some(start) = self.waiting.remove(&ticket) {
+                        start.reply.refuse(cap_refusal(reason));
+                    }
+                }
+                Decision::Cancelled { ticket } => {
+                    if let Some(start) = self.waiting.remove(&ticket) {
+                        start.reply.refuse(ControlRefusal::Closed);
+                    }
+                }
+            }
+        }
         #[cfg(debug_assertions)]
         self.check_invariants();
     }
 
+    /// The actor owns exactly what the cap holds a ticket or a reservation for.
     #[cfg(debug_assertions)]
     fn check_invariants(&self) {
         let cap = self.book.snapshot();
-        assert!(cap.tickets.is_empty() && cap.reservations.is_empty());
+        let tickets: BTreeSet<TicketId> = cap.tickets.iter().map(|(ticket, _)| *ticket).collect();
+        assert_eq!(tickets, self.waiting.keys().copied().collect());
+        let held: BTreeSet<ReservationId> = self
+            .starts
+            .values()
+            .map(|flight| flight.reservation)
+            .collect();
+        assert_eq!(cap.reservations.into_keys().collect::<BTreeSet<_>>(), held);
+        assert!(self.outbox.is_empty());
         assert_eq!(
             self.tasks.len(),
-            self.sleeps.len() + usize::from(self.list.is_some())
+            self.sleeps.len() + self.starts.len() + usize::from(self.list.is_some())
         );
     }
 }
@@ -819,6 +1178,14 @@ fn restore_halt(error: &StorageError) -> HaltCause {
         HaltCause::StorageClosed
     } else {
         HaltCause::Storage
+    }
+}
+
+fn cap_refusal(refusal: Refusal) -> ControlRefusal {
+    match refusal {
+        Refusal::AtCap => ControlRefusal::AtCap,
+        Refusal::SettingsUnavailable => ControlRefusal::SettingsUnavailable,
+        Refusal::Duplicate => ControlRefusal::Duplicate,
     }
 }
 

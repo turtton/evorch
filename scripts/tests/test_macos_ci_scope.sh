@@ -57,7 +57,6 @@ case_path "false false false" docs/readme.md
 case_path "false false false" crates/gui/src/lib.rs
 case_path "false false false" scripts/check-harness.sh
 case_path "false false false" .github/workflows/release.yml
-case_path "false false false" examples/benchmark/clamp/Cargo.lock
 # Each job's own paths.
 case_path "true true false" crates/core-instance/src/lib.rs
 case_path "true true false" crates/gui/src/core_client/mod.rs

@@ -10,11 +10,7 @@ use super::*;
 #[test]
 fn an_interrupted_task_is_the_warning_foreground_of_every_preset() {
     use crate::theme::{style::ThemePreset, tokens::install_palette};
-    for preset in [
-        ThemePreset::Graphite,
-        ThemePreset::HighContrast,
-        ThemePreset::TokyoNight,
-    ] {
+    for preset in ThemePreset::ALL {
         let p = preset.palette();
         install_palette(p);
         let (icon, name, color) = status_style(PlanTaskStatus::Interrupted);

@@ -85,6 +85,13 @@ pub(crate) struct RestoredState {
     /// (see [`SdkUnsentFirst`]) and admission consumed it. Never saved, never carried by a fork,
     /// a new run or a restore at start.
     pub(crate) sdk_unsent_basis: bool,
+    /// Who woke this restore, and the safe point its consumed restart intent proves for it, when
+    /// both let a completed tool batch be summarized ([`crate::sdk_entry`]). Never saved.
+    pub(crate) sdk_wake: crate::sdk_entry::Wake,
+    pub(crate) sdk_safe_stop: Option<crate::checkpoint::CheckpointBoundary>,
+    /// The saved cause of the record's Error end, or of an earlier one its checkpoints carry.
+    /// Only the run that owns the record takes it over ([`crate::end_cause::inherited`]).
+    pub(crate) previous_end_cause: Option<crate::end_cause::SavedEndCause>,
 }
 
 /// What the saved raw history of a restored run says about offering it video reading. A run
@@ -215,6 +222,14 @@ impl RestoredState {
             cache_observation: descriptor.cache_observation,
             reasoning_pin: descriptor.reasoning_pin,
             sdk_unsent_basis: false,
+            sdk_wake: Default::default(),
+            sdk_safe_stop: None,
+            previous_end_cause: descriptor
+                .end_cause
+                .map(|cause| crate::end_cause::SavedEndCause {
+                    owner: record.run_id.clone(),
+                    cause,
+                }),
         })
     }
 }
@@ -315,6 +330,14 @@ pub struct RunRestoreDescriptor {
         deserialize_with = "sdk_unsent::deserialize_lenient"
     )]
     pub sdk_unsent_first: Option<SdkUnsentFirst>,
+    /// The storage failure that ended the run with Error, kept by the checkpoints of the same
+    /// run until it ends again. An unreadable value reads as none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::end_cause::lenient"
+    )]
+    pub(crate) end_cause: Option<crate::end_cause::EndCause>,
     #[serde(default)]
     pub boundary_pending: bool,
     #[serde(default)]
@@ -532,7 +555,7 @@ pub(crate) fn persist_tool_intent(
     state: &LoopState,
 ) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
     if let Some(cause) = state.intent_activity_failed.get() {
-        return Err(SnapshotError::ResumeIntent(cause.clone()));
+        return Err(SnapshotError::ResumeIntent(cause.text.clone()));
     }
     let end = safe_context_end(&state.context.messages);
     if end == 0 || end == state.context.messages.len() {
@@ -975,6 +998,7 @@ fn write_snapshot_gated(
             && end == context.messages.len())
         .then(|| SdkUnsentFirst::of(&state.caller_run_id().to_string(), &context.messages[..end]))
         .flatten(),
+        end_cause: state.end_cause_for(terminal_phase),
     };
     let host_inputs = state.host_inputs().snapshot(end);
     let record = RunContextRecord {

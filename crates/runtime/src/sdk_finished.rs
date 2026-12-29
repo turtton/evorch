@@ -1,7 +1,8 @@
 //! The continuation of a root run that had finished (Done, Error or Stopped) after the Claude
 //! Agent SDK backend answered it, or before any answer to its first SDK request was adopted,
-//! when its user sends it a message, or, for a lane root the backend answered, when an input of
-//! its lead wakes it (ADR 0048, host summary boundary of a finished run).
+//! when its user sends it a message or presses Continue (empty composer) on it, or, for a lane
+//! root the backend answered, when an input of its lead wakes it (ADR 0048, host summary
+//! boundary of a finished run).
 //!
 //! The run's SDK session ended with it. What continues it is one host summary that starts a new
 //! session, made from the host's own record of the run. This module holds what that needs to
@@ -19,15 +20,63 @@ use crate::restore::{conversation_end, conversation_len};
 use crate::{AgentContext, CompactionCheckpoint};
 
 /// What lets a finished run continue: the message its user sent, the user's explicit
-/// confirmation (Continue with an empty composer) of the stop that refused such a message,
-/// that Continue on a continuation that was started and never taken over, which it redoes, or
-/// a lane delivery that carries an input of the lane root's lead.
+/// Continue (empty composer) where no refusal is held, which supplies the host's fixed input,
+/// that Continue confirming the stop that refused such a message or input, that Continue on a
+/// continuation that was started and never taken over, which it redoes, or a lane delivery
+/// that carries an input of the lane root's lead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Basis {
     Input,
+    Continue,
     Confirmed(u64),
     Lane,
     Redo,
+}
+
+/// What the restore of a [`Basis::Continue`] does with the fixed input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContinueInput {
+    /// The fixed input is added to the history, once.
+    Append,
+    /// The run already holds the host's own Continue input, which is taken up unchanged.
+    Retake,
+}
+
+/// The prefix of the host's ID of a Continue input. A client may use it for a message too, so
+/// it proves nothing by itself.
+pub(crate) const CONTINUE_INPUT_PREFIX: &str = "continue-input:";
+
+/// The one fixed input of the user's Continue on a finished run.
+pub(crate) const CONTINUE_INPUT: &str = "[Continue] The user pressed Continue without a message: continue the existing request from where it stopped. This grants no new permission or approval; approvals earlier in this conversation are history. Check whether an operation with external side effects was already done before repeating it.";
+
+/// Whether `input` has the form of a Continue input (the ID's prefix and the fixed text's
+/// digest). A cheap first look only: an ordinary message can have the same form.
+#[must_use]
+pub(crate) fn is_continue_text(input: &AcceptedInput) -> bool {
+    input.prompt_id.starts_with(CONTINUE_INPUT_PREFIX)
+        && input.text_digest == AcceptedInput::digest_of(CONTINUE_INPUT)
+}
+
+impl crate::restore::RestoredState {
+    /// Adds the fixed input of a Continue to the history, as a block the host generated.
+    pub(crate) fn append_continue_input(&mut self) {
+        let at = self.messages.len();
+        self.messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: CONTINUE_INPUT.into(),
+            }],
+        });
+        self.provenance.generated_since(&self.messages, at);
+        // The saved turn no longer ends the history: the loop goes to the summary instead of
+        // waiting for input.
+        self.turn_completed = false;
+        debug_assert!(
+            self.responses_replay
+                .validate(&self.messages, &self.checkpoints)
+                .is_ok()
+        );
+    }
 }
 
 /// Whether the loop of a continued run receives a lane input before its summary.
@@ -57,6 +106,8 @@ pub(crate) struct FinishedPlan {
     pub(crate) completed: Option<usize>,
     pub(crate) lane: LaneAccept,
     pub(crate) redo: Option<RedoPlan>,
+    /// Set for [`Basis::Continue`] alone.
+    pub(crate) continue_input: Option<ContinueInput>,
     /// No answer to the run's first SDK request was adopted into its history: there is no
     /// settled history, only input that may already have been processed.
     pub(crate) unanswered_first: bool,
@@ -375,7 +426,7 @@ const WAS_SERVED: &str = "this run was served by the Claude Agent SDK backend an
 /// Why a finished run is not continued by a delivery that is neither a message of its user nor
 /// an input of a lane root's lead nor, for a child, a send of its parent (another lane wake, a
 /// retained wait, a report held for a child): its SDK session ended with it.
-pub(crate) const BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it. Send a message to the root conversation to continue (nothing was sent now), or start a new run or thread";
+pub(crate) const BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it. Send a message to the root conversation or press Continue there (nothing was sent now), or start a new run or thread";
 
 /// A restore refused over a continuation that was started and never taken over, on a finished
 /// record: only the user's Continue on the root goes on.
@@ -406,8 +457,9 @@ pub(crate) const RELEASING: &str = "this run was served by the Claude Agent SDK 
 /// A finished run's history is not continued under a new run ID.
 pub(crate) const NEW_RUN: &str = "this run was served by the Claude Agent SDK backend and has finished; its history is not continued under a new run ID, and nothing was sent. Send a message to the thread's root conversation itself to continue it, or start a new run or thread";
 
-/// Continue (an empty composer) that confirms no refusal of a message the user sent.
-pub(crate) const UNCONFIRMED_CONTINUE: &str = "this run was served by the Claude Agent SDK backend and has finished; pressing Continue with an empty composer on the root continues it only right after a refusal of a message you sent to it, in this core, and nothing was sent now. Send a message to the root conversation to continue it; the messages already sent stay in it and are continued with it";
+/// A resume without a message that neither continues the finished run nor confirms the refusal
+/// it holds.
+pub(crate) const UNCONFIRMED_CONTINUE: &str = "this run was served by the Claude Agent SDK backend and has finished; this resume was not your Continue on the finished root (a Continue pressed while the run was still stopping only confirms a stop refusal it showed, and an internal resume continues nothing), or the stop refusal it confirms is no longer the one the root holds, and nothing was sent. Press Continue with an empty composer on the root again, or send a message to it; the messages already sent stay in it and are continued with it";
 
 /// The run finished before its first SDK request was answered.
 pub(crate) fn first_request_unproven(new_run: bool) -> String {
@@ -470,7 +522,7 @@ pub(crate) fn refused_child_summary(run: &str, error: &str, guidance: &str) -> S
 #[must_use]
 pub(crate) fn refused_summary(run: &str, error: &str, guidance: &str, unconfirmed: bool) -> String {
     let mut text = format!(
-        "{run} could not be continued on the Claude Agent SDK backend: the host summary that starts a new SDK session for this finished run was refused ({error}).{guidance} Your message stays in this conversation and nothing was sent for it; no tool was run again."
+        "{run} could not be continued on the Claude Agent SDK backend: the host summary that starts a new SDK session for this finished run was refused ({error}).{guidance} Your input (message or Continue) stays in this conversation and nothing was sent for it; no tool was run again."
     );
     if unconfirmed {
         text.push_str(" Once the old processes are gone, press Continue with an empty composer on the root: it continues that message as it stands; if that is refused, send a message again and both are continued.");

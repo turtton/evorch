@@ -1,4 +1,5 @@
 use super::LoopState;
+use crate::end_cause::EndCause;
 use event_bus::{ContextComposition, Event, LifecycleEvent, RunActivity};
 use providers::{ContentBlock, Message};
 
@@ -77,7 +78,7 @@ impl LoopState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = activity;
         if let Some(runtime) = self.runtime() {
-            let saved = runtime.shared.quiesce.update(
+            let saved = runtime.shared.quiesce.update_typed(
                 self.task.run_id,
                 &self.task.publication.incarnation(),
                 runtime.shared.run_store.get(),
@@ -89,7 +90,9 @@ impl LoopState {
                 // This loop must not dispatch after an unacknowledged update;
                 // a different run's sticky storage-health failure is unrelated.
                 // The first error is the one reported.
-                let _ = self.intent_activity_failed.set(error);
+                let _ = self
+                    .intent_activity_failed
+                    .set(EndCause::from_admission(&error));
             }
         }
     }

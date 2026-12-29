@@ -820,38 +820,47 @@ mod theme {
         screen.harness.ctx.global_style().visuals.clone()
     }
 
-    // Given: ⚙ → Theme / When: Tokyo Night is chosen, then Close
-    // Then: the three presets are offered, the window turns Tokyo Night at once, and the modal closes
+    // Given: ⚙ → Theme / When: Tokyo Night or Catppuccin Mocha is chosen, then Close
+    // Then: every preset is offered, the window turns to the chosen one at once, and the modal
+    //       closes
     #[test]
     fn the_theme_menu_previews_a_preset_live() {
         if isolated("the_theme_menu_previews_a_preset_live") {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let mut screen = picker(Some(dir.path().join("ui.toml")));
-        screen.harness.get_by_label("Theme settings");
-        for label in ["Graphite", "Tokyo Night", "High Contrast"] {
-            screen.harness.get_by_label(label);
+        for (chosen, preset, name) in [
+            ("Tokyo Night", ThemePreset::TokyoNight, "tokyo-night"),
+            (
+                "Catppuccin Mocha",
+                ThemePreset::CatppuccinMocha,
+                "catppuccin-mocha",
+            ),
+        ] {
+            let mut screen = picker(Some(dir.path().join("ui.toml")));
+            screen.harness.get_by_label("Theme settings");
+            for label in [
+                "Graphite",
+                "Tokyo Night",
+                "Catppuccin Mocha",
+                "High Contrast",
+            ] {
+                screen.harness.get_by_label(label);
+            }
+            screen.harness.get_by_label(chosen).click();
+            screen.harness.run_steps(2);
+            assert_eq!(visuals_of(&screen), style_for(preset).visuals);
+            assert_eq!(crate::theme::tokens::palette(), preset.palette());
+            screen.capture(&format!("theme-modal-{name}"));
+            screen.harness.get_by_label("Close").click();
+            screen.harness.run_steps(2);
+            assert!(screen.harness.query_by_label("Theme settings").is_none());
+            screen.capture(name);
         }
-        screen.capture("theme-modal");
-        screen.harness.get_by_label("Tokyo Night").click();
-        screen.harness.run_steps(2);
-        assert_eq!(
-            visuals_of(&screen),
-            style_for(ThemePreset::TokyoNight).visuals
-        );
-        assert_eq!(
-            crate::theme::tokens::palette(),
-            ThemePreset::TokyoNight.palette()
-        );
-        screen.harness.get_by_label("Close").click();
-        screen.harness.run_steps(2);
-        assert!(screen.harness.query_by_label("Theme settings").is_none());
-        screen.capture("tokyo-night");
     }
 
     // Given: a ui.toml the embedded workbench wrote, with its own keybinds and sidebar view
-    // When: Tokyo Night is chosen / Then: only the preset changes in the file
+    // When: Catppuccin Mocha is chosen / Then: only the preset changes in the file
     #[test]
     fn a_chosen_preset_is_saved_and_the_rest_of_ui_toml_is_kept() {
         if isolated("a_chosen_preset_is_saved_and_the_rest_of_ui_toml_is_kept") {
@@ -866,11 +875,11 @@ mod theme {
         .unwrap();
 
         let mut screen = picker(Some(path.clone()));
-        screen.harness.get_by_label("Tokyo Night").click();
+        screen.harness.get_by_label("Catppuccin Mocha").click();
         screen.harness.run_steps(2);
 
         let saved = crate::ui_settings::load_settings(&path).unwrap();
-        assert_eq!(saved.theme_preset, ThemePreset::TokyoNight);
+        assert_eq!(saved.theme_preset, ThemePreset::CatppuccinMocha);
         assert_eq!(
             saved.keybinds.bindings[&crate::ui_settings::KeyAction::ResetLayout].to_string(),
             "Ctrl+Shift+F9"
@@ -883,7 +892,7 @@ mod theme {
         assert!(screen.harness.query_by_label(NO_SETTINGS_PATH).is_none());
         assert_eq!(
             crate::core_client::ui_settings(dir.path()).theme_preset,
-            ThemePreset::TokyoNight,
+            ThemePreset::CatppuccinMocha,
             "the next start reads the chosen preset"
         );
     }

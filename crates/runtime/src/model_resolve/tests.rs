@@ -462,3 +462,107 @@ async fn cursor_alias_spellings_rank_after_every_exact_id() {
     );
     assert_eq!(find("gpt-5.6"), Some((Some(333), CatalogMatch::Direct)));
 }
+
+/// Frozen copy of the image input map as it was before the capability table (#1992).
+fn legacy_image_input_models(
+    providers: &BTreeMap<String, ProviderProfileConfig>,
+    catalog: &catalog::ModelCatalog,
+) -> BTreeMap<String, bool> {
+    let mut models = BTreeMap::new();
+    for (name, profile) in providers {
+        for entry in profile.models.iter().filter(|entry| entry.enabled) {
+            let Some(metadata) =
+                resolve_catalog_entry(entry, catalog, Some(name), Some(profile.provider_type))
+            else {
+                continue;
+            };
+            if metadata.modalities.input.is_empty() {
+                continue;
+            }
+            models.insert(
+                format!("{name}/{}", entry.id),
+                metadata
+                    .modalities
+                    .input
+                    .iter()
+                    .any(|input| input == "image"),
+            );
+        }
+    }
+    models
+}
+
+#[tokio::test]
+async fn image_input_maps_are_those_of_the_frozen_rule() {
+    let deepseek = r#"{"deepseek": {"models": {
+        "vision-model": {"id": "vision-model", "modalities": {"input": ["text", "image"], "output": ["text"]}},
+        "text-model": {"id": "text-model", "modalities": {"input": ["text"], "output": ["text"]}},
+        "unlisted-modalities": {"id": "unlisted-modalities"}
+    }}}"#;
+    // Every corpus ID, one disabled entry and one entry naming another catalog model.
+    let mut entries: Vec<_> = crate::model_id_corpus::model_ids()
+        .into_iter()
+        .map(ModelEntryConfig::enabled)
+        .collect();
+    entries.push(ModelEntryConfig {
+        enabled: false,
+        ..ModelEntryConfig::enabled("gpt-4o")
+    });
+    entries.push(ModelEntryConfig {
+        metadata_ref: Some("openai/gpt-4o".into()),
+        ..ModelEntryConfig::enabled("referring-model")
+    });
+    let mut compared = 0;
+
+    for api in [
+        include_str!("../../../catalog/src/fixture.json"),
+        include_str!("../compose/tests/image_input_catalog.json"),
+        deepseek,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let api: serde_json::Value = serde_json::from_str(api).unwrap();
+        let data = serde_json::json!({"fetched_at": now, "api": api});
+        std::fs::write(dir.path().join("models-dev.json"), data.to_string()).unwrap();
+        let catalog = catalog::ModelCatalog::load_or_refresh(dir.path())
+            .await
+            .unwrap();
+
+        for provider_type in [
+            config::ProviderTypeConfig::Anthropic,
+            config::ProviderTypeConfig::AnthropicSubscription,
+            config::ProviderTypeConfig::OpenAi,
+            config::ProviderTypeConfig::OpenAiCodex,
+            config::ProviderTypeConfig::GithubCopilot,
+            config::ProviderTypeConfig::Openrouter,
+            config::ProviderTypeConfig::OpenAiCompatible,
+            config::ProviderTypeConfig::KimiSubscription,
+            config::ProviderTypeConfig::Cursor,
+            config::ProviderTypeConfig::OpenCodeGo,
+            config::ProviderTypeConfig::Neuralwatt,
+        ] {
+            let profile = ProviderProfileConfig {
+                provider_type,
+                models: entries.clone(),
+                ..ProviderProfileConfig::default()
+            };
+            let providers = BTreeMap::from([
+                ("deepseek".to_owned(), profile.clone()),
+                ("local".to_owned(), profile.clone()),
+                ("openai".to_owned(), profile),
+            ]);
+            let models = image_input_models(&providers, &catalog);
+            compared += models.len();
+
+            assert_eq!(
+                models,
+                legacy_image_input_models(&providers, &catalog),
+                "{provider_type:?}"
+            );
+        }
+    }
+    assert!(compared > 0, "the catalogs must decide at least one model");
+}

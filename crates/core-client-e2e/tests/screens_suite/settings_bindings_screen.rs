@@ -136,6 +136,22 @@ fn click(window: &mut Window, label: &str) {
     window.run_steps(2);
 }
 
+/// Drags the handle named `from` to the top of the one named `over`.
+fn drag_up(window: &mut Window, from: &str, over: &str) {
+    window.get_by_label(from).scroll_to_me();
+    window.run_steps(2);
+    let start = window.get_by_label(from).rect().center();
+    let end = window.get_by_label(over).rect().center_top();
+    window.hover_at(start);
+    window.step();
+    window.drag_at(start);
+    window.step();
+    window.hover_at(end);
+    window.step();
+    window.drop_at(end);
+    window.run_steps(2);
+}
+
 /// Waits until the save ended and the view that holds it is in: nothing is running or unsaved,
 /// and the profile control, which is held while the view is awaited, is enabled again.
 async fn settled(window: &mut Window) {
@@ -350,7 +366,7 @@ async fn routing_agent_roles_and_profiles_are_saved_by_typed_commands() {
     click(&mut window, "Accept name");
     click(&mut window, "Add candidate");
     choose(&mut window, "steady candidate 2 model override", "n");
-    click(&mut window, "Move candidate 2 up");
+    drag_up(&mut window, "Reorder candidate 2", "Reorder candidate 1");
     click(&mut window, "Save routing");
     until(&mut window, |w| shows(w, "Route 'steady' saved")).await;
     settled(&mut window).await;

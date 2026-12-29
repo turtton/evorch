@@ -404,13 +404,9 @@ async fn native_calls_count_against_the_tool_call_budget() {
     if skipped() {
         return;
     }
-    let mut world = world_with(
-        "[budget]\nmax_tool_calls = 2\n",
-        false,
-        None,
-        opening,
-        |_| Vec::new(),
-    );
+    let mut world = world_with("[budget]\nmax_tool_calls = 2\n", None, opening, |_| {
+        Vec::new()
+    });
     let run = world.start("Look at the clip");
     let video_id = open_clip(&mut world, run).await;
     world.astra.enqueue([
@@ -438,30 +434,5 @@ async fn native_calls_count_against_the_tool_call_budget() {
         world.astra.remaining_scripts(),
         2,
         "the frames call and the answer were never asked for"
-    );
-}
-
-/// A runtime that records a benchmark has no video access in its runs, so the model is not
-/// offered video reading: the wire of such a run is what it was without the feature.
-#[tokio::test]
-async fn a_benchmark_runtime_never_offers_video_reading() {
-    if skipped() {
-        return;
-    }
-    let mut world = world_with(
-        "",
-        true,
-        None,
-        |_| vec![text("answer", ASTRA, "Nothing to see.")],
-        |_| Vec::new(),
-    );
-    let run = world.start("Hello");
-    let (phase, reason) = world.settle(run).await;
-    assert_eq!(phase, AgentRunPhase::Waiting, "{reason:?}");
-    let astra = world.astra_requests();
-    assert_eq!(astra.len(), 1);
-    assert!(
-        !declares_video(&astra[0]),
-        "the declaration is absent in benchmark mode"
     );
 }

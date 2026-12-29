@@ -2,7 +2,15 @@
 //! with it. Whether a continuation goes to the SDK is the model's answer for the request the
 //! continuation would send (the real routing is covered in `compose/tests/continuation_sdk.rs`);
 //! these tests cover what the runtime asks, with which input, and what it does with the answer.
+use super::resume::wait_for_waiting;
+use super::stop_confirmation::host_services;
 use super::*;
+use crate::runtime::child_renewal::{FinishedEntry, RootContinuation, SdkRoute};
+use crate::sdk_finished::{self as finished, Basis, ContinueInput};
+use providers::provider::claude_agent_sdk::{
+    AcceptedInput, hold_run_end_for_tests, pending_of, refuse_stop_for_tests, run_copy_dir,
+    write_finished_mark_for_tests,
+};
 
 type Decide =
     Box<dyn Fn(&crate::AgentInvocationContext, &[crate::RoutePinRecord]) -> bool + Send + Sync>;
@@ -19,6 +27,8 @@ struct Asked {
 struct RoutingStub {
     decide: Decide,
     asked: std::sync::Mutex<Vec<Asked>>,
+    /// The pins the model reports for every run, for its snapshot.
+    pins: std::sync::Mutex<Vec<crate::RoutePinRecord>>,
 }
 
 #[async_trait::async_trait]
@@ -37,6 +47,10 @@ impl AgentModel for RoutingStub {
 
     fn selected_model(&self, _: Role, _: Option<&str>) -> String {
         "test".into()
+    }
+
+    fn route_pins(&self, _run_id: &str) -> Vec<crate::RoutePinRecord> {
+        self.pins.lock().unwrap().clone()
     }
 
     fn continuation_uses_sdk(
@@ -73,6 +87,7 @@ fn fixture_with(
     let stub = Arc::new(RoutingStub {
         decide: Box::new(decide),
         asked: std::sync::Mutex::default(),
+        pins: std::sync::Mutex::default(),
     });
     (Fixture::with_model(stub.clone()), stub)
 }
@@ -511,7 +526,8 @@ async fn a_resume_of_an_unanswered_sdk_root_confirms_nothing() {
     let reason = refusal(fixture.runtime.resume_chat(run, RunConfig::default()));
 
     assert!(
-        reason.contains("pressing Continue with an empty composer on the root"),
+        reason.contains("was not your Continue on the finished root")
+            && reason.contains("Press Continue with an empty composer on the root again"),
         "{reason}"
     );
 }
@@ -602,4 +618,454 @@ async fn an_unanswered_sdk_child_stays_continuable() {
         .runtime
         .continuation_availability(parent, child)
         .unwrap();
+}
+
+/// The saved record of `run` and its descriptor.
+fn saved(fixture: &Fixture, run: RunId) -> (storage::RunContextRecord, RunRestoreDescriptor) {
+    let store = fixture.runtime.shared.run_store.get().unwrap();
+    let record = store.restore_record(run).unwrap().unwrap();
+    let descriptor = serde_json::from_str(&record.config_json).unwrap();
+    (record, descriptor)
+}
+
+/// What `entry` makes of the finished root `run`, or why it is refused.
+fn judged(fixture: &Fixture, run: RunId, entry: FinishedEntry) -> Result<Basis, String> {
+    let (record, descriptor) = saved(fixture, run);
+    let route = SdkRoute {
+        category: None,
+        preference: None,
+        review_basis: None,
+        project_root: None,
+    };
+    match fixture
+        .runtime
+        .finished_root_basis(&record, &descriptor, &route, entry, None)
+    {
+        Ok(RootContinuation::Finished { basis, .. }) => Ok(basis),
+        Ok(other) => panic!("not a finished continuation: {other:?}"),
+        Err(RuntimeError::RunRestoreFailed {
+            reason: RunRestoreFailure::UnsupportedConfig(reason),
+            ..
+        }) => Err(reason),
+        Err(other) => panic!("unexpected refusal: {other:?}"),
+    }
+}
+
+const fn resume(refusal: Option<u64>, confirms: bool) -> FinishedEntry {
+    FinishedEntry::Resume { refusal, confirms }
+}
+
+/// Every resume there is: with and without the refusal it observed, and whether it is the
+/// user's own, not deferred, Continue. A deferred or internal resume has `confirms` unset.
+const RESUMES: [(Option<u64>, bool); 4] = [
+    (None, true),
+    (Some(7), true),
+    (Some(7), false),
+    (None, false),
+];
+
+fn intent_file(run: RunId) -> std::path::PathBuf {
+    run_copy_dir(&run.to_string()).unwrap().join("intent.json")
+}
+
+/// Writes a mark of `run` holding `input`, staged when `staged` is set.
+fn write_mark(run: RunId, staged: bool, input: AcceptedInput) {
+    std::fs::create_dir_all(run_copy_dir(&run.to_string()).unwrap()).unwrap();
+    write_finished_mark_for_tests(
+        &run.to_string(),
+        staged.then_some(("boundary-planted", "ckpt-planted")),
+        input,
+    )
+    .unwrap();
+}
+
+/// Sets one field of the saved mark, which the test writer leaves unset.
+fn set_mark_field(run: RunId, field: &str, value: serde_json::Value) {
+    let path = intent_file(run);
+    let mut mark: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    mark["finished"][field] = value;
+    std::fs::write(path, serde_json::to_vec(&mark).unwrap()).unwrap();
+}
+
+// Given: a finished root the SDK answered, in a core that installed its process services
+// When: each entry asks what it goes on as: with no mark or a pending one, over a started
+//       continuation, over one already redone, and while the end of the run is being released
+// Then: only the user's own Continue continues it with the host's input, and only where no
+//       refusal is observed and no continuation was started; the other entries are as before
+#[tokio::test]
+async fn only_the_users_own_continue_continues_a_finished_sdk_root_without_a_message() {
+    host_services();
+    let (fixture, _) = fixture_with(|_, _| true);
+    let run = fixture.terminal().await;
+    save_pins(&fixture, run, sdk_answered());
+    let unconfirmed = || Err(finished::UNCONFIRMED_CONTINUE.to_owned());
+    let blocked = || Err(finished::BLOCKED.to_owned());
+    let planted = || AcceptedInput {
+        prompt_id: "prompt-planted".into(),
+        position: 2,
+        text_digest: AcceptedInput::digest_of("carry on"),
+    };
+
+    for pending in [false, true] {
+        if pending {
+            write_mark(run, false, planted());
+        }
+        assert_eq!(
+            judged(&fixture, run, resume(None, true)),
+            Ok(Basis::Continue)
+        );
+        for confirms in [true, false] {
+            assert_eq!(
+                judged(&fixture, run, resume(Some(7), confirms)),
+                Ok(Basis::Confirmed(7))
+            );
+        }
+        assert_eq!(judged(&fixture, run, resume(None, false)), unconfirmed());
+        assert_eq!(
+            judged(&fixture, run, FinishedEntry::Input),
+            Ok(Basis::Input)
+        );
+        assert_eq!(judged(&fixture, run, FinishedEntry::Wake), blocked());
+        assert_eq!(judged(&fixture, run, FinishedEntry::Delivery), blocked());
+    }
+
+    write_mark(run, true, planted());
+    for (refusal, confirms) in RESUMES {
+        let expected = if confirms {
+            Ok(Basis::Redo)
+        } else {
+            Err(finished::STAGED_REFUSED.to_owned())
+        };
+        assert_eq!(judged(&fixture, run, resume(refusal, confirms)), expected);
+    }
+
+    set_mark_field(run, "redo_of", serde_json::json!("boundary-first"));
+    for (refusal, confirms) in RESUMES {
+        let reason = judged(&fixture, run, resume(refusal, confirms)).unwrap_err();
+        assert!(reason.contains("already started again once"), "{reason}");
+    }
+
+    let id = run.to_string();
+    let _end = hold_run_end_for_tests(&id);
+    for (refusal, confirms) in RESUMES {
+        assert_eq!(
+            judged(&fixture, run, resume(refusal, confirms)),
+            Err(finished::RELEASING.to_owned())
+        );
+    }
+}
+
+// Given: a Continue made while an SDK-answered root's graceful Stop is under way, with no stop
+//        refusal observed, so that it is deferred to the terminal snapshot
+// When: the deferred resume runs on the then finished root
+// Then: it keeps its earlier meaning: it is refused as confirming nothing, and no input is
+//       recorded or marked
+#[tokio::test]
+async fn a_continue_deferred_by_a_stop_records_no_input() {
+    host_services();
+    let (fixture, stub) = fixture_with(|_, _| true);
+    *stub.pins.lock().unwrap() = sdk_answered();
+    let runtime = &fixture.runtime;
+    let mut events = runtime.shared.bus.subscribe();
+    let run = runtime
+        .delegate_chat(
+            "thread",
+            Role::Worker,
+            "original request".into(),
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    wait_for_waiting(runtime, run).await;
+    // No await between Stop and the Continue: this executor cannot finish the run between.
+    runtime.stop(run, StopScope::SelfOnly).unwrap();
+    let observation = runtime.observe_chat_resume(run).confirming_stop();
+    runtime
+        .resume_chat_observed(run, RunConfig::default(), observation)
+        .unwrap();
+
+    let detail = loop {
+        if let event_bus::EventKind::Diagnostic(diagnostic) = events.recv().await.unwrap().kind
+            && diagnostic.code == "chat_resume_failed"
+        {
+            break diagnostic.detail;
+        }
+    };
+
+    assert!(detail.contains("was not your Continue"), "{detail}");
+    let (record, _) = saved(&fixture, run);
+    assert!(!record.messages_json.contains("[Continue]"));
+    assert!(matches!(pending_of(&run.to_string()), Ok(None)));
+}
+
+/// A finished chat run whose last message of the user carries the form of a Continue input:
+/// the fixed text under a client ID with the host's prefix. With it, the input as a mark would
+/// hold it.
+async fn typed_continue_input(fixture: &Fixture) -> (RunId, AcceptedInput) {
+    let runtime = &fixture.runtime;
+    let run = fixture.terminal().await;
+    runtime
+        .continue_goal(
+            run,
+            finished::CONTINUE_INPUT.into(),
+            RunConfig {
+                initial_prompt_id: Some("continue-input:typed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    wait_for_waiting(runtime, run).await;
+    runtime.stop(run, StopScope::SelfOnly).unwrap();
+    runtime.wait(run).await.unwrap();
+    let restored = typed_history(fixture, run);
+    let input = AcceptedInput {
+        prompt_id: "continue-input:typed".into(),
+        position: crate::restore::conversation_len(&restored.messages) - 1,
+        text_digest: AcceptedInput::digest_of(finished::CONTINUE_INPUT),
+    };
+    (run, input)
+}
+
+/// What a restore of that run reads, ending at the typed input, as if it got no answer.
+fn typed_history(fixture: &Fixture, run: RunId) -> crate::restore::RestoredState {
+    let store = fixture.runtime.shared.run_store.get().unwrap();
+    let bundle = store.restore_bundle(run).unwrap().unwrap();
+    let mut restored = crate::restore::RestoredState::for_conversation_bundle(&bundle).unwrap();
+    let raw = restored
+        .messages
+        .iter()
+        .rposition(|message| {
+            matches!(message.content.as_slice(),
+                [providers::ContentBlock::Text { text }] if text == finished::CONTINUE_INPUT)
+        })
+        .expect("the typed input is saved");
+    restored.messages.truncate(raw + 1);
+    restored
+}
+
+/// `restored` with the message at its end marked as generated by the host.
+fn generated_at_end(mut restored: crate::restore::RestoredState) -> crate::restore::RestoredState {
+    let at = restored.messages.len() - 1;
+    restored.provenance.generated_since(&restored.messages, at);
+    restored
+}
+
+// Given: a message with the prefix and the text of the Continue input, which the host holds as
+//        the user's: in its host inputs, with a receipt and as native input
+// When: each of the proof's conditions is taken away, one at a time and together
+// Then: it is the host's Continue input only when it is in no host input, has no receipt, is
+//       where it was accepted with the fixed text, and is not proven native
+#[tokio::test]
+async fn the_continue_input_is_proven_by_all_of_its_conditions_together() {
+    host_services();
+    let (fixture, _) = fixture_with(|_, _| false);
+    let (run, typed) = typed_continue_input(&fixture).await;
+    let history = || typed_history(&fixture, run);
+    let restored = history();
+    let end = restored.messages.len() - 1;
+    assert_eq!(
+        restored
+            .provenance
+            .is_native_input(&restored.messages, end, 0),
+        Some(true)
+    );
+    assert!(restored.host_inputs.contains(&typed.prompt_id));
+    let proven = |restored: &crate::restore::RestoredState, input: &AcceptedInput| {
+        fixture
+            .runtime
+            .continue_input_proven(restored, input, end)
+            .unwrap()
+    };
+    assert!(!proven(&restored, &typed), "a message of the user");
+
+    // An ID with no receipt, so that each other condition can stand alone.
+    let unheld = AcceptedInput {
+        prompt_id: "continue-input:host".into(),
+        ..typed.clone()
+    };
+    let mut generated = generated_at_end(history());
+    generated.host_inputs.clear();
+    assert!(proven(&generated, &unheld), "all five hold");
+
+    assert!(!proven(&generated, &typed), "it has a receipt");
+    let mut in_host_inputs = generated_at_end(history());
+    in_host_inputs.host_inputs.clear();
+    in_host_inputs.host_inputs.push(unheld.prompt_id.clone());
+    assert!(!proven(&in_host_inputs, &unheld), "it is a host input");
+    let mut native = history();
+    native.host_inputs.clear();
+    assert!(!proven(&native, &unheld), "it is native");
+    let other_prefix = AcceptedInput {
+        prompt_id: "prompt-host".into(),
+        ..unheld.clone()
+    };
+    assert!(!proven(&generated, &other_prefix));
+    let other_text = AcceptedInput {
+        text_digest: AcceptedInput::digest_of("carry on"),
+        ..unheld.clone()
+    };
+    assert!(!proven(&generated, &other_text));
+    let other_place = AcceptedInput {
+        position: unheld.position - 1,
+        ..unheld.clone()
+    };
+    assert!(!proven(&generated, &other_place));
+
+    let mut unknown = history();
+    unknown.host_inputs.clear();
+    unknown.provenance = crate::restore::provenance::ConversationProvenance::unknown();
+    assert!(proven(&unknown, &unheld), "unknown provenance is allowed");
+}
+
+/// What `basis` plans for `run` over `restored`, given the host's fixed input.
+fn planned(
+    fixture: &Fixture,
+    run: RunId,
+    basis: Basis,
+    restored: &crate::restore::RestoredState,
+) -> Result<crate::sdk_finished::FinishedPlan, String> {
+    let (record, mut descriptor) = saved(fixture, run);
+    descriptor.route_pins = sdk_answered();
+    let accepted = (basis == Basis::Continue).then_some(super::super::finished::Accepted {
+        prompt_id: "continue-input:issued",
+        text: finished::CONTINUE_INPUT,
+    });
+    fixture
+        .runtime
+        .finished_plan(basis, false, &record, &descriptor, restored, accepted)
+        .map_err(|error| error.to_string())
+}
+
+// Given: a finished root whose mark holds a message with the form of the Continue input
+// When: a Continue, a confirmation of its refusal and the redo of a staged mark look at it
+// Then: Continue adds its own input instead of taking that one up; the confirmation and the
+//       redo accept it by its host input, and refuse it once that and its receipt are gone and
+//       it is left as native input
+#[tokio::test]
+async fn a_typed_message_is_accepted_only_as_the_message_it_is() {
+    host_services();
+    let (fixture, _) = fixture_with(|_, _| false);
+    let (run, typed) = typed_continue_input(&fixture).await;
+    let restored = typed_history(&fixture, run);
+    let mut no_host_input = typed_history(&fixture, run);
+    no_host_input.host_inputs.clear();
+
+    write_mark(run, false, typed.clone());
+    let plan = planned(&fixture, run, Basis::Continue, &restored).unwrap();
+    assert_eq!(plan.continue_input, Some(ContinueInput::Append));
+    let held = pending_of(&run.to_string()).unwrap().unwrap().input;
+    assert_eq!(held.prompt_id, "continue-input:issued");
+
+    let confirm = |restored: &crate::restore::RestoredState| {
+        write_mark(run, false, typed.clone());
+        let refusal = refuse_stop_for_tests(&run.to_string());
+        set_mark_field(run, "refusal", serde_json::json!(refusal));
+        planned(&fixture, run, Basis::Confirmed(refusal), restored)
+    };
+    confirm(&restored).expect("accepted by its host input");
+    write_mark(run, true, typed.clone());
+    planned(&fixture, run, Basis::Redo, &restored).expect("accepted by its host input");
+    // With its receipt gone as well, only its native provenance tells it from the host's.
+    delete_receipt(&fixture, &typed.prompt_id);
+    let reason = confirm(&no_host_input).unwrap_err();
+    assert!(reason.contains("was not your Continue"), "{reason}");
+
+    write_mark(run, true, typed.clone());
+    let reason = planned(&fixture, run, Basis::Redo, &no_host_input).unwrap_err();
+    assert!(reason.contains("not where it was accepted"), "{reason}");
+}
+
+// Given: a pending mark with the form of the Continue input, and a store that cannot read
+//        receipts
+// When: the user's Continue looks at it
+// Then: it is refused and the mark is left as it was: no second input is added on a guess
+#[tokio::test]
+async fn unreadable_receipts_refuse_a_continue_and_leave_the_mark() {
+    host_services();
+    let (fixture, _) = fixture_with(|_, _| false);
+    let (run, typed) = typed_continue_input(&fixture).await;
+    let mut restored = typed_history(&fixture, run);
+    restored.host_inputs.clear();
+    write_mark(run, false, typed);
+    let marked = std::fs::read(intent_file(run)).unwrap();
+    let (record, mut descriptor) = saved(&fixture, run);
+    descriptor.route_pins = sdk_answered();
+    fixture.storage.close();
+
+    let reason = fixture
+        .runtime
+        .finished_plan(
+            Basis::Continue,
+            false,
+            &record,
+            &descriptor,
+            &restored,
+            Some(super::super::finished::Accepted {
+                prompt_id: "continue-input:issued",
+                text: finished::CONTINUE_INPUT,
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+
+    assert!(reason.contains("input receipts cannot be read"), "{reason}");
+    assert_eq!(std::fs::read(intent_file(run)).unwrap(), marked);
+}
+
+// Given: the history of a finished run as a restore reads it
+// When: the fixed input of a Continue is added
+// Then: it is the one new message, not native input, no host input of the user, the history
+//       stays replayable and the run no longer waits for input
+#[tokio::test]
+async fn the_continue_input_is_added_once_as_the_hosts_own() {
+    host_services();
+    let (fixture, _) = fixture_with(|_, _| false);
+    let run = fixture.terminal().await;
+    let store = fixture.runtime.shared.run_store.get().unwrap();
+    let bundle = store.restore_bundle(run).unwrap().unwrap();
+    let mut restored = crate::restore::RestoredState::for_conversation_bundle(&bundle).unwrap();
+    assert!(restored.turn_completed, "the saved turn is complete");
+    let before = restored.messages.clone();
+    let host_inputs = restored.host_inputs.clone();
+
+    restored.append_continue_input();
+
+    let end = before.len();
+    assert_eq!(restored.messages[..end], before[..]);
+    assert_eq!(restored.messages.len(), end + 1);
+    assert_eq!(
+        restored.messages[end].content,
+        [providers::ContentBlock::Text {
+            text: finished::CONTINUE_INPUT.into()
+        }]
+    );
+    assert_eq!(restored.messages[end].role, providers::Role::User);
+    assert_eq!(
+        restored
+            .provenance
+            .is_native_input(&restored.messages, end, 0),
+        Some(false)
+    );
+    assert!(!restored.turn_completed);
+    assert_eq!(restored.host_inputs, host_inputs);
+    restored
+        .responses_replay
+        .validate(&restored.messages, &restored.checkpoints)
+        .unwrap();
+}
+
+/// Removes the receipt of `prompt_id` from the store.
+fn delete_receipt(fixture: &Fixture, prompt_id: &str) {
+    let deleted = rusqlite::Connection::open(fixture._dir.path().join("goal.sqlite3"))
+        .unwrap()
+        .execute(
+            "DELETE FROM host_input_receipts WHERE prompt_id = ?1",
+            [prompt_id],
+        )
+        .unwrap();
+    assert_eq!(deleted, 1, "the typed message had a receipt");
 }

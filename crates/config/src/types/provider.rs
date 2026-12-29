@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::edit_tool::{EditToolConfig, EditToolSelection, resolve_edit_tool};
 pub use super::model_attributes::ModelSpeed;
 use super::reasoning_replay::ReasoningReplay;
+use crate::model_capabilities::{self, Capability, Overrides, Support};
 
 /// Provider type (representation in the config file).
 ///
@@ -256,7 +257,7 @@ pub enum ModelKind {
 }
 
 /// 種別を省略したモデルを画像生成用と推定する ID の接頭辞 (大文字小文字を区別しない)。
-pub const IMAGE_GENERATION_MODEL_PREFIXES: &[&str] = &["gpt-image-", "chatgpt-image-", "dall-e-"];
+pub use crate::model_capabilities::IMAGE_GENERATION_PREFIXES as IMAGE_GENERATION_MODEL_PREFIXES;
 
 impl ModelKind {
     /// すべての種別 (選択肢の表示順)。
@@ -273,17 +274,21 @@ impl ModelKind {
     /// `kind` を省略したモデルの種別を ID から推定する。
     ///
     /// [`IMAGE_GENERATION_MODEL_PREFIXES`] のいずれかで始まる ID は画像生成用、それ以外は
-    /// 会話用とする。種別の推定はこの関数だけが行う。
+    /// 会話用とする。判定は capability table ([`crate::model_capabilities`]) が行う。
     pub fn infer(model_id: &str) -> Self {
-        let id = model_id.trim();
-        let image = IMAGE_GENERATION_MODEL_PREFIXES.iter().any(|prefix| {
-            id.get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        });
-        if image {
-            Self::ImageGeneration
-        } else {
-            Self::Chat
+        Self::resolve(model_id, None)
+    }
+
+    fn resolve(model_id: &str, written: Option<Self>) -> Self {
+        let overrides = Overrides {
+            kind: written,
+            ..Overrides::default()
+        };
+        let resolved =
+            model_capabilities::resolve(Capability::ImageGeneration, model_id, None, &overrides);
+        match resolved.support {
+            Support::Supported => Self::ImageGeneration,
+            Support::Unsupported | Support::Unknown => Self::Chat,
         }
     }
 }
@@ -493,7 +498,7 @@ impl ModelEntryConfig {
 
     /// 実効の種別。明示した `kind`、なければ ID からの推定。
     pub fn effective_kind(&self) -> ModelKind {
-        self.kind.unwrap_or_else(|| ModelKind::infer(&self.id))
+        ModelKind::resolve(&self.id, self.kind)
     }
 
     /// Resolves each price from static TOML first, then caller-selected catalog data.

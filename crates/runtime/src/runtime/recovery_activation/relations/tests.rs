@@ -414,3 +414,171 @@ fn a_restored_finished_child_runs_nothing_and_keeps_its_comparison_values() {
         assert_eq!(entry.terminal_reason.as_deref(), reason);
     }
 }
+
+/// A source of the run `run`, in the tree of `parent` (or of itself).
+fn source_for(run: RunId, parent: Option<RunId>) -> RecoverySource {
+    let mut source = source(1, None);
+    let root = parent.unwrap_or(run);
+    source.intent.run_id = run;
+    source.intent.parent_run_id = parent;
+    source.record.run_id = run;
+    source.record.parent = parent;
+    source.record.root = root;
+    source
+}
+
+/// What a child saved when a full disk refused its tool intent.
+struct SavedFullErrorChild {
+    parent: RunId,
+    child: RunId,
+    bundle: storage::thread_index::SnapshotBundle,
+    intent: Option<ResumeIntent>,
+}
+
+async fn saved_full_error_child() -> SavedFullErrorChild {
+    use crate::escalation_review::support::{ScriptedModel, text_response};
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("relations.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let mut call = text_response("", providers::FinishReason::ToolUse);
+    call.message.content = vec![providers::ContentBlock::ToolUse {
+        id: "call".into(),
+        name: "read".into(),
+        input: json!({"path": "x"}),
+    }];
+    let model = ScriptedModel::new([
+        Ok(text_response("root", providers::FinishReason::Stop)),
+        Ok(call),
+    ]);
+    let bus = Arc::new(event_bus::EventBus::new(128));
+    let store = crate::RunStore::open(&config, storage.handle()).unwrap();
+    let runtime = AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        Arc::new(model),
+    )
+    .with_run_store(store);
+    let parent = runtime.delegate_background(Role::Worker, "root".into(), RunConfig::default());
+    assert_eq!(runtime.wait(parent).await.unwrap(), AgentRunPhase::Done);
+    crate::end_cause::test_support::fail_model_activity(&config.db_path, parent);
+    let child = runtime
+        .delegate_background_as_child(parent, Role::Worker, "child", RunConfig::default())
+        .unwrap();
+    assert_eq!(runtime.wait(child).await.unwrap(), AgentRunPhase::Error);
+    let bundle = runtime
+        .shared
+        .run_store
+        .get()
+        .unwrap()
+        .restore_bundle(child)
+        .unwrap()
+        .unwrap();
+    let intent = storage::Database::open_read_only(&config.db_path)
+        .unwrap()
+        .resume_intent(&child.to_string())
+        .unwrap()
+        .map(|row| ResumeIntent::decode(row).unwrap());
+    SavedFullErrorChild {
+        parent,
+        child,
+        bundle,
+        intent,
+    }
+}
+
+#[tokio::test]
+async fn a_restored_terminal_endpoint_carries_the_cause_its_snapshot_saved() {
+    let saved = saved_full_error_child().await;
+    let mut child = source_for(saved.child, Some(saved.parent));
+    child.intent.active = false;
+    child.intent.resume_requested = false;
+    child.record.role = "Worker".into();
+    match saved.intent {
+        Some(intent) => child.intent = intent,
+        None => child.intent.incarnation = saved.child.to_string(),
+    }
+    child.record.old_incarnation = child.intent.incarnation.clone();
+    child.bundle = Some(saved.bundle);
+    let sources = [source_for(saved.parent, None), child];
+    let relations = PreparedRelations::prepare(&sources).unwrap();
+    let (_, entry) = relations.terminal_endpoint(&sources[1]).unwrap();
+    assert_eq!(
+        entry.terminal_reason,
+        Some(format!(
+            "{}durable resume intent cannot be persisted: {}",
+            crate::end_cause::SAVED_END_CAUSE_PREFIX,
+            crate::end_cause::test_support::CAUSE
+        ))
+    );
+}
+
+/// [`finished`] with a saved cause of `text` on a snapshot of `phase`.
+fn finished_with_cause(
+    id: u64,
+    stop: Option<crate::quiesce::StopReason>,
+    phase: &str,
+    text: &str,
+) -> RecoverySource {
+    let mut source = finished(id, 1, stop);
+    let record = &mut source.bundle.as_mut().unwrap().record;
+    let mut descriptor: serde_json::Value = serde_json::from_str(&record.config_json).unwrap();
+    descriptor["end_cause"] = json!({"class": "storage_full", "text": text});
+    record.config_json = descriptor.to_string();
+    record.terminal_phase = phase.into();
+    source
+}
+
+#[test]
+fn a_saved_cause_never_reads_as_a_control_reason_of_a_terminal_endpoint() {
+    use crate::quiesce::StopReason;
+    let shown = |text: &str| {
+        Some(format!(
+            "{}{text}",
+            crate::end_cause::SAVED_END_CAUSE_PREFIX
+        ))
+    };
+    let terminal = Some(StopReason::Terminal);
+    let mut revoked = finished_with_cause(5, None, "Error", "x");
+    revoked.intent.revoke_replay();
+    // A replay-revoked endpoint reads its incarnation as a run ID.
+    revoked.intent.incarnation = RunId::new(5).to_string();
+    revoked.record.old_incarnation = revoked.intent.incarnation.clone();
+    let sources = [
+        source(1, None),
+        finished_with_cause(2, terminal, "Error", event_bus::CANCELLED_REASON),
+        finished_with_cause(3, terminal, "Error", "snapshot_consumed"),
+        finished_with_cause(4, Some(StopReason::Cancelled), "Error", "x"),
+        revoked,
+        finished_with_cause(6, terminal, "Done", "x"),
+    ];
+    let relations = PreparedRelations::prepare(&sources).unwrap();
+    let endpoint = |index: usize| relations.terminal_endpoint(&sources[index]).unwrap().1;
+
+    let like_cancelled = endpoint(1);
+    assert_eq!(
+        like_cancelled.terminal_reason,
+        shown(event_bus::CANCELLED_REASON)
+    );
+    assert_ne!(
+        like_cancelled.terminal_reason.as_deref(),
+        Some(event_bus::CANCELLED_REASON)
+    );
+    assert!(!crate::runtime::child_renewal::continuation_cancelled(
+        &like_cancelled
+    ));
+    let like_consumed = endpoint(2).terminal_reason;
+    assert_eq!(like_consumed, shown("snapshot_consumed"));
+    assert_ne!(like_consumed.as_deref(), Some("snapshot_consumed"));
+    assert_eq!(
+        endpoint(3).terminal_reason.as_deref(),
+        Some(event_bus::CANCELLED_REASON)
+    );
+    assert_eq!(
+        endpoint(4).terminal_reason.as_deref(),
+        Some(storage::resume_intent::REPLAY_SECRET_REASON)
+    );
+    assert_eq!(endpoint(5).terminal_reason, None);
+}

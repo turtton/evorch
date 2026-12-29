@@ -16,6 +16,8 @@ use workbench_web::{BackendSubscription, WebSession, WorkbenchBackend};
 
 mod endpoint;
 #[cfg(test)]
+mod web_ref_query_tests;
+#[cfg(test)]
 mod web_send_tests;
 #[cfg(test)]
 mod web_subscribe_tests;
@@ -391,6 +393,11 @@ impl HostBackend {
                     drop(host);
                     return prepared?.run().map(ReplyPayload::Query);
                 }
+                // So does a read that resolves report references: it reads artifact files.
+                if let Some(prepared) = host.prepare_ref_query(&query, &provenance) {
+                    drop(host);
+                    return prepared?.run().map(ReplyPayload::Query);
+                }
                 // The transport's provenance, as for commands: never a surface
                 // or owner the request body names.
                 host.handle_verified_query(&session_id, &query, &provenance, Some(context))
@@ -447,11 +454,25 @@ impl HostBackend {
         };
         (reply.map(ReplyPayload::Command), deferred)
     }
-    /// A Web `SendChat` or `CreateExecution`. It may wait for the sidebar lock, and the host mutex
-    /// is held while it does, so the whole command runs on the blocking pool and is awaited here:
-    /// never abandoned, never aborted. The checks before the host is asked wait for nothing and
-    /// stay on the caller's task. A job that panics panics this task too, which the tracked task of
-    /// the request reports exactly as a panic in the command did before.
+    /// A read that resolves report references: prepared under the host mutex, run without it.
+    fn run_ref_query(
+        host: &Arc<Mutex<CommandHost>>,
+        query: &workbench_protocol::queries::Query,
+        provenance: &Provenance,
+    ) -> Result<ReplyPayload, WorkbenchError> {
+        // The guard ends with this statement, before any file is read.
+        let prepared = host.lock().unwrap().prepare_ref_query(query, provenance);
+        prepared
+            .expect("only a reference read is run here")?
+            .run()
+            .map(ReplyPayload::Query)
+    }
+    /// A Web `SendChat` or `CreateExecution`, or a read that resolves report references. A send may
+    /// wait for the sidebar lock, and the host mutex is held while it does; such a read reads
+    /// artifact files. Either runs on the blocking pool and is awaited here: never abandoned, never
+    /// aborted. The checks before the host is asked wait for nothing and stay on the caller's task.
+    /// A job that panics panics this task too, which the tracked task of the request reports
+    /// exactly as a panic in the request did before.
     async fn send_on_blocking_pool(
         &self,
         request: RequestEnvelope,
@@ -469,19 +490,20 @@ impl HostBackend {
                     session_id,
                     body,
                 } = request;
-                let RequestBody::Command(command) = body else {
-                    unreachable!("only a command is sent here");
-                };
                 let host = self.host.clone();
-                let job = tokio::task::spawn_blocking(move || {
-                    Self::run_command(
+                let job = tokio::task::spawn_blocking(move || match body {
+                    RequestBody::Command(command) => Self::run_command(
                         &host,
                         &session_id,
                         &request_id,
                         command,
                         provenance,
                         &context,
-                    )
+                    ),
+                    RequestBody::Query(query) => {
+                        (Self::run_ref_query(&host, &query, &provenance), None)
+                    }
+                    RequestBody::Control(_) => unreachable!("a control is not sent here"),
                 });
                 match job.await {
                     Ok((outcome, job)) => {
@@ -622,7 +644,7 @@ impl WorkbenchBackend for HostBackend {
         provenance: IngressContext,
     ) -> ReplyEnvelope {
         if request.body.admin_action().is_none() {
-            if is_user_send(&request.body) {
+            if is_user_send(&request.body) || is_ref_query(&request.body) {
                 return self.send_on_blocking_pool(request, provenance).await;
             }
             return self.raw_request(request, provenance);
@@ -736,6 +758,21 @@ fn is_user_send(body: &RequestBody) -> bool {
         RequestBody::Command(Command::Conversation(
             ConversationCommand::SendChat(_) | ConversationCommand::CreateExecution(_)
         ))
+    )
+}
+
+/// The reads that resolve report references (see `CommandHost::prepare_ref_query`).
+fn is_ref_query(body: &RequestBody) -> bool {
+    use workbench_protocol::{
+        namespaces::{LanesQuery, QuestionsQuery},
+        queries::Query,
+    };
+    matches!(
+        body,
+        RequestBody::Query(
+            Query::Lanes(LanesQuery::GetLane { .. })
+                | Query::Questions(QuestionsQuery::GetQuestionGroupContext(_))
+        )
     )
 }
 

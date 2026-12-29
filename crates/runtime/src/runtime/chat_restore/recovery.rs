@@ -1,6 +1,7 @@
 //! Fence explicit recovery and host delivery against the original incarnation.
 use super::*;
 use crate::quiesce::{RecoveryClaimState, ResumeIntent};
+use crate::sdk_entry::{self, Settlement};
 use storage::recovery::restart::{ArchivedWaitingReceipt, ArchivedWaitingWake};
 
 /// Why the claim gate refused a Continue.
@@ -52,7 +53,43 @@ pub(super) struct RecoveryContinue {
     pub(super) fence: storage::resume_intent::RecoveryContinueFence,
 }
 
+impl RecoveryContinue {
+    /// What the replaced intent proves for `record`, taken off it: its successor, admitted by the
+    /// same transaction that saves the snapshot, carries no checkpoint, like the intent of an
+    /// ordinary admission. Not for a retained wait, whose checkpoint its recovery reads.
+    pub(super) fn take_stop_evidence(
+        &mut self,
+        record: &storage::RunContextRecord,
+        waits_aborted: bool,
+    ) -> Result<Settlement, RuntimeError> {
+        let settlement = sdk_entry::settlement(&self.intent, record, waits_aborted);
+        self.intent.checkpoint = None;
+        self.fence.record.payload =
+            serde_json::to_string(&self.intent).map_err(crate::quiesce::runtime::error)?;
+        Ok(settlement)
+    }
+}
+
 impl AgentRuntime {
+    /// The stop evidence on the intent an ordinary admission will replace. An intent that cannot
+    /// be read proves nothing and leaves the run to the judgement it had.
+    pub(super) fn read_stop_evidence(
+        &self,
+        store: &crate::RunStore,
+        run: RunId,
+        record: &storage::RunContextRecord,
+        waits_aborted: bool,
+    ) -> Settlement {
+        match self.shared.quiesce.stop_evidence(run, store) {
+            Ok(Some(intent)) => sdk_entry::settlement(&intent, record, waits_aborted),
+            Ok(None) => Settlement::Unproven,
+            Err(reason) => {
+                tracing::warn!(%run, %reason, "the stop evidence of the restored run cannot be read");
+                Settlement::Unproven
+            }
+        }
+    }
+
     pub(in crate::runtime) fn ensure_replay_allowed(&self, run: RunId) -> Result<(), RuntimeError> {
         let Some(store) = self.shared.run_store.get() else {
             return Ok(());

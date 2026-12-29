@@ -223,7 +223,7 @@ define_categories! {
     Lesson {
         name: "lesson",
         role: "worker",
-        settings_visible: false,
+        settings_visible: true,
         delegation: Delegation::Internal,
         overlay_preset: "category-lesson",
         overlay_body: include_str!("../assets/presets/category-lesson.md"),
@@ -231,7 +231,7 @@ define_categories! {
     LessonReview {
         name: "lesson_review",
         role: "reviewer",
-        settings_visible: false,
+        settings_visible: true,
         delegation: Delegation::Internal,
         overlay_preset: "category-lesson-review",
         overlay_body: include_str!("../assets/presets/category-lesson-review.md"),
@@ -392,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_categories_include_shell_audits_without_exposing_other_internal_bindings() {
+    fn settings_categories_include_shell_audits_and_learning_without_the_conversation() {
         let categories: Vec<_> = settings_categories().collect();
         assert_eq!(
             categories
@@ -400,14 +400,12 @@ mod tests {
                 .filter(|category| category.role == "reviewer")
                 .map(|category| category.id.as_str())
                 .collect::<Vec<_>>(),
-            ["plan-review", "tool-execution"]
+            ["plan-review", "tool-execution", "lesson_review"]
         );
+        assert!(categories.iter().any(|c| c.id.as_str() == "lesson"));
         for category in categories {
             assert!(category_for_role(category.role, category.id.as_str()).is_some());
-            assert!(!matches!(
-                category.id.as_str(),
-                "conversation" | "lesson" | "lesson_review"
-            ));
+            assert_ne!(category.id.as_str(), "conversation");
         }
     }
 

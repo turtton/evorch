@@ -6,7 +6,7 @@
 //! launch the typed owners and the preflight also refuse every process start, in one function
 //! here (D-NOPROC, #1954).
 //!
-//! Callers that need the Linux PID namespace (evaluation measurement, benchmarks) keep using
+//! Callers that need the Linux PID namespace (evaluation measurement) keep using
 //! [`crate::BwrapSandbox`] directly; they stay Linux-only.
 
 use std::sync::Arc;

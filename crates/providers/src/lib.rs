@@ -58,3 +58,9 @@ pub use responses_replay::{
 };
 pub use retry::RetryPolicy;
 pub use stream::{DeltaStream, MalformedToolCall, StreamAccumulator, StreamEvent};
+
+#[cfg(test)]
+use config::types::provider as corpus_defaults;
+#[cfg(test)]
+#[path = "../../config/shared-test-support/model_id_corpus.rs"]
+mod model_id_corpus;

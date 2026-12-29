@@ -5,6 +5,7 @@ use std::sync::Arc;
 use sandbox::CredentialStore;
 
 use catalog::{ModelCatalog, ModelMetadata};
+use config::model_capabilities::{self, Capability, ModelsDevFacts, Overrides, Support};
 use config::{Config, MetadataSource, ModelEntryConfig, ModelPresetConfig};
 
 use crate::compaction::policy::CompactionSettings;
@@ -299,17 +300,23 @@ pub(crate) fn image_input_models(
             else {
                 continue;
             };
-            if metadata.modalities.input.is_empty() {
-                continue;
-            }
-            models.insert(
-                format!("{name}/{}", entry.id),
-                metadata
-                    .modalities
-                    .input
-                    .iter()
-                    .any(|input| input == "image"),
+            let input = &metadata.modalities.input;
+            let facts = ModelsDevFacts {
+                image_input: (!input.is_empty())
+                    .then(|| input.iter().any(|modality| modality == "image")),
+            };
+            let resolved = model_capabilities::resolve(
+                Capability::ImageInput,
+                &entry.id,
+                Some(&facts),
+                &Overrides::default(),
             );
+            let supported = match resolved.support {
+                Support::Supported => true,
+                Support::Unsupported => false,
+                Support::Unknown => continue,
+            };
+            models.insert(format!("{name}/{}", entry.id), supported);
         }
     }
     models

@@ -989,6 +989,25 @@ impl Built {
                     answered = true;
                     continue;
                 }
+                // Every question card reads its group's context; these groups have no reports.
+                if let Action::QuestionContext(_, group) = &action {
+                    let context = workbench_protocol::views::QuestionGroupContextView {
+                        group: group.clone(),
+                        reports: Vec::new(),
+                        unreadable_reports: 0,
+                    };
+                    self.shared
+                        .lock()
+                        .map_err(|_| "the shared state is poisoned".to_owned())?
+                        .cache
+                        .question_contexts
+                        .insert(
+                            group.to_string(),
+                            gui::core_client::cache::QuestionContext::Loaded(Box::new(context)),
+                        );
+                    answered = true;
+                    continue;
+                }
                 // A fixture with its own responder gives a subagent pane what the responder
                 // keeps for the run (its first page only); the pages of a thread are empty.
                 if let (Action::History(thread, run, older), true) =

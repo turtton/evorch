@@ -7,9 +7,13 @@ mod tests {
     use super::RowAttention;
 
     #[test]
-    fn each_state_has_its_own_colors_in_both_themes() {
+    fn each_state_has_its_own_colors_in_every_theme() {
         use crate::theme::tokens::Palette;
-        for p in [Palette::tokyo_night(), Palette::graphite()] {
+        for p in [
+            Palette::tokyo_night(),
+            Palette::graphite(),
+            Palette::catppuccin_mocha(),
+        ] {
             let states = [
                 RowAttention::ExternalWorking,
                 RowAttention::Unread,
@@ -43,7 +47,11 @@ mod tests {
     fn a_tinted_row_stays_distinct_resting_hovered_and_selected() {
         use crate::theme::tokens::Palette;
         use crate::theme::widgets::toned_row_target;
-        for p in [Palette::tokyo_night(), Palette::graphite()] {
+        for p in [
+            Palette::tokyo_night(),
+            Palette::graphite(),
+            Palette::catppuccin_mocha(),
+        ] {
             crate::theme::tokens::install_palette(p);
             for state in [
                 RowAttention::ExternalWorking,

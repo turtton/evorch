@@ -657,6 +657,19 @@ fn an_answer_for_another_lead_or_lane_is_dropped_and_events_of_other_leads_are_i
     screen.state_mut().feature.event(&event("lead", "l9"));
     assert!(asked(&mut screen).is_empty());
     screen.state_mut().feature.event(&event("other", "l9"));
+    // One list read at a time, and the one in flight was sent before the lane joined: it is
+    // answered first, not applied, and read again.
+    assert!(
+        !asked(&mut screen)
+            .iter()
+            .any(|a| matches!(&a.request, FeatureRequest::Query(q) if is_list(q)))
+    );
+    answer(
+        &mut screen,
+        tag_of(&other, is_list),
+        lanes(vec![summary("l2", "attached", 3)]),
+    );
+    assert!(screen.query_by_label("objective l2").is_none());
     assert!(
         asked(&mut screen)
             .iter()
@@ -2529,6 +2542,7 @@ fn a_detached_lane_whose_report_cannot_be_read_is_badged_and_the_others_are_not(
     );
 }
 
+mod board;
 mod drag;
 
 /// A page of lanes that also names the lanes the core could not read (#2002).

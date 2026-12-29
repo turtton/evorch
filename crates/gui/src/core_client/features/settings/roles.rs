@@ -3,6 +3,7 @@
 //! warnings, and the role picked in the table edited in the pane beside it. Save and Discard
 //! are for that one role.
 
+use super::reorder::{Reorder, move_entry};
 use super::rows::{
     block_title, chip, click_row, error_chip, muted_chip, named_combo, named_row, route_chip,
     warning_chip,
@@ -119,7 +120,10 @@ pub(super) fn roles_body(
     egui::ScrollArea::vertical()
         .id_salt("roles-list")
         .auto_shrink([false, false])
-        .show(&mut list_ui, |ui| role_table(ui, model, &context));
+        .show(&mut list_ui, |ui| {
+            role_table(ui, model, &context);
+            ui.add_enabled_ui(editable, |ui| self_improvement(ui, model, &context));
+        });
     let mut detail_ui = ui.new_child(UiBuilder::new().max_rect(detail_rect));
     detail_ui.set_clip_rect(detail_rect.intersect(ui.clip_rect()));
     egui::ScrollArea::vertical()
@@ -158,7 +162,11 @@ fn role_table(ui: &mut egui::Ui, model: &mut RoleSettingsModel, context: &Contex
                 |ui| {
                     ui.label(egui::RichText::new(icons::CARET_RIGHT).color(palette().TEXT_MUTED));
                     if let (_, Some(categories)) = parts(&model.agents, role.address) {
-                        let ids = model.categories_of(role.address);
+                        let ids: Vec<&String> = model
+                            .categories_of(role.address)
+                            .iter()
+                            .filter(|id| !is_learning_category(id))
+                            .collect();
                         let total = ids.len();
                         let set = ids
                             .iter()
@@ -195,6 +203,94 @@ fn role_table(ui: &mut egui::Ui, model: &mut RoleSettingsModel, context: &Contex
     ui.add_space(SP_2);
     ui.label(muted(
         "Boxes are route names; the grey text is what they resolve to (provider · model · effort). \"Inherits\" means the role uses the route named after it.",
+    ));
+}
+
+/// A model of automatic learning: the category that holds it, set in the self-improvement
+/// section instead of among its role's category overrides.
+struct LearningModel {
+    role: &'static str,
+    category: &'static str,
+    name: &'static str,
+    inherit_label: &'static str,
+    /// Extraction uses only the head of its chain.
+    fallbacks: bool,
+}
+
+const LEARNING_MODELS: [LearningModel; 2] = [
+    LearningModel {
+        role: "worker",
+        category: "lesson",
+        name: "Lesson extraction",
+        inherit_label: "Default (Worker quick)",
+        fallbacks: false,
+    },
+    LearningModel {
+        role: "reviewer",
+        category: "lesson_review",
+        name: "Lesson review",
+        inherit_label: "Default (Reviewer)",
+        fallbacks: true,
+    },
+];
+
+fn is_learning_category(id: &str) -> bool {
+    LEARNING_MODELS.iter().any(|model| model.category == id)
+}
+
+/// The models of automatic learning. A core that does not offer the categories shows none.
+fn self_improvement(ui: &mut egui::Ui, model: &mut RoleSettingsModel, context: &Context) {
+    let offered: Vec<&LearningModel> = LEARNING_MODELS
+        .iter()
+        .filter(|learning| {
+            model
+                .categories_of(learning.role)
+                .iter()
+                .any(|id| id == learning.category)
+        })
+        .collect();
+    if offered.is_empty() {
+        return;
+    }
+    ui.add_space(SP_2);
+    block_title(ui, "Self-improvement");
+    for learning in offered {
+        let (_, Some(categories)) = parts_mut(&mut model.agents, learning.role) else {
+            continue;
+        };
+        let mut draft = categories
+            .get(learning.category)
+            .cloned()
+            .unwrap_or_default();
+        let before = draft.clone();
+        ui.label(medium(learning.name).color(palette().TEXT));
+        chain_editor(
+            ui,
+            &mut draft.models,
+            &Chain {
+                name: &format!("{} route", learning.name),
+                routes: &context.conversation,
+                requirement: CHAT_ROUTES,
+                inherit_label: learning.inherit_label,
+                focus_head: false,
+                stages: learning.fallbacks,
+                fallbacks: learning.fallbacks,
+            },
+            context,
+        );
+        let changed = draft != before;
+        if draft == CategoryBindingConfig::default() {
+            categories.remove(learning.category);
+        } else {
+            categories.insert(learning.category.to_owned(), draft);
+        }
+        // "Save role" saves the selected role only, so the edited one is selected.
+        if changed {
+            model.selected = Some(learning.role);
+        }
+    }
+    ui.label(muted(
+        "Models for extracting and reviewing lessons, saved with their role. Restart the core after changing the extraction model.",
     ));
 }
 
@@ -338,6 +434,7 @@ fn detail(
                 inherit_label,
                 focus_head,
                 stages: !role.is_compactor() && !role.is_image_generator(),
+                fallbacks: true,
             },
             context,
         );
@@ -417,10 +514,12 @@ struct Chain<'a> {
     /// Whether each stage says what it does when none of its candidates can take a new run.
     /// The compactor and image generator chains have no such choice.
     stages: bool,
+    /// Whether a fallback entry can be added.
+    fallbacks: bool,
 }
 
-/// One chain: each entry on a row with its route, its effort and the arrows and trash that
-/// reorder and remove it, and under it what it resolves to. The head may name a route that
+/// One chain: each entry on a row with the handle that reorders it, its route and its effort,
+/// under it what it resolves to, and the trash that removes it. The head may name a route that
 /// does not exist yet; the fallbacks pick from the ones that do. With two or more entries
 /// the chain cannot be emptied (inherited), so it is not deleted by accident.
 fn chain_editor(
@@ -436,11 +535,15 @@ fn chain_editor(
         inherit_label,
         focus_head,
         stages,
+        fallbacks,
     } = *chain;
     let count = models.len();
     let mut head = models.first().map(|entry| entry.route.clone());
     let can_inherit = count <= 1;
+    let mut reorder = Reorder::new(ui.scope_id().with(("chain", name)), count);
+    let top = ui.cursor().top();
     ui.horizontal(|ui| {
+        reorder.handle(ui, name);
         ui.label(muted("1"));
         let combo = egui::ComboBox::from_id_salt((name, "head"))
             .width(190.0)
@@ -472,19 +575,19 @@ fn chain_editor(
         (Some(_), Some(_)) => {}
     }
     resolved_line(ui, models.first(), context);
-    let mut movement = None;
     let mut removal = None;
     let count = models.len();
     if stages && let Some(entry) = models.first_mut() {
         stage_choice(ui, name, entry, count == 1);
     }
     if count > 0 {
-        arrows(ui, name, 0, count, &mut movement, &mut removal);
+        trash(ui, name, 0, count, &mut removal);
     }
     for (index, entry) in models.iter_mut().enumerate().skip(1) {
         let entry_name = format!("{name} fallback {index}");
         ui.push_id(&entry_name, |ui| {
             ui.horizontal(|ui| {
+                reorder.handle(ui, &entry_name);
                 ui.label(muted((index + 1).to_string()));
                 let combo = egui::ComboBox::from_id_salt(&entry_name)
                     .width(190.0)
@@ -502,10 +605,11 @@ fn chain_editor(
                 stage_choice(ui, &entry_name, entry, index + 1 == count);
             }
         });
-        arrows(ui, &entry_name, index, count, &mut movement, &mut removal);
+        trash(ui, &entry_name, index, count, &mut removal);
     }
-    if let Some((from, to)) = movement {
-        models.swap(from, to);
+    let area = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom());
+    if let Some((from, to)) = reorder.finish(ui, area) {
+        move_entry(models, from, to);
     } else if let Some(index) = removal {
         models.remove(index);
     }
@@ -525,6 +629,9 @@ fn chain_editor(
                 entry.route
             ),
         );
+    }
+    if !fallbacks {
+        return;
     }
     let next = routes
         .existing
@@ -577,32 +684,16 @@ fn stage_choice(ui: &mut egui::Ui, name: &str, entry: &mut ChainEntryConfig, las
     });
 }
 
-/// The ↑ ↓ and trash of one entry, on a line of their own under its resolved target so the
-/// row itself stays short.
-fn arrows(
-    ui: &mut egui::Ui,
-    name: &str,
-    index: usize,
-    count: usize,
-    movement: &mut Option<(usize, usize)>,
-    removal: &mut Option<usize>,
-) {
+/// The trash of one entry, on a line of its own under its resolved target so the row itself
+/// stays short.
+fn trash(ui: &mut egui::Ui, name: &str, index: usize, count: usize, removal: &mut Option<usize>) {
+    // The only entry is removed by choosing to inherit, not here.
+    if index == 0 && count == 1 {
+        return;
+    }
     ui.horizontal(|ui| {
         ui.add_space(SP_4);
-        ui.add_enabled_ui(index > 0, |ui| {
-            if icon_button(ui, icons::ARROW_UP, &format!("Move {name} up")).clicked() {
-                *movement = Some((index, index - 1));
-            }
-        });
-        ui.add_enabled_ui(index + 1 < count, |ui| {
-            if icon_button(ui, icons::ARROW_DOWN, &format!("Move {name} down")).clicked() {
-                *movement = Some((index, index + 1));
-            }
-        });
-        // The only entry is removed by choosing to inherit, not here.
-        if (index > 0 || count > 1)
-            && icon_button(ui, icons::TRASH, &format!("Remove {name}")).clicked()
-        {
+        if icon_button(ui, icons::TRASH, &format!("Remove {name}")).clicked() {
             *removal = Some(index);
         }
     });
@@ -660,7 +751,10 @@ fn category_overrides(
         .category_ids
         .get(role.address)
         .cloned()
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| !is_learning_category(id))
+        .collect();
     let set = ids
         .iter()
         .filter(|id| {
@@ -777,6 +871,7 @@ fn review_chain_editor(
             },
             focus_head: false,
             stages: true,
+            fallbacks: true,
         },
         context,
     );
@@ -828,6 +923,7 @@ fn category_editor(
                         inherit_label: &format!("Inherit {}", role.label),
                         focus_head: false,
                         stages: true,
+                        fallbacks: true,
                     },
                     context,
                 );

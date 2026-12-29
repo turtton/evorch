@@ -2,8 +2,6 @@
 
 mod admission;
 mod artifacts;
-mod benchmark;
-pub(crate) use benchmark::production_executor as benchmark_executor;
 mod browser_observation;
 mod cancellation;
 pub use browser_observation::{BrowserExecutionObservation, BrowserExecutionReader};
@@ -209,11 +207,8 @@ pub(crate) struct Shared {
     pub(crate) plan_links: crate::conversation_plan::link::PlanLinks,
     /// Pull request tracking (ADR 0043), once the host started it.
     pub(crate) pull_requests: OnceLock<crate::pull_requests::PullRequestService>,
-    pub(crate) benchmark_recording: OnceLock<crate::benchmark::Recording>,
-    pub(crate) benchmark_replays: Mutex<HashMap<RunId, crate::benchmark::BenchmarkCheckpoint>>,
     /// Frozen request context per run for `/btw` side questions.
     pub(crate) btw: crate::btw::BtwRegistry,
-    pub(crate) benchmark_executors: Mutex<HashMap<RunId, Arc<ToolExecutor>>>,
     pub(crate) restart_shell_executors: Mutex<HashMap<RunId, Weak<ToolExecutor>>>,
     pub(crate) question_version: watch::Sender<u64>,
     pub(crate) evaluation_waits: evaluation_waits::EvaluationWaits,
@@ -1034,10 +1029,7 @@ impl AgentRuntime {
                 plan_authority: crate::conversation_plan::AuthorityGates::default(),
                 plan_links: crate::conversation_plan::link::PlanLinks::default(),
                 pull_requests: OnceLock::new(),
-                benchmark_recording: OnceLock::new(),
-                benchmark_replays: Mutex::new(HashMap::new()),
                 btw: crate::btw::BtwRegistry::default(),
-                benchmark_executors: Mutex::new(HashMap::new()),
                 restart_shell_executors: Mutex::new(HashMap::new()),
                 question_version: watch::channel(0).0,
                 evaluation_waits: Default::default(),
@@ -1494,8 +1486,8 @@ impl AgentRuntime {
     }
 
     /// Inject a privileged host-owned service before starting runs. This does not
-    /// resolve credentials, load MCP config or perform discovery. Benchmark paths
-    /// never call it. Runtime/tools do not select a native keychain backend.
+    /// resolve credentials, load MCP config or perform discovery. Runtime/tools do
+    /// not select a native keychain backend.
     pub fn with_mcp_service(self, service: Arc<dyn crate::mcp::McpRunService>) -> Self {
         assert!(
             self.shared.mcp_service.set(service).is_ok(),
@@ -1521,10 +1513,7 @@ impl AgentRuntime {
                 plan_authority: crate::conversation_plan::AuthorityGates::default(),
                 plan_links: crate::conversation_plan::link::PlanLinks::default(),
                 pull_requests: OnceLock::new(),
-                benchmark_recording: OnceLock::new(),
-                benchmark_replays: Mutex::new(HashMap::new()),
                 btw: crate::btw::BtwRegistry::default(),
-                benchmark_executors: Mutex::new(HashMap::new()),
                 restart_shell_executors: Mutex::new(HashMap::new()),
                 question_version: watch::channel(0).0,
                 evaluation_waits: Default::default(),

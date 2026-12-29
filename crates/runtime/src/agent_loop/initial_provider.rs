@@ -66,7 +66,6 @@ impl LoopState {
     /// it is never held), no compaction, and no provider input was recorded.
     pub(super) fn first_request_unsent(&self) -> bool {
         !self.provider_request_started
-            && self.benchmark.is_none()
             && self.context.checkpoints().is_empty()
             && !self
                 .context

@@ -189,7 +189,7 @@ async fn a_newer_restore_halts_at_the_end_write() {
 
     assert_eq!(control.reconcile().await, Err(halted));
     assert_eq!(sleeping.await.unwrap(), Ok(OpResult::Unknown));
-    assert!(held.dropped.load(std::sync::atomic::Ordering::SeqCst));
+    held.dropped.await.unwrap();
     assert_eq!(control.sleep(thread(2)).await, Err(halted));
     assert_eq!(control.reconcile().await, Err(halted));
     assert_eq!(control.waive(human(), no_obligation()).await, Err(halted));

@@ -392,7 +392,6 @@
           # left in this source adds its (cleaned) Cargo.toml and stubs to the
           # dummy source, and with them a deps rebuild whenever it changes.
           # Left out, none of them contributes to the product deps:
-          #  - the independent benchmark workspace examples/benchmark/clamp;
           #  - scripts/measure-renderer, an independent crate outside the
           #    workspace with its own lockfile (a developer measurement tool);
           #  - vendor/, which extraDummyScript below copies in, trimmed.
@@ -401,7 +400,6 @@
             filter = path: _type:
               let
                 excluded = map (dir: "${toString ./.}/${dir}") [
-                  "examples/benchmark/clamp"
                   "scripts/measure-renderer"
                   "vendor"
                 ];

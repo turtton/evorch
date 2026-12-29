@@ -44,7 +44,13 @@ impl CommandHost {
     pub(in crate::ingress) fn lanes_query(
         &self,
         lanes_query: &LanesQuery,
+        provenance: &Provenance,
     ) -> Result<QueryReply, WorkbenchError> {
+        // A direct caller holds no transport's lock to release, so a reference read runs here.
+        let query = Query::Lanes(lanes_query.clone());
+        if let Some(prepared) = self.prepare_ref_query(&query, provenance) {
+            return prepared?.run();
+        }
         match lanes_query {
             LanesQuery::GetLaneManagement { lane_id } => Ok(QueryReply::Lanes(
                 LanesReply::LaneManagement(self.lane_management_state(lane_id.as_str())?),

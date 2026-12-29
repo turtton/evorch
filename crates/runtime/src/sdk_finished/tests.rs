@@ -432,6 +432,7 @@ fn plan(unanswered_first: bool) -> FinishedPlan {
         completed: None,
         lane: LaneAccept::None,
         redo: None,
+        continue_input: None,
         unanswered_first,
     }
 }
@@ -457,4 +458,17 @@ fn an_unanswered_first_request_puts_everything_after_the_first_input_into_the_ch
     assert!(!delivers_input(&first_only, None, &plan(true)));
     assert!(delivers_input(&one, None, &plan(true)));
     assert!(delivers_input(&answered, None, &plan(false)));
+}
+
+// Given: the reason a finished run is blocked, as a lane root's Failed report quotes it
+// When: the report's summary is made
+// Then: the whole reason, with what to do next, is within the 256 bytes a preview shows
+#[test]
+fn the_blocked_reason_and_the_way_on_fit_the_report_preview() {
+    assert!(BLOCKED.len() <= 219, "{}", BLOCKED.len());
+    let summary = storage::lane_delivery::restore_refused_summary("run-x", BLOCKED);
+    assert!(summary[..256].contains(BLOCKED), "{summary}");
+    assert!(
+        UNCONFIRMED_CONTINUE.contains("Press Continue with an empty composer on the root again")
+    );
 }

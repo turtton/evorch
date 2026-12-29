@@ -1,5 +1,6 @@
 //! No public terminal state until the old incarnation can no longer affect its successor.
 use super::LoopState;
+use crate::end_cause::EndCause;
 use crate::runtime::TerminalSnapshot;
 use event_bus::LifecycleEvent;
 
@@ -98,8 +99,9 @@ impl LoopState {
                         self.finalization_error(format!(
                             "terminal context snapshot failed: {error}"
                         ));
-                        self.persistence_failure
-                            .get_or_insert_with(|| error.to_string());
+                        self.persistence_failure.get_or_insert_with(|| {
+                            EndCause::from_snapshot(&error, self.intent_activity_failed.get())
+                        });
                     }
                     (
                         crate::checkpoint::SnapshotReference::none(
@@ -128,7 +130,7 @@ impl LoopState {
                 "unobserved shell effects require a durable terminal snapshot; resources retained";
             // This replaces the reason set above, so it has to keep the storage error.
             self.finalization_error(match &self.persistence_failure {
-                Some(cause) => format!("{refused}: {cause}"),
+                Some(cause) => format!("{refused}: {}", cause.text),
                 None => refused.into(),
             });
         }
@@ -142,7 +144,9 @@ impl LoopState {
                 self.interrupted() != Some(crate::InterruptKind::Cancel),
                 self.lane_failure
                     .map(crate::sdk_finished::LaneContinuationFailure::summary),
-                self.persistence_failure.as_deref(),
+                self.persistence_failure
+                    .as_ref()
+                    .map(|cause| cause.text.as_str()),
             )
         {
             runtime.lane_delivery_diagnostic(
@@ -170,20 +174,6 @@ impl LoopState {
         };
         if released {
             self.release_scratch_usage();
-        }
-        if !self.benchmark_replay
-            && let Some(checkpoint) = &self.benchmark
-            && let Some(runtime) = self.shared.runtime.upgrade()
-            && let Some(recording) = runtime.benchmark_recording.get()
-        {
-            let result = self.channels.result_tx.borrow().clone();
-            if let Err(error) = recording
-                .recorder
-                .completed(checkpoint, self.phase(), result.as_deref())
-                .await
-            {
-                self.finalization_error(format!("benchmark completion recording failed: {error}"));
-            }
         }
         if let Some(runtime) = self.runtime()
             && runtime.shared.quiesce.strict_restart_accounting()

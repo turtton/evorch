@@ -3,8 +3,8 @@
 //! the root redoes it once from the host's own record. The interruptions are made by rejecting
 //! the host's own writes in its database.
 use super::finished_continuation::{
-    FIRST_REQUEST_HEADING, continue_with, error_reason, intent_bytes, occurrences,
-    press_continue_on, stopped_chat, unanswered_root,
+    CONTINUE_TEXT, FIRST_REQUEST_HEADING, continue_with, error_reason, intent_bytes, occurrences,
+    press_continue_on, saved_blocks, stopped_chat, unanswered_root,
 };
 use super::*;
 use claude_agent_sdk_support::finished_continuation::{Start, assert_continued};
@@ -459,4 +459,35 @@ async fn a_staged_mark_whose_boundary_proof_fails_is_refused_and_left_as_it_was(
     assert!(reason.contains("does not match the history"), "{reason}");
     rig.settle().await;
     assert_eq!(Untouched::of(&rig, run), untouched);
+}
+
+// Given: a stopped SDK root whose continuation a Continue started, interrupted before its
+//        checkpoint is committed
+// When: its user presses Continue again
+// Then: it is redone once from the same fixed input, under the full cache gate
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boundary_a_continue_started_is_redone_once_by_a_continue() {
+    let (rig, _, run) = stopped_chat().await;
+    let start = Start::of(&rig, run);
+    let mut events = rig.bus.subscribe();
+    reject_commit(&rig);
+    press(&rig.runtime, run).expect("the Continue is taken");
+    error_reason(&mut events, run).await;
+    rig.settle().await;
+    accept_writes(&rig);
+    assert_eq!(mark(&rig)["finished"]["stage"], "staged");
+    let prompt = mark(&rig)["finished"]["input"]["prompt_id"].clone();
+    assert!(
+        prompt.as_str().unwrap().starts_with("continue-input:"),
+        "{prompt}"
+    );
+    assert_eq!(rig.mock.requests().len(), start.before);
+
+    press_continue_on(&rig.runtime, run);
+
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    assert_eq!(saved_blocks(&rig, run, CONTINUE_TEXT), 1);
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, true).await;
+    assert_eq!(occurrences(&texts, CONTINUE_TEXT), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "結果不明"), 1, "{texts:?}");
 }

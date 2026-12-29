@@ -572,6 +572,7 @@ impl Viewer<'_, '_> {
             &mut self.conversation.questions,
             self.io.cache,
             self.io.connected,
+            self.selection,
             self.effects,
         );
     }
@@ -913,6 +914,7 @@ impl TabViewer for Viewer<'_, '_> {
                     self.conversation,
                     self.io.cache,
                     self.io.connected,
+                    self.selection,
                     self.effects,
                 ) {
                     self.pass.navigate(navigation);

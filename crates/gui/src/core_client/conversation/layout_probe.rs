@@ -15,6 +15,9 @@ pub(in crate::core_client) enum Slot {
     Dock,
     /// The conversation log.
     Log,
+    /// The references of the lane card. The card is drawn before the panels are reset, so
+    /// this one is not forgotten with them.
+    LaneRefs,
 }
 
 #[cfg(any(test, feature = "test-support"))]

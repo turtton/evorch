@@ -16,18 +16,15 @@ fn name(preset: ThemePreset) -> &'static str {
         ThemePreset::Graphite => "graphite",
         ThemePreset::HighContrast => "high_contrast",
         ThemePreset::TokyoNight => "tokyo_night",
+        ThemePreset::CatppuccinMocha => "catppuccin_mocha",
     }
 }
 
 /// The preset a name stands for; nothing for a name this version does not know.
 pub fn parse(text: &str) -> Option<ThemePreset> {
-    [
-        ThemePreset::Graphite,
-        ThemePreset::HighContrast,
-        ThemePreset::TokyoNight,
-    ]
-    .into_iter()
-    .find(|preset| name(*preset) == text.trim())
+    ThemePreset::ALL
+        .into_iter()
+        .find(|preset| name(*preset) == text.trim())
 }
 
 /// The preset the person chose last, read from `localStorage`.
@@ -60,16 +57,16 @@ mod tests {
     use super::*;
 
     // Given: every preset
-    // Then: its name reads back as it, and an unknown name reads as nothing
+    // Then: its name reads back as it, a name a browser already holds keeps its preset, and an
+    //       unknown name reads as nothing
     #[test]
     fn a_preset_is_read_back_from_its_name() {
-        for preset in [
-            ThemePreset::Graphite,
-            ThemePreset::HighContrast,
-            ThemePreset::TokyoNight,
-        ] {
+        for preset in ThemePreset::ALL {
             assert_eq!(parse(name(preset)), Some(preset));
         }
+        assert_eq!(parse("graphite"), Some(ThemePreset::Graphite));
+        assert_eq!(parse("high_contrast"), Some(ThemePreset::HighContrast));
+        assert_eq!(parse("tokyo_night"), Some(ThemePreset::TokyoNight));
         assert_eq!(parse("light"), None);
         assert_eq!(parse(""), None);
     }

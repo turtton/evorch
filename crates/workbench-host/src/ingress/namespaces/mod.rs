@@ -37,6 +37,7 @@ mod memory;
 mod projection;
 mod pull_requests;
 mod questions;
+pub(crate) mod refs;
 mod settings;
 pub(crate) mod workspace;
 
@@ -111,9 +112,9 @@ impl CommandHost {
             Query::Conversation(q) => self.conversation_query(query, q),
             Query::Workspace(q) => self.workspace_query(query, q),
             Query::Execution(q) => self.execution_query(query, q, provenance),
-            Query::Questions(q) => self.questions_query(query, q),
+            Query::Questions(q) => self.questions_query(query, q, provenance),
             Query::Approvals(q) => self.approvals_query(query, q, provenance),
-            Query::Lanes(q) => self.lanes_query(q),
+            Query::Lanes(q) => self.lanes_query(q, provenance),
             Query::Lifecycle(q) => self.lifecycle_query(query, q),
             Query::Projection(q) => self.projection_query(session, query, q),
             Query::Settings(q) => self.settings_query(query, q),

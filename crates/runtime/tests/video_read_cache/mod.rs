@@ -91,7 +91,6 @@ pub(super) struct World {
     pub(super) storage: storage::Storage,
     storage_config: storage::StorageConfig,
     config: Config,
-    benchmark: bool,
     root: PathBuf,
     runtime: AgentRuntime,
     receiver: EventReceiver,
@@ -107,7 +106,6 @@ fn build_runtime(
     storage_config: &storage::StorageConfig,
     storage: &storage::Storage,
     bus: Arc<EventBus>,
-    benchmark: bool,
 ) -> AgentRuntime {
     let runtime = runtime::compose_runtime(RuntimeComposition {
         model_catalog_dir: Some(test_support::model_catalog_dir()),
@@ -126,20 +124,6 @@ fn build_runtime(
     .with_run_store(runtime::RunStore::open(storage_config, storage.handle()).unwrap())
     .with_compaction(config.compaction.clone())
     .with_sandbox_root(root.to_path_buf());
-    let runtime = if benchmark {
-        runtime
-            .with_benchmark_recorder(
-                runtime::benchmark::BenchmarkSelector {
-                    role: Role::Reviewer,
-                    category: None,
-                    occurrence: 1,
-                },
-                Arc::new(NoRecorder),
-            )
-            .unwrap()
-    } else {
-        runtime
-    };
     runtime.set_project_root(root.to_path_buf()).unwrap();
     runtime
 }
@@ -149,13 +133,12 @@ fn world(
     astra: impl FnOnce(&str) -> Vec<ScriptedResponse>,
     plain: impl FnOnce(&str) -> Vec<ScriptedResponse>,
 ) -> World {
-    world_with("", false, None, astra, plain)
+    world_with("", None, astra, plain)
 }
 
 /// [`world`] with more configuration (whole tables) appended to the project's.
 fn world_with(
     extra_config: &str,
-    benchmark: bool,
     plain_window: Option<u64>,
     astra: impl FnOnce(&str) -> Vec<ScriptedResponse>,
     plain: impl FnOnce(&str) -> Vec<ScriptedResponse>,
@@ -223,14 +206,13 @@ summarizer = "structural"
         ..Default::default()
     };
     let storage = storage::Storage::open(storage_config.clone()).unwrap();
-    let runtime = build_runtime(&root, &config, &storage_config, &storage, bus, benchmark);
+    let runtime = build_runtime(&root, &config, &storage_config, &storage, bus);
     make_clip(&root.join("clip.mp4"));
     World {
         _directory: directory,
         storage,
         storage_config,
         config,
-        benchmark,
         root,
         runtime,
         receiver,
@@ -285,7 +267,6 @@ impl World {
             &self.storage_config,
             &self.storage,
             bus,
-            self.benchmark,
         );
     }
 
@@ -614,16 +595,5 @@ pub(super) fn config_on(profile: &str, model: &str) -> RunConfig {
             speed: Default::default(),
         }),
         ..keep_alive()
-    }
-}
-
-/// A benchmark recorder for a selector no run matches: the runtime is in benchmark mode and
-/// records nothing.
-struct NoRecorder;
-
-#[async_trait::async_trait]
-impl runtime::benchmark::BenchmarkRecorder for NoRecorder {
-    async fn capture(&self, _: &runtime::benchmark::BenchmarkCheckpoint) -> Result<(), String> {
-        Ok(())
     }
 }
