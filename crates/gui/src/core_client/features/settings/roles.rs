@@ -3,6 +3,7 @@
 //! warnings, and the role picked in the table edited in the pane beside it. Save and Discard
 //! are for that one role.
 
+use super::reorder::{Reorder, move_entry};
 use super::rows::{
     block_title, chip, click_row, error_chip, muted_chip, named_combo, named_row, route_chip,
     warning_chip,
@@ -517,8 +518,8 @@ struct Chain<'a> {
     fallbacks: bool,
 }
 
-/// One chain: each entry on a row with its route, its effort and the arrows and trash that
-/// reorder and remove it, and under it what it resolves to. The head may name a route that
+/// One chain: each entry on a row with the handle that reorders it, its route and its effort,
+/// under it what it resolves to, and the trash that removes it. The head may name a route that
 /// does not exist yet; the fallbacks pick from the ones that do. With two or more entries
 /// the chain cannot be emptied (inherited), so it is not deleted by accident.
 fn chain_editor(
@@ -539,7 +540,10 @@ fn chain_editor(
     let count = models.len();
     let mut head = models.first().map(|entry| entry.route.clone());
     let can_inherit = count <= 1;
+    let mut reorder = Reorder::new(ui.scope_id().with(("chain", name)), count);
+    let top = ui.cursor().top();
     ui.horizontal(|ui| {
+        reorder.handle(ui, name);
         ui.label(muted("1"));
         let combo = egui::ComboBox::from_id_salt((name, "head"))
             .width(190.0)
@@ -571,19 +575,19 @@ fn chain_editor(
         (Some(_), Some(_)) => {}
     }
     resolved_line(ui, models.first(), context);
-    let mut movement = None;
     let mut removal = None;
     let count = models.len();
     if stages && let Some(entry) = models.first_mut() {
         stage_choice(ui, name, entry, count == 1);
     }
     if count > 0 {
-        arrows(ui, name, 0, count, &mut movement, &mut removal);
+        trash(ui, name, 0, count, &mut removal);
     }
     for (index, entry) in models.iter_mut().enumerate().skip(1) {
         let entry_name = format!("{name} fallback {index}");
         ui.push_id(&entry_name, |ui| {
             ui.horizontal(|ui| {
+                reorder.handle(ui, &entry_name);
                 ui.label(muted((index + 1).to_string()));
                 let combo = egui::ComboBox::from_id_salt(&entry_name)
                     .width(190.0)
@@ -601,10 +605,11 @@ fn chain_editor(
                 stage_choice(ui, &entry_name, entry, index + 1 == count);
             }
         });
-        arrows(ui, &entry_name, index, count, &mut movement, &mut removal);
+        trash(ui, &entry_name, index, count, &mut removal);
     }
-    if let Some((from, to)) = movement {
-        models.swap(from, to);
+    let area = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom());
+    if let Some((from, to)) = reorder.finish(ui, area) {
+        move_entry(models, from, to);
     } else if let Some(index) = removal {
         models.remove(index);
     }
@@ -679,32 +684,16 @@ fn stage_choice(ui: &mut egui::Ui, name: &str, entry: &mut ChainEntryConfig, las
     });
 }
 
-/// The ↑ ↓ and trash of one entry, on a line of their own under its resolved target so the
-/// row itself stays short.
-fn arrows(
-    ui: &mut egui::Ui,
-    name: &str,
-    index: usize,
-    count: usize,
-    movement: &mut Option<(usize, usize)>,
-    removal: &mut Option<usize>,
-) {
+/// The trash of one entry, on a line of its own under its resolved target so the row itself
+/// stays short.
+fn trash(ui: &mut egui::Ui, name: &str, index: usize, count: usize, removal: &mut Option<usize>) {
+    // The only entry is removed by choosing to inherit, not here.
+    if index == 0 && count == 1 {
+        return;
+    }
     ui.horizontal(|ui| {
         ui.add_space(SP_4);
-        ui.add_enabled_ui(index > 0, |ui| {
-            if icon_button(ui, icons::ARROW_UP, &format!("Move {name} up")).clicked() {
-                *movement = Some((index, index - 1));
-            }
-        });
-        ui.add_enabled_ui(index + 1 < count, |ui| {
-            if icon_button(ui, icons::ARROW_DOWN, &format!("Move {name} down")).clicked() {
-                *movement = Some((index, index + 1));
-            }
-        });
-        // The only entry is removed by choosing to inherit, not here.
-        if (index > 0 || count > 1)
-            && icon_button(ui, icons::TRASH, &format!("Remove {name}")).clicked()
-        {
+        if icon_button(ui, icons::TRASH, &format!("Remove {name}")).clicked() {
             *removal = Some(index);
         }
     });

@@ -665,7 +665,7 @@ impl AgentRuntime {
                 descriptions: Some(&descriptions),
                 skills: shared.skills.is_some(),
                 child: parent.is_some(),
-                web: self.web_tools_enabled(),
+                web: self.web_tools_in_catalog(Some(input)),
                 artifacts: self.artifact_pages().is_some(),
                 run_js: self.run_js_in_catalog(Some(input), role, config.category.as_deref()),
                 run_js_settings: &settings,

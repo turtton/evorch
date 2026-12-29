@@ -1865,13 +1865,14 @@ async fn run_step(
         }
     };
     let first_request = unsent.is_some();
-    // A normal turn of a session with a confirmed position is recorded durably before anything of
-    // it is written: a stop after this leaves a record that is never resumed or summarized, so
-    // the turn is never sent a second time. A failure here sends nothing.
+    // A normal turn of a session with a position (a confirmed one, or the empty one of a session
+    // started from nothing) is recorded durably before anything of it is written: a stop after
+    // this leaves a record that is never resumed or summarized, so the turn is never sent a
+    // second time. A failure here sends nothing.
     if records_turn(
         first_request,
         release.is_some(),
-        session.sdk.is_some(),
+        session.turn_base().is_some(),
         matches!(plan.input, Input::Turn { .. }),
     ) {
         if let Err(error) = record_turn(&mut session) {
@@ -1937,7 +1938,13 @@ async fn run_step(
                 .bridge()
                 .send_turn_blocks(&turn_id, &content)
                 .await
-                .map_err(|error| write_failure(unsent.as_ref(), InputKind::Turn, error))?;
+                .map_err(|error| {
+                    let failure = write_failure(unsent.as_ref(), InputKind::Turn, error);
+                    if failure.unknown.is_none() {
+                        forget_unprocessed_first_turn(&session);
+                    }
+                    failure
+                })?;
             images.expect(&turn_id, &sent);
         }
         Input::Results { results, queued } => {
@@ -1993,6 +2000,9 @@ async fn run_step(
             });
         }
         Err(failure) => {
+            if failure.rejection.is_some() || failure.api_refused {
+                forget_unprocessed_first_turn(&session);
+            }
             return Err(mark_unknown(
                 after_refusal(step, session, unsent, ground, failure).await,
                 input,
@@ -2020,8 +2030,9 @@ async fn run_step(
 }
 
 /// Whether a request is recorded durably as about to be sent (see [`RunSession::begin_turn`]): an
-/// ordinary turn (not a boundary's first request, a release or a tool result) of a session whose
-/// record holds a confirmed SDK position that a restart could resume from.
+/// ordinary turn (not a boundary's first request, a release or a tool result) of a session with a
+/// position ([`RunSession::turn_base`]): a confirmed one, or the empty one of a session started
+/// from nothing, whose first request would otherwise leave no record for the next core.
 const fn records_turn(
     first_request: bool,
     releasing: bool,
@@ -2039,6 +2050,22 @@ fn record_turn(session: &mut RunSession) -> std::io::Result<()> {
         ));
     }
     session.begin_turn()
+}
+
+/// Removes the record a session started from nothing made of its first turn, for a turn known not
+/// to have been processed: the next attempt or role-chain member of the run then starts as if
+/// this session had never been. A record that cannot be removed stays, and nothing is sent again.
+fn forget_unprocessed_first_turn(session: &RunSession) {
+    if session.in_flight.is_none() || session.sdk.is_some() {
+        return;
+    }
+    if let Err(error) = session.record_dir().remove_record() {
+        tracing::warn!(
+            %error,
+            run = %session.identity.run_id,
+            "the record of a refused first turn could not be removed"
+        );
+    }
 }
 
 const REJECTION_NOT_RELEASED: &str = "holds an SDK rejection that has not been released";
@@ -4565,6 +4592,8 @@ enum Position {
 
 /// Why a batch outside the catalog is not held. The order is the priority: the first one is
 /// what the run's terminal reason names, the diagnostic names all of them.
+/// [`Self::MixedBatch`] stands alone: that batch is refused before the hold is judged, and its
+/// diagnostic counts and names only its calls outside the catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HoldBlock {
     UnverifiedBuild,
@@ -4572,6 +4601,7 @@ enum HoldBlock {
     BoundaryUnconfirmed,
     NoConfirmedPosition,
     ConsecutiveLimit,
+    MixedBatch,
 }
 
 impl HoldBlock {
@@ -4582,6 +4612,7 @@ impl HoldBlock {
             Self::BoundaryUnconfirmed => "boundary_unconfirmed",
             Self::NoConfirmedPosition => "no_confirmed_position",
             Self::ConsecutiveLimit => "consecutive_limit",
+            Self::MixedBatch => "mixed_batch",
         }
     }
 }
@@ -4902,6 +4933,31 @@ fn report_foreign(
     }
 }
 
+/// The step of a run's finished inference. A refused mixed batch is reported first, so that the
+/// names outside the catalog can be read from the record; the refusal itself is unchanged.
+fn step_of_answer(
+    run_id: &str,
+    content: &[serde_json::Value],
+    stop_reason: Option<&str>,
+    usage: &serde_json::Value,
+    tools: &[crate::ToolSpec],
+    policy: &ForeignPolicy<'_>,
+) -> Result<convert::Step, ProviderError> {
+    convert::step_of_run(content, stop_reason, usage, tools).map_err(|refused| {
+        if !refused.mixed.is_empty() {
+            report_foreign(
+                run_id,
+                policy,
+                "refused",
+                &[HoldBlock::MixedBatch],
+                &refused.mixed,
+                tools,
+            );
+        }
+        refused.error
+    })
+}
+
 /// A rejected batch whose result the bridge has yet to report: nothing but that report (and the
 /// plan window's observation) may come from the session until it does.
 struct AwaitingRejection {
@@ -5080,7 +5136,14 @@ async fn pump(
                     )
                     .into());
                 }
-                let step = convert::step_of_run(&content, stop_reason.as_deref(), &usage, tools)?;
+                let step = step_of_answer(
+                    run_id,
+                    &content,
+                    stop_reason.as_deref(),
+                    &usage,
+                    tools,
+                    &foreign,
+                )?;
                 if !step.foreign.is_empty() {
                     let blocks = foreign.facts.blocks();
                     if !blocks.is_empty() {
@@ -5333,13 +5396,13 @@ mod tests {
         }
     }
 
-    // Given: an ordinary turn of a session with a confirmed position, and the same request as a
-    //        boundary's first request, a release, or a tool result, and without a position
+    // Given: an ordinary turn of a session with a position (a confirmed one, or the empty one of
+    //        a session started from nothing), and the same request as a boundary's first request,
+    //        a release, or a tool result, and without a position
     // When: it is asked whether the request is recorded durably before it is sent
     // Then: only the ordinary turn with a position is
     #[test]
-    fn only_an_ordinary_turn_of_a_session_with_a_confirmed_position_is_recorded_before_it_is_sent()
-    {
+    fn only_an_ordinary_turn_of_a_session_with_a_position_is_recorded_before_it_is_sent() {
         assert!(records_turn(false, false, true, true));
         assert!(
             !records_turn(true, false, true, true),
@@ -5348,7 +5411,7 @@ mod tests {
         assert!(!records_turn(false, true, true, true), "a release");
         assert!(
             !records_turn(false, false, false, true),
-            "no position to resume from"
+            "a resumed session without a position"
         );
         assert!(!records_turn(false, false, true, false), "a tool result");
     }
@@ -7091,6 +7154,80 @@ mod tests {
         assert!(line.contains("reason=consecutive_limit"), "{line}");
         assert!(line.contains(" call8=bare:t7 more=4"), "{line}");
         assert!(!line.contains("call9="), "{line}");
+    }
+
+    // Given: a batch of a host call and more calls outside the catalog than a diagnostic names,
+    // one of them with a long name, and a batch refused for its shape only
+    // When: the run's step is built
+    // Then: both are refused with the text of before; only the mixed one is told to the bus,
+    // once, with the bounded names outside the catalog and no host call, input or ID
+    #[test]
+    fn a_refused_mixed_batch_names_only_its_calls_outside_the_catalog() {
+        let bus = EventBus::new(16);
+        let mut events = bus.subscribe();
+        let policy = ForeignPolicy {
+            facts: facts(Origin::Live, InputKind::Turn, Position::Confirmed),
+            catalog_digest: "0123456789abcdef",
+            bus: Some(&bus),
+        };
+        let tools = [tool("read")];
+        let call = |id: &str, name: &str| {
+            json!({"type": "tool_use", "id": id, "name": name,
+                   "input": {"path": "/secret/input"}})
+        };
+        let refused = |content: &[serde_json::Value]| {
+            step_of_answer(
+                "run-1",
+                content,
+                Some("tool_use"),
+                &json!({}),
+                &tools,
+                &policy,
+            )
+            .expect_err("refused")
+            .to_string()
+        };
+
+        let long = "n".repeat(200);
+        let mut mixed = vec![
+            call("toolu_0", "mcp__evorch__read"),
+            call("toolu_1", "Bash"),
+            call("toolu_2", &long),
+        ];
+        mixed.extend((3..11).map(|n| call(&format!("toolu_{n}"), &format!("t{n}"))));
+        assert_eq!(
+            refused(&mixed),
+            "request failed: Claude Agent SDK backend: a tool batch mixes calls of the host \
+             catalog with calls outside it"
+        );
+        let shape = refused(&[call("toolu_1", "Bash"), call("toolu_1", "Task")]);
+        assert!(shape.contains("not of the shape"), "{shape}");
+
+        let details: Vec<String> = events
+            .drain_pending_snapshot()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                event_bus::EventKind::Diagnostic(diagnostic) => {
+                    assert_eq!(
+                        diagnostic.code,
+                        event_bus::event::diagnostic_codes::PROVIDER_TOOL_OUTSIDE_CATALOG
+                    );
+                    assert_eq!(diagnostic.run_id.as_deref(), Some("run-1"));
+                    Some(diagnostic.detail)
+                }
+                _ => None,
+            })
+            .collect();
+        let cut = format!("{}~", "n".repeat(DIAGNOSTIC_NAME_BYTES - 1));
+        assert_eq!(
+            details,
+            [format!(
+                "outcome=refused reason=mixed_batch origin=live input=turn position=confirmed \
+                 streak=0 build=pinned catalog=0123456789ab tools=1 calls=10 \
+                 call1=builtin:Bash call2=bare:{cut} call3=bare:t3 call4=bare:t4 \
+                 call5=bare:t5 call6=bare:t6 call7=bare:t7 call8=bare:t8 more=2"
+            )]
+        );
     }
 
     /// The text the run ends with for a provider error, as the runtime composes it for one

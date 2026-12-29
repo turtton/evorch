@@ -5,14 +5,15 @@
 //! restart of such a Worker are no tool boundary, the successor sends the predecessor's tools
 //! and the cache prefix is reused. Everything from the capture to the activation is the
 //! production path; the candidate is the one the successor builds, not a copy.
+//!
+//! The same restarts serve the Agent web tools switch (`web_tools_settings`).
 use super::planner_scratch::DirectFactory;
 use super::*;
 use storage::recovery::restart::RestartMutation;
 
-const RESTART: &str = "run-js-settings";
-const THREAD: &str = "run-js-thread";
+const RESTART: &str = "tool-settings";
+const THREAD: &str = "tool-settings-thread";
 const RUN_JS: &str = "run_js";
-const REFUSED: &str = "run_js is not enabled";
 
 fn tool_names(request: &Value) -> Vec<String> {
     request["tools"]
@@ -30,8 +31,51 @@ fn tool_names(request: &Value) -> Vec<String> {
         .collect()
 }
 
-fn offers_run_js(request: &Value) -> bool {
-    tool_names(request).iter().any(|name| name == RUN_JS)
+/// What the switch under test is set to, in one process.
+#[derive(Clone, Copy)]
+pub(super) enum Setting {
+    RunJs(bool, &'static [&'static str]),
+    WebTools(bool),
+}
+
+impl Setting {
+    fn apply(self, runtime: &AgentRuntime) {
+        match self {
+            Self::RunJs(enabled, scopes) => run_js(runtime, enabled, scopes),
+            Self::WebTools(enabled) => runtime.set_web_tools_enabled(enabled),
+        }
+    }
+
+    /// The tools the switch adds to a run's list.
+    fn tools(self) -> &'static [&'static str] {
+        match self {
+            Self::RunJs(..) => &[RUN_JS],
+            Self::WebTools(_) => &["web_search", "web_fetch"],
+        }
+    }
+
+    /// The call a run that kept the tools makes after the restart, and why it is refused.
+    fn refused_call(self) -> (&'static str, Value, &'static str) {
+        match self {
+            Self::RunJs(..) => (RUN_JS, json!({"code": "1"}), "run_js is not enabled"),
+            Self::WebTools(_) => (
+                "web_search",
+                json!({"query": "evorch"}),
+                "Web tools are disabled",
+            ),
+        }
+    }
+}
+
+/// Every tool of the switch is in `names`, or none is, as `offered` says.
+fn assert_offers(names: &[String], setting: Setting, offered: bool, label: &str) {
+    for tool in setting.tools() {
+        assert_eq!(
+            names.iter().any(|name| name == tool),
+            offered,
+            "{label}: {tool} in {names:?}"
+        );
+    }
 }
 
 /// The text of the ToolResult of `call_id` in `request`, whatever the wire.
@@ -83,7 +127,7 @@ fn run_js(runtime: &AgentRuntime, enabled: bool, scopes: &[&str]) {
 }
 
 fn sandboxed(h: &Harness) -> Sandboxed {
-    let root = h._directory.path().join("run-js-project");
+    let root = h._directory.path().join("tool-settings-project");
     std::fs::create_dir_all(&root).unwrap();
     Sandboxed {
         root,
@@ -96,7 +140,7 @@ fn process(
     current: &Config,
     storage: &storage::Storage,
     config: &storage::StorageConfig,
-    run_js_setting: (bool, &[&str]),
+    setting: Setting,
 ) -> (AgentRuntime, EventReceiver) {
     let (runtime, _, events) = build_process(
         h,
@@ -110,35 +154,35 @@ fn process(
         Some(sandboxed(h)),
         true,
     );
-    run_js(&runtime, run_js_setting.0, run_js_setting.1);
+    setting.apply(&runtime);
     (runtime, events)
 }
 
-struct Case {
-    label: &'static str,
-    before: (bool, &'static [&'static str]),
-    after: (bool, &'static [&'static str]),
-    /// Whether the run's first request carried run_js: then it carries it ever after.
-    offered: bool,
+pub(super) struct Case {
+    pub(super) label: &'static str,
+    pub(super) before: Setting,
+    pub(super) after: Setting,
+    /// Whether the run's first request carried the tools: then it carries them ever after.
+    pub(super) offered: bool,
 }
 
 const CASES: [Case; 3] = [
     Case {
         label: "on to off",
-        before: (true, &["worker:conversation"]),
-        after: (false, &["worker:conversation"]),
+        before: Setting::RunJs(true, &["worker:conversation"]),
+        after: Setting::RunJs(false, &["worker:conversation"]),
         offered: true,
     },
     Case {
         label: "off to on",
-        before: (false, &["worker:conversation"]),
-        after: (true, &["worker:conversation"]),
+        before: Setting::RunJs(false, &["worker:conversation"]),
+        after: Setting::RunJs(true, &["worker:conversation"]),
         offered: false,
     },
     Case {
         label: "scope removed",
-        before: (true, &["worker:conversation"]),
-        after: (true, &["worker:quick"]),
+        before: Setting::RunJs(true, &["worker:conversation"]),
+        after: Setting::RunJs(true, &["worker:quick"]),
         offered: true,
     },
 ];
@@ -146,8 +190,9 @@ const CASES: [Case; 3] = [
 fn script(case: &Case) -> Vec<ScriptedResponse> {
     let mut script = vec![text_response("completed")];
     if case.offered {
+        let (tool, input, _) = case.before.refused_call();
         script.extend([
-            call("js-1", RUN_JS, json!({"code": "1"})),
+            call("refused-1", tool, input),
             text_response("after the refusal"),
         ]);
     } else {
@@ -165,7 +210,7 @@ fn assert_unchanged_catalog(case: &Case, wire: Wire, h: &Harness, events: &[Even
     assert_eq!(usage.len(), requests.len(), "{label}");
     // The tools are the ones the predecessor sent, whatever the setting says now.
     for request in &requests {
-        assert_eq!(offers_run_js(request), case.offered, "{label}");
+        assert_offers(&tool_names(request), case.before, case.offered, &label);
         assert_eq!(request["tools"], requests[0]["tools"], "{label}");
     }
     for index in [1, 2] {
@@ -181,9 +226,11 @@ fn assert_unchanged_catalog(case: &Case, wire: Wire, h: &Harness, events: &[Even
         );
     }
     if case.offered {
+        let (.., refused) = case.before.refused_call();
+        let result = result_text(&requests[2], "refused-1");
         assert!(
-            result_text(&requests[2], "js-1").contains(REFUSED),
-            "{label}: the call the setting no longer allows is refused"
+            result.contains(refused),
+            "{label}: the call the setting no longer allows is refused: {result}"
         );
     }
 }
@@ -197,7 +244,7 @@ async fn a_planned_restart_keeps_the_tools_a_run_sent_whatever_run_js_says_now()
     }
 }
 
-async fn planned(wire: Wire, case: &Case) {
+pub(super) async fn planned(wire: Wire, case: &Case) {
     let label = format!("{} {}", wire.path(), case.label);
     let h = harness_with_wire(
         wire,
@@ -211,7 +258,7 @@ async fn planned(wire: Wire, case: &Case) {
     );
     let current = settings(&h);
     let config = storage::StorageConfig {
-        db_path: h._directory.path().join("run-js-settings.db"),
+        db_path: h._directory.path().join("tool-settings.db"),
         ..Default::default()
     };
     let storage = storage::Storage::open(config.clone()).unwrap();
@@ -222,7 +269,7 @@ async fn planned(wire: Wire, case: &Case) {
     let mut all = through_phase(&mut events, run, AgentRunPhase::Waiting).await;
     let first = bodies(&h);
     assert_eq!(first.len(), 1, "{label}");
-    assert_eq!(offers_run_js(&first[0]), case.offered, "{label}");
+    assert_offers(&tool_names(&first[0]), case.before, case.offered, &label);
 
     let recipes = BTreeMap::from([(
         run,
@@ -249,19 +296,22 @@ async fn planned(wire: Wire, case: &Case) {
         .unwrap()
         .provider_input
         .unwrap();
-    assert_eq!(
-        saved.request.tools.iter().any(|tool| tool.name == RUN_JS),
-        case.offered,
-        "{label}: before the setting changes"
-    );
+    let saved: Vec<String> = saved
+        .request
+        .tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert_offers(&saved, case.before, case.offered, &label);
     let mut metadata = support::fixture_restart_metadata(RESTART);
     metadata.old_builtin_tool_names = old.restart_builtin_tool_names();
+    let registered = &metadata.old_builtin_tool_names;
     assert!(
-        metadata
-            .old_builtin_tool_names
+        case.before
+            .tools()
             .iter()
-            .any(|name| name == RUN_JS),
-        "{label}: the predecessor's executor registers run_js"
+            .all(|tool| registered.iter().any(|name| name == tool)),
+        "{label}: the predecessor's executor registers the tools: {registered:?}"
     );
     assert_eq!(
         metadata.old_build,
@@ -293,12 +343,13 @@ async fn planned(wire: Wire, case: &Case) {
 
     // The successor starts with the changed setting.
     let (restarted, mut events) = process(&h, &current, &storage, &config, case.after);
+    let registered = restarted.restart_builtin_tool_names();
     assert!(
-        restarted
-            .restart_builtin_tool_names()
+        case.after
+            .tools()
             .iter()
-            .any(|name| name == RUN_JS),
-        "{label}: the successor's executor registers run_js too"
+            .all(|tool| registered.iter().any(|name| name == tool)),
+        "{label}: the successor's executor registers the tools too: {registered:?}"
     );
     let db = storage::Database::open(&config).unwrap();
     let proof = support::inherited_fixture_proof(&db, &storage.handle())
@@ -377,7 +428,7 @@ async fn a_cold_restart_keeps_the_tools_a_run_sent_whatever_run_js_says_now() {
     }
 }
 
-async fn cold(wire: Wire, case: &Case) {
+pub(super) async fn cold(wire: Wire, case: &Case) {
     use core_instance::{ConfigIdentity, Instance, LaunchGuard};
     let label = format!("{} {} (cold)", wire.path(), case.label);
     let h = harness_with_wire(
@@ -392,7 +443,7 @@ async fn cold(wire: Wire, case: &Case) {
     );
     let current = settings(&h);
     let config = storage::StorageConfig {
-        db_path: h._directory.path().join("run-js-cold.db"),
+        db_path: h._directory.path().join("tool-settings-cold.db"),
         ..Default::default()
     };
     let storage = storage::Storage::open(config.clone()).unwrap();
@@ -401,7 +452,12 @@ async fn cold(wire: Wire, case: &Case) {
         .delegate_chat(THREAD, Role::Worker, "Keep the task".into(), run_config())
         .unwrap();
     let mut all = through_phase(&mut events, run, AgentRunPhase::Waiting).await;
-    assert!(offers_run_js(&bodies(&h)[0]), "{label}");
+    assert_offers(
+        &tool_names(&bodies(&h)[0]),
+        case.before,
+        case.offered,
+        &label,
+    );
 
     let dirs = test_socket_dir::SplitDir::new();
     let identity = ConfigIdentity::new(&dirs.path().join("config")).unwrap();
@@ -483,6 +539,10 @@ async fn cold(wire: Wire, case: &Case) {
     all.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
     new.send_message(run, "Follow up".into()).unwrap();
     all.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
+    if !case.offered {
+        new.send_message(run, "Once more".into()).unwrap();
+        all.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
+    }
     new.cancel(run).unwrap();
     new.wait(run).await.unwrap();
     drop(db);

@@ -86,7 +86,11 @@ fn dragged(
     state: FeatureReply,
 ) -> Harness<'static, Screen> {
     let mut screen = screen(Box::<LanesFeature>::default(), thread);
-    asked(&mut screen);
+    // The first list read is answered: a later refresh of the list waits for it.
+    let first = asked(&mut screen);
+    if thread.is_some() {
+        answer(&mut screen, tag_of(&first, is_list), lanes(vec![]));
+    }
     lanes_of(&mut screen).enqueue_sidebar(started("thread-l1", observed));
     let sent = asked(&mut screen);
     answer(&mut screen, tag_of(&sent, is_thread_state), state);

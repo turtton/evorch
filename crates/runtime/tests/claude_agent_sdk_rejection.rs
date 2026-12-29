@@ -1664,3 +1664,66 @@ async fn a_third_bare_catalog_name_in_a_row_is_refused_and_nothing_runs() {
         "{seen:?}"
     );
 }
+
+// Given: a chat whose model answers with a host call and a call of its own in one batch
+// When: the batch arrives
+// Then: the run ends with the refusal, nothing is run, released or recorded as a pair, and the
+// stored diagnostic names the call outside the catalog and no input.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_mixed_batch_leaves_its_outside_name_in_the_stored_diagnostic() {
+    let mut t = Scenario::start().await;
+    let config = storage::StorageConfig {
+        db_path: t.rig.dir.path().join("sdk-diagnostics.db"),
+        ..Default::default()
+    };
+    let mut recording = recorder::storage_bridge::OwnedStorageBridge::spawn(
+        t.rig.bus.clone(),
+        storage::Storage::open(config.clone()).unwrap(),
+        |handle| recorder::storage_bridge::StorageBridge::new(handle, "sdk-outside-mixed"),
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    let run = t.rig.chat("sdk-outside-mixed", "first question");
+    t.waiting(run).await;
+    t.rig
+        .runtime
+        .send_message(
+            run,
+            format!(
+                r#"go [call-many:[{{"name":"{READ}","input":{{"path":"a.txt"}}}},{{"name":"!Bash","input":{{"command":"ls"}}}}]]"#
+            ),
+        )
+        .unwrap();
+    let reason = ended_with(&mut t.events, run, AgentRunPhase::Error).await;
+    assert!(
+        reason.contains("a tool batch mixes calls of the host catalog with calls outside it"),
+        "{reason}"
+    );
+    t.rig.settle().await;
+    let wire = t.rig.mock.requests();
+    assert_eq!(wire.len(), 2, "nothing follows the refused batch");
+    assert_no_diag_in_wire(&wire);
+    assert_eq!(t.rig.executed.count(), 0, "nothing was run");
+    assert!(reserved_pairs(&t.history(run)).is_empty());
+    let seen = t.diagnostic_details(run);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].starts_with("outcome=refused reason=mixed_batch origin=live input=turn ")
+            && seen[0].ends_with(" calls=1 call1=builtin:Bash"),
+        "{seen:?}"
+    );
+
+    recording.flush().unwrap();
+    let inspected = storage::Database::open(&config)
+        .unwrap()
+        .inspect_run(&run.to_string(), false)
+        .unwrap();
+    let stored: Vec<&str> = inspected["diagnostics"]
+        .as_array()
+        .expect("the run's diagnostics")
+        .iter()
+        .filter(|event| event["payload"]["payload"]["code"] == "ProviderToolOutsideCatalog")
+        .filter_map(|event| event["payload"]["payload"]["detail"].as_str())
+        .collect();
+    assert_eq!(stored, seen, "{inspected}");
+}
