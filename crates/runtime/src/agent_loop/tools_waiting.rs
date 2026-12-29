@@ -301,8 +301,10 @@ impl LoopState {
     /// judgement is left to the request, exactly as without this step.
     ///
     /// A restored run that no restart activated and nothing else declared for (no restored
-    /// catalog evidence, no compaction mark) takes the same summary when its saved session was
-    /// started with another tool catalog and that is the only thing that differs (4).
+    /// catalog evidence, no compaction mark) takes the same summary for the finished batch its
+    /// user's wake proved unreturned, when the catalog is unchanged (and again, on its user's
+    /// next wake, after that summary was refused for the old session's stop), or when its saved
+    /// session was started with another tool catalog and that is the only thing that differs (4).
     ///
     /// A summary that cannot be made leaves the history as it was and ends the run with the
     /// reason; the run is not continued on a record that cannot be resumed.
@@ -331,17 +333,60 @@ impl LoopState {
                 },
                 evidence: None,
             };
-            match crate::compaction::probe_unactivated_finding(self, &probe).await {
-                Ok(Some(_)) => (
-                    vec![self.unactivated_restore_fact()],
-                    "session started with another tool catalog",
-                ),
-                Ok(None) => return true,
-                Err(error) => {
-                    tracing::debug!(run = %self.task.run_id, %error, "no catalog summary for the restored run");
-                    return true;
+            // A finished batch its user's wake proved unreturned is asked about first; a record
+            // that is not that case goes on to the catalog's question.
+            let unreturned = match self.unactivated_batch.take() {
+                Some(batch) => {
+                    let facts = [probe.clone(), batch.clone()];
+                    match crate::compaction::probe_unactivated_finding(self, &facts).await {
+                        Ok(Some(_)) => Some(batch),
+                        Ok(None) => None,
+                        Err(error) => {
+                            tracing::debug!(run = %self.task.run_id, %error, "no batch summary for the restored run");
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
+            if let Some(batch) = unreturned {
+                (
+                    vec![self.unactivated_restore_fact(), batch],
+                    "completed tool batch",
+                )
+            } else {
+                match crate::compaction::probe_unactivated_finding(
+                    self,
+                    std::slice::from_ref(&probe),
+                )
+                .await
+                {
+                    Ok(Some(_)) => (
+                        vec![self.unactivated_restore_fact()],
+                        "session started with another tool catalog",
+                    ),
+                    Ok(None) => return true,
+                    Err(error) => {
+                        tracing::debug!(run = %self.task.run_id, %error, "no catalog summary for the restored run");
+                        return true;
+                    }
                 }
             }
+        } else if self.resumed && self.sdk_boundary.held_batch_only() {
+            // The retry of a refused batch summary: the hold of this core carries the batch, and
+            // the provider holds the retry to the record the refusal verified.
+            if self.sdk_wake != crate::sdk_entry::Wake::Human
+                || crate::compaction::sdk_stopped::stopping_reason(self).is_some()
+            {
+                return true;
+            }
+            let Some(batch) = self.sdk_boundary.take_held_batch() else {
+                return true;
+            };
+            (
+                vec![self.unactivated_restore_fact(), batch],
+                "completed tool batch",
+            )
         } else {
             return true;
         };

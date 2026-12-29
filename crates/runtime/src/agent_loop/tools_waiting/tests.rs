@@ -1616,3 +1616,132 @@ async fn a_restored_wait_after_a_successful_report_resumes() {
         panic!("expected the wait's result: {after:?}");
     };
 }
+
+fn applied_batch() -> providers::sdk_boundary::BoundaryFact {
+    providers::sdk_boundary::BoundaryFact::CompletedBatch {
+        calls: vec!["call-1".into()],
+        stopped_at: providers::sdk_boundary::StopPoint::ToolsApplied,
+    }
+}
+
+/// Runs the restart's summary step while the run's own boundary stopped its SDK session and was
+/// not committed.
+async fn summarize_beside_a_stopped_boundary(state: &mut LoopState) -> bool {
+    use crate::compaction::sdk_stopped::RECORD;
+    RECORD.with(|record| {
+        *record.borrow_mut() = Some(Box::new(|_| {
+            Ok(Some(crate::agent_loop::sdk_recovery_gate_tests::held()))
+        }));
+    });
+    let continued = state.summarize_unreadable_restore().await;
+    RECORD.with(|record| *record.borrow_mut() = None);
+    continued
+}
+
+// Given: a restored run carrying the finished batch its user's wake proved unreturned, and a
+//        provider that finds the batch to be what the session cannot resume with
+// When: the restart's summary step runs
+// Then: the batch is asked about once and summarized on the ordinary restart path, with no
+//       question about the catalog alone
+#[tokio::test]
+async fn an_unreturned_batch_is_asked_about_and_summarized() {
+    use providers::sdk_boundary::BoundaryFactKind::{CompletedBatch, Unactivated};
+    let model = Finds::new(Ok(Some(providers::sdk_boundary::Finding::CatalogChanged)));
+    let (_dir, _runtime, mut state) = restored_with_nothing_declared(&model).await;
+    state.unactivated_batch = Some(applied_batch());
+
+    assert!(!state.summarize_unreadable_restore().await);
+
+    let facts = vec![Unactivated, CompletedBatch];
+    assert_eq!(model.questions(), [(true, facts.clone()), (false, facts)]);
+    assert_eq!(model.destinations(), 1);
+    assert_eq!(state.phase(), event_bus::AgentRunPhase::Error);
+}
+
+// Given: the same run, and a provider that finds nothing for the batch, or whose question fails
+// When: the restart's summary step runs
+// Then: the run goes on to the catalog's question and then to its own request, with nothing
+//       prepared
+#[tokio::test]
+async fn a_batch_with_no_finding_leaves_the_run_to_the_catalog_question() {
+    use providers::sdk_boundary::BoundaryFactKind::{CompletedBatch, Unactivated};
+    for finding in [
+        Ok(None),
+        Err("the pinned member is unavailable".to_string()),
+    ] {
+        let model = Finds::new(finding);
+        let (_dir, runtime, mut state) = restored_with_nothing_declared(&model).await;
+        state.unactivated_batch = Some(applied_batch());
+
+        assert!(state.summarize_unreadable_restore().await);
+
+        assert_eq!(
+            model.questions(),
+            [
+                (true, vec![Unactivated, CompletedBatch]),
+                (true, vec![Unactivated])
+            ]
+        );
+        assert_eq!((model.destinations(), model.prepared()), (0, 0));
+        runtime.cancel(state.caller_run_id()).unwrap();
+    }
+}
+
+// Given: a restored run with a finished batch to summarize, or with the batch a refused summary
+//        of this core kept, whose own boundary stopped the SDK session and was not committed
+// When: the restart's summary step runs
+// Then: nothing is asked: the stopped boundary is completed by the request first
+#[tokio::test]
+async fn a_stopped_boundary_comes_before_the_batch_summary() {
+    for held in [false, true] {
+        let model = Finds::new(Ok(Some(providers::sdk_boundary::Finding::CatalogChanged)));
+        let (_dir, runtime, mut state) = restored_with_nothing_declared(&model).await;
+        state.sdk_wake = crate::sdk_entry::Wake::Human;
+        if held {
+            state.sdk_boundary.declare_held(vec![applied_batch()]);
+        } else {
+            state.unactivated_batch = Some(applied_batch());
+        }
+
+        assert!(summarize_beside_a_stopped_boundary(&mut state).await);
+
+        assert!(model.questions().is_empty(), "held: {held}");
+        assert_eq!((model.destinations(), model.prepared()), (0, 0));
+        assert_eq!(state.sdk_boundary.held_batch_only(), held);
+        runtime.cancel(state.caller_run_id()).unwrap();
+    }
+}
+
+// Given: a restored run carrying the batch a refused summary of this core kept
+// When: the restart's summary step runs for its user's wake, and for anyone else's
+// Then: the user's wake retries the summary once, with no read-only question, and the batch is no
+//       longer held; anyone else's leaves it held and asks nothing
+#[tokio::test]
+async fn only_the_user_retries_a_held_batch_summary() {
+    use crate::sdk_entry::Wake;
+    use providers::sdk_boundary::BoundaryFactKind::{CompletedBatch, Unactivated};
+    for wake in [Wake::Human, Wake::Other] {
+        let model = Finds::new(Ok(Some(providers::sdk_boundary::Finding::CatalogChanged)));
+        let (_dir, runtime, mut state) = restored_with_nothing_declared(&model).await;
+        state.sdk_wake = wake;
+        state.sdk_boundary.declare_held(vec![applied_batch()]);
+
+        let continued = state.summarize_unreadable_restore().await;
+
+        if wake == Wake::Human {
+            assert!(!continued, "the refused preparation ends the run");
+            assert_eq!(
+                model.questions(),
+                [(false, vec![Unactivated, CompletedBatch])]
+            );
+            assert_eq!(model.destinations(), 1);
+            assert!(!state.sdk_boundary.held_batch_only());
+        } else {
+            assert!(continued);
+            assert!(model.questions().is_empty());
+            assert_eq!((model.destinations(), model.prepared()), (0, 0));
+            assert!(state.sdk_boundary.held_batch_only());
+            runtime.cancel(state.caller_run_id()).unwrap();
+        }
+    }
+}
