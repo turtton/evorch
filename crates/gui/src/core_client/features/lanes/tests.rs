@@ -2103,3 +2103,36 @@ fn the_detached_list_has_its_own_warning_line() {
     screen.get_by_label("Some detached lanes could not be read and are not listed: lane-7.");
     screen.get_by_label("This thread manages no lanes.");
 }
+
+// Given: a lane with a pending question and a stall
+// When: its detail is drawn in the Lanes tab
+// Then: both lines and the routing line are there, which the conversation's card leaves out
+#[test]
+fn the_lanes_tab_keeps_the_question_and_stall_lines() {
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        tag_of(&first, is_list),
+        lanes(vec![summary("l1", "attached", 3)]),
+    );
+    screen
+        .get_by_role_and_label(Role::Button, "objective l1")
+        .click();
+    let detail_ask = asked(&mut screen);
+    let waiting = query_reply(
+        json!({"type": "lanes", "payload": {"type": "lane", "payload": {
+        "summary": summary("l1", "attached", 3),
+        "delivery": {"held": false, "pending_count": 0},
+        "attention": [
+            {"tag": "question_pending", "summary": "Which target?", "revision": "1",
+                "since": "1", "available_actions": ["inspect"]},
+            {"tag": "stall", "summary": "stall", "revision": "1", "since": "1",
+                "available_actions": ["inspect"]}]}}}),
+    );
+    answer(&mut screen, detail_ask[0].tag, waiting);
+    screen.run();
+    screen.get_by_label("Questions → lead first");
+    screen.get_by_label("Question: Which target?");
+    screen.get_by_label("Stalled: stall");
+}

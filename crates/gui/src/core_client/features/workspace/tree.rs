@@ -674,7 +674,10 @@ pub fn limit_lanes<'a>(
         }
         if group.total > 0 {
             groups.insert(row.id(), group);
-            ends.push((lead, lanes_end));
+            // An open list of one page has nothing to press, so it takes no row.
+            if !group.open || group.omitted_lanes > 0 || group.total > LANE_PAGE {
+                ends.push((lead, lanes_end));
+            }
         }
     }
     let mut position = vec![None; rows.len()];
@@ -1508,6 +1511,7 @@ mod tests {
         let page = limit_lanes(&tree.main, |_| LaneView::Shown(LANE_PAGE));
         assert_eq!(page.rows.len(), tree.main.len());
         assert_eq!(page.groups["lead"].omitted_lanes, 0);
+        assert!(page.controls.is_empty(), "a list of one page has no button");
     }
 
     // Given: root → lane "mid" → lanes "a" and "b" of mid, b asking for an answer, and mid's
