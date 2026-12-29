@@ -111,7 +111,6 @@ case_path web-ui-page true crates/gui/web/index.html
 case_path rust-source false crates/gui/src/lib.rs
 case_path docs false docs/readme.md
 case_path other-workflow false .github/workflows/release.yml
-case_path bench-lock false examples/benchmark/clamp/Cargo.lock
 case_path other-script false scripts/check-harness.sh
 
 # A mix: one Nix path decides.

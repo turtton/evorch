@@ -46,10 +46,6 @@ name = "allowed_directories"
 path = "tests/allowed_directories.rs"
 
 [[test]]
-name = "benchmark_wire"
-path = "tests/benchmark_wire.rs"
-
-[[test]]
 name = "browser_upload_sandboxed"
 path = "tests/browser_upload_sandboxed.rs"
 

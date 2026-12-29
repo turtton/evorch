@@ -1,7 +1,7 @@
 # CLI tools that stay outside the core (PR 17e, ADR 0045)
 
-`evorch maintenance <command>` (offline), `evorch inspect`, `evorch eval clean` and
-`evorch benchmark` do not go through the core. They keep their arguments and exit codes.
+`evorch maintenance <command>` (offline), `evorch inspect` and `evorch eval clean`
+do not go through the core. They keep their arguments and exit codes.
 Since 19b-C they are the package `evorch-offline` (executable `evorch-offline`), not part of the
 `evorch` CLI: `evorch` replaces itself with the `evorch-offline` installed beside it, so the tools
 below behave as they did, and killing `evorch` kills the tool and releases its lease. See
@@ -53,34 +53,3 @@ opening anything, and names the way out: start current evorch once and exit clea
 create the empty file (mode 0600). A copy of the database alone needs that once.
 
 - Tests: `crates/evorch-offline/tests/inspect_e2e.rs`.
-
-## Benchmark
-
-`evorch benchmark` composes a runtime without a store: it never opens the settings database
-(`<user-config>/evorch-events.db`) or any file next to it. `record` also refuses an output
-directory that is that database, a file beside it (`evorch-events.db*`: sidecars and lease
-files), a path under any of those, or a place that contains it, with aliases (symlinks, `..`) resolved
-and before anything is created; such a directory would keep the next core from creating its
-database.
-
-The tests measure open attempts from outside: a sentinel file stands at the database path
-with equal, old access and modification times; reading it moves the access time and writing
-it moves the rest, so an unchanged stamp means nothing opened it. A control test shows that
-a real `Database::open` is detected. This needs a filesystem that updates access times
-(`relatime`, the default); on a `noatime` mount the tests first fail with a message that
-names the environment (a probe file is read and its access time must move), so it cannot be
-mistaken for a regression and the measurement never passes silently.
-
-Known side effects, kept on purpose:
-
-- A provider that uses OAuth writes a refreshed token back to the credential store, like a
-  normal run does.
-- When no keychain is available and `<user-config>/credentials/credentials.json` does not
-  exist, the file credential store creates the directory (mode 0700) and an empty file
-  (mode 0600). An existing credentials file is not rewritten (the test asserts its bytes
-  are unchanged), but the store sets the permissions of an existing directory and file to
-  0700 and 0600 each time it opens.
-
-- Tests: `record_never_opens_the_settings_database_or_rewrites_credentials`,
-  `record_refuses_an_output_at_the_settings_databases_place` and the sentinel control in
-  `crates/evorch-offline/tests/benchmark_e2e.rs`.

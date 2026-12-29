@@ -66,7 +66,11 @@ fn opening_the_lead_from_a_lane_is_navigation_not_continuation() {
     );
 }
 
-fn web_screen_from(size: egui::Vec2, web: WebShell, patch: impl FnOnce(&mut Shared)) -> Screen {
+pub(super) fn web_screen_from(
+    size: egui::Vec2,
+    web: WebShell,
+    patch: impl FnOnce(&mut Shared),
+) -> Screen {
     web_screen_with_queue(size, web, 256, patch)
 }
 
@@ -2887,22 +2891,25 @@ mod appearance {
         }
     }
 
-    // Given: the Web with Tokyo Night kept by the browser
+    // Given: the Web with a preset other than the default kept by the browser
     // Then: the first frame is drawn in it
     #[test]
     fn the_preset_the_browser_kept_is_installed() {
-        let (save, _) = theme_store::in_memory();
-        let mut screen = with_theme(ThemePreset::TokyoNight, save);
-        screen.settle();
-        assert_eq!(
-            screen.harness.ctx.global_style().visuals.panel_fill,
-            visuals_for(ThemePreset::TokyoNight).panel_fill
-        );
+        for preset in [ThemePreset::TokyoNight, ThemePreset::CatppuccinMocha] {
+            let (save, _) = theme_store::in_memory();
+            let mut screen = with_theme(preset, save);
+            screen.settle();
+            assert_eq!(
+                screen.harness.ctx.global_style().visuals.panel_fill,
+                visuals_for(preset).panel_fill
+            );
+        }
     }
 
     // Given: the Web's Appearance dialog
     // When: another preset is chosen
-    // Then: it is kept in the browser's store, the dialog does not say it is not saved, and the
+    // Then: it is kept in the browser's store under its name, from which the next visit restores
+    //       it, the dialog does not say it is not saved, and the
     //       desktop's picker (which has no store here) still says so
     #[test]
     fn a_chosen_preset_is_kept_in_the_browser() {
@@ -2913,9 +2920,24 @@ mod appearance {
         screen.harness.run_steps(3);
         screen.harness.get_by_label_contains("Appearance").click();
         screen.harness.run_steps(3);
-        screen.harness.get_by_label_contains("Tokyo Night").click();
-        screen.harness.run_steps(3);
-        assert_eq!(kept.lock().unwrap().as_deref(), Some("tokyo_night"));
+        for (label, name, preset) in [
+            ("Tokyo Night", "tokyo_night", ThemePreset::TokyoNight),
+            (
+                "Catppuccin Mocha",
+                "catppuccin_mocha",
+                ThemePreset::CatppuccinMocha,
+            ),
+        ] {
+            screen.harness.get_by_label_contains(label).click();
+            screen.harness.run_steps(3);
+            let held = kept.lock().unwrap().clone().expect("kept");
+            assert_eq!(held, name);
+            assert_eq!(theme_store::parse(&held), Some(preset));
+            assert_eq!(
+                screen.harness.ctx.global_style().visuals.panel_fill,
+                visuals_for(preset).panel_fill
+            );
+        }
         assert_eq!(
             screen
                 .harness

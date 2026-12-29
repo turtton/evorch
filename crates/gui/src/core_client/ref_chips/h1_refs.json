@@ -1,0 +1,110 @@
+[
+  {
+    "claim": {
+      "kind": "artifact",
+      "id": "artifact-a0771f4de926cf026de0a7ff2e1ddb87"
+    },
+    "resolution": {
+      "state": "artifact",
+      "metadata": {
+        "reference": {
+          "project": "core-0673a7a0b1c7bc603718232424fb529c",
+          "thread": "lane-thread-run-01mb04t193drw9pspdvh1z697e",
+          "artifact_id": "artifact-a0771f4de926cf026de0a7ff2e1ddb87",
+          "digest": "4ff6ab670a58c14270e034e2090d9a432caa263a14e0a25785386b0c12f880b5"
+        },
+        "title": "shot.png",
+        "media_type": "image/png",
+        "byte_len": 70
+      }
+    }
+  },
+  {
+    "claim": {
+      "kind": "artifact",
+      "id": "artifact-0de7949c849e0ec57a2f218e3f68770e"
+    },
+    "resolution": {
+      "state": "artifact",
+      "metadata": {
+        "reference": {
+          "project": "core-0673a7a0b1c7bc603718232424fb529c",
+          "thread": "lane-thread-run-01mb04t193drw9pspdvh1z697e",
+          "artifact_id": "artifact-0de7949c849e0ec57a2f218e3f68770e",
+          "digest": "93883e119ff6a20c7097184d72bc4d1cc76da0c3b45ed02ae718ce9f1b9aad9c"
+        },
+        "title": "page.html",
+        "media_type": "text/html",
+        "byte_len": 11
+      }
+    }
+  },
+  {
+    "claim": {
+      "kind": "artifact",
+      "id": "artifact-f6b697ab8e1e5b88f49b9fee0fe4eb2c"
+    },
+    "resolution": {
+      "state": "unavailable",
+      "reason": "not_found"
+    }
+  },
+  {
+    "claim": {
+      "kind": "artifact",
+      "id": "artifact-00000000000000000000000000000000"
+    },
+    "resolution": {
+      "state": "unavailable",
+      "reason": "not_found"
+    }
+  },
+  {
+    "claim": {
+      "kind": "pull_request",
+      "repo": "owner/repo",
+      "number": "7"
+    },
+    "resolution": {
+      "state": "pull_request",
+      "card": {
+        "pull_request": {
+          "provider": "github",
+          "host": "github.com",
+          "repository": "owner/repo",
+          "number": "7"
+        },
+        "link_revision": "1",
+        "title": "Add refs",
+        "head_branch": "feature",
+        "base_branch": "main",
+        "state": "open",
+        "review": "approved",
+        "checks": "passing"
+      }
+    }
+  },
+  {
+    "claim": {
+      "kind": "pull_request",
+      "repo": "owner/repo",
+      "number": "8"
+    },
+    "resolution": {
+      "state": "unavailable",
+      "reason": "unlinked"
+    }
+  },
+  {
+    "claim": {
+      "kind": "path",
+      "path": "docs/out.txt"
+    }
+  },
+  {
+    "claim": {
+      "kind": "url",
+      "url": "https://example.invalid/page"
+    }
+  }
+]

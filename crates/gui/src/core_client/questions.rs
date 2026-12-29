@@ -194,21 +194,14 @@ impl QuestionsState {
             .count()
     }
 
-    /// Asks the core for the lane's reports around `group`, once per projection and lane
-    /// change, for a group that came from a lane.
+    /// Asks the core for the lane reports around `group`, once per projection and lane
+    /// change. Every group is asked for: the core knows which have reports.
     pub(super) fn want_context(
         &mut self,
         cache: &Cache,
         group: &QuestionGroup<'_>,
         effects: &mut Vec<super::shell::Effect>,
     ) {
-        let from_lane = cache
-            .threads
-            .get(group.thread().as_str())
-            .is_some_and(|thread| thread.lane);
-        if !from_lane {
-            return;
-        }
         let key = (self.projection, cache.lane_changes);
         if self.requested.get(group.id.as_str()) == Some(&key) {
             return;
@@ -217,6 +210,11 @@ impl QuestionsState {
         effects.push(super::shell::Effect::send(
             super::connection::Action::QuestionContext(group.thread().clone(), group.id.clone()),
         ));
+    }
+
+    /// The read for `group` could not be queued: the next frame asks again.
+    pub(super) fn context_not_sent(&mut self, group: &QuestionGroupId) {
+        self.requested.remove(group.as_str());
     }
 
     pub(super) fn context_requested(&self, group: &QuestionGroupId) -> bool {

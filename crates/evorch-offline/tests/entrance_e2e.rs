@@ -1,5 +1,5 @@
 //! The installed entrance (ADR 0045 19b-C): the real `evorch` CLI handing `maintenance`, `inspect`,
-//! `eval clean` and `benchmark` to the real `evorch-offline` beside it.
+//! `eval clean` to the real `evorch-offline` beside it.
 //!
 //! The other tests of this package call the library or the `evorch-offline` binary directly; what
 //! only the entrance can show is tested here, on an installation laid out like a distribution
@@ -214,12 +214,6 @@ fn every_local_tool_gives_the_same_result_through_the_cli_as_directly() {
             "eval clean dry run",
             vec!["eval", "clean", "--dry-run", "--user-config", config],
             Some(0),
-        ),
-        ("benchmark without arguments", vec!["benchmark"], Some(1)),
-        (
-            "benchmark report of a record that is not there",
-            vec!["benchmark", "report", "--record", "/nonexistent/record"],
-            Some(1),
         ),
     ];
     for (what, args, code) in cases {
@@ -663,22 +657,17 @@ use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
 use serde_json::json;
 
 const MODEL: &str = "gpt-4o";
-const CANDIDATE: &str = "gpt-4o-mini";
 const KEY_ENV: &str = "EVORCH_TEST_ENTRANCE_KEY";
 
 fn call(id: &str, model: &str, tool: &str, input: serde_json::Value) -> ScriptedResponse {
     ScriptedResponse::tool_call(id, model, 0, id, tool, [input.to_string()]).with_usage(2, 1)
 }
 
-fn text(id: &str, model: &str, text: &str) -> ScriptedResponse {
-    ScriptedResponse::text_stream(id, model, [text]).with_usage(2, 1)
-}
-
 fn mock(responses: Vec<ScriptedResponse>) -> StreamingMockOpenAi {
     StreamingMockOpenAi::spawn_with_models(
         responses,
         mock_openai::WriteMode::default(),
-        vec![MODEL.into(), CANDIDATE.into()],
+        vec![MODEL.into()],
     )
 }
 
@@ -694,7 +683,7 @@ type = "openai-compatible"
 api_protocol = "openai-completions"
 base_url = "{base_url}"
 api_key_env = "{KEY_ENV}"
-models = ["{MODEL}", "{CANDIDATE}"]
+models = ["{MODEL}"]
 default_model = "{MODEL}"
 [[routing.routes.worker]]
 profile = "local"
@@ -725,246 +714,9 @@ fn seed_catalog(cache_home: &Path) {
 }
 
 /// The ambient `PATH`, for the commands that need `bwrap` and `sh` (the production sandbox of a
-/// benchmark); the entrance tests above run with none.
+/// core's runs); the entrance tests above run with none.
 fn ambient_path() -> PathBuf {
     PathBuf::from(std::env::var_os("PATH").expect("PATH"))
-}
-
-/// Every entry under `root` (relative path, bytes); links by their target.
-fn tree_state(root: &Path) -> Vec<(String, Vec<u8>)> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.strip_prefix(root).unwrap().display().to_string();
-            let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
-            if kind.is_symlink() {
-                let target = std::fs::read_link(&path).unwrap();
-                out.push((name, target.to_string_lossy().into_owned().into_bytes()));
-            } else if kind.is_dir() {
-                out.push((format!("{name}/"), Vec::new()));
-                walk(root, &path, out);
-            } else if kind.is_file() {
-                out.push((name, std::fs::read(&path).unwrap()));
-            } else {
-                out.push((name, b"<special file>".to_vec()));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out);
-    out.sort();
-    out
-}
-
-/// A regular file standing where the settings database would be, with its access and
-/// modification times set to one old instant: reading it moves the access time, writing it moves
-/// the rest, so a changed stamp proves that something opened it (the same measurement as
-/// `benchmark_e2e.rs`, which uses it on the library).
-struct AccessSentinel {
-    path: PathBuf,
-    stamp: (std::time::SystemTime, std::time::SystemTime, u64),
-}
-
-impl AccessSentinel {
-    const CONTENT: &[u8] = b"not a database, only a sentinel for open attempts";
-
-    fn stamp_of(path: &Path) -> (std::time::SystemTime, std::time::SystemTime, u64) {
-        let meta = std::fs::metadata(path).unwrap();
-        (
-            meta.accessed().unwrap(),
-            meta.modified().unwrap(),
-            meta.len(),
-        )
-    }
-
-    fn new(path: &Path) -> Self {
-        std::fs::write(path, Self::CONTENT).unwrap();
-        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_times(
-                std::fs::FileTimes::new()
-                    .set_accessed(old)
-                    .set_modified(old),
-            )
-            .unwrap();
-        Self {
-            path: path.to_path_buf(),
-            stamp: Self::stamp_of(path),
-        }
-    }
-
-    /// Call once: checking the content reads the file.
-    fn untouched(&self) -> bool {
-        Self::stamp_of(&self.path) == self.stamp
-            && std::fs::read(&self.path).is_ok_and(|bytes| bytes == Self::CONTENT)
-    }
-}
-
-/// Fails with a message of its own when the filesystem does not move the access time on a read
-/// (a `noatime` mount): the measurement cannot work there, and that is not a regression.
-fn require_atime_updates() {
-    let dir = tempfile::tempdir().unwrap();
-    let probe = AccessSentinel::new(&dir.path().join("probe"));
-    let _ = std::fs::read(&probe.path).unwrap();
-    assert!(
-        AccessSentinel::stamp_of(&probe.path) != probe.stamp,
-        "cannot run the open-attempt measurement: reading a file does not update its access time \
-         on the filesystem of {} (a noatime mount?); this is the environment, not a failure of \
-         the benchmark",
-        dir.path().display()
-    );
-}
-
-// Given: the staged `evorch` and `evorch-offline`, a mock provider, and a sentinel where the
-// settings database would be / When: `benchmark record`, `replay` and `report` run through the CLI
-// (the production sandbox, no direct-execution seam) / Then: each succeeds, the trial passes the
-// trusted verifier, nothing opened the settings database or added a file to the user
-// configuration, and no core was started.
-#[test]
-fn benchmark_through_the_cli_records_replays_and_reports_without_touching_the_settings_database() {
-    require_atime_updates();
-    let install = Install::new(true);
-    seed_catalog(&install.home.join("cache"));
-    let mock = mock(vec![
-        call(
-            "delegate",
-            MODEL,
-            "delegate",
-            json!({"target":{"role":"worker","category":"quick"},"prompt":"Inspect the answer"}),
-        ),
-        text("worker", MODEL, "local complete"),
-        text("root", MODEL, "full complete"),
-        // The replay with the candidate model.
-        call(
-            "candidate-write",
-            CANDIDATE,
-            "write",
-            json!({"path":"answer.txt","content":"good"}),
-        ),
-        text("candidate-final", CANDIDATE, "candidate complete"),
-    ]);
-    let work = install.home.join("benchmark");
-    let fixture = work.join("fixture");
-    std::fs::create_dir_all(fixture.join(".agents/evorch")).unwrap();
-    std::fs::write(fixture.join("answer.txt"), "initial checkpoint contents").unwrap();
-    std::fs::write(fixture.join("verify.sh"), "grep -qx good answer.txt\n").unwrap();
-    std::fs::write(fixture.join(".gitignore"), "ignored.txt\n").unwrap();
-    let user = work.join("user");
-    provider_config(&user, &mock.base_url());
-    let spec = work.join("task.json");
-    std::fs::write(
-        &spec,
-        serde_json::to_vec_pretty(&json!({
-            "fixture_dir": "fixture", "root_prompt": "Complete the fixed task with sequential worker delegation",
-            "target": {"role":"worker", "category":"quick", "occurrence":1},
-            "verifier": {"program":"sh", "args":["verify.sh"], "protected_paths":["verify.sh",".gitignore"], "allowed_changed_paths":["answer.txt"]},
-            "budget": {"max_tokens":1000, "max_tool_calls":20, "timeout_seconds":300}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    // The lease files are directories (opening either as a file would fail) and the database is
-    // the sentinel.
-    for lease in [
-        "evorch-events.db.maintenance-lock",
-        "evorch-events.db.reclaim-lock",
-        "evorch-events.db.improvement-lock",
-    ] {
-        std::fs::create_dir(user.join(lease)).unwrap();
-    }
-    // With no keychain the file credential store creates its directory and an empty file when
-    // they are missing (a documented side effect, docs/cli-offline-tools.md); they exist here, as
-    // they do for a user who has signed in, so that any other change is a failure.
-    let credentials = user.join("credentials");
-    std::fs::create_dir(&credentials).unwrap();
-    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(
-        credentials.join("credentials.json"),
-        br#"{"provider/api-key":"sentinel-secret"}"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        credentials.join("credentials.json"),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
-    let before = tree_state(&user);
-    let database = AccessSentinel::new(&user.join("evorch-events.db"));
-    let record_dir = work.join("record");
-    let path = ambient_path();
-    let run = |args: &[&str]| {
-        install
-            .command(&install.cli(), Some(&path))
-            .env(KEY_ENV, "entrance-test-key")
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let user_arg = user.to_str().unwrap();
-
-    let recorded = run(&[
-        "benchmark",
-        "record",
-        "--spec",
-        spec.to_str().unwrap(),
-        "--output",
-        record_dir.to_str().unwrap(),
-        "--user-config",
-        user_arg,
-    ]);
-    assert_eq!(recorded.status.code(), Some(0), "{recorded:?}");
-    assert!(
-        String::from_utf8_lossy(&recorded.stdout).contains("Recorded benchmark at"),
-        "{recorded:?}"
-    );
-    let replayed = run(&[
-        "benchmark",
-        "replay",
-        "--record",
-        record_dir.to_str().unwrap(),
-        "--trial",
-        "candidate-1",
-        "--profile",
-        "local",
-        "--model",
-        CANDIDATE,
-        "--user-config",
-        user_arg,
-    ]);
-    assert_eq!(replayed.status.code(), Some(0), "{replayed:?}");
-    assert!(
-        String::from_utf8_lossy(&replayed.stdout).contains("trusted verifier: pass"),
-        "{replayed:?}"
-    );
-    let report = run(&[
-        "benchmark",
-        "report",
-        "--record",
-        record_dir.to_str().unwrap(),
-    ]);
-    assert_eq!(report.status.code(), Some(0), "{report:?}");
-    assert!(
-        String::from_utf8_lossy(&report.stdout).contains("candidate-1"),
-        "{report:?}"
-    );
-
-    assert!(
-        database.untouched(),
-        "something opened the settings database during the benchmark"
-    );
-    let mut after = tree_state(&user);
-    after.retain(|(name, _)| name != "evorch-events.db");
-    assert!(
-        after == before,
-        "the benchmark changed or added a file under the user configuration directory"
-    );
-    assert!(
-        !install.home.join("run").exists(),
-        "a benchmark started a core"
-    );
 }
 
 /// The schema of a database: every object's definition and the user version.

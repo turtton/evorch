@@ -538,6 +538,21 @@ async fn assert_recovery_cache(path: ResumePath) {
                 "Continue has no child completion to deliver"
             );
         }
+        // A retained wake keeps the checkpoint of its wait, which its recovery reads; only the
+        // recovery Continue of a run that is not retained drops the one it replaces.
+        let stored_checkpoint = || {
+            let row = storage::Database::open(&config)
+                .unwrap()
+                .resume_intent(&root.to_string())
+                .unwrap()
+                .unwrap();
+            ResumeIntent::decode(row).unwrap().checkpoint
+        };
+        let waiting = stored_checkpoint().expect("the retained wait has a checkpoint");
+        assert_eq!(
+            waiting.boundary,
+            crate::checkpoint::CheckpointBoundary::ToolsWaiting
+        );
         deliver_retained_fixture(
             &runtime,
             root,
@@ -548,6 +563,7 @@ async fn assert_recovery_cache(path: ResumePath) {
         )
         .unwrap();
         model.parent_resumed.notified().await;
+        assert_eq!(stored_checkpoint(), Some(waiting));
         if let Some(question) = &question {
             assert!(
                 runtime

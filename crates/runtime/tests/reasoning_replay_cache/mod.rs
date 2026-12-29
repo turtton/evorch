@@ -7,6 +7,7 @@ use super::*;
 use runtime::{ModelPreference, ModelPreferenceUpdate};
 
 mod fork;
+mod restored;
 mod rig;
 mod same_model;
 mod summary;

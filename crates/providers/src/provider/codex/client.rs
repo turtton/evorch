@@ -617,17 +617,9 @@ impl CodexClient {
 /// Why a Kimi or Moonshot model cannot be served by Codex reasoning summaries, shared by the
 /// send and [`ProviderClient::generation_refusal`].
 fn kimi_refusal(model: &str) -> Option<&'static str> {
-    let model_name = model.rsplit('/').next().unwrap_or_default();
-    ["kimi", "moonshot"]
-        .iter()
-        .any(|prefix| {
-            model_name
-                .get(..prefix.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-        })
-        .then_some(
-            "Kimi full thinking requires an openai-compatible or kimi-subscription provider using openai-completions, not Codex reasoning summaries",
-        )
+    config::model_capabilities::reasoning_replay_legacy(model).then_some(
+        "Kimi full thinking requires an openai-compatible or kimi-subscription provider using openai-completions, not Codex reasoning summaries",
+    )
 }
 
 /// `ProviderAuth` は使用せず、セッションの token bundle から認証します。
@@ -637,16 +629,10 @@ impl ProviderClient for CodexClient {
         kimi_refusal(&request.model).map(str::to_owned)
     }
 
-    /// A Responses Lite model moves its tools into the input and the server's handling of
-    /// `tool_choice: none` there is unverified, so such a model cannot serve a request that
-    /// forbids tool calls.
-    async fn supports_tool_choice_none(&self, request: &ChatRequest) -> bool {
-        match self.ensure_catalog().await {
-            Ok(catalog) => !catalog
-                .capabilities(&request.model)
-                .is_some_and(|capabilities| capabilities.use_responses_lite),
-            Err(_) => true,
-        }
+    // Both wire shapes send tool_choice: none, including Lite with additional_tools
+    // in the input. /btw rejects any tool call even if the server ignores the choice.
+    async fn supports_tool_choice_none(&self, _request: &ChatRequest) -> bool {
+        true
     }
 
     async fn attribute_refusal(
@@ -755,7 +741,29 @@ impl ProviderClient for CodexClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{CODEX_API_BASE_URL, resolve_endpoint};
+    use super::{CODEX_API_BASE_URL, kimi_refusal, resolve_endpoint};
+
+    // Frozen copy of the refusal as it was before the capability table (#1992).
+    fn legacy_kimi_refusal(model: &str) -> Option<&'static str> {
+        let model_name = model.rsplit('/').next().unwrap_or_default();
+        ["kimi", "moonshot"]
+            .iter()
+            .any(|prefix| {
+                model_name
+                    .get(..prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            })
+            .then_some(
+                "Kimi full thinking requires an openai-compatible or kimi-subscription provider using openai-completions, not Codex reasoning summaries",
+            )
+    }
+
+    #[test]
+    fn codex_refuses_the_models_the_frozen_rule_refused() {
+        for model in crate::model_id_corpus::model_ids() {
+            assert_eq!(kimi_refusal(model), legacy_kimi_refusal(model), "{model:?}");
+        }
+    }
 
     // Given: the fixed base / When: the endpoint is resolved / Then: it is the OpenAI API responses URL
     #[test]

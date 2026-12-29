@@ -137,6 +137,26 @@ fn completed_batch(
         .then_some(BoundaryFact::CompletedBatch { calls, stopped_at })
 }
 
+/// [`completed_batch`] of a run no restart activated: only for a user's wake whose consumed
+/// restart intent proves it stopped right after applying the batch ([`crate::sdk_entry`]).
+fn unactivated_completed_batch(
+    activated: bool,
+    wake: crate::sdk_entry::Wake,
+    safe_stop: Option<crate::checkpoint::CheckpointBoundary>,
+    messages: &[providers::Message],
+    no_open_wait: bool,
+) -> Option<BoundaryFact> {
+    use crate::checkpoint::CheckpointBoundary;
+    match safe_stop {
+        Some(CheckpointBoundary::ToolsApplied)
+            if !activated && wake == crate::sdk_entry::Wake::Human =>
+        {
+            completed_batch(CheckpointBoundary::ToolsApplied, messages, no_open_wait)
+        }
+        _ => None,
+    }
+}
+
 /// The facts a refused restart summary kept for the run, unless a restart activated the run: an
 /// activation names the restart itself, and the held facts are never looked up beside it.
 fn held_facts_unless_activated(
@@ -183,6 +203,13 @@ impl crate::agent_loop::LoopState {
                 self.recovery_waits.is_empty(),
             )
         });
+        self.unactivated_batch = unactivated_completed_batch(
+            activation.is_some(),
+            self.sdk_wake,
+            self.sdk_safe_stop,
+            &self.context.messages,
+            self.recovery_waits.is_empty(),
+        );
         // A run no restart activated and whose summary this core refused for its old session's stop
         // re-enters with the facts that refusal kept (an activation is handed over once and never
         // again, so a retry has nothing else to carry them).
@@ -389,6 +416,25 @@ impl PendingBoundary {
         .flatten()
         .cloned()
         .collect()
+    }
+
+    /// Whether the run carries the completed batch of a refused summary of a run no restart
+    /// activated, and nothing else.
+    pub(crate) fn held_batch_only(&self) -> bool {
+        self.held
+            && matches!(
+                self.facts().as_slice(),
+                [BoundaryFact::CompletedBatch { .. }]
+            )
+    }
+
+    /// The batch [`Self::held_batch_only`] names, taken so that it is summarized once.
+    pub(crate) fn take_held_batch(&mut self) -> Option<BoundaryFact> {
+        if !self.held_batch_only() {
+            return None;
+        }
+        self.held = false;
+        self.batch.take()
     }
 
     /// The kinds currently declared, in the order a boundary lists them.
@@ -611,6 +657,60 @@ mod tests {
                 BoundaryFact::Member { to: "m".into() }
             ]
         );
+    }
+
+    // Given: a history ending in an answered tool call, for a user's wake that proved the run
+    //        stopped right after applying it
+    // When: the batch of a run no restart activated is taken from it, and again with one of the
+    //       conditions missing
+    // Then: only all of them together give the batch
+    #[test]
+    fn an_unactivated_batch_needs_the_users_proven_wake() {
+        use crate::checkpoint::CheckpointBoundary::{BeforeModelRequest, ToolsApplied};
+        use crate::sdk_entry::Wake;
+        let message = |role, block| providers::Message {
+            role,
+            content: vec![block],
+        };
+        let history = vec![
+            message(
+                providers::Role::Assistant,
+                providers::ContentBlock::ToolUse {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({}),
+                },
+            ),
+            message(
+                providers::Role::User,
+                providers::ContentBlock::ToolResult {
+                    tool_call_id: "call-1".into(),
+                    content: vec![],
+                    is_error: false,
+                },
+            ),
+        ];
+        let take = |activated, wake, safe_stop, messages, no_open_wait| {
+            unactivated_completed_batch(activated, wake, safe_stop, messages, no_open_wait)
+        };
+        let proven = Some(ToolsApplied);
+
+        assert_eq!(
+            take(false, Wake::Human, proven, &history, true),
+            Some(BoundaryFact::CompletedBatch {
+                calls: vec!["call-1".into()],
+                stopped_at: providers::sdk_boundary::StopPoint::ToolsApplied,
+            })
+        );
+        assert_eq!(take(true, Wake::Human, proven, &history, true), None);
+        assert_eq!(take(false, Wake::Other, proven, &history, true), None);
+        assert_eq!(take(false, Wake::Human, None, &history, true), None);
+        assert_eq!(
+            take(false, Wake::Human, Some(BeforeModelRequest), &history, true),
+            None
+        );
+        assert_eq!(take(false, Wake::Human, proven, &history, false), None);
+        assert_eq!(take(false, Wake::Human, proven, &history[..1], true), None);
     }
 
     // Given: a run activated by a restart, with and without consumed tool evidence

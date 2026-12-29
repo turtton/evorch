@@ -188,17 +188,30 @@ pub(in crate::provider::claude_agent_sdk) fn retains(run_id: &str) -> bool {
 
 /// The hold's number and the digest of the binding it was verified against, when this stage is a
 /// retry of the refusal it holds: the hold keeps facts and the boundary's restart is equal to
-/// the one the hold kept. No I/O.
+/// the one the hold kept. A boundary with no restart activation (`unactivated`) has none to keep,
+/// so its retry is the one whose only kept fact is the same completed batch. No I/O.
 pub(in crate::provider::claude_agent_sdk) fn held_retry(
     run_id: &str,
     facts: &[BoundaryFact],
+    unactivated: bool,
 ) -> Option<(u64, Digest32)> {
     let table = holds();
     let hold = table.as_ref()?.get(run_id)?;
     let verified = hold.verified?;
-    let held = hold.facts.iter().find(|fact| is_restart(fact))?;
-    let now = facts.iter().find(|fact| is_restart(fact))?;
-    (held == now).then_some((hold.refusal, verified))
+    let held = hold.facts.iter().find(|fact| is_restart(fact));
+    let now = facts.iter().find(|fact| is_restart(fact));
+    let same = match (held, now) {
+        (Some(held), Some(now)) => held == now,
+        (None, None) if unactivated => matches!(
+            (hold.facts.as_slice(), facts),
+            (
+                [held @ BoundaryFact::CompletedBatch { .. }],
+                [now @ BoundaryFact::CompletedBatch { .. }],
+            ) if held == now
+        ),
+        _ => false,
+    };
+    same.then_some((hold.refusal, verified))
 }
 
 /// A retry read the binding: if it is not the one the hold's facts were verified against (or it

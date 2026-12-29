@@ -4,6 +4,7 @@
 //! the member the request goes to and the classification of the run's raw history
 //! ([`providers::message::video::classify_history`]).
 
+use config::model_capabilities::{self, Capability, Overrides, Support};
 use providers::message::video::{self, HistoryVideo};
 use providers::{Message, ToolSpec};
 
@@ -13,13 +14,19 @@ use crate::RuntimeError;
 /// because its history already holds an earlier call under a reserved video name.
 pub const UNAVAILABLE_HISTORY_LOG_TARGET: &str = "runtime::video::unavailable_history";
 
-/// Wire models of the OpenAI Responses protocol that read video natively.
-pub(crate) const VIDEO_READ_MODELS: &[&str] = &["gpt-6.3-astra"];
-
 /// Whether a member can carry the native `video_read` items: the OpenAI Responses protocol
-/// (only the `openai` provider type serves it) and a model of [`VIDEO_READ_MODELS`].
+/// (only the `openai` provider type serves it) and a wire model the capability table lists as
+/// reading video.
 pub(crate) fn member_reads_video(protocol: model::ApiProtocol, wire_model: &str) -> bool {
-    protocol == model::ApiProtocol::OpenAiResponses && VIDEO_READ_MODELS.contains(&wire_model)
+    let reads = || {
+        model_capabilities::resolve(
+            Capability::NativeVideoRead,
+            wire_model,
+            None,
+            &Overrides::default(),
+        )
+    };
+    protocol == model::ApiProtocol::OpenAiResponses && reads().support == Support::Supported
 }
 
 /// The facts of one request that decide what it carries for a video.
@@ -27,7 +34,6 @@ pub(crate) struct RequestFacts<'a> {
     pub protocol: model::ApiProtocol,
     pub wire_model: &'a str,
     pub purpose: event_bus::RequestPurpose,
-    pub benchmark: bool,
     pub history: HistoryVideo,
 }
 
@@ -47,7 +53,6 @@ pub(crate) fn shape(
     }
     let offered = member_reads_video(facts.protocol, facts.wire_model)
         && facts.purpose == event_bus::RequestPurpose::Agent
-        && !facts.benchmark
         && tools.iter().any(|tool| tool.name == "read");
     if offered {
         tools.push(video::declaration());
@@ -79,7 +84,6 @@ mod tests {
             protocol,
             wire_model: model,
             purpose: event_bus::RequestPurpose::Agent,
-            benchmark: false,
             history: HistoryVideo::Eligible,
         }
     }
@@ -104,17 +108,13 @@ mod tests {
     }
 
     #[test]
-    fn the_declaration_needs_an_agent_request_with_read_outside_a_benchmark_and_an_eligible_history()
-     {
+    fn the_declaration_needs_an_agent_request_with_read_and_an_eligible_history() {
         let astra = model::ApiProtocol::OpenAiResponses;
         let base = || facts(astra, "gpt-6.3-astra");
         assert!(!declared(&base(), vec![]));
         let mut other_purpose = base();
         other_purpose.purpose = event_bus::RequestPurpose::Compaction;
         assert!(!declared(&other_purpose, vec![read_tool()]));
-        let mut benchmark = base();
-        benchmark.benchmark = true;
-        assert!(!declared(&benchmark, vec![read_tool()]));
         let mut unclassified = base();
         unclassified.history = HistoryVideo::Unavailable;
         assert!(!declared(&unclassified, vec![read_tool()]));
@@ -134,5 +134,29 @@ mod tests {
             shape(&facts, &mut Vec::new(), &history).unwrap(),
             Some(history)
         );
+    }
+
+    // Frozen copy of the member rule as it was before the capability table (#1992).
+    fn legacy_member_reads_video(protocol: model::ApiProtocol, wire_model: &str) -> bool {
+        protocol == model::ApiProtocol::OpenAiResponses && ["gpt-6.3-astra"].contains(&wire_model)
+    }
+
+    #[test]
+    fn video_reading_members_are_those_of_the_frozen_rule() {
+        for protocol in [
+            model::ApiProtocol::AnthropicMessages,
+            model::ApiProtocol::OpenAiResponses,
+            model::ApiProtocol::OpenAiCompletions,
+            model::ApiProtocol::OpenAiCodexResponses,
+            model::ApiProtocol::CursorAgent,
+        ] {
+            for wire_model in crate::model_id_corpus::model_ids() {
+                assert_eq!(
+                    member_reads_video(protocol, wire_model),
+                    legacy_member_reads_video(protocol, wire_model),
+                    "{protocol:?} {wire_model:?}"
+                );
+            }
+        }
     }
 }

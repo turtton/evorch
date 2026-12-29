@@ -592,6 +592,26 @@ mod tests {
         );
     }
 
+    // Given: a ui.toml holding a preset's name as earlier builds wrote it, or the newest one's
+    // Then: it loads as that preset, and saving the preset writes the same name
+    #[test]
+    fn every_preset_name_keeps_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.toml");
+        for (name, preset) in [
+            ("graphite", ThemePreset::Graphite),
+            ("high_contrast", ThemePreset::HighContrast),
+            ("tokyo_night", ThemePreset::TokyoNight),
+            ("catppuccin_mocha", ThemePreset::CatppuccinMocha),
+        ] {
+            let document = format!("theme_preset = \"{name}\"\nversion = 1\n");
+            std::fs::write(&path, &document).unwrap();
+            assert_eq!(load_settings(&path).unwrap().theme_preset, preset);
+            save_theme_preset(&path, preset).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), document);
+        }
+    }
+
     #[test]
     fn a_file_of_another_version_is_neither_loaded_nor_overwritten() {
         let dir = tempfile::tempdir().unwrap();

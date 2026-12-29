@@ -11,7 +11,7 @@ pod_gate
 # (`maintenance` on the database), so they must not wait for it to be ready.
 local_tool=false
 case "${1:-}" in
-  inspect | benchmark) local_tool=true ;;
+  inspect) local_tool=true ;;
   maintenance) if [[ "${2:-}" != backfill-events ]]; then local_tool=true; fi ;;
   eval) if [[ "${2:-}" == clean ]]; then local_tool=true; fi ;;
   *) ;;

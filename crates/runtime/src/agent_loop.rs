@@ -3,7 +3,6 @@
 // allow: SIZE_OK — select 駆動の単一 AgentRun 実行ループとその状態 (LoopState) が
 // 一体の状態機械であり、分割すると遷移・注入・wake の相互関係が追えなくなる。
 
-mod benchmark;
 mod budget;
 #[cfg(test)]
 mod continuity_tests;
@@ -273,9 +272,6 @@ pub(crate) struct LoopState {
     pub(crate) turn: providers::RequestTurnContext,
     pub(crate) boundary_pending: bool,
     pub(crate) continuity: crate::continuity::Continuity,
-    benchmark: Option<crate::benchmark::BenchmarkCheckpoint>,
-    benchmark_checked: bool,
-    benchmark_replay: bool,
     mcp_lease: Option<Arc<crate::mcp::RunMcpLease>>,
     inherited_mcp_snapshot: Option<tools::mcp::types::FrozenMcpSnapshot>,
     mcp_cancellation: Option<mcp_setup::RunMcpCancellation>,
@@ -296,6 +292,12 @@ pub(crate) struct LoopState {
     /// A finished SDK root run that its user continued: the loop summarizes its history into a
     /// new SDK session before its first request.
     pub(crate) sdk_finished: Option<crate::sdk_finished::FinishedPlan>,
+    /// Who woke this restored run, and the safe point its consumed restart intent proved.
+    pub(crate) sdk_wake: crate::sdk_entry::Wake,
+    pub(crate) sdk_safe_stop: Option<crate::checkpoint::CheckpointBoundary>,
+    /// The finished batch a run restored with no activation may ask a host summary for: kept
+    /// apart from the declared boundary, so that only the summary's query and staging see it.
+    pub(crate) unactivated_batch: Option<providers::sdk_boundary::BoundaryFact>,
     /// Per subscription profile, the number of non-system messages up to and including the first
     /// response of its SDK backend that this run adopted into its history. The run owns it, so a
     /// reload of the model cannot lose it; the saved pins carry it.
@@ -358,7 +360,7 @@ pub(crate) struct LoopState {
     terminal_dispatch: Option<crate::quiesce::dispatch::DispatchGuard>,
     pub(crate) scratch: Option<crate::scratch::RunScratch>,
     /// The run project's live allowed directories with this run's access, read again
-    /// by every command and file tool call. Benchmark runs have none.
+    /// by every command and file tool call.
     pub(crate) allowed_directories: Option<sandbox::AllowedRegions>,
     /// The thread's read-only directories this run mounted when its sandbox was built
     /// (ADR 0051); fixed for the run's lifetime.
@@ -434,9 +436,6 @@ impl LoopState {
             turn: task.turn.clone(),
             boundary_pending: false,
             continuity: Default::default(),
-            benchmark: None,
-            benchmark_checked: false,
-            benchmark_replay: false,
             mcp_lease: None,
             clean_retired: false,
             intent_activity_failed: std::sync::OnceLock::new(),
@@ -460,6 +459,9 @@ impl LoopState {
             resumed: false,
             completed_turn_end: None,
             sdk_finished: None,
+            sdk_wake: Default::default(),
+            sdk_safe_stop: None,
+            unactivated_batch: None,
             first_sdk_ends: std::collections::BTreeMap::new(),
             pending_user_messages: Vec::new(),
             host_input_ledger: std::sync::Mutex::new(host_inputs::HostInputLedger::restored(
@@ -563,18 +565,6 @@ pub(crate) async fn run_agent(
                     .map_or(root, |project| project.root.clone())
             })
     });
-    let benchmark = shared.upgrade().and_then(|runtime| {
-        runtime
-            .benchmark_replays
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&task.run_id)
-    });
-    let benchmark_replay = benchmark.is_some();
-    let benchmark_mode = benchmark_replay
-        || shared
-            .upgrade()
-            .is_some_and(|runtime| runtime.benchmark_recording.get().is_some());
     let mut restored = task.restored.take();
     // A saved history that ends in an SDK rejection that was not continued gets nothing more: no
     // trigger, no prompt, no request (E0). The run ends with its history as it was saved.
@@ -587,13 +577,9 @@ pub(crate) async fn run_agent(
     let input_selection_transition = restored
         .as_ref()
         .and_then(|s| s.input_selection_transition.clone());
-    let mcp_snapshot = if benchmark_mode {
-        None
-    } else {
-        restored
-            .as_ref()
-            .and_then(|state| state.mcp_snapshot.clone())
-    };
+    let mcp_snapshot = restored
+        .as_ref()
+        .and_then(|state| state.mcp_snapshot.clone());
     let tool_descriptions = restored
         .as_ref()
         .and_then(|state| state.tool_descriptions.clone());
@@ -662,6 +648,10 @@ pub(crate) async fn run_agent(
         Some(state) => state.sdk_finished,
         None => None,
     };
+    let (sdk_wake, sdk_safe_stop) = match &restored {
+        Some(state) => (state.sdk_wake, state.sdk_safe_stop),
+        None => (crate::sdk_entry::Wake::Other, None),
+    };
     let sdk_unsent_basis = match &restored {
         Some(state) => state.sdk_unsent_basis,
         None => task.handoff.is_none(),
@@ -683,62 +673,47 @@ pub(crate) async fn run_agent(
     let saved_reasoning_pin = restored
         .as_ref()
         .map(crate::restore::RestoredState::saved_reasoning_pin);
-    let context = if let Some(checkpoint) = &benchmark {
-        AgentContext::from_restored(
-            task.run_id,
-            task.role,
-            checkpoint.messages.clone(),
-            Vec::new(),
-            crate::ResponsesReplayState::reset(checkpoint.messages.len()),
-            crate::restore::revision::SnapshotRevision::fresh(),
-        )
-    } else {
-        match restored {
-            Some(restored) => {
-                let mut context = AgentContext::from_restored(
-                    task.run_id,
-                    task.role,
-                    restored.messages,
-                    restored.checkpoints,
-                    restored.responses_replay,
-                    restored.snapshot_revision,
-                );
-                context.provenance = restored.provenance;
-                context.model_system = restored.model_system;
-                context.harness_notice_pending = restored.harness_notice_pending;
-                match restored.trigger {
-                    Some(_) if restored_rejection => {}
-                    Some(trigger) => {
-                        let text = messages::format_agent_message(&trigger.message);
-                        context.push_generated_user(&text);
-                        presented_trigger =
-                            Some((presented_inputs::message_source(&trigger), text));
-                        if let crate::mailbox::completion::MessageOrigin::CompletionNotice(notice) =
-                            trigger.origin
-                        {
-                            presented_completion = Some(notice);
-                        }
-                    }
-                    None if !history_only
-                        && !prompt_after_recovery_waits
-                        && !restored_rejection =>
+    let context = match restored {
+        Some(restored) => {
+            let mut context = AgentContext::from_restored(
+                task.run_id,
+                task.role,
+                restored.messages,
+                restored.checkpoints,
+                restored.responses_replay,
+                restored.snapshot_revision,
+            );
+            context.provenance = restored.provenance;
+            context.model_system = restored.model_system;
+            context.harness_notice_pending = restored.harness_notice_pending;
+            match restored.trigger {
+                Some(_) if restored_rejection => {}
+                Some(trigger) => {
+                    let text = messages::format_agent_message(&trigger.message);
+                    context.push_generated_user(&text);
+                    presented_trigger = Some((presented_inputs::message_source(&trigger), text));
+                    if let crate::mailbox::completion::MessageOrigin::CompletionNotice(notice) =
+                        trigger.origin
                     {
-                        context.push_user(&task.prompt);
-                        restored_prompt_index = Some(context.messages.len() - 1);
+                        presented_completion = Some(notice);
                     }
-                    None => {}
                 }
-                context
-            }
-            None => {
-                let mut context = AgentContext::new(task.run_id, task.role);
-                // A handoff seed was saved before the run started.
-                if let Some(handoff) = &task.handoff {
-                    context.snapshot_revision =
-                        crate::restore::revision::SnapshotRevision::known(handoff.seed_revision);
+                None if !history_only && !prompt_after_recovery_waits && !restored_rejection => {
+                    context.push_user(&task.prompt);
+                    restored_prompt_index = Some(context.messages.len() - 1);
                 }
-                context
+                None => {}
             }
+            context
+        }
+        None => {
+            let mut context = AgentContext::new(task.run_id, task.role);
+            // A handoff seed was saved before the run started.
+            if let Some(handoff) = &task.handoff {
+                context.snapshot_revision =
+                    crate::restore::revision::SnapshotRevision::known(handoff.seed_revision);
+            }
+            context
         }
     };
     let mut state = LoopState::new(task, loop_shared, channels, context, image_model, policy);
@@ -828,11 +803,9 @@ pub(crate) async fn run_agent(
     state.thread_id = thread_id;
     state.boundary_pending = boundary_pending;
     state.continuity = continuity;
-    state.benchmark = benchmark;
-    state.benchmark_checked = benchmark_replay;
-    state.benchmark_replay = benchmark_replay;
-    state.video.benchmark = benchmark_mode;
     state.recovery_waits = recovery_waits;
+    state.sdk_wake = sdk_wake;
+    state.sdk_safe_stop = sdk_safe_stop;
     state.declare_restored_sdk_boundary();
     state.resumed = is_restored;
     state.completed_turn_end = completed_turn_end;
@@ -855,9 +828,7 @@ pub(crate) async fn run_agent(
         let known = state.host_inputs().contains(&prompt_id);
         match restored_prompt_index {
             Some(index) => state.host_inputs().append(prompt_id, index),
-            None if prompt_after_recovery_waits
-                || (!known && !is_restored && !benchmark_replay && !history_only) =>
-            {
+            None if prompt_after_recovery_waits || (!known && !is_restored && !history_only) => {
                 state.initial_prompt_pending = Some(prompt_id);
             }
             None => {}
@@ -894,20 +865,9 @@ pub(crate) async fn run_agent(
             state.finish_stopped();
             return;
         }
-        if benchmark_mode
-            && (state.task.config.initial_thread_goal.is_some()
-                || state
-                    .runtime()
-                    .is_some_and(|runtime| runtime.goal_owner_for_run(state.task.run_id).is_some()))
-        {
-            state.finish_error(
-                "benchmark unsupported: thread-goal-bound runs require live goal state".into(),
-            );
-            return;
-        }
         // A run confined to its scratch never starts without the sandbox that confines it:
         // no shared scratch, writable project root or direct executor stands in.
-        if state.task.config.planner_scratch && (sandbox_root.is_none() || benchmark_mode) {
+        if state.task.config.planner_scratch && sandbox_root.is_none() {
             state.finish_error(
                 "a Planner with its own scratch needs its own sandbox, and this runtime has none"
                     .into(),
@@ -915,7 +875,7 @@ pub(crate) async fn run_agent(
             return;
         }
         // Runs that get their own sandbox share their thread's scratch (ADR 0033).
-        if sandbox_root.is_some() && !benchmark_mode {
+        if sandbox_root.is_some() {
             match state.prepare_scratch(is_restored) {
                 Ok(scratch) => state.scratch = scratch,
                 Err(error) => {
@@ -931,9 +891,7 @@ pub(crate) async fn run_agent(
         // The sandbox the video tools run ffmpeg in is the run's own, the one its executor has.
         let mut video_sandbox: Option<Arc<dyn sandbox::Sandbox>> = None;
         if let Some(root) = sandbox_root.clone() {
-            let executor = if benchmark_mode {
-                crate::runtime::benchmark_executor(Arc::clone(&state.shared.bus), root)
-            } else {
+            let executor = {
                 if state.task.config.purpose.setup_binding().is_none() {
                     state.allowed_directories =
                         state
@@ -1083,14 +1041,12 @@ pub(crate) async fn run_agent(
                 }
             }
         }
-        // Benchmark bypasses the service itself, not merely its transports.
-        if !benchmark_mode
-            && !state
-                .prepare_mcp_run(
-                    project.as_ref().map(|project| project.root.clone()),
-                    is_restored || history_only,
-                )
-                .await
+        if !state
+            .prepare_mcp_run(
+                project.as_ref().map(|project| project.root.clone()),
+                is_restored || history_only,
+            )
+            .await
         {
             return;
         }
@@ -1122,8 +1078,6 @@ pub(crate) async fn run_agent(
         // 決まるため、LoopState 構築後に確定させる。
         let initially_selected = if !is_restored
             && !history_only
-            && !benchmark_mode
-            && state.benchmark.is_none()
             && state.task.config.review_basis.is_none()
             && state.channels.model_preference_rx.borrow().is_none()
         {
@@ -1137,26 +1091,20 @@ pub(crate) async fn run_agent(
         } else {
             false
         };
-        let selected_model = state
-            .benchmark
-            .as_ref()
-            .map(|checkpoint| checkpoint.selected_model.clone())
-            .unwrap_or_else(|| {
-                if state.task.config.review_basis.is_some() {
-                    compaction::selected_model(&state)
-                } else if initially_selected {
-                    state.shared.model.selected_model_for_run(
-                        &state.task.run_id.to_string(),
-                        state.task.role,
-                        state.task.config.category.as_deref(),
-                    )
-                } else {
-                    state
-                        .shared
-                        .model
-                        .selected_model(state.task.role, state.task.config.category.as_deref())
-                }
-            });
+        let selected_model = if state.task.config.review_basis.is_some() {
+            compaction::selected_model(&state)
+        } else if initially_selected {
+            state.shared.model.selected_model_for_run(
+                &state.task.run_id.to_string(),
+                state.task.role,
+                state.task.config.category.as_deref(),
+            )
+        } else {
+            state
+                .shared
+                .model
+                .selected_model(state.task.role, state.task.config.category.as_deref())
+        };
         let run_js_settings = state
             .runtime()
             .map(|r| r.run_js_settings())
@@ -1184,15 +1132,6 @@ pub(crate) async fn run_agent(
                     return;
                 }
             }
-        }
-        if state.benchmark_selected_leaf()
-            && state
-                .tool_descriptions
-                .as_ref()
-                .is_some_and(|s| !s.descriptions.is_empty())
-        {
-            state.finish_error("benchmark unsupported: model tool description overrides".into());
-            return;
         }
         let (descriptions, missing) = state
             .tool_descriptions
@@ -1225,7 +1164,7 @@ pub(crate) async fn run_agent(
             tool_catalog::CatalogOptions {
                 descriptions: Some(&descriptions),
                 skills: state.skills().is_some(),
-                child: state.task.parent.is_some() || benchmark_replay,
+                child: state.task.parent.is_some(),
                 web: state
                     .runtime()
                     .is_some_and(|r| r.web_tools_in_catalog(state.last_provider_input.as_ref())),
@@ -1248,44 +1187,10 @@ pub(crate) async fn run_agent(
                 ),
             },
         );
-        if benchmark_mode {
-            state.filter_benchmark_tools();
-        }
         // The catalog this loop sends is known: a run restored without an activation proves its
         // change of catalog now, before its first request builds the boundary.
         state.declare_restored_catalog();
-        if let Some(checkpoint) = &state.benchmark {
-            if checkpoint.tools != state.tool_specs {
-                state.finish_error(
-                    "benchmark unsupported: available tool schemas/order differ from checkpoint"
-                        .into(),
-                );
-                return;
-            }
-            match Arc::clone(&state.shared.model).freeze_for_benchmark(checkpoint.model.clone()) {
-                Ok(model) => {
-                    state.shared.model = model;
-                    state.shared.compaction.enabled = false;
-                }
-                Err(error) => {
-                    state.finish_error(error.to_string());
-                    return;
-                }
-            }
-        }
-        let active_root =
-            shared_active_root(state.shared.rules.as_deref(), sandbox_root).or_else(|| {
-                benchmark_mode
-                    .then(|| state.shared.executor.default_cwd())
-                    .flatten()
-            });
-        if benchmark_mode
-            && let Some(root) = &active_root
-            && let Err(error) = state.shared.executor.set_workspace_boundary(root.clone())
-        {
-            state.finish_error(error.to_string());
-            return;
-        }
+        let active_root = shared_active_root(state.shared.rules.as_deref(), sandbox_root);
         if let Some(runtime_shared) = shared.upgrade() {
             runtime_shared
                 .workspaces
@@ -1301,12 +1206,9 @@ pub(crate) async fn run_agent(
         if let Some(source) = state.shared.rules.as_ref() {
             state.rules_session = Some(RulesSession::new(Arc::clone(source), active_root.clone()));
         }
-        if !benchmark_mode {
-            state.track_file_touches(active_root.as_deref());
-        }
+        state.track_file_touches(active_root.as_deref());
         // Runs without a sandbox are told the same list (ADR 0032); only mounts need one.
         if state.allowed_directories.is_none()
-            && !benchmark_mode
             && let Some(root) = &active_root
             && let Some(runtime) = shared.upgrade()
         {
@@ -1331,7 +1233,7 @@ pub(crate) async fn run_agent(
                 }),
         );
         state.record_review_skills_again(review_skill_refs, is_restored);
-        if !is_restored && !benchmark_replay {
+        if !is_restored {
             let allowed = state.directory_list();
             let selection = if state.shared.system_prompts.is_some() {
                 let model_preference = state.channels.model_preference_rx.borrow().clone();
@@ -1372,9 +1274,6 @@ pub(crate) async fn run_agent(
             }
             state.boundary_pending |= state.context.model_system.is_some();
             state.told_directories = crate::allowed_directories::ToldDirectories::started(allowed);
-            if benchmark_mode {
-                state.append_benchmark_instructions();
-            }
             let prompt = state.task.prompt.clone();
             let tracked = state.initial_prompt_pending.clone();
             // Only the first message of a new setup conversation carries the
@@ -1413,7 +1312,6 @@ pub(crate) async fn run_agent(
             }
         }
         if let Some(root) = &active_root
-            && !benchmark_replay
             && !history_only
             && state.task.config.purpose.setup_binding().is_none()
             && state.task.config.purpose.discord_intake().is_none()
@@ -1426,23 +1324,9 @@ pub(crate) async fn run_agent(
         {
             scratch.attach(&mut state.context, is_restored);
         }
-        if let Some(runtime) = shared.upgrade()
-            && benchmark_mode
-        {
-            runtime
-                .benchmark_executors
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(state.task.run_id, Arc::clone(&state.shared.executor));
-            // Startup rules are already in the frozen context. Dynamic host-side
-            // discovery could follow a trial-created symlink outside the sandbox.
-            state.rules_session = None;
-        }
-        if !benchmark_mode {
-            _restart_shell_executor = state.runtime().map(|runtime| {
-                runtime.register_restart_shell_executor(state.task.run_id, &state.shared.executor)
-            });
-        }
+        _restart_shell_executor = state.runtime().map(|runtime| {
+            runtime.register_restart_shell_executor(state.task.run_id, &state.shared.executor)
+        });
         state.publish_message_count();
         if state.transition(AgentRunPhase::Running, None).is_err() {
             return;
@@ -1687,6 +1571,7 @@ impl LoopState {
         &self.task.config
     }
 
+    #[cfg(test)]
     pub(crate) fn phase(&self) -> AgentRunPhase {
         self.run_state.phase()
     }
@@ -1985,13 +1870,6 @@ impl LoopState {
                     && !self.compaction.restart_b_pending
                     && requested_gen > self.compaction.last_handled_gen
                 {
-                    if self.benchmark.is_some() {
-                        self.finish_error(
-                            "benchmark unsupported: selected leaf requested manual compaction"
-                                .into(),
-                        );
-                        return;
-                    }
                     self.compaction.last_handled_gen = requested_gen;
                     let result = compaction::compact_now(self, CompactionReason::Manual).await;
                     if result
@@ -2097,12 +1975,6 @@ impl LoopState {
                 && !self.boundary_context_deferred
                 && !self.compaction.restart_b_pending
             {
-                if self.benchmark.is_some() {
-                    self.finish_error(
-                        "benchmark unsupported: selected leaf requires context compaction".into(),
-                    );
-                    return;
-                }
                 let result = compaction::compact_now(self, CompactionReason::Automatic).await;
                 if result
                     .as_ref()
@@ -2154,8 +2026,7 @@ impl LoopState {
             }
             // The last of the runtime's own additions. It is never added to a request that was
             // prepared or saved earlier, and it needs room of its own.
-            if !releasing && self.append_plan_reminder(self.benchmark.is_some(), estimated, window)
-            {
+            if !releasing && self.append_plan_reminder(estimated, window) {
                 visible_messages = self.context.visible_messages();
                 (estimated, _) = self.estimated_context(&visible_messages);
             }
@@ -2224,12 +2095,7 @@ impl LoopState {
                     }
                 }
             }
-            if let Err(error) = self.capture_benchmark(&invocation, &visible_messages).await {
-                self.finish_error(error.to_string());
-                return;
-            }
-            // Benchmark capture can replace the model with its frozen settings.
-            // Retain that effective model for both chat and its hosted tools.
+            // Retain one effective model for both chat and its hosted tools.
             let invocation_model = self
                 .shared
                 .model

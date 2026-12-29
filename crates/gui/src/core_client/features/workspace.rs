@@ -29,7 +29,9 @@ pub use self::body_search::{
     BodyHit, Scope as SearchScope, SearchView, State as SearchState, Stop as SearchStop,
 };
 pub(in crate::core_client) use self::presses::PressView;
+pub(in crate::core_client) use self::sidebar::{NarrowLine, NarrowSection};
 pub use self::skills::ProjectSkills;
+pub(in crate::core_client) use self::tree::LaneGroup;
 
 pub(crate) use self::tree::{RunState, restarted_automatically, run_state_of};
 use super::{

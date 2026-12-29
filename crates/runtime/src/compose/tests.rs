@@ -14,7 +14,6 @@ use super::*;
 
 mod additional_roles;
 mod anthropic_output_limits;
-mod benchmark;
 mod capabilities;
 mod category;
 mod chains;
@@ -27,6 +26,7 @@ mod fallback;
 mod generation_refusal;
 mod hosted_search;
 mod image_generation;
+mod image_input_capability;
 mod live;
 mod model_kinds;
 mod official_compaction;
