@@ -102,6 +102,12 @@ impl ArtifactsFeature {
         changed
     }
 
+    /// The image cards in view as the last [`Self::want_previews`] told it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::core_client::features) fn wanted_previews(&self) -> &[ArtifactRef] {
+        &self.previews.wanted
+    }
+
     /// A data notice for the picture in work, if it is that request's. True when it was.
     pub(super) fn preview_notice(&mut self, tag: u64, notice: &DataNotice) -> bool {
         let Stage::Receiving {
