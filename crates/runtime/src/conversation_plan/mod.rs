@@ -60,7 +60,7 @@ impl AgentRuntime {
             .map(|s| &s.handle)
             .ok_or(StorageError::WriterClosed)
     }
-    fn with_plan_authority<T>(
+    pub(crate) fn with_plan_authority<T>(
         &self,
         caller: &Caller<'_>,
         action: impl FnOnce(&StorageHandle, &str) -> Result<T, String>,

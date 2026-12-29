@@ -21,6 +21,7 @@ pub(crate) use observations::{ChildProgress, Observations};
 mod wait_resume;
 pub(crate) use wait_resume::{RETIRED_REPLY_WAIT, resume_wait};
 mod questions;
+pub(crate) use questions::{ASK_PLAN_REF_REFUSAL, ask_schema_refusal};
 mod registry;
 pub use registry::META_OPS;
 pub(crate) use registry::MetaOp;

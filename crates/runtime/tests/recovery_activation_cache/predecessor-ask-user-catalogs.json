@@ -1,0 +1,323 @@
+{
+  "base": "fea70cc0cf707c3b297f4f6d7b8f72fec75f4ae0",
+  "catalogs": {
+    "advisor/child": {
+      "digest": "aac6fd884c7e204312a3579eef83ec7b174b7cb389d4e7832cc3297e0cbc850a",
+      "tools": [
+        "read",
+        "wait",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers"
+      ]
+    },
+    "advisor/conversation_root": {
+      "digest": "f88eaeaabf4c11c93b11880825c9bafd60e19819e5f48a0b00797d42bd26c943",
+      "tools": [
+        "read",
+        "create_goal",
+        "get_goal",
+        "submit_goal_check",
+        "wait",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers"
+      ]
+    },
+    "evaluator/child": {
+      "digest": "aac6fd884c7e204312a3579eef83ec7b174b7cb389d4e7832cc3297e0cbc850a",
+      "tools": [
+        "read",
+        "wait",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers"
+      ]
+    },
+    "evaluator/conversation_root": {
+      "digest": "f88eaeaabf4c11c93b11880825c9bafd60e19819e5f48a0b00797d42bd26c943",
+      "tools": [
+        "read",
+        "create_goal",
+        "get_goal",
+        "submit_goal_check",
+        "wait",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers"
+      ]
+    },
+    "explorer/child": {
+      "digest": "a545dd0941c117bb12855ed76c76f4f1550400c61477fc5cdc93223265633834",
+      "tools": [
+        "read",
+        "ask_user"
+      ]
+    },
+    "explorer/conversation_root": {
+      "digest": "c16ec4e71ce9f431a07e8c2dcb4bfaea5bbcf0c7fe8e5fa9792162225ea7c90f",
+      "tools": [
+        "read",
+        "create_goal",
+        "get_goal",
+        "submit_goal_check",
+        "ask_user"
+      ]
+    },
+    "multimodal_looker/child": {
+      "digest": "aac6fd884c7e204312a3579eef83ec7b174b7cb389d4e7832cc3297e0cbc850a",
+      "tools": [
+        "read",
+        "wait",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers"
+      ]
+    },
+    "multimodal_looker/conversation_root": {
+      "digest": "f88eaeaabf4c11c93b11880825c9bafd60e19819e5f48a0b00797d42bd26c943",
+      "tools": [
+        "read",
+        "create_goal",
+        "get_goal",
+        "submit_goal_check",
+        "wait",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers"
+      ]
+    },
+    "orchestrator/conversation_root": {
+      "digest": "486f13c9a8fd37f41e58c78834600b3878f76650c4552e3dd758d0d72fab9064",
+      "tools": [
+        "read",
+        "lane_set_policy",
+        "lane_detach",
+        "lane_send",
+        "lane_revise_brief",
+        "lane_verify",
+        "lane_close",
+        "lane_open",
+        "lane_list",
+        "lane_questions",
+        "lane_answer",
+        "create_goal",
+        "get_goal",
+        "submit_goal_check",
+        "schedule_reminder",
+        "list_reminders",
+        "cancel_reminder",
+        "delegate",
+        "send_message",
+        "wait",
+        "run_output",
+        "cancel",
+        "list_agents",
+        "inspect_agent",
+        "compact",
+        "finish",
+        "send",
+        "inbox",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers",
+        "subagent_questions",
+        "answer_subagent_question"
+      ]
+    },
+    "orchestrator/lane_root": {
+      "digest": "0394f90f6615026ccce407d4d5df3a1f9d7681c74720b75f56e57e8aafcca644",
+      "tools": [
+        "read",
+        "lane_forward_question",
+        "lane_report",
+        "plan_read",
+        "plan_update",
+        "create_goal",
+        "get_goal",
+        "submit_goal_check",
+        "schedule_reminder",
+        "list_reminders",
+        "cancel_reminder",
+        "delegate",
+        "send_message",
+        "wait",
+        "run_output",
+        "cancel",
+        "list_agents",
+        "inspect_agent",
+        "compact",
+        "finish",
+        "send",
+        "inbox",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers",
+        "subagent_questions",
+        "answer_subagent_question",
+        "present"
+      ]
+    },
+    "planner/child": {
+      "digest": "aac6fd884c7e204312a3579eef83ec7b174b7cb389d4e7832cc3297e0cbc850a",
+      "tools": [
+        "read",
+        "wait",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers"
+      ]
+    },
+    "planner/conversation_root": {
+      "digest": "f88eaeaabf4c11c93b11880825c9bafd60e19819e5f48a0b00797d42bd26c943",
+      "tools": [
+        "read",
+        "create_goal",
+        "get_goal",
+        "submit_goal_check",
+        "wait",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers"
+      ]
+    },
+    "reviewer/child": {
+      "digest": "aac6fd884c7e204312a3579eef83ec7b174b7cb389d4e7832cc3297e0cbc850a",
+      "tools": [
+        "read",
+        "wait",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers"
+      ]
+    },
+    "reviewer/conversation_root": {
+      "digest": "f88eaeaabf4c11c93b11880825c9bafd60e19819e5f48a0b00797d42bd26c943",
+      "tools": [
+        "read",
+        "create_goal",
+        "get_goal",
+        "submit_goal_check",
+        "wait",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers"
+      ]
+    },
+    "web_researcher/child": {
+      "digest": "a545dd0941c117bb12855ed76c76f4f1550400c61477fc5cdc93223265633834",
+      "tools": [
+        "read",
+        "ask_user"
+      ]
+    },
+    "web_researcher/conversation_root": {
+      "digest": "c16ec4e71ce9f431a07e8c2dcb4bfaea5bbcf0c7fe8e5fa9792162225ea7c90f",
+      "tools": [
+        "read",
+        "create_goal",
+        "get_goal",
+        "submit_goal_check",
+        "ask_user"
+      ]
+    },
+    "worker/child": {
+      "digest": "cf6710f5fca55def356ec087c04bf4030ae4851c8eae8a12bec824fe7d1eb877",
+      "tools": [
+        "read",
+        "wait",
+        "send",
+        "inbox",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers"
+      ]
+    },
+    "worker/conversation_root": {
+      "digest": "6f715af3d651e8ec1234a45f71b5448524373271cc54333645de63fded13bde8",
+      "tools": [
+        "read",
+        "create_goal",
+        "get_goal",
+        "submit_goal_check",
+        "wait",
+        "send",
+        "inbox",
+        "handoff_to_lane",
+        "working_note_write",
+        "working_note_read",
+        "history_read",
+        "thread_search",
+        "thread_grep",
+        "thread_read",
+        "ask_user",
+        "user_answers"
+      ]
+    }
+  }
+}

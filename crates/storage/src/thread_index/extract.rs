@@ -318,15 +318,41 @@ fn extract_block(
     Some(finish_block(locator, role, kind, tool_name, text, redactor))
 }
 
-/// The plan leaf a `delegate` or `lane_open` call names is the caller's plan, not part of the call
-/// a reader of the history needs: the index keeps the call without that top-level field. The
-/// saved messages are not changed. Applied before the text is cut, so no JSON is read half-way.
+/// The plan leaf a `delegate` or `lane_open` call names, or a `plan_task` ref of an `ask_user`
+/// call, is the caller's plan, not part of the call a reader of the history needs: the index keeps
+/// the call without it. The saved messages are not changed. Applied before the text is cut, so no
+/// JSON is read half-way.
 pub fn drop_plan_task_id(tool_name: Option<&str>, input: &mut Value) {
-    if matches!(tool_name, Some("delegate" | "lane_open"))
-        && let Some(object) = input.as_object_mut()
-    {
-        object.remove("plan_task_id");
+    let Some(object) = input.as_object_mut() else {
+        return;
+    };
+    match tool_name {
+        Some("delegate" | "lane_open") => {
+            object.remove("plan_task_id");
+        }
+        Some("ask_user") => drop_plan_refs(object),
+        _ => {}
     }
+}
+
+/// A saved call may have been refused for its shape, so only `refs` that certainly name no task
+/// stay: elements of an array with another known kind and no `task_id`.
+fn drop_plan_refs(input: &mut serde_json::Map<String, Value>) {
+    let Some(refs) = input.get_mut("refs") else {
+        return;
+    };
+    if let Some(elements) = refs.as_array_mut() {
+        elements.retain(|element| {
+            matches!(
+                element["kind"].as_str(),
+                Some("lane_report" | "artifact" | "pull_request" | "run")
+            ) && element.get("task_id").is_none()
+        });
+        if !elements.is_empty() {
+            return;
+        }
+    }
+    input.remove("refs");
 }
 
 fn finish_block(

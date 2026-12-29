@@ -5,3 +5,5 @@
 ## Fixed successor definition
 
 `successor-question-group-tools.json` holds the same eight ToolSpecs as the question-group change defines them. It is written down, not read back from the build under test: `ask_user_schema::assert_transition` requires the current catalog to equal it, and the tests of older predecessors (`codex_nullable_*`, `team_removal*`) take it, in each wire's form with the independent Codex projection, as the expectation for these tools. An unintended edit to any of their words or schemas therefore fails those tests; an intended one updates this file in the same change.
+
+`ask_user` has gained `refs` and `supersedes` since. `ask_user_schema::fixed_current` lays the written definition of that change (`../ask_user_refs_fixture`) over this file's successor for `ask_user` alone; the files themselves are unchanged.
