@@ -1,15 +1,16 @@
 //! The Request events view of the Usage tab: the retained requests of the period, newest
 //! first, under the filter of the tab, read page by page (`list_usage_requests`).
 //!
-//! The first page is read when the view is drawn (and again after a condition changes or a
-//! refresh), the next one once, when the end of the rows already read comes into view. A
-//! condition that changes drops the rows at once, so a row is never shown under a condition
-//! it was not read for. Nothing is read while another view is drawn, and the view does not
-//! read again by itself: a notice that requests were recorded says so, and a refresh reads the
-//! first page again.
+//! The first page is read when the view is drawn (and again after a condition changes), the
+//! next one once, when the end of the rows already read comes into view. A condition that
+//! changes drops the rows at once, so a row is never shown under a condition it was not read
+//! for. Nothing is read while another view is drawn. A notice that requests were recorded reads
+//! the first page again, beside the rows on screen, once the person does not look through them.
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use egui::{Align, CornerRadius, Layout, Rect, Sense, TextWrapMode, Ui, UiBuilder, WidgetInfo};
+use web_time::Instant;
 use workbench_protocol::{
     errors::ErrorCode,
     ids::{PageCursor, ProjectId, RunId, ThreadId},
@@ -24,6 +25,7 @@ use workbench_protocol::{
 use super::super::layout::{
     ListWindow, Tail, TailAction, list_area, list_tail_sideways, row_pitch,
 };
+use super::LIVE_REASK_GAP;
 use super::read::{Phase, Read, phase_label};
 use super::usage::CostBasis;
 use crate::core_client::cache::Cache;
@@ -35,6 +37,10 @@ use crate::theme::{
     tokens::{R_SM, ROW_DENSE, SP_2, SP_3, palette},
     widgets::{accessible, row_fill, soft_frame},
 };
+
+/// Said while newer requests wait because the person looks through the rows.
+const HELD_BACK: &str =
+    "Newer requests were recorded. They are shown once no row is open and the list is at its top.";
 
 /// Between two cells of a row, and at the ends of it.
 const GAP: f32 = SP_2;
@@ -518,8 +524,10 @@ pub(super) struct RequestLog {
     more_requested: bool,
     /// The ask in flight (or the last one) is a next page.
     appending: bool,
-    /// Requests were recorded since the first page was read.
+    /// Requests were recorded since the first page was asked for.
     stale: bool,
+    /// When the first page was last asked for, for the gap to the next time.
+    asked: Option<Instant>,
     /// The core no longer knew the cursor, or it did not fit the conditions: only the first
     /// page can be read again.
     cursor_lost: bool,
@@ -544,6 +552,7 @@ impl Default for RequestLog {
             more_requested: false,
             appending: false,
             stale: false,
+            asked: None,
             cursor_lost: false,
         }
     }
@@ -579,17 +588,39 @@ impl RequestLog {
         self.read.event(view);
     }
 
-    /// Requests were recorded: the rows read are not the newest any more.
+    /// Requests were recorded: the rows read, or on their way, are not the newest any more.
     pub(super) fn notice(&mut self) {
-        if *self.read.phase() == Phase::Ready || !self.rows.is_empty() {
-            self.stale = true;
-        }
+        self.stale |= self.request.is_some();
+    }
+
+    /// Whether the person looks through the rows: newer ones would move them, or close a row
+    /// that is open.
+    fn reading(&self) -> bool {
+        !self.window.at_top() || !self.expanded.is_empty()
+    }
+
+    fn idle(&self) -> bool {
+        matches!(self.read.phase(), Phase::Ready | Phase::Failed(_))
+    }
+
+    /// How long until the newest requests may be read again, if that is all it waits for.
+    pub(super) fn refresh_in(&self, now: Instant) -> Option<Duration> {
+        let next = self.asked? + LIVE_REASK_GAP;
+        (self.stale && self.idle() && !self.reading() && now < next).then(|| next - now)
     }
 
     /// The question to send now, if one is due: the first page, the same ask again once its
-    /// operation settled, or the next page once the end of the rows came into view.
-    pub(super) fn next_ask(&mut self, range: UsageRange, filter: &UsageFilter) -> Option<Ask> {
+    /// operation settled, the next page once the end of the rows came into view, or the first
+    /// page again once newer requests were recorded. The last waits while the person looks
+    /// through the rows, and is asked no sooner than [`LIVE_REASK_GAP`] after the last one.
+    pub(super) fn next_ask(
+        &mut self,
+        range: UsageRange,
+        filter: &UsageFilter,
+        now: Instant,
+    ) -> Option<Ask> {
         if std::mem::take(&mut self.due) {
+            self.asked = Some(now);
             return Some(self.begin(range, filter, None));
         }
         if self.read.take_ask_again() {
@@ -599,10 +630,14 @@ impl RequestLog {
                 generation: self.read.generation(),
             });
         }
-        let idle = matches!(self.read.phase(), Phase::Ready | Phase::Failed(_));
-        if idle && std::mem::take(&mut self.more_requested) {
+        if self.idle() && std::mem::take(&mut self.more_requested) {
             let cursor = self.next_cursor.clone()?;
             return Some(self.begin(range, filter, Some(cursor)));
+        }
+        let gap_over = self.asked.is_none_or(|asked| now >= asked + LIVE_REASK_GAP);
+        if self.stale && self.idle() && !self.reading() && gap_over {
+            self.asked = Some(now);
+            return Some(self.begin(range, filter, None));
         }
         None
     }
@@ -626,6 +661,7 @@ impl RequestLog {
             },
         };
         self.appending = append;
+        self.stale &= append;
         self.cursor_lost = false;
         self.more_requested = false;
         self.request = Some(request.clone());
@@ -653,9 +689,9 @@ impl RequestLog {
         if !append {
             self.rows.clear();
             self.seen.clear();
-            self.expanded.clear();
-            self.window.reset();
-            self.stale = false;
+            // A row opened while its answer was on its way stays open if it is still listed.
+            self.expanded
+                .retain(|open| page.items.iter().any(|event| event.request_id == *open));
         }
         for event in page.items {
             if self.seen.insert(event.request_id.clone()) {
@@ -736,13 +772,6 @@ impl RequestLog {
             if copy.clicked() {
                 ui.ctx().copy_text(csv(&self.rows, &self.shown(), basis));
             }
-            if ui
-                .button(icons::with_icon(icons::ARROWS_CLOCKWISE, "Refresh"))
-                .on_hover_text("Read the newest requests again")
-                .clicked()
-            {
-                self.due = true;
-            }
             ui.label(muted(format!(
                 "{} requests read{}",
                 self.rows.len(),
@@ -753,10 +782,8 @@ impl RequestLog {
                 }
             )));
         });
-        if self.stale {
-            ui.label(muted(
-                "Requests were recorded since these were read. Refresh to see them.",
-            ));
+        if self.stale && self.reading() {
+            ui.label(muted(HELD_BACK));
         }
     }
 

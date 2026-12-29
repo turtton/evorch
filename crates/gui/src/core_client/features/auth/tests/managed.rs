@@ -549,7 +549,7 @@ fn sdk_slot(
 
 fn with_sdk_slot(slot: CredentialSlot) -> Harness<'static, Screen> {
     opened(
-        SettingsFeature::default(),
+        SettingsFeature::file_read(),
         providers(),
         FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
             revision: Revision(1),

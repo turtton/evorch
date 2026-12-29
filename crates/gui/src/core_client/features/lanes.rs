@@ -51,6 +51,7 @@ use crate::theme::widgets::{accessible, empty_state, ghost, icon_text, soft_fram
 use egui::{Align, Layout};
 use workbench_protocol::{
     commands::{Command, CommandResult},
+    conversation::ConversationEvent,
     errors::ErrorCode,
     events::UiEvent,
     handshake::Capability,
@@ -680,6 +681,70 @@ impl LanesFeature {
         );
     }
 
+    /// The open close dialog, if `thread` is the one of its lane or the lane is `also` meant. While
+    /// neither a list nor the preview has said which thread the lane has, any may be.
+    fn close_of(
+        &mut self,
+        thread: &ThreadId,
+        also: impl Fn(&LaneSummary) -> bool,
+    ) -> Option<&mut close::CloseDialog> {
+        let dialog = self.close.as_mut()?;
+        let known = self.directory.values().find(|l| l.lane_id == dialog.lane);
+        let of_thread = known
+            .map(|l| &l.thread_id)
+            .or(dialog.thread())
+            .is_none_or(|lane| lane == thread);
+        (of_thread || known.is_some_and(also)).then_some(dialog)
+    }
+
+    /// The open close dialog, if `thread` leads its lane. While no list has said who does, any may.
+    fn close_led_by(&mut self, thread: &ThreadId) -> Option<&mut close::CloseDialog> {
+        let dialog = self.close.as_mut()?;
+        let known = self.directory.values().find(|l| l.lane_id == dialog.lane);
+        known
+            .is_none_or(|l| l.lead_thread_id.as_ref() == Some(thread))
+            .then_some(dialog)
+    }
+
+    /// Follows what the close dialog shows and no lane event announces: the questions the lane's
+    /// runs leave open and whether one of its runs works.
+    ///
+    /// The core announces a question only once it is for the user. The preview counts every one,
+    /// also a child run's that waits for its parent or the lead: for those the committed row of
+    /// the call that raised or answered it is the signal, as the question is stored by then. A
+    /// call that failed may have stored some of it, so it counts as well.
+    fn follow_runs(&mut self, event: &UiEvent) {
+        match event {
+            UiEvent::Questions(QuestionsEvent::QuestionChanged { question }) => {
+                let asker = &question.requester;
+                let root = Some(&asker.root_run);
+                if let Some(dialog) = self.close_of(&asker.thread, |l| l.root_run.as_ref() == root)
+                {
+                    dialog.read_again(true);
+                }
+            }
+            UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) => {
+                let tool = message.tool.as_ref().map(|tool| tool.tool_name.as_str());
+                let dialog = match tool {
+                    Some("ask_user" | "answer_subagent_question") => {
+                        self.close_of(&message.thread, |_| false)
+                    }
+                    Some("lane_answer") => self.close_led_by(&message.thread),
+                    _ => None,
+                };
+                if let Some(dialog) = dialog {
+                    dialog.read_again(true);
+                }
+            }
+            UiEvent::Execution(ExecutionEvent::RunChanged { run }) => {
+                if let Some(dialog) = self.close_of(&run.thread, |_| false) {
+                    dialog.run_changed(run.phase);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn refresh_after_command(&mut self) {
         self.list_stale = true;
         self.detached_stale = true;
@@ -945,18 +1010,26 @@ impl LanesFeature {
 
     fn read_close(&mut self, ctx: &mut FeatureContext<'_>) {
         if let Some(dialog) = &mut self.close
-            && dialog.read_due
+            && let Some(seq) = dialog.begin_read()
         {
-            dialog.read_due = false;
-            dialog.read_seq += 1;
-            dialog.phase = close::ClosePhase::Loading;
-            dialog.stale = false;
-            let (lane, generation, seq) = (dialog.lane.clone(), dialog.generation, dialog.read_seq);
+            let (lane, generation) = (dialog.lane.clone(), dialog.generation);
             let tag = self.tag(Pending::ClosePreview { generation, seq });
             ctx.query(
                 tag,
                 Query::Lanes(LanesQuery::GetLaneClosePreview { lane_id: lane }),
             );
+        }
+    }
+
+    /// Sends the close the person confirmed, once a read made after the press found the lane to be
+    /// what they confirmed.
+    fn send_close(&mut self, ctx: &mut FeatureContext<'_>) {
+        if let Some(dialog) = &mut self.close
+            && let Some(order) = dialog.take_checked()
+        {
+            let generation = dialog.generation;
+            let tag = self.tag(Pending::CloseCommand { generation });
+            ctx.command(tag, Command::Lanes(LanesCommand::CloseLane(order)));
         }
     }
 
@@ -1015,16 +1088,11 @@ impl LanesFeature {
         };
         match close::draw(ui.ctx(), dialog, sending) {
             Some(close::DialogAction::Confirm) => {
-                if let Some(order) = dialog.order(sending) {
-                    let generation = dialog.generation;
-                    let tag = self.tag(Pending::CloseCommand { generation });
-                    ctx.command(tag, Command::Lanes(LanesCommand::CloseLane(order)));
-                }
+                dialog.confirm(sending);
+                self.read_close(ctx);
             }
-            Some(close::DialogAction::Reload) => {
-                dialog.read_due = true;
-                dialog.notice = None;
-            }
+            Some(close::DialogAction::Acknowledge) => dialog.acknowledge(),
+            Some(close::DialogAction::Retry) => dialog.read_again(false),
             Some(close::DialogAction::Cancel) => self.close = None,
             None => {}
         }
@@ -1625,13 +1693,16 @@ impl LanesFeature {
                             "The outcome is unknown. It is not taken as recorded; the ledger is read again."
                                 .to_owned(),
                         );
-                        dialog.phase = close::ClosePhase::Loading;
-                        dialog.read_due = true;
+                        dialog.start_over();
                     }
                 } else if let Some(dialog) = self.close.as_mut().filter(|_| mine) {
                     let stale = error.code == Some(ErrorCode::StaleRevision)
                         || error.message.starts_with("stale");
-                    dialog.stale |= stale;
+                    if stale {
+                        // The ledger knows more than this screen: it is read again for the
+                        // person to decide on, and the close is not sent again.
+                        dialog.read_again(true);
+                    }
                     dialog.notice = Some(if stale {
                         STALE_NOTICE.to_owned()
                     } else {
@@ -1650,8 +1721,7 @@ impl LanesFeature {
                     && dialog.generation == generation
                     && dialog.read_seq == seq
                 {
-                    dialog.phase = close::ClosePhase::Loaded(preview);
-                    dialog.stale = false;
+                    dialog.read_ended(Ok(preview));
                 }
             }
             (Pending::ClosePreview { generation, seq }, FeatureReply::Query(Err(error))) => {
@@ -1659,7 +1729,7 @@ impl LanesFeature {
                     && dialog.generation == generation
                     && dialog.read_seq == seq
                 {
-                    dialog.phase = close::ClosePhase::Unavailable(error.message);
+                    dialog.read_ended(Err(error.message));
                 }
             }
             (
@@ -1872,6 +1942,10 @@ impl Feature for LanesFeature {
         }
         self.pending
             .retain(|_, pending| !matches!(pending, Pending::LinkLane { .. }));
+        // Nor is a close that was confirmed but not sent carried over to the next session.
+        if let Some(dialog) = &mut self.close {
+            dialog.drop_intent();
+        }
     }
 
     fn reset(&mut self) {
@@ -1913,31 +1987,41 @@ impl Feature for LanesFeature {
             card.root.follow(Some(card.lead.clone()));
         }
         // What the dialog showed came from the core: it is read again, and nothing is sent
-        // from the old reading. A close that was sent keeps its tag.
+        // from the old reading, confirmed or not. A close that was sent keeps its tag.
         if let Some(dialog) = &mut self.close {
-            dialog.phase = close::ClosePhase::Loading;
-            dialog.read_due = true;
+            dialog.start_over();
         }
     }
 
-    /// The board also reads what questions, plans and runs change.
+    /// The board also reads what questions, plans and runs change. The close dialog reads the
+    /// runs' calls too: it shows what a lane's runs leave open and whether one works, and neither
+    /// moves the lane.
     fn listens_to(&self, namespace: &str) -> bool {
-        matches!(namespace, "lanes" | "questions" | "execution")
+        matches!(
+            namespace,
+            "lanes" | "questions" | "execution" | "conversation"
+        )
     }
 
     fn event(&mut self, event: &UiEvent) {
         let (lane, also_for) = match event {
             UiEvent::Lanes(LanesEvent::LaneChanged { lane, also_for }) => (lane, also_for),
-            UiEvent::Questions(QuestionsEvent::QuestionChanged { question }) => {
-                return self.board_question(question);
+            _ => {
+                self.follow_runs(event);
+                match event {
+                    UiEvent::Questions(QuestionsEvent::QuestionChanged { question }) => {
+                        self.board_question(question);
+                    }
+                    UiEvent::Execution(ExecutionEvent::ConversationPlanChanged {
+                        thread, ..
+                    }) => self.board_plan_changed(thread),
+                    UiEvent::Execution(ExecutionEvent::RunChanged { run }) => {
+                        self.board_tree_changed(&run.thread);
+                    }
+                    _ => {}
+                }
+                return;
             }
-            UiEvent::Execution(ExecutionEvent::ConversationPlanChanged { thread, .. }) => {
-                return self.board_plan_changed(thread);
-            }
-            UiEvent::Execution(ExecutionEvent::RunChanged { run }) => {
-                return self.board_tree_changed(&run.thread);
-            }
-            _ => return,
         };
         self.event_seq += 1;
         if !self.sent_at.is_empty() {
@@ -1969,9 +2053,8 @@ impl Feature for LanesFeature {
         }
         if let Some(dialog) = &mut self.close
             && dialog.lane == lane.lane_id
-            && dialog.moved_by(lane)
         {
-            dialog.stale = true;
+            dialog.lane_changed(lane);
         }
         self.move_event(lane);
         self.board_lane_changed(lane, ours);
@@ -2035,6 +2118,7 @@ impl Feature for LanesFeature {
         if !ctx.reads_held() {
             self.read_card(ctx);
             self.read_lookups(ctx);
+            self.send_close(ctx);
             self.read_close(ctx);
         }
         if visibility.is_visible() {

@@ -20,6 +20,7 @@ use web_time::Instant;
 
 use super::diagnostics::read::{Phase, Read, phase_label};
 use super::layout::{LIST_MAX_HEIGHT, ListWindow, following, list_area};
+use super::reshown::{Reshown, Shown};
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
 use crate::core_client::cache::Cache;
 use crate::core_client::run_tabs::RunPane;
@@ -38,6 +39,7 @@ use list::DetailFacts;
 use related::Related;
 use trials::Chrome;
 use workbench_protocol::{
+    conversation::ConversationEvent,
     events::UiEvent,
     handshake::Capability,
     ids::{EvaluationGroupId, EvaluationMemberId, PageCursor, ProjectId, RunId},
@@ -81,6 +83,15 @@ pub struct EvaluationFeature {
     list_problem: Option<EvaluationProblemKind>,
     next_cursor: Option<PageCursor>,
     list_due: bool,
+    /// The groups on screen are to be read again beside the rows, which stay until the answer.
+    list_outdated: bool,
+    /// The person asked to read the groups again after a failure.
+    list_retry_due: bool,
+    /// The read of the groups under way, or the last one, was made beside the rows.
+    list_in_place: bool,
+    /// More than the first page of groups is held.
+    list_paged: bool,
+    list_asked: Option<Instant>,
     more_requested: bool,
     window: ListWindow,
     selected: Option<EvaluationGroupId>,
@@ -88,6 +99,8 @@ pub struct EvaluationFeature {
     group_request: Option<GetEvaluation>,
     group: Option<EvaluationGroupDetail>,
     group_due: bool,
+    /// The open group is to be read again beside what is shown of it.
+    group_outdated: bool,
     /// The first group worth showing is opened once, when the groups are first read; what the
     /// person does ends it. Not kept anywhere.
     auto_select: bool,
@@ -105,6 +118,8 @@ pub struct EvaluationFeature {
     report_request: Option<GetEvaluationReport>,
     report: Option<EvaluationReportText>,
     report_due: bool,
+    /// The report is to be read again beside its text.
+    report_outdated: bool,
     filter: MemberFilter,
     /// How long a running group waits before it is read again. The core announces no change of a
     /// group's content, so what is shown is read again on a timer while the group runs.
@@ -121,6 +136,7 @@ pub struct EvaluationFeature {
     /// Whether a text field had the keyboard when the last drawing ended. Escape takes the
     /// focus from a field before the drawing begins, so that is the only place to learn it.
     text_focus_seen: bool,
+    reshown: Reshown,
 }
 
 /// The two tabs of a thread's page: its report, and its trials as cards.
@@ -146,6 +162,14 @@ impl EvaluationFeature {
 /// How often what is on screen is read again while it runs.
 const LIVE_POLL: Duration = Duration::from_millis(2500);
 
+/// The groups are read again this many times less often than an opened group, while one of them
+/// runs: a read of the list goes through every group's record.
+const LIST_POLLS: u32 = 4;
+
+/// The tool that starts a group; its committed call is the sign that there is a new one. The
+/// evaluation area itself announces only the reads it was asked for.
+const STARTS_GROUP: &str = "eval_start";
+
 /// The id salt of the column an opened trial is drawn in, beside the page or over the whole
 /// width.
 const TRIAL_COLUMN: &str = "evaluation-trial-column";
@@ -163,6 +187,11 @@ impl Default for EvaluationFeature {
             list_problem: None,
             next_cursor: None,
             list_due: true,
+            list_outdated: false,
+            list_retry_due: false,
+            list_in_place: false,
+            list_paged: false,
+            list_asked: None,
             more_requested: false,
             window: ListWindow::default(),
             selected: None,
@@ -170,6 +199,7 @@ impl Default for EvaluationFeature {
             group_request: None,
             group: None,
             group_due: false,
+            group_outdated: false,
             auto_select: true,
             read_order: 0,
             list_begun: 0,
@@ -182,6 +212,7 @@ impl Default for EvaluationFeature {
             report_request: None,
             report: None,
             report_due: false,
+            report_outdated: false,
             filter: MemberFilter::default(),
             poll: LIVE_POLL,
             last_group_ask: None,
@@ -191,6 +222,7 @@ impl Default for EvaluationFeature {
             member_tab: MemberTab::Report,
             rail_open: false,
             text_focus_seen: false,
+            reshown: Reshown::default(),
         }
     }
 }
@@ -263,11 +295,46 @@ impl EvaluationFeature {
         self.groups.clear();
         self.window.reset();
         self.next_cursor = None;
+        self.ask_first_groups(ctx);
+        self.list_in_place = false;
+    }
+
+    /// Reads the groups again from the first one. The rows on screen stay until the answer.
+    fn reread_list(&mut self, ctx: &mut FeatureContext<'_>) {
+        self.list_begun = self.next_read_order();
+        self.ask_first_groups(ctx);
+        self.list_in_place = true;
+    }
+
+    fn ask_first_groups(&mut self, ctx: &mut FeatureContext<'_>) {
+        self.list_outdated = false;
+        self.list_retry_due = false;
         let request = ListEvaluations {
             operation_id: self.list_read.begin("evaluation-list"),
             page: PageRequest::default(),
         };
         self.ask_list(ctx, request, None);
+    }
+
+    /// Whether the groups are to be read again now: something says there is more to see, or one
+    /// of them runs and its time has come. Rows past the first page would be dropped, so while
+    /// the person is among them it waits until the first row is in view again.
+    fn list_reread_due(&self) -> bool {
+        let polled = self.listed_group_runs()
+            && self
+                .list_asked
+                .is_none_or(|asked| asked.elapsed() >= self.poll * LIST_POLLS);
+        (self.list_outdated || polled)
+            && !matches!(self.list_read.phase(), Phase::Waiting | Phase::Idle)
+            && (!self.list_paged || self.window.at_top())
+    }
+
+    /// Whether a group in the list runs that is not already read again as the open one.
+    fn listed_group_runs(&self) -> bool {
+        let open = self.selected.as_ref().filter(|_| self.live_group_shown());
+        self.groups.iter().any(|group| {
+            group.phase == Some(EvaluationGroupPhase::Running) && open != Some(&group.group)
+        })
     }
 
     fn ask_list(
@@ -277,6 +344,8 @@ impl EvaluationFeature {
         cursor: Option<PageCursor>,
     ) {
         let append = cursor.is_some();
+        self.list_asked = Some(Instant::now());
+        self.list_in_place &= !append;
         request.page = PageRequest {
             cursor,
             ..PageRequest::default()
@@ -293,12 +362,18 @@ impl EvaluationFeature {
         self.list_request = Some(request);
     }
 
-    /// Re-reads the selected group. The open member, if any, stays: a Refresh or a
-    /// reconnect on a thread's report page re-reads the report too, after this.
+    /// Reads the selected group from nothing. The open member, if any, stays: a reconnect on a
+    /// thread's report page reads the report too, after this.
     fn begin_group(&mut self, ctx: &mut FeatureContext<'_>, group: EvaluationGroupId) {
-        self.group_begun = self.next_read_order();
         self.group = None;
         self.detail_facts = None;
+        self.reread_group(ctx, group);
+    }
+
+    /// Reads the group beside what is shown of it: the rows stay until the answer.
+    fn reread_group(&mut self, ctx: &mut FeatureContext<'_>, group: EvaluationGroupId) {
+        self.group_begun = self.next_read_order();
+        self.group_outdated = false;
         let request = GetEvaluation {
             operation_id: self.group_read.begin("evaluation-group"),
             group,
@@ -325,6 +400,17 @@ impl EvaluationFeature {
         member: EvaluationMemberId,
     ) {
         self.report = None;
+        self.reread_report(ctx, group, member);
+    }
+
+    /// Reads the report beside the text on screen, which stays until the answer.
+    fn reread_report(
+        &mut self,
+        ctx: &mut FeatureContext<'_>,
+        group: EvaluationGroupId,
+        member: EvaluationMemberId,
+    ) {
+        self.report_outdated = false;
         let request = GetEvaluationReport {
             operation_id: self.report_read.begin("evaluation-report"),
             group,
@@ -390,7 +476,20 @@ impl Feature for EvaluationFeature {
         self.maintain_related(ctx);
     }
 
+    fn listens_to(&self, namespace: &str) -> bool {
+        matches!(namespace, "evaluation" | "conversation")
+    }
+
     fn event(&mut self, event: &UiEvent) {
+        if let UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) = event
+            && message
+                .tool
+                .as_ref()
+                .is_some_and(|tool| tool.tool_name == STARTS_GROUP)
+        {
+            self.list_outdated = true;
+            self.related.outdated();
+        }
         let UiEvent::Evaluation(EvaluationEvent::EvaluationOperationChanged { view }) = event
         else {
             return;
@@ -450,6 +549,7 @@ impl Feature for EvaluationFeature {
                     } else {
                         self.groups = list.groups.items;
                     }
+                    self.list_paged = append;
                     self.next_cursor = list.groups.next_cursor;
                     if !append {
                         self.select_first_group();
@@ -484,6 +584,14 @@ impl Feature for EvaluationFeature {
             self.rail_open = false;
         }
         self.keys(ui, narrow);
+        // What an evaluation leaves is in files that other programs write as well, and nothing
+        // announces those, so it is read again when the person turns to the tab.
+        if self.reshown.observe(ui.ctx(), false) == Shown::Again {
+            self.list_outdated = true;
+            self.group_outdated = self.selected.is_some();
+            self.report_outdated = self.member.is_some();
+            self.trials.outdated();
+        }
         let go = match arrange(
             ui.available_width(),
             self.trials.open.is_some(),
@@ -501,16 +609,25 @@ impl Feature for EvaluationFeature {
         if self.live_member_shown() || self.live_group_shown() {
             ui.ctx().request_repaint_after(self.poll);
         }
+        if self.listed_group_runs() {
+            ui.ctx().request_repaint_after(self.poll * LIST_POLLS);
+        }
         let mut first_page = false;
         if !held && std::mem::take(&mut self.list_due) {
             first_page = true;
             self.begin_list(ctx);
+        } else if !held && self.list_retry_due {
+            first_page = true;
+            self.reread_list(ctx);
         } else if !held
             && self.list_read.take_ask_again()
             && let Some(request) = self.list_request.clone()
         {
             first_page = true;
             self.ask_list(ctx, request, None);
+        } else if !held && self.list_reread_due() {
+            first_page = true;
+            self.reread_list(ctx);
         }
         // A page past the ones read is asked for with the cursor that is current, and not in
         // the frame that reads the list again from its first page.
@@ -522,10 +639,9 @@ impl Feature for EvaluationFeature {
         {
             self.ask_list(ctx, request, Some(cursor));
         }
-        // The group is read for one reason in a frame, in this order: it was chosen or is read
-        // again by Refresh, the answer to the last ask is to be asked for again, or it runs and
-        // its time has come. Choosing another group drops the detail on screen at once, so the
-        // last of the three cannot also be true in that frame.
+        // The group is read for one reason in a frame, in this order: it was chosen, the answer to
+        // the last ask is to be asked for again, or it is read again because the person turned to
+        // the tab or because it runs and its time has come.
         if !held {
             if std::mem::take(&mut self.group_due)
                 && let Some(group) = self.selected.clone()
@@ -535,20 +651,15 @@ impl Feature for EvaluationFeature {
                 && let Some(request) = self.group_request.clone()
             {
                 self.ask_group(ctx, request);
-            } else if self.live_group_shown()
+            } else if (self.group_outdated
+                || self.live_group_shown()
+                    && self
+                        .last_group_ask
+                        .is_none_or(|asked| asked.elapsed() >= self.poll))
                 && !matches!(self.group_read.phase(), Phase::Waiting | Phase::Idle)
-                && self
-                    .last_group_ask
-                    .is_none_or(|asked| asked.elapsed() >= self.poll)
                 && let Some(group) = self.selected.clone()
             {
-                // Read again in place: the rows stay until the new answer replaces them.
-                self.group_begun = self.next_read_order();
-                let request = GetEvaluation {
-                    operation_id: self.group_read.begin("evaluation-group"),
-                    group,
-                };
-                self.ask_group(ctx, request);
+                self.reread_group(ctx, group);
             }
         }
         if !held
@@ -561,6 +672,12 @@ impl Feature for EvaluationFeature {
             && let Some(request) = self.report_request.clone()
         {
             self.ask_report(ctx, request);
+        } else if !held
+            && self.report_outdated
+            && !matches!(self.report_read.phase(), Phase::Waiting | Phase::Idle)
+            && let (Some(group), Some(member)) = (self.selected.clone(), self.member.clone())
+        {
+            self.reread_report(ctx, group, member);
         }
         self.drive_trials(ctx);
         self.text_focus_seen = ui.ctx().text_edit_focused();
@@ -667,6 +784,7 @@ impl EvaluationFeature {
             self.group_request = None;
             self.filter = MemberFilter::default();
             self.group_due = group.is_some();
+            self.group_outdated = false;
             self.selected = group;
         }
         if member_changed {
@@ -699,7 +817,7 @@ impl EvaluationFeature {
     }
 
     /// Whether the group page reads itself again: the group runs, or it has finished and its
-    /// notice is still on its way. Refresh is left off exactly when a page reads itself.
+    /// notice is still on its way.
     fn live_group_shown(&self) -> bool {
         self.member.is_none()
             && self.group.as_ref().is_some_and(|group| {
@@ -712,6 +830,7 @@ impl EvaluationFeature {
         self.report_read.forget();
         self.report_request = None;
         self.report_due = false;
+        self.report_outdated = false;
         self.trials.reset();
         self.drop_open_trial();
         self.member_tab = MemberTab::Report;
@@ -735,38 +854,40 @@ impl EvaluationFeature {
             })
     }
 
-    /// Refresh: the groups are always read again. What the screen reads again by itself (a
-    /// group or a thread that runs) is left to it; what is not is read once more.
-    fn refresh(&mut self) {
-        let live = self.live_group_shown() || self.live_member_shown();
-        self.list_due = true;
-        if !live {
-            self.group_due = self.selected.is_some();
-            self.report_due = self.member.is_some();
-            if self.member.is_some() {
-                self.trials.refresh();
-            }
+    /// Whether a read of the page in front failed and nothing reads it again by itself: a group
+    /// and a thread that run are.
+    fn page_failed(&self) -> bool {
+        let failed = |read: &Read| matches!(read.phase(), Phase::Failed(_));
+        if self.member.is_some() {
+            failed(&self.report_read)
+                || failed(&self.group_read)
+                || !self.live_member_shown() && self.trials.failed()
+        } else {
+            self.selected.is_some() && failed(&self.group_read) && !self.live_group_shown()
         }
     }
 
-    /// The breadcrumb, and what the page in front is waiting for. In one column it begins with
-    /// Refresh (a page that reads itself again has none) and the link back to the groups; beside
-    /// the groups it names the open group and thread only.
+    /// Reads again what failed of the page in front, and only that.
+    fn retry_page(&mut self) {
+        let failed = |read: &Read| matches!(read.phase(), Phase::Failed(_));
+        self.group_outdated |= failed(&self.group_read);
+        self.report_outdated |= failed(&self.report_read);
+        self.trials.retry();
+    }
+
+    /// The breadcrumb, and what the page in front is waiting for, with a Retry while a read of it
+    /// failed. In one column it begins with the link back to the groups; beside the groups it
+    /// names the open group and thread only.
     fn crumbs(&mut self, ui: &mut egui::Ui, stacked: bool) -> Option<Go> {
         let mut go = None;
         let cards_shown = self.selected.is_some() && self.member.is_none() && self.group.is_some();
-        let live = self.live_group_shown() || self.live_member_shown();
+        let mut retry = false;
         ui.horizontal_wrapped(|ui| {
-            if stacked {
-                if !live && ui.button("Refresh").clicked() {
-                    self.refresh();
+            if stacked && self.selected.is_some() {
+                if ui.link("‹ Groups").clicked() {
+                    go = Some(Go::Groups);
                 }
-                if self.selected.is_some() {
-                    if ui.link("‹ Groups").clicked() {
-                        go = Some(Go::Groups);
-                    }
-                    crumb(ui);
-                }
+                crumb(ui);
             }
             if let Some(group) = &self.selected {
                 if self.member.is_some() {
@@ -804,11 +925,26 @@ impl EvaluationFeature {
             } else {
                 &self.list_read
             };
-            // A group read again in place keeps its rows, and no "Loading…" flashes over them.
-            if !(cards_shown && read.phase() == &Phase::Waiting) {
+            // What is read again in place stays, and no "Loading…" flashes over it.
+            let in_place = if self.member.is_some() {
+                self.trials.open.is_none() && self.report.is_some()
+            } else {
+                cards_shown || self.selected.is_none() && self.list_in_place
+            };
+            if !(in_place && read.phase() == &Phase::Waiting) {
                 phase_label(ui, read.phase());
             }
+            if self.selected.is_none() {
+                if stacked {
+                    self.list_retry(ui);
+                }
+            } else if self.page_failed() {
+                retry = ui.button("Retry").clicked();
+            }
         });
+        if retry {
+            self.retry_page();
+        }
         go
     }
 
@@ -1091,8 +1227,8 @@ impl EvaluationFeature {
 
     /// The member's page: its heading, then the Report or the Trials tab. In one column (`stacked`)
     /// an opened trial is a page of its own, in place of this one. While its group is re-read
-    /// (Refresh, a reconnect) the summary is gone for a moment: the page keeps its place under
-    /// the member id.
+    /// (a reconnect) the summary is gone for a moment: the page keeps its place under the member
+    /// id.
     fn member_page(&mut self, ui: &mut egui::Ui, stacked: bool) -> Option<Go> {
         let (Some(group), Some(member)) = (self.selected.clone(), self.member.clone()) else {
             return None;

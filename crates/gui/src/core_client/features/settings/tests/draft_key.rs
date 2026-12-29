@@ -528,7 +528,7 @@ fn saved_openai_and_claude_api_providers_keep_their_address_and_credential() {
 }
 
 fn screen_with_saved_openai() -> Harness<'static, Screen> {
-    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
     let first = asked(&mut screen);
     let mut openai = provider("work-openai");
     openai.kind = ProviderKind::Openai;

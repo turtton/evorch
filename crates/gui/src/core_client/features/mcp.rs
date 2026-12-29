@@ -13,6 +13,7 @@
 //! A typed secret lives in the input field only. It is moved into the command
 //! when sent and the field is cleared at once, whatever the outcome; it is not
 //! part of any state this feature keeps, and nothing it displays contains one.
+use super::reshown::{Reshown, Shown};
 use super::{Availability, Feature, FeatureContext, FeatureError, FeatureId, FeatureReply};
 use crate::mcp_settings::{
     DraftTransport, DraftValue, DraftValueKind, MCP_ROLE_KEYS, McpServerDraft, SecretTarget,
@@ -97,8 +98,8 @@ pub enum Notice {
     Failed(String),
     /// A command's outcome is not known; the core is asked about it.
     Unknown,
-    /// The core no longer holds the result of a request; reload to see what
-    /// the state is now.
+    /// The core no longer holds the result of a request; the list is read again
+    /// to show what the state is now.
     Expired,
 }
 
@@ -159,6 +160,8 @@ struct ProjectState {
     settings: Option<McpSettings>,
     /// A refresh was asked for and has not answered.
     loading: bool,
+    /// The last read of the files failed: it waits for a Retry or for the next look at the pane.
+    failed: bool,
 }
 
 #[derive(Default)]
@@ -181,6 +184,11 @@ pub struct McpFeature {
     editor: Option<Editor>,
     review: Option<(String, Review)>,
     session: u64,
+    reshown: Reshown,
+    /// The project whose servers were drawn last.
+    drawn: Option<ProjectId>,
+    /// The files are to be read again: nothing announces an edit of them.
+    outdated: bool,
 }
 
 fn operation_id(session: u64, counter: u64) -> McpOperationId {
@@ -390,7 +398,7 @@ fn state_reason_text(code: McpErrorCode) -> String {
             "The keychain entry has no stored value yet. Edit the server to set it.".into()
         }
         McpErrorCode::ConfigConflict => {
-            "The MCP configuration changed on disk. Reload and try again.".into()
+            "The MCP configuration changed on disk. Check it and try again.".into()
         }
         McpErrorCode::StalePreview => "The MCP configuration changed after this preview, so nothing was approved. Review the current settings again.".into(),
         McpErrorCode::OutcomeUnknown => {
@@ -510,6 +518,7 @@ impl McpFeature {
             && let Some(state) = self.projects.get_mut(target.project.as_str())
         {
             state.loading = false;
+            state.failed = true;
         }
         let waiting = match &self.review {
             Some((_, Review::Loading { operation: waits })) => waits == operation,
@@ -629,11 +638,20 @@ impl McpFeature {
         ));
     }
 
-    fn refresh(&mut self, project: &ProjectId) {
+    /// Whether the last read of the project's files failed.
+    fn unread(&self, project: &ProjectId) -> bool {
         self.projects
+            .get(project.as_str())
+            .is_some_and(|state| state.failed)
+    }
+
+    fn refresh(&mut self, project: &ProjectId) {
+        let state = self
+            .projects
             .entry(project.as_str().to_owned())
-            .or_default()
-            .loading = true;
+            .or_default();
+        state.loading = true;
+        state.failed = false;
         let operation = self.fresh_operation();
         self.queue_command(
             McpCommand::Refresh(Refresh {
@@ -749,8 +767,14 @@ impl McpFeature {
                 self.queue_settings(&project);
                 self.notes.remove(&key);
             }
-            (McpOperationState::Cancelled, _) => {
+            (McpOperationState::Cancelled, kind) => {
                 self.editor_settled(&view.operation_id, false, None);
+                if kind == McpOperationKind::Refresh
+                    && let Some(state) = self.projects.get_mut(project.as_str())
+                {
+                    state.loading = false;
+                    state.failed = true;
+                }
                 self.notes.insert(key, RowNote::Cancelled);
             }
             (McpOperationState::Failed { error }, kind) => {
@@ -792,6 +816,7 @@ impl McpFeature {
                 }
                 if let Some(state) = self.projects.get_mut(project.as_str()) {
                     state.loading = false;
+                    state.failed |= kind == McpOperationKind::Refresh;
                 }
             }
             (McpOperationState::Running, _) => {}
@@ -868,6 +893,8 @@ impl Feature for McpFeature {
         for state in self.projects.values_mut() {
             state.settings = None;
             state.loading = false;
+            // It was the old connection that failed: the new one is asked once by itself.
+            state.failed = false;
         }
         // A look-up that waited in the outbox is asked again below with the rest: once each.
         self.outbox
@@ -962,6 +989,7 @@ impl Feature for McpFeature {
                             .entry(settings.project.as_str().to_owned())
                             .or_default();
                         slot.loading = false;
+                        slot.failed = false;
                         slot.settings = Some(*settings);
                     }
                     McpReply::Operation(view) => self.apply_operation(view),
@@ -990,6 +1018,7 @@ impl Feature for McpFeature {
                     Pending::Settings { project } => {
                         if let Some(state) = self.projects.get_mut(project.as_str()) {
                             state.loading = false;
+                            state.failed = true;
                         }
                         self.notice = Some(Notice::Failed(error.message));
                     }
@@ -1005,7 +1034,17 @@ impl Feature for McpFeature {
             return;
         };
         let known = self.projects.get(project.as_str());
-        if known.is_none_or(|p| p.settings.is_none() && !p.loading) && !ctx.reads_held() {
+        let (unread, loading) = known.map_or((true, false), |p| {
+            (p.settings.is_none() && !p.failed, p.loading)
+        });
+        let shown = self.reshown.observe(ui.ctx(), loading);
+        let switched = self
+            .drawn
+            .replace(project.clone())
+            .is_some_and(|last| last != project);
+        self.outdated |= switched || shown == Shown::Again;
+        if (unread || self.outdated) && !loading && !ctx.reads_held() {
+            self.outdated = false;
             self.refresh(&project);
         }
         self.draw(ui, &project);
@@ -1098,8 +1137,12 @@ impl McpFeature {
                 }
             };
             let unknown = matches!(notice, Notice::Unknown);
+            let unread = matches!(notice, Notice::Failed(_)) && self.unread(project);
             ui.horizontal(|ui| {
                 ui.label(text);
+                if unread && ui.small_button("Retry").clicked() {
+                    self.outdated = true;
+                }
                 if unknown && ui.small_button("Look up again").clicked() {
                     self.reconcile();
                 }
@@ -1109,7 +1152,19 @@ impl McpFeature {
             });
         }
         let Some(settings) = self.settings_of(project).cloned() else {
-            ui.label("Loading MCP servers…");
+            if self.unread(project) {
+                ui.horizontal(|ui| {
+                    ui.label("The MCP servers could not be read.");
+                    // The notice of the failure offers it as well, until it is dismissed.
+                    if !matches!(self.notice, Some(Notice::Failed(_)))
+                        && ui.small_button("Retry").clicked()
+                    {
+                        self.outdated = true;
+                    }
+                });
+            } else {
+                ui.label("Loading MCP servers…");
+            }
             return;
         };
         ui.horizontal(|ui| {
@@ -1127,9 +1182,6 @@ impl McpFeature {
                         settings.revision.clone(),
                         McpServerDraft::new_server(),
                     ));
-                }
-                if icon_button(ui, icons::ARROWS_CLOCKWISE, "Reload").clicked() {
-                    self.refresh(project);
                 }
             });
         });
@@ -2195,6 +2247,106 @@ mod tests {
             ))))),
         );
         assert!(!screen.state().feature.projects["p"].loading);
+    }
+
+    /// How many reads of the files the pane asked for since the last call.
+    fn refreshes(screen: &mut egui_kittest::Harness<'static, Window>) -> usize {
+        screen.run_steps(2);
+        std::mem::take(&mut screen.state_mut().frame.actions)
+            .iter()
+            .filter(|action| {
+                matches!(
+                    &action.request,
+                    super::super::FeatureRequest::Command(Command::Mcp(McpCommand::Refresh(_)))
+                )
+            })
+            .count()
+    }
+
+    fn focus(screen: &mut egui_kittest::Harness<'static, Window>, focused: bool) {
+        screen.input_mut().focused = focused;
+        screen.run_steps(1);
+    }
+
+    // Given: the servers of a project on screen
+    // When: the person edits a file in another program and comes back, and leaves and comes back
+    //       again while the read is under way
+    // Then: the files are read again once, the servers stay on screen, and there is no Reload
+    #[test]
+    fn coming_back_to_the_window_reads_the_files_again_once() {
+        use egui_kittest::kittest::Queryable;
+        let mut feature = McpFeature::default();
+        feature.projects.entry("p".into()).or_default().settings =
+            Some(settings_of("p", revision('a')));
+        let mut screen = window(feature);
+        assert_eq!(refreshes(&mut screen), 0, "drawing alone reads nothing");
+        assert!(screen.query_by_label("Reload").is_none());
+
+        focus(&mut screen, false);
+        focus(&mut screen, true);
+        assert_eq!(refreshes(&mut screen), 1);
+        screen.get_by_label("Add MCP server");
+        // The focus lost and found again while the read runs may be the keychain asking.
+        focus(&mut screen, false);
+        focus(&mut screen, true);
+        assert_eq!(refreshes(&mut screen), 0);
+    }
+
+    // Given: a project whose files cannot be read
+    // Then: the pane says so and does not ask again by itself; Retry is there while the failure
+    //       stands, and asks once
+    #[test]
+    fn a_read_that_failed_waits_for_a_retry() {
+        use egui_kittest::kittest::Queryable;
+        let mut screen = window(McpFeature::default());
+        assert_eq!(refreshes(&mut screen), 1);
+        let feature = &mut screen.state_mut().feature;
+        let tag = *feature.pending.keys().next().expect("the read is waiting");
+        feature.reply(tag, FeatureReply::Command(Err(FeatureError::new("busy"))));
+        assert_eq!(refreshes(&mut screen), 0);
+        screen.get_by_label("Retry").click();
+        assert_eq!(refreshes(&mut screen), 1);
+        assert!(screen.query_by_label("Retry").is_none());
+    }
+
+    /// A pane whose first read of the files failed, with the notice of it dismissed.
+    fn unread_and_dismissed() -> egui_kittest::Harness<'static, Window> {
+        use egui_kittest::kittest::Queryable;
+        let mut screen = window(McpFeature::default());
+        assert_eq!(refreshes(&mut screen), 1);
+        let feature = &mut screen.state_mut().feature;
+        let tag = *feature.pending.keys().next().expect("the read is waiting");
+        feature.reply(tag, FeatureReply::Command(Err(FeatureError::new("busy"))));
+        assert_eq!(refreshes(&mut screen), 0);
+        screen.get_by_label("Dismiss").click();
+        assert_eq!(refreshes(&mut screen), 0);
+        screen
+    }
+
+    // Given: a project whose files could not be read, the notice of it dismissed
+    // When: the connection to the core is replaced
+    // Then: the files are read again once by themselves
+    #[test]
+    fn a_reconnect_after_a_dismissed_failure_reads_the_files_once() {
+        use egui_kittest::kittest::Queryable;
+        let mut screen = unread_and_dismissed();
+        screen.state_mut().feature.reset();
+        assert_eq!(refreshes(&mut screen), 1);
+        screen.get_by_label("Loading MCP servers…");
+        assert_eq!(refreshes(&mut screen), 0);
+    }
+
+    // Given: a project whose files could not be read, the notice of it dismissed
+    // Then: the pane does not claim to be loading; it says so and still offers a Retry
+    #[test]
+    fn a_dismissed_failure_still_offers_a_retry() {
+        use egui_kittest::kittest::Queryable;
+        let mut screen = unread_and_dismissed();
+        assert!(screen.query_by_label("Loading MCP servers…").is_none());
+        screen.get_by_label("The MCP servers could not be read.");
+        screen.get_by_label("Retry").click();
+        assert_eq!(refreshes(&mut screen), 1);
+        assert!(screen.query_by_label("Retry").is_none());
     }
 
     fn open_editor(feature: &mut McpFeature, project: &str, revision: McpRevision) {

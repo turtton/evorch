@@ -18,7 +18,7 @@ use super::layout::{self, Below, Metrics};
 use super::scope::Scope;
 use crate::core_client::conversation::{self, RunBody};
 use crate::core_client::features::FeatureId;
-use crate::core_client::features::diagnostics::read::phase_label;
+use crate::core_client::features::diagnostics::read::{Phase, phase_label};
 use crate::core_client::features::evaluation::related::{EvalKey, Related};
 use crate::core_client::features::evaluation::{MemberTab, MemberView, member_view};
 use crate::core_client::shell::{CoreTab, Effect, Viewer};
@@ -62,6 +62,7 @@ struct Evals {
     candidates: Vec<EvalCandidate>,
     summary: String,
     note: String,
+    failed: bool,
 }
 
 fn evals(viewer: &Viewer<'_, '_>) -> Option<Evals> {
@@ -83,6 +84,7 @@ fn evals(viewer: &Viewer<'_, '_>) -> Option<Evals> {
             .collect(),
         summary: related.summary(),
         note: related.note(),
+        failed: related.failed(),
     })
 }
 
@@ -94,7 +96,7 @@ pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
     }
     viewer.subagents.mark_drawn();
     if let Some(thread) = viewer.selection.thread.clone() {
-        viewer.pass.related_observe(&thread);
+        viewer.pass.related_observe(&thread, ui.ctx());
     }
     let metrics = Metrics::of(ui);
     let tab = ui.available_rect_before_wrap();
@@ -106,7 +108,7 @@ pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
     let running = viewer.subagents.running().len();
     let below = Below {
         // The band is also there with no candidate at all while the evaluations can be read:
-        // what the reading confirmed, and the button to read again, are in it.
+        // what the reading confirmed is in it.
         band: !candidates.is_empty() || evals.is_some(),
         open: viewer.subagents.is_open(),
         running: running > 0,
@@ -244,6 +246,7 @@ fn stack(
                         },
                         summary: &evals.summary,
                         note: &evals.note,
+                        failed: evals.failed,
                     }),
                 },
             )
@@ -309,7 +312,7 @@ fn apply(viewer: &mut Viewer<'_, '_>, pick: Pick) {
             let open = viewer.subagents.toggle_eval(&key);
             viewer.pass.related_select(open.then_some(key));
         }
-        Pick::Refresh => viewer.pass.related_refresh(),
+        Pick::Retry => viewer.pass.related_refresh(),
     }
 }
 
@@ -410,7 +413,8 @@ fn eval_page(ui: &mut Ui, related: &Related, key: &EvalKey, linked: bool) -> Opt
             trials_link: linked,
         },
     );
-    if own {
+    // A report read again stays, and no "Loading…" flashes under it.
+    if own && !(related.report().is_some() && related.report_phase() == &Phase::Waiting) {
         phase_label(ui, related.report_phase());
     }
     if shown.is_none() && !related.reading() {

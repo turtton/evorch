@@ -372,10 +372,10 @@ fn view_trials_brings_the_member_s_trials_to_the_front() {
 // Given: members whose replay is there
 // When: the evaluation is opened under the band
 // Then: neither the replay nor a note about where to find the rest is said; what the reading
-//       checked and the button to read again are
+//       checked is
 #[test]
 fn a_replay_that_is_there_is_not_said_under_the_band() {
-    let (mut screen, _) = picked(Evals {
+    let (screen, _) = picked(Evals {
         replay: Some("present"),
         ..two_groups()
     });
@@ -387,9 +387,6 @@ fn a_replay_that_is_there_is_not_said_under_the_band() {
             .is_none()
     );
     screen.harness.get_by_label("Checked 2 groups.");
-    screen.harness.get_by_label(FINISHED_AND_EVALS).click();
-    screen.harness.run_steps(2);
-    screen.harness.get_by_label("Check evaluations again");
 }
 
 /// [`bare_window`] as the Web draws it: the same thread, with the Web's shell around the panes.
@@ -470,25 +467,24 @@ fn what_could_not_be_read_is_said_and_nothing_is_declared_missing() {
         "Checked 1 group. Not confirmed: 1 group failed to load. Others of this thread may exist.",
     );
     assert!(screen.harness.query_by_label_contains("None of").is_none());
-    screen.harness.get_by_label("Check evaluations again");
+    screen.harness.get_by_label("Retry");
 }
 
 // Given: the band, whose evaluations were read
-// When: Check evaluations again is pressed, then another thread and thr-1 again are shown
-// Then: each of the three readings is one list and the groups under it, and the other thread
-//       shows none of thr-1's evaluations
+// When: the window is left and come back to, then another thread and thr-1 again are shown
+// Then: each of the three readings is one list and the groups under it, the matches stay while
+//       thr-1 is read again, and the other thread shows none of them
 #[test]
-fn the_evaluations_are_read_again_only_when_asked_or_when_the_thread_is_shown_anew() {
+fn the_evaluations_are_read_again_when_the_person_comes_back_or_shows_the_thread_anew() {
     let mut screen = bare_window(vec2(1440.0, 900.0), 256, &KIDS);
     let mut core = two_groups();
     screen.serve_evals(&mut core);
 
-    screen.harness.get_by_label(FINISHED_AND_EVALS).click();
-    screen.harness.run_steps(2);
-    screen
-        .harness
-        .get_by_label("Check evaluations again")
-        .click();
+    screen.harness.input_mut().focused = false;
+    screen.harness.run_steps(1);
+    screen.harness.input_mut().focused = true;
+    screen.harness.run_steps(1);
+    screen.harness.get_by_label(FINISHED_AND_EVALS);
     screen.serve_evals(&mut core);
     assert_eq!(core.lists(), 2);
     assert_eq!(core.groups_read().len(), 4);
@@ -528,7 +524,7 @@ fn wide_the_evaluation_is_a_chip_of_the_row() {
 
 // Given: a thread with a running subagent and no finished one, whose evaluations were read
 //        only in part (one group could not be read) and none of the thread's was found
-// When: the dropdown is opened, the core is mended and Check evaluations again is pressed
+// When: the dropdown is opened, the core is mended and Retry is pressed
 // Then: the band is there all the same, says what was checked and what was not confirmed
 //       (never that none exists), and after the second reading the evaluation is offered
 #[test]
@@ -554,10 +550,7 @@ fn with_no_finished_run_and_no_match_the_band_still_says_what_was_checked_and_re
     assert!(screen.harness.query_by_label_contains("None of").is_none());
 
     core.unreadable.clear();
-    screen
-        .harness
-        .get_by_label("Check evaluations again")
-        .click();
+    screen.harness.get_by_label("Retry").click();
     screen.serve_evals_of(&mut core, &RUNNING_ONLY);
     assert_eq!(core.lists(), 2);
     screen.harness.get_by_label("Evaluations: 1");

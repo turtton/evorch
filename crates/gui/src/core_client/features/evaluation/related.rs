@@ -6,11 +6,13 @@
 //! was not looked at is kept with the matches, so that the band says what it could confirm
 //! and never that nothing exists.
 //!
-//! The reading is asked for when a thread is first shown and when the person asks for it again,
-//! never by the frame and never in proportion to the runs. It has its own state, apart from the
+//! The reading is asked for when a thread is first shown, and again when the person turns to the
+//! tab, when an evaluation is started, and now and then while one of the thread runs; never by the
+//! frame and never in proportion to the runs. It has its own state, apart from the
 //! Evaluations screen's list, page and report: neither moves the other.
 use std::collections::VecDeque;
 
+use web_time::Instant;
 use workbench_protocol::{
     ids::{EvaluationGroupId, EvaluationMemberId, ThreadId},
     management::ArtifactPresence,
@@ -22,12 +24,14 @@ use workbench_protocol::{
     queries::{PageRequest, Query},
 };
 
-use super::{EvaluationFeature, Pending as FeaturePending};
+use super::{EvaluationFeature, LIST_POLLS, Pending as FeaturePending};
 use crate::core_client::features::FeatureContext;
 use crate::core_client::features::diagnostics::read::{Phase, Read};
+use crate::core_client::features::reshown::{Reshown, Shown};
+use crate::panes::evaluation_widgets::member_is_active;
 
 /// How many of the newest groups are read. A group is one request, and they follow one
-/// another, so this is also what a first display or a refresh costs.
+/// another, so this is also what reading the thread's evaluations once costs.
 pub const GROUPS_READ: usize = 4;
 
 /// One member of one group: what a match is called, and what is opened by.
@@ -82,12 +86,26 @@ impl Looked {
     }
 }
 
+/// What one reading of the groups came to.
+#[derive(Debug, Default)]
+struct Reading {
+    found: Vec<Found>,
+    looked: Looked,
+}
+
 #[derive(Default)]
 pub struct Related {
     /// The thread the matches are those of.
     subject: Option<ThreadId>,
     /// The reading of `subject` was begun in this session.
     started: bool,
+    /// The thread is to be read again beside what is shown of it.
+    outdated: bool,
+    /// When the thread was last read, for the time to the next while an evaluation of it runs.
+    asked: Option<Instant>,
+    /// The reading that is shown while the thread is read again.
+    before: Option<Reading>,
+    reshown: Reshown,
     list_read: Read,
     list_request: Option<ListEvaluations>,
     /// Groups still to be read, newest first.
@@ -111,9 +129,16 @@ impl Related {
     /// when it is next shown. The member opened stays, to be read again with it.
     pub fn reset(&mut self) {
         self.started = false;
+        self.outdated = false;
+        self.before = None;
         self.clear_found();
         self.clear_report();
         self.list_read.forget();
+    }
+
+    /// There may be more to see than what was read.
+    pub(super) fn outdated(&mut self) {
+        self.outdated = true;
     }
 
     pub fn event(&mut self, view: &OperationView) {
@@ -142,8 +167,32 @@ impl Related {
         self.subject.as_ref()
     }
 
+    /// What is shown while the thread is read again: the reading before it.
+    fn before(&self) -> Option<&Reading> {
+        self.before.as_ref().filter(|_| self.reading())
+    }
+
     pub fn found(&self) -> &[Found] {
-        &self.found
+        self.before().map_or(&self.found, |before| &before.found)
+    }
+
+    /// What was looked at for the matches shown, and whether the first reading still goes on.
+    fn extent(&self) -> (&Looked, bool) {
+        match self.before() {
+            Some(before) => (&before.looked, false),
+            None => (&self.looked, self.reading()),
+        }
+    }
+
+    /// Whether the last reading left something out because a read failed.
+    pub fn failed(&self) -> bool {
+        !self.reading() && (self.list_failure().is_some() || self.looked.failed > 0)
+    }
+
+    fn runs(&self) -> bool {
+        self.found
+            .iter()
+            .any(|found| member_is_active(found.member.phase))
     }
 
     pub fn selected(&self) -> Option<&EvalKey> {
@@ -160,7 +209,7 @@ impl Related {
 
     /// The member `key` as the reading found it; none when it was not found, or not yet.
     pub fn member(&self, key: &EvalKey) -> Option<&EvaluationMemberSummary> {
-        self.found
+        self.found()
             .iter()
             .find(|found| &found.key == key)
             .map(|found| &found.member)
@@ -191,11 +240,12 @@ impl Related {
         if self.list_failure().is_some() {
             return "not checked".to_owned();
         }
-        if self.reading() {
+        let (looked, reading) = self.extent();
+        if reading {
             return "checking…".to_owned();
         }
-        let opened = self.looked.opened;
-        if self.looked.whole() {
+        let opened = looked.opened;
+        if looked.whole() {
             format!("checked {opened} group(s)")
         } else {
             format!("partial: {opened} group(s) checked")
@@ -212,7 +262,7 @@ impl Related {
                 "The evaluations could not be listed ({failure}); none of this thread's could be confirmed."
             );
         }
-        let looked = &self.looked;
+        let (looked, reading) = self.extent();
         let groups = |count: usize| {
             if count == 1 {
                 "1 group".to_owned()
@@ -220,7 +270,7 @@ impl Related {
                 format!("{count} groups")
             }
         };
-        let mut note = if self.reading() {
+        let mut note = if reading {
             format!(
                 "Checking the evaluations… {} read so far.",
                 groups(looked.opened)
@@ -228,7 +278,7 @@ impl Related {
         } else {
             format!("Checked {}.", groups(looked.opened))
         };
-        if self.reading() {
+        if reading {
             return note;
         }
         let mut gaps = Vec::new();
@@ -254,7 +304,7 @@ impl Related {
             gaps.push("the evaluation directory could not be read as a whole".to_owned());
         }
         if looked.whole() {
-            if self.found.is_empty() {
+            if self.found().is_empty() {
                 note.push_str(" None of their members is this thread.");
             }
         } else {
@@ -270,23 +320,42 @@ impl EvaluationFeature {
         &self.related
     }
 
-    /// The thread the band is drawn for is shown: it is read when this is the first time
-    /// for it in this session, and not otherwise.
+    /// The band is drawn: whether the person has just turned to it, which counts as a change of
+    /// the files the evaluations are read from. Asks for its next drawing while one runs.
+    pub fn related_drawn(&mut self, egui: &egui::Context) {
+        if self.related.reshown.observe(egui, false) == Shown::Again {
+            self.related.outdated();
+        }
+        if self.related.runs() {
+            egui.request_repaint_after(self.poll * LIST_POLLS);
+        }
+    }
+
+    /// The thread the band is drawn for is shown: it is read when this is the first time for it
+    /// in this session, and again once there may be more to see. One reading ends before the
+    /// next begins.
     pub fn related_observe(&mut self, thread: &ThreadId, ctx: &mut FeatureContext<'_>) {
         if self.related.subject.as_ref() != Some(thread) {
             self.related.subject = Some(thread.clone());
             self.related.started = false;
+            self.related.before = None;
             self.related.selected = None;
             self.related.clear_found();
             self.related.clear_report();
             self.related.list_read.forget();
         }
-        if !self.related.started && !ctx.reads_held() {
+        let polled = self.related.runs()
+            && self
+                .related
+                .asked
+                .is_none_or(|asked| asked.elapsed() >= self.poll * LIST_POLLS);
+        let again = (self.related.outdated || polled) && !self.related.reading();
+        if (!self.related.started || again) && !ctx.reads_held() {
             self.begin_related(ctx);
         }
     }
 
-    /// The person asked to read the evaluations again.
+    /// The person asked to read again what failed.
     pub fn related_refresh(&mut self, ctx: &mut FeatureContext<'_>) {
         if self.related.subject.is_some() {
             self.begin_related(ctx);
@@ -302,7 +371,15 @@ impl EvaluationFeature {
 
     fn begin_related(&mut self, ctx: &mut FeatureContext<'_>) {
         let related = &mut self.related;
+        if related.started && !related.reading() {
+            related.before = Some(Reading {
+                found: std::mem::take(&mut related.found),
+                looked: std::mem::take(&mut related.looked),
+            });
+        }
         related.started = true;
+        related.outdated = false;
+        related.asked = Some(Instant::now());
         related.clear_found();
         let request = ListEvaluations {
             operation_id: related.list_read.begin("evaluation-thread-list"),
@@ -312,7 +389,6 @@ impl EvaluationFeature {
             },
         };
         self.ask_related_list(ctx, request);
-        self.related.clear_report();
         self.begin_related_report(ctx);
     }
 

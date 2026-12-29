@@ -17,7 +17,7 @@ const RESTART_NOTICE: &str = "Restart the core to start the Settings assistant";
 
 fn onboarding_screen() -> Harness<'static, Screen> {
     screen_with_capabilities(
-        Box::<SettingsFeature>::default(),
+        Box::new(SettingsFeature::file_read()),
         None,
         &[
             Capability::Commands,
@@ -29,7 +29,7 @@ fn onboarding_screen() -> Harness<'static, Screen> {
 
 fn restartable_onboarding_screen() -> Harness<'static, Screen> {
     screen_with_capabilities(
-        Box::<SettingsFeature>::default(),
+        Box::new(SettingsFeature::file_read()),
         None,
         &[
             Capability::Commands,

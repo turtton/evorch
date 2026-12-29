@@ -4,9 +4,11 @@
 //! The list the core sends is a summary per message (`get_run_context`). A row that is opened asks
 //! the core for that one message (`get_context_message`) with the `snapshot_ref` of the list it
 //! was chosen from, so a checkpoint saved since is answered as changed and never as another
-//! message's text. At most [`MAX_OPEN`] bodies are held; opening one more closes the oldest. What
-//! is held belongs to one list: a read of the context again, another run or a thread switch drops
-//! every body, and an answer that arrives after that is not applied.
+//! message's text: the list is then read again by itself, and the message is asked for once more
+//! under the new one. At most [`MAX_OPEN`] bodies are held; opening one more closes the oldest.
+//! What is held belongs to one list: another run or a thread switch drops every body, a list read
+//! again keeps open only the messages that are the same in it, and an answer to an ask made before
+//! that is not applied.
 use std::collections::BTreeMap;
 
 use egui::{RichText, Sense, vec2};
@@ -36,7 +38,10 @@ const BODY_HEIGHT: f32 = 240.0;
 /// more rows, so that it can be read without scrolling the list.
 pub(super) const OPEN_LIST_HEIGHT: f32 = BODY_HEIGHT + 3.0 * 32.0 + 4.0 * SP_3;
 
-pub(super) const CHANGED: &str = "The run saved a newer checkpoint, so this is no longer the message that was listed. Refresh to read the context again.";
+pub(super) const CHANGED: &str =
+    "The run saved a newer checkpoint, so this is no longer the message that was listed.";
+pub(super) const FOLLOWING: &str =
+    "The run saved a newer checkpoint. The context is being read again…";
 pub(super) const NO_TEXT: &str =
     "This message has no readable text: it holds only state replayed to the provider.";
 
@@ -90,6 +95,8 @@ impl RoleFilter {
 enum Failure {
     /// The run saved another checkpoint: the list is out of date.
     Changed,
+    /// The list is being read again because of that.
+    Following,
     Text(String),
 }
 
@@ -100,6 +107,9 @@ struct Slot {
     wanted: bool,
     body: Option<ContextMessageBody>,
     failure: Option<Failure>,
+    /// The list was already read again for this message: one that changes once more waits for the
+    /// person, so that a run that saves all the time is not chased.
+    followed: bool,
 }
 
 /// An ask to send: the query and the generation its answer must carry.
@@ -107,15 +117,6 @@ pub(super) struct Ask {
     pub index: u32,
     pub generation: u64,
     pub request: GetContextMessage,
-}
-
-/// What a drawn body asks for.
-#[derive(Default)]
-pub(super) struct BodyAction {
-    /// Read the body again.
-    pub retry: bool,
-    /// Read the whole context again (the checkpoint changed).
-    pub refresh: bool,
 }
 
 #[derive(Default)]
@@ -171,8 +172,50 @@ impl Bodies {
                 wanted: true,
                 body: None,
                 failure: None,
+                followed: false,
             },
         );
+    }
+
+    /// Whether a message was answered as changed and the list is to be read again for it: true
+    /// once per message.
+    pub(super) fn take_changed(&mut self) -> bool {
+        let mut found = false;
+        for slot in self.slots.values_mut() {
+            if matches!(slot.failure, Some(Failure::Changed)) && !slot.followed {
+                slot.failure = Some(Failure::Following);
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// The list `before` was replaced by `now`. A message that reads the same in both stays open
+    /// and is asked for under the new list, its text left on screen until the answer; the others
+    /// are closed. An answer to an ask of the old list is not applied any more.
+    pub(super) fn follow(&mut self, before: &[ContextMessage], now: &[ContextMessage]) {
+        let find = |list: &[ContextMessage], index: u32| {
+            list.iter().find(|message| message.index == index).cloned()
+        };
+        self.epoch += 1;
+        let gone: Vec<u32> = self
+            .slots
+            .keys()
+            .copied()
+            .filter(|index| {
+                let held = find(now, *index);
+                held.is_none() || held != find(before, *index)
+            })
+            .collect();
+        for index in gone {
+            self.close(index);
+            self.order.retain(|open| *open != index);
+        }
+        for slot in self.slots.values_mut() {
+            slot.followed |= matches!(slot.failure, Some(Failure::Following));
+            slot.failure = None;
+            slot.wanted = true;
+        }
     }
 
     /// Drops the slot of `index`; false when it was not open.
@@ -189,6 +232,7 @@ impl Bodies {
             slot.wanted = true;
             slot.failure = None;
             slot.body = None;
+            slot.followed = false;
         }
     }
 
@@ -254,6 +298,7 @@ impl Bodies {
             {
                 slot.body = Some(body);
                 slot.failure = None;
+                slot.followed = false;
             } else {
                 slot.failure = Some(Failure::Text(
                     "The core answered another message than the one asked for.".into(),
@@ -304,16 +349,11 @@ impl Bodies {
         self.filter != before
     }
 
-    /// The body under its row. Asks for nothing by itself: what it asks is returned.
-    pub(super) fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        message: &ContextMessage,
-        width: f32,
-    ) -> BodyAction {
-        let mut action = BodyAction::default();
+    /// The body under its row. A Retry pressed in it is asked for at the next drawing.
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, message: &ContextMessage, width: f32) {
+        let mut retry = false;
         let Some(slot) = self.slots.get(&message.index) else {
-            return action;
+            return;
         };
         soft_frame(palette().SURFACE_RAISED).show(ui, |ui| {
             ui.set_width((width - 2.0 * SP_3).max(1.0));
@@ -321,21 +361,33 @@ impl Bodies {
                 (Some(failure), _, _) => {
                     ui.horizontal_wrapped(|ui| {
                         let text = match failure {
+                            Failure::Following => {
+                                spinner(ui);
+                                ui.label(muted(FOLLOWING));
+                                return;
+                            }
                             Failure::Changed => CHANGED,
                             Failure::Text(text) => text,
                         };
                         reason_label(ui, palette().ERROR_FG, text);
-                        match failure {
-                            Failure::Changed => action.refresh = ui.button("Refresh").clicked(),
-                            Failure::Text(_) => action.retry = ui.button("Retry").clicked(),
-                        }
+                        retry = ui.button("Retry").clicked();
                     });
                 }
-                (None, Some(body), _) => body_text(ui, message, body),
+                (None, Some(body), phase) => {
+                    // The message is the same in the list read again, so its text still holds; a
+                    // read of it that failed is said all the same.
+                    if let Phase::Failed(text) = phase {
+                        ui.horizontal_wrapped(|ui| {
+                            reason_label(ui, palette().ERROR_FG, text);
+                            retry = ui.button("Retry").clicked();
+                        });
+                    }
+                    body_text(ui, message, body);
+                }
                 (None, None, Phase::Failed(text)) => {
                     ui.horizontal_wrapped(|ui| {
                         reason_label(ui, palette().ERROR_FG, text);
-                        action.retry = ui.button("Retry").clicked();
+                        retry = ui.button("Retry").clicked();
                     });
                 }
                 (None, None, _) => {
@@ -346,10 +398,9 @@ impl Bodies {
                 }
             }
         });
-        if action.retry {
+        if retry {
             self.retry(message.index);
         }
-        action
     }
 }
 

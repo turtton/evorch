@@ -7,8 +7,8 @@ use serde_json::json;
 use workbench_protocol::{
     ids::ProjectId,
     namespaces::diagnostics::{
-        GetUsageRequests, UsageChange, UsageFacets, UsageModelRef, UsageRequestEvent,
-        UsageRequestPage, UsageRequestStatus,
+        GetUsageRequests, UsageFacets, UsageModelRef, UsageRequestEvent, UsageRequestPage,
+        UsageRequestStatus,
     },
     views::ThreadSummary,
 };
@@ -401,51 +401,40 @@ fn copy_csv_puts_the_shown_columns_of_the_rows_read_on_the_clipboard() {
     assert!(asked(&mut screen).is_empty(), "copying reads nothing");
 }
 
-// Given: rows read / When: a request is recorded / Then: the view says so and reads nothing by
-//        itself, and Refresh reads the first page again and replaces the rows
+// Given: rows read, one of them open / When: requests are recorded
+// Then: the view says that newer ones wait; once the row is closed the first page is read by
+//        itself and replaces the rows, and there is no Refresh to press
 #[test]
-fn a_notice_of_new_requests_waits_for_a_refresh() {
+fn a_notice_of_new_requests_reads_the_first_page_again() {
     let (mut screen, (tag, get)) = on_requests();
     answer(
         &mut screen,
         tag,
         page_reply(&get, vec![event("req-00", "gpt-a", None)], None),
     );
-    screen
-        .state_mut()
-        .feature
-        .event(&UiEvent::Diagnostics(DiagnosticsEvent::UsageChanged {
-            change: UsageChange {
-                runs: Vec::new(),
-                all_runs: true,
-            },
-        }));
-    steps(&mut screen);
-    screen.get_by_label("Requests were recorded since these were read. Refresh to see them.");
-    assert!(asked(&mut screen).is_empty(), "nothing is read by itself");
+    pass(&mut screen, LIVE_REASK_GAP);
+    const ROW: &str = "Request 2026-01-07 12:00:00 gpt-a";
+    click(&mut screen, ROW);
+    recorded(&mut screen, "run-1");
+    assert!(lists(&asked(&mut screen)).is_empty());
+    screen.get_by_label_contains("Newer requests were recorded.");
+    assert!(screen.query_by_label_contains("Refresh").is_none());
 
-    click(
-        &mut screen,
-        &icons::with_icon(icons::ARROWS_CLOCKWISE, "Refresh"),
-    );
-    let ask = lists(&asked(&mut screen)).remove(0);
+    click(&mut screen, ROW);
+    let asks = lists(&asked(&mut screen));
+    assert_eq!(asks.len(), 1);
+    let ask = &asks[0];
     assert!(ask.1.page.cursor.is_none());
-    answer(
-        &mut screen,
-        ask.0,
-        page_reply(
-            &ask.1,
-            vec![
-                event("req-03", "gpt-n", None),
-                event("req-00", "gpt-a", None),
-            ],
-            None,
-        ),
-    );
+    screen.get_by_label("1 requests read");
+    let items = vec![
+        event("req-03", "gpt-n", None),
+        event("req-00", "gpt-a", None),
+    ];
+    answer(&mut screen, ask.0, page_reply(&ask.1, items, None));
     screen.get_by_label("2 requests read");
     assert!(
         screen
-            .query_by_label("Requests were recorded since these were read. Refresh to see them.")
+            .query_by_label_contains("Newer requests were recorded.")
             .is_none()
     );
 }

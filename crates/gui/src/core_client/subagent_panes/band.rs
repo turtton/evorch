@@ -82,6 +82,8 @@ pub struct EvalSection<'a> {
     pub summary: &'a str,
     /// The whole account of what was and was not looked at.
     pub note: &'a str,
+    /// A read failed, so the band offers to make it again.
+    pub failed: bool,
 }
 
 /// What the band is drawn from.
@@ -102,8 +104,8 @@ pub enum Pick {
     Run(RunId),
     /// An evaluation member, to open or to close.
     Eval(EvalKey),
-    /// Read the evaluations of the thread again.
-    Refresh,
+    /// Read the evaluations of the thread again after a read failed.
+    Retry,
 }
 
 impl Band<'_> {
@@ -247,8 +249,8 @@ pub fn row(ui: &mut Ui, band: &Band<'_>) -> Option<Pick> {
                     }
                 }
                 ui.add(Label::new(muted(evals.note)).wrap());
-                if ui.add(ghost("Check evaluations again")).clicked() {
-                    picked = Some(Pick::Refresh);
+                if evals.failed && ui.add(ghost("Retry")).clicked() {
+                    picked = Some(Pick::Retry);
                     ui.close();
                 }
             });
@@ -280,12 +282,8 @@ pub fn row(ui: &mut Ui, band: &Band<'_>) -> Option<Pick> {
                         }
                     }
                     ui.label(muted(evals.summary)).on_hover_text(evals.note);
-                    if ui
-                        .add(ghost("Check again"))
-                        .on_hover_text("Read the evaluations of this thread again")
-                        .clicked()
-                    {
-                        picked = Some(Pick::Refresh);
+                    if evals.failed && ui.add(ghost("Retry")).clicked() {
+                        picked = Some(Pick::Retry);
                     }
                 });
             });

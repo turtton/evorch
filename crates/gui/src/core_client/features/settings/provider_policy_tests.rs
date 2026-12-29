@@ -362,7 +362,7 @@ fn a_fetch_from_a_read_only_provider_is_detached_on_deletion_without_rendering()
     let mut feature = SettingsFeature {
         snapshot: Some(original.clone()),
         selected: Some("existing".into()),
-        ..SettingsFeature::default()
+        ..SettingsFeature::file_read()
     };
     let mut frame = FeatureFrame::default();
     dispatch(&mut feature, &mut frame, ProviderAction::FetchModels);
@@ -447,7 +447,7 @@ fn forbidden_actions_cannot_send_commands_or_replace_the_draft_without_the_ui() 
             snapshot,
             form: Some(draft.clone()),
             selected: Some("existing".into()),
-            ..SettingsFeature::default()
+            ..SettingsFeature::file_read()
         };
         let mut frame = FeatureFrame::default();
         for action in forbidden.into_iter().chain([
@@ -489,7 +489,7 @@ fn a_snapshot_that_arrives_before_rename_completion_is_not_a_deletion() {
             snapshot: Some(listed.clone()),
             form: Some(draft.clone()),
             selected: Some("existing".into()),
-            ..SettingsFeature::default()
+            ..SettingsFeature::file_read()
         };
         let mut frame = FeatureFrame::default();
         dispatch(

@@ -119,6 +119,27 @@ pub(crate) fn asked(harness: &mut Harness<'_, Screen>) -> Vec<FeatureAction> {
     std::mem::take(&mut harness.state_mut().frame.actions)
 }
 
+/// The core's notice that a run of `thread` finished a call of `tool`.
+pub(crate) fn tool_committed(thread: &str, tool: &str) -> workbench_protocol::events::UiEvent {
+    let message = serde_json::from_value(json!({
+        "thread": thread, "run": "r", "index": "1", "role": "tool",
+        "content": {"type": "inline", "payload": {"text": ""}},
+        "tool": {"tool_name": tool, "call_id": "c-1", "status": "succeeded"},
+    }))
+    .unwrap();
+    workbench_protocol::events::UiEvent::Conversation(
+        workbench_protocol::conversation::ConversationEvent::MessageCommitted { message },
+    )
+}
+
+/// The person leaves the window for another program and comes back to it.
+pub(crate) fn come_back(harness: &mut Harness<'_, Screen>) {
+    harness.input_mut().focused = false;
+    harness.run_steps(1);
+    harness.input_mut().focused = true;
+    harness.run_steps(1);
+}
+
 pub(crate) fn answer(harness: &mut Harness<'_, Screen>, tag: u64, reply: FeatureReply) {
     harness.state_mut().feature.reply(tag, reply);
     harness.run_steps(2);
