@@ -202,28 +202,6 @@ impl AgentModel for SwitchableModel {
         self.current().generate_image(invocation, request).await
     }
 
-    async fn benchmark_settings(
-        &self,
-        invocation: &AgentInvocationContext,
-        role: Role,
-        tools: &[ToolSpec],
-    ) -> Result<crate::benchmark::BenchmarkModelSettings, RuntimeError> {
-        self.current()
-            .benchmark_settings(invocation, role, tools)
-            .await
-    }
-
-    fn freeze_for_benchmark(
-        self: Arc<Self>,
-        settings: crate::benchmark::BenchmarkModelSettings,
-    ) -> Result<Arc<dyn AgentModel>, RuntimeError> {
-        let frozen = self.current().freeze_for_benchmark(settings)?;
-        if frozen.narrows_edit_tools() {
-            Ok(frozen)
-        } else {
-            Ok(Arc::new(Self::new(frozen)))
-        }
-    }
     fn requires_admission(&self) -> bool {
         self.current().requires_admission()
     }

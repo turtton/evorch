@@ -274,7 +274,7 @@ pub trait McpGuiService: Send + Sync {
     }
 }
 /// Fail-closed fallback for disabled hosts or failed local service composition.
-/// Records injection without probing backends or doing I/O; benchmark never calls it.
+/// Records injection without probing backends or doing I/O.
 pub struct UnavailableMcpService {
     credentials: McpCredentialBackend,
     statuses: watch::Sender<Vec<McpStatusEvent>>,

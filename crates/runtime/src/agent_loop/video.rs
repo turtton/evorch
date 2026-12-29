@@ -24,19 +24,12 @@ pub(crate) struct VideoRun {
     pub(crate) declared: bool,
     /// The reserved calls of that response, once it was accepted. Only these run.
     pub(crate) native_calls: BTreeSet<String>,
-    /// A benchmark run (recording or replaying): it has no video access, so nothing about
-    /// video reading is offered to it and its wire is what it was without this feature.
-    pub(crate) benchmark: bool,
 }
 
 impl VideoRun {
-    /// What a request of this run says about its history: a benchmark run offers no video.
+    /// What a request of this run says about its history.
     pub(crate) fn history(&self, messages: &[Message]) -> HistoryVideo {
-        if self.benchmark {
-            HistoryVideo::Unavailable
-        } else {
-            video::classify_history(messages)
-        }
+        video::classify_history(messages)
     }
 
     /// Whether `id` named under `name` is a call this run may execute natively.

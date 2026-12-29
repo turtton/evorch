@@ -20,7 +20,6 @@ use crate::skill::default_skill_dirs_with_user_config;
 use crate::skill_source::SkillCatalogSource;
 use crate::{AgentInvocationContext, AgentModel, AgentRuntime, Role, RuntimeError};
 pub(crate) mod backend;
-mod benchmark;
 mod checkpoint;
 mod health;
 mod hosted_search;
@@ -893,7 +892,6 @@ impl RoutedModel {
                 protocol: provider.profile.api_protocol,
                 wire_model: base_model_id,
                 purpose: event_bus::RequestPurpose::Agent,
-                benchmark: false,
                 history: invocation.video_history,
             },
             &mut tools,
@@ -1234,7 +1232,6 @@ impl RoutedModel {
         invocation: &AgentInvocationContext,
         role: Role,
         tools: &[ToolSpec],
-        tier: Option<Option<providers::ServiceTier>>,
     ) -> Result<Option<providers::ResolvedResponsesScope>, RuntimeError> {
         let route = self.resolve_invocation(invocation, role, tools)?.route;
         let provider = &self.providers[&route.profile];
@@ -1247,7 +1244,7 @@ impl RoutedModel {
             temperature: None,
             max_tokens: None,
             reasoning_effort: None,
-            service_tier: tier.unwrap_or_else(|| replay_service_tier(route.attributes.speed)),
+            service_tier: replay_service_tier(route.attributes.speed),
             access_program: access_program(route.attributes.daybreak),
             output_schema: None,
             observation: None,
@@ -1350,7 +1347,6 @@ impl RoutedModel {
         tools: &[ToolSpec],
         bus: Option<&EventBus>,
         output_schema: Option<&providers::JsonSchema>,
-        benchmark: Option<&crate::benchmark::BenchmarkModelSettings>,
         replay: Option<&crate::ResponsesReplayState>,
     ) -> Result<ChatResponse, RuntimeError> {
         self.complete_request_reserved(
@@ -1360,7 +1356,6 @@ impl RoutedModel {
             tools,
             bus,
             output_schema,
-            benchmark,
             replay,
             None,
             None,
@@ -1382,7 +1377,6 @@ impl RoutedModel {
         tools: &[ToolSpec],
         bus: Option<&EventBus>,
         output_schema: Option<&providers::JsonSchema>,
-        benchmark: Option<&crate::benchmark::BenchmarkModelSettings>,
         replay: Option<&crate::ResponsesReplayState>,
         reservation: Option<ProviderReservation>,
         first: Option<&crate::SdkFirstRequest>,
@@ -1415,7 +1409,6 @@ impl RoutedModel {
                 tools,
                 bus,
                 output_schema,
-                benchmark,
                 replay,
                 reservation,
                 release.as_ref(),
@@ -1438,7 +1431,6 @@ impl RoutedModel {
         tools: &[ToolSpec],
         bus: Option<&EventBus>,
         output_schema: Option<&providers::JsonSchema>,
-        benchmark: Option<&crate::benchmark::BenchmarkModelSettings>,
         replay: Option<&crate::ResponsesReplayState>,
         mut reservation: Option<ProviderReservation>,
         release: Option<&providers::provider::claude_agent_sdk::HeldTarget>,
@@ -1491,7 +1483,6 @@ impl RoutedModel {
         } else {
             self.resolve_invocation_with_router(invocation, role, &router)?
         };
-        let generation = benchmark.map_or(generation, |settings| settings.generation.clone());
         let mut position = chain.as_ref().map(|choice| choice.position);
         let mut chain = chain.map(|choice| choice.chain);
         // Set once an escalation review left the SDK for the profile its `sdk_fallback` names.
@@ -1633,10 +1624,7 @@ impl RoutedModel {
                 return Err(error);
             }
             let local = local.filter(|_| skippable);
-            let service_tier = benchmark.map_or_else(
-                || replay_service_tier(route.attributes.speed),
-                |settings| settings.service_tier,
-            );
+            let service_tier = replay_service_tier(route.attributes.speed);
             // The speed and Daybreak are judged before any scope resolution or send, from the
             // wire's own snapshot: a candidate the catalog rules out receives no inference HTTP.
             //
@@ -1645,7 +1633,6 @@ impl RoutedModel {
             // limit it is judged with is the one the request is sent with.
             // The run's reasoning pin: only an Agent request of an API-key backend carries it.
             let reasoning_pin = (invocation.purpose == event_bus::RequestPurpose::Agent
-                && benchmark.is_none()
                 && backend != Some(config::SubscriptionBackend::AgentSdk))
             .then(|| self.pins().cell(&invocation.run_id));
             let mut refused_settings = false;
@@ -1659,10 +1646,7 @@ impl RoutedModel {
                 let mut refusal = self
                     .attribute_refusal(provider, &route, service_tier)
                     .await?;
-                if refusal.is_none()
-                    && invocation.purpose == event_bus::RequestPurpose::Agent
-                    && benchmark.is_none()
-                {
+                if refusal.is_none() && invocation.purpose == event_bus::RequestPurpose::Agent {
                     let limit = self
                         .output_limit(&invocation.run_id, &route, generation.max_tokens)
                         .await;
@@ -1877,11 +1861,6 @@ impl RoutedModel {
             } else {
                 Vec::new()
             };
-            if benchmark.is_some() && tools.is_empty() {
-                return Err(crate::benchmark::unsupported(
-                    "candidate cannot preserve tool calling",
-                ));
-            }
             if let Some(resummarize) = self.switch_requirement(
                 invocation,
                 role,
@@ -1958,7 +1937,6 @@ impl RoutedModel {
                     protocol: provider.profile.api_protocol,
                     wire_model: base_model_id,
                     purpose: invocation.purpose,
-                    benchmark: benchmark.is_some(),
                     history: invocation.video_history,
                 },
                 &mut tools,
@@ -1984,9 +1962,7 @@ impl RoutedModel {
                 messages: images::for_model(messages, &tools, accepts_images),
                 tools,
                 temperature: generation.temperature,
-                max_tokens: if benchmark.is_some() {
-                    generation.max_tokens.map(u64::from)
-                } else if let Some(limit) = judged_limit {
+                max_tokens: if let Some(limit) = judged_limit {
                     limit
                 } else {
                     self.output_limit(&invocation.run_id, &route, generation.max_tokens)
@@ -2530,7 +2506,6 @@ impl AgentModel for RoutedModel {
             tools,
             Some(bus),
             None,
-            None,
             Some(replay),
             reservation,
             first,
@@ -2725,46 +2700,6 @@ impl AgentModel for RoutedModel {
         hosted_search::resolve(self, invocation, role, tools, usage_sink)
     }
 
-    async fn benchmark_settings(
-        &self,
-        invocation: &AgentInvocationContext,
-        role: Role,
-        tools: &[ToolSpec],
-    ) -> Result<crate::benchmark::BenchmarkModelSettings, RuntimeError> {
-        let ResolvedInvocation {
-            route,
-            mut generation,
-            reasoning_effort,
-            ..
-        } = self.resolve_invocation(invocation, role, tools)?;
-        let speed = route.attributes.speed;
-        let protocol = self.providers[&route.profile].profile.api_protocol;
-        let max_tokens = self
-            .output_limit(&invocation.run_id, &route, generation.max_tokens)
-            .await;
-        generation.max_tokens = max_tokens.map(u32::try_from).transpose().map_err(|_| {
-            crate::benchmark::unsupported("effective max_tokens exceeds benchmark generation range")
-        })?;
-        Ok(crate::benchmark::BenchmarkModelSettings {
-            protocol,
-            preference: crate::ModelPreference {
-                profile: route.profile,
-                model: Some(route.model_id.clone()),
-                speed: route.attributes.speed,
-                daybreak: route.attributes.daybreak,
-                reasoning_effort,
-            },
-            generation,
-            service_tier: replay_service_tier(speed),
-        })
-    }
-
-    fn freeze_for_benchmark(
-        self: Arc<Self>,
-        settings: crate::benchmark::BenchmarkModelSettings,
-    ) -> Result<Arc<dyn AgentModel>, RuntimeError> {
-        benchmark::freeze(self, settings)
-    }
     fn requires_admission(&self) -> bool {
         true
     }
@@ -3123,7 +3058,6 @@ impl AgentModel for RoutedModel {
                 protocol: provider.profile.api_protocol,
                 wire_model: base_model_id,
                 purpose: event_bus::RequestPurpose::Compaction,
-                benchmark: false,
                 history: invocation.video_history,
             },
             &mut tools,
@@ -3215,7 +3149,7 @@ impl AgentModel for RoutedModel {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<ChatResponse, RuntimeError> {
-        self.complete_request(invocation, role, messages, tools, None, None, None, None)
+        self.complete_request(invocation, role, messages, tools, None, None, None)
             .await
     }
 
@@ -3226,17 +3160,8 @@ impl AgentModel for RoutedModel {
         messages: &[Message],
         schema: &providers::JsonSchema,
     ) -> Result<ChatResponse, RuntimeError> {
-        self.complete_request(
-            invocation,
-            role,
-            messages,
-            &[],
-            None,
-            Some(schema),
-            None,
-            None,
-        )
-        .await
+        self.complete_request(invocation, role, messages, &[], None, Some(schema), None)
+            .await
     }
 
     async fn complete_streaming(
@@ -3247,17 +3172,8 @@ impl AgentModel for RoutedModel {
         tools: &[ToolSpec],
         bus: &EventBus,
     ) -> Result<ChatResponse, RuntimeError> {
-        self.complete_request(
-            invocation,
-            role,
-            messages,
-            tools,
-            Some(bus),
-            None,
-            None,
-            None,
-        )
-        .await
+        self.complete_request(invocation, role, messages, tools, Some(bus), None, None)
+            .await
     }
 
     async fn prepare_replay_context(
@@ -3315,7 +3231,7 @@ impl AgentModel for RoutedModel {
         role: Role,
         tools: &[ToolSpec],
     ) -> Result<Option<providers::ResolvedResponsesScope>, RuntimeError> {
-        self.resolve_replay_scope_with_tier(invocation, role, tools, None)
+        self.resolve_replay_scope_with_tier(invocation, role, tools)
             .await
     }
 
@@ -3334,7 +3250,6 @@ impl AgentModel for RoutedModel {
             messages,
             tools,
             Some(bus),
-            None,
             None,
             Some(replay),
         )

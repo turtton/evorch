@@ -107,7 +107,6 @@ CACHE_CONTRACT_FILTER='
       | binary(=mcp_cache_e2e)
       | binary(=idle_compaction_cache)
       | binary(=request_turn_context)
-      | binary(=benchmark_wire)
       | binary(=structured_escalation)
       | binary(=tool_output_history)
       | binary(=system_prompt_seam)

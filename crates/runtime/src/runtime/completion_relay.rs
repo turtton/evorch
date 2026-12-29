@@ -72,10 +72,6 @@ impl CompletionRelay {
     pub(super) fn may_relay(&self) -> bool {
         matches!(self, Self::Automatic | Self::Foreground(_))
     }
-
-    pub(super) fn awaited(&self) -> bool {
-        matches!(self, Self::Foreground(_) | Self::Suppressed) && !self.automatic()
-    }
 }
 
 /// The caller's lease, distinct from the child's relay state. Dropping a result

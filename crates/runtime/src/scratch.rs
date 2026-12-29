@@ -761,14 +761,13 @@ impl AgentRuntime {
     }
 
     /// Whether a delegated Planner can be given a dedicated scratch: its own sandbox needs a
-    /// sandbox root, and a benchmark recording has no such sandbox.
+    /// sandbox root.
     pub(crate) fn planner_scratch_available(&self) -> bool {
         self.shared
             .sandbox_root
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
-            && self.shared.benchmark_recording.get().is_none()
     }
 
     /// The bound thread of `run`'s delegation tree, else its root run.

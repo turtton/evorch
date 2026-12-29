@@ -58,7 +58,6 @@ pub use runtime::{
     ActivatedReservation, ActivationFailure, ActivationReservation, ActivationReservationProblem,
     AutomaticActivationReservation, ManualActivationReservation,
 };
-pub mod benchmark;
 mod cache_boot;
 mod conversation_plan;
 pub mod discord_candidates;
@@ -106,7 +105,6 @@ pub mod self_improvement;
 pub mod setup;
 pub mod skill;
 pub mod skill_source;
-pub mod snapshot;
 pub mod state;
 mod thread_context;
 pub mod thread_goals;

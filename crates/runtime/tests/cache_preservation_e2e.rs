@@ -33,6 +33,8 @@ mod malformed_arguments_cache;
 mod meta_result_redaction;
 #[path = "cache_preservation_e2e/model_attributes.rs"]
 mod model_attributes_cache;
+#[path = "cache_preservation_e2e/model_selection_wire.rs"]
+mod model_selection_wire;
 mod model_tool_descriptions_cache;
 #[path = "module_fix_delegate_fixture/mod.rs"]
 mod module_fix_delegate_fixture;
@@ -2884,6 +2886,88 @@ async fn ordinary_tool_turns_reuse_all_previous_wire_input() {
         AgentRunPhase::Done
     );
     verify_trace(&harness, run, &events, 0);
+}
+
+// Given: a delegated Worker whose first tool result is too large to keep inline
+// When: it reads it, then a small one, and finishes
+// Then: the result reaches the wire bounded, with an artifact reference, every later request of
+// the child keeps the earlier input (settings, tools, system and results) as its prefix under one
+// affinity key, and the input-derived mock cache reuses that whole earlier input
+#[tokio::test]
+async fn delegated_worker_with_bounded_tool_outputs_keeps_its_wire_prefix() {
+    let mut harness = harness(
+        vec![
+            ScriptedResponse::tool_call(
+                "delegate",
+                MODEL,
+                0,
+                "delegate",
+                "delegate",
+                [json!({"target":{"role":"worker"},"prompt":"Read both inputs"}).to_string()],
+            ),
+            read_response(1),
+            read_response(0),
+            text_response("local result"),
+            text_response("whole result"),
+        ],
+        1_000_000,
+    );
+    let parent = harness.runtime.delegate_background(
+        Role::Orchestrator,
+        "Delegate the fixed task".into(),
+        RunConfig::default(),
+    );
+    let events = through_phase(&mut harness.receiver, parent, AgentRunPhase::Done).await;
+
+    let requests = chat_requests(&harness);
+    assert_eq!(requests.len(), 5);
+    assert_eq!(harness.mock.remaining_scripts(), 0);
+    let child_usage: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(ProviderEvent::RequestCompleted {
+                run_id: Some(run),
+                input_tokens,
+                cache_read_tokens,
+                ..
+            }) if run != &parent.to_string() => Some((*input_tokens, *cache_read_tokens)),
+            EventKind::Diagnostic(diagnostic) => {
+                assert_ne!(diagnostic.code, "CacheRegression", "{diagnostic:?}");
+                None
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(child_usage.len(), 3);
+    let child = &requests[1..4];
+    assert!(
+        child[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "system")
+    );
+    let bounded = child[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .and_then(|message| message["content"].as_str())
+        .expect("the large result is on the wire");
+    assert!(
+        tools::output::artifact_reference(bounded).is_some(),
+        "{bounded}"
+    );
+    for index in 1..child.len() {
+        assert_append_only(CacheProtocol::OpenAi, &child[index - 1], &child[index]).unwrap();
+        assert_eq!(
+            child[index].get("prompt_cache_key"),
+            child[0].get("prompt_cache_key")
+        );
+        let (input, cached) = child_usage[index];
+        assert_eq!(cached, child_usage[index - 1].0, "request {index}");
+        assert!(input > cached && cached > 0, "request {index}");
+    }
 }
 
 #[tokio::test]

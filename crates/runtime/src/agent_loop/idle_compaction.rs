@@ -144,10 +144,7 @@ impl LoopState {
     /// lanes working elsewhere do not matter; whether the thread is archived is asked
     /// separately, from the host.
     fn idle_root_eligible(&self) -> bool {
-        self.task.config.conversation
-            && self.task.config.interactive
-            && self.task.parent.is_none()
-            && self.benchmark.is_none()
+        self.task.config.conversation && self.task.config.interactive && self.task.parent.is_none()
     }
 
     /// Starts the idle wait of a turn that just completed, when this run can have one.
