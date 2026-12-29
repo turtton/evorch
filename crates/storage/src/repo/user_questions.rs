@@ -1,4 +1,6 @@
 use crate::lenient::{Lenient, Skipped};
+use crate::question_refs::{AskExtras, CreatedGroup, SupersedeRejection};
+use crate::repo::question_refs;
 use crate::{StorageError, entity::SecretGuard};
 use event_bus::{AnswerOrigin, UserQuestion};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -7,7 +9,22 @@ use rusqlite::{Connection, OptionalExtension, params};
 /// one 16 KiB lane delivery page (`LANE_DELIVERY_PAGE_BYTES`), so it plus its frame must fit.
 pub const MAX_ANSWER_BYTES: usize = 12 * 1024;
 
-pub fn create_batch(conn: &Connection, questions: &[UserQuestion]) -> Result<(), StorageError> {
+#[cfg(test)]
+pub(crate) fn create_batch(
+    conn: &Connection,
+    questions: &[UserQuestion],
+) -> Result<(), StorageError> {
+    create_group(conn, questions, None, 0).map(drop)
+}
+
+/// Creates one group with its references, closing the group it replaces, in one
+/// `BEGIN IMMEDIATE`: all of it commits or none of it.
+pub(crate) fn create_group(
+    conn: &Connection,
+    questions: &[UserQuestion],
+    extras: Option<&AskExtras>,
+    at_ns: i64,
+) -> Result<CreatedGroup, StorageError> {
     let requester = questions
         .first()
         .ok_or_else(|| invalid("empty question batch"))?;
@@ -23,13 +40,150 @@ pub fn create_batch(conn: &Connection, questions: &[UserQuestion]) -> Result<(),
         })
         .collect::<Result<Vec<_>, _>>()?;
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    check_capacity(&tx, &requester.run_id, questions.len())?;
+    let mut refs = Vec::new();
+    let mut replaced = Vec::new();
+    if let Some(extras) = extras {
+        if extras.caller_run != requester.run_id {
+            return Err(invalid("question batch requester mismatch"));
+        }
+        refs = question_refs::check(&tx, &extras.asking_thread, &extras.refs)?;
+        if let Some(group_id) = &extras.supersedes {
+            replaced = superseded_members(&tx, extras, group_id)?;
+        }
+    }
+    check_capacity(
+        &tx,
+        &requester.run_id,
+        questions.len().saturating_sub(replaced.len()),
+    )?;
+    for old in &replaced {
+        cancel(&tx, &old.id)?;
+    }
     for (question, payload) in questions.iter().zip(payloads) {
         insert(&tx, question, &payload)?;
     }
+    if let (Some(extras), Some(old)) = (extras, replaced.first()) {
+        question_refs::insert_supersession(&tx, old, requester, &extras.asking_thread, at_ns)?;
+    }
+    question_refs::insert(&tx, &requester.id, &refs)?;
+    let replaced = replaced
+        .iter()
+        .map(|old| get(&tx, &old.id)?.ok_or_else(|| invalid("replaced question disappeared")))
+        .collect::<Result<Vec<_>, _>>()?;
     tx.commit()?;
+    Ok(CreatedGroup {
+        questions: questions.to_vec(),
+        replaced,
+    })
+}
+
+/// Closes a pending question without an answer.
+fn cancel(conn: &Connection, id: &str) -> Result<(), StorageError> {
+    let changed = conn.execute(
+        "UPDATE user_questions SET cancelled=1, payload=json_set(payload,'$.cancelled',json('true')) \
+         WHERE id=?1 AND answered=0 AND cancelled=0",
+        [id],
+    )?;
+    if changed != 1 {
+        return Err(invalid("a replaced question could not be closed"));
+    }
     Ok(())
 }
+
+/// The members of `group_id`, provided `extras` may replace it. A group that is not
+/// consistently stored, or not the caller's, is reported as absent whatever its state.
+fn superseded_members(
+    conn: &Connection,
+    extras: &AskExtras,
+    group_id: &str,
+) -> Result<Vec<UserQuestion>, StorageError> {
+    use SupersedeRejection::{Answered, Closed, LaneRouted, NotFound};
+    let refuse = StorageError::Supersede;
+    let members = supersede_members(conn, group_id)?.ok_or(refuse(NotFound))?;
+    let first = &members[0];
+    let thread = crate::repo::threads::resolve_thread_id(conn, &first.run_id)?;
+    if first.run_id != first.root_run_id || thread.as_deref() != Some(&extras.asking_thread) {
+        return Err(refuse(NotFound));
+    }
+    let mut transferred = conn.prepare_cached(TRANSFER_SQL)?;
+    let mut routed =
+        conn.prepare_cached("SELECT 1 FROM lane_question_routes WHERE question_id=?1")?;
+    let mut lane_routed = false;
+    for member in &members {
+        if transferred.exists([&member.id])?
+            || (extras.caller_run != member.run_id
+                && !member.recipient_run_ids.contains(&extras.caller_run))
+        {
+            return Err(refuse(NotFound));
+        }
+        lane_routed |= routed.exists([&member.id])?;
+    }
+    if lane_routed {
+        return Err(refuse(LaneRouted));
+    }
+    if members.iter().any(|member| member.answer.is_some()) {
+        return Err(refuse(Answered));
+    }
+    if members.iter().any(|member| member.cancelled)
+        || question_refs::is_superseded(conn, &first.id)?
+    {
+        return Err(refuse(Closed));
+    }
+    Ok(members)
+}
+
+pub(crate) const TRANSFER_SQL: &str = "SELECT 1 FROM lane_handoff_questions WHERE question_id=?1";
+
+/// The members of `group_id` in slot order, `None` unless every row of the group's ID range
+/// agrees with its payload and the group is whole.
+fn supersede_members(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Option<Vec<UserQuestion>>, StorageError> {
+    let Some(prefix) = UserQuestion::group_id_prefix(group_id) else {
+        return Ok(None);
+    };
+    let nonce = &group_id["qgroup-".len()..];
+    let upper = format!("{}.", &prefix[..prefix.len() - 1]);
+    let mut statement = conn.prepare_cached(SUPERSEDE_MEMBERS_SQL)?;
+    let mut rows = statement.query(params![prefix, upper])?;
+    let mut members: Vec<UserQuestion> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (id, run_id, root_run_id, payload) = (
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        );
+        let question = match hydrate(conn, &payload) {
+            Ok(question) => question,
+            Err(error) if error.is_data_decode_error() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if question.group_id != group_id
+            || question.id != id
+            || question.id != UserQuestion::id_for(nonce, question.group_index)
+            || question.run_id != run_id
+            || question.root_run_id != root_run_id
+            || members
+                .first()
+                .is_some_and(|first| first.run_id != run_id || first.root_run_id != root_run_id)
+        {
+            return Ok(None);
+        }
+        members.push(question);
+    }
+    if members.is_empty() {
+        return Ok(None);
+    }
+    let mut groups = event_bus::QuestionGroups::assemble(members);
+    Ok(match (groups.complete.pop(), groups.complete.is_empty()) {
+        (Some(whole), true) if groups.incomplete.is_empty() => Some(whole),
+        _ => None,
+    })
+}
+
+pub(crate) const SUPERSEDE_MEMBERS_SQL: &str = "SELECT id,run_id,root_run_id,payload FROM user_questions WHERE id >= ?1 AND id < ?2 AND ((run_id NOT IN (SELECT run_id FROM run_tombstones) AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)) OR EXISTS (SELECT 1 FROM user_question_links l WHERE l.question_id=user_questions.id AND l.run_id != user_questions.run_id AND l.run_id NOT IN (SELECT run_id FROM run_tombstones))) ORDER BY id";
 
 /// The questions of one creation call are exactly one group: one ID, title, size and
 /// creation time, slots `0..n` in order, and IDs derived from the group's nonce so the

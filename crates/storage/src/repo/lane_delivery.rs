@@ -1,4 +1,6 @@
 //! Transactional lane source writes. No runtime scheduling policy lives here.
+use crate::question_refs::{AskExtras, SupersedeRejection};
+use crate::repo::question_refs;
 use crate::{StorageError, lane_delivery::*};
 use event_bus::{AnswerOrigin, UserQuestion};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -444,6 +446,7 @@ pub(crate) fn create_questions(
     requester: QuestionRequester,
     binding: LaneDeliveryBinding,
     at_ns: i64,
+    extras: Option<&AskExtras>,
 ) -> Result<LaneQuestionCreated<Vec<UserQuestion>>, StorageError> {
     use crate::repo::user_questions;
 
@@ -451,6 +454,15 @@ pub(crate) fn create_questions(
     let current = lane(&tx, lane_id)?;
     if questions.is_empty() || requester.thread_id != current.thread_id {
         return Err(conflict("requester_mismatch"));
+    }
+    if let Some(extras) = extras {
+        // A lane-routed group is never replaced: its delivery is owned by the lane.
+        if extras.supersedes.is_some() {
+            return Err(StorageError::Supersede(SupersedeRejection::LaneRouted));
+        }
+        if extras.caller_run != requester.run_id || extras.asking_thread != requester.thread_id {
+            return Err(conflict("requester_mismatch"));
+        }
     }
     user_questions::validate_group(&questions)?;
     let mut ids = std::collections::HashSet::with_capacity(questions.len());
@@ -485,6 +497,26 @@ pub(crate) fn create_questions(
             question.management_revision = None;
             payloads.push(Some(user_questions::prepare(question)?));
         }
+    }
+    let new_group = payloads.first().is_some_and(Option::is_some);
+    let named = extras.map_or(&[][..], |extras| &extras.refs);
+    let mut refs = Vec::new();
+    if !new_group {
+        let stored = question_refs::group_refs(&tx, &questions[0].group_id)?;
+        if stored.skipped != 0
+            || stored.beyond
+            || stored.refs.len() != named.len()
+            || !named
+                .iter()
+                .zip(&stored.refs)
+                .all(|((named, origin), stored)| {
+                    *origin == stored.origin && question_refs::names_same(named, &stored.target)
+                })
+        {
+            return Err(conflict("question_id_reused"));
+        }
+    } else if let Some(extras) = extras {
+        refs = question_refs::check(&tx, &extras.asking_thread, named)?;
     }
     match user_questions::check_capacity(&tx, &requester.run_id, payloads.iter().flatten().count())
     {
@@ -529,6 +561,7 @@ pub(crate) fn create_questions(
             created.push((question.id.clone(), question.group_index));
         }
     }
+    question_refs::insert(&tx, &questions[0].id, &refs)?;
     if let QuestionResponder::Lead { thread_id } = &responder
         && !created.is_empty()
     {

@@ -20,6 +20,8 @@ pub(super) struct PredecessorCatalog {
     pub plan_review_verdict: bool,
     pub question_listing: bool,
     pub ask_user: bool,
+    /// The previous build's `ask_user`, without `refs` and `supersedes`.
+    pub ask_user_refs: bool,
     pub lane_send: bool,
     pub lane_revisions: bool,
     pub planner_delegate: bool,
@@ -64,8 +66,26 @@ pub(super) struct PredecessorCatalog {
     pub codex_nullable: bool,
     /// The build before video reading: it never declared the tool nor projected the history.
     pub video: bool,
+    /// Changes nothing: keeps the catalog each run was offered first, by run ID.
+    pub record_only: bool,
+    pub recorded: Mutex<std::collections::BTreeMap<String, Vec<ToolSpec>>>,
 }
 impl PredecessorCatalog {
+    fn offered(
+        &self,
+        invocation: &AgentInvocationContext,
+        successor: &[ToolSpec],
+    ) -> Vec<ToolSpec> {
+        if !self.record_only {
+            return self.tools(successor);
+        }
+        self.recorded
+            .lock()
+            .unwrap()
+            .entry(invocation.run_id.clone())
+            .or_insert_with(|| successor.to_vec());
+        successor.to_vec()
+    }
     fn invocation(&self, invocation: &AgentInvocationContext) -> AgentInvocationContext {
         let mut invocation = invocation.clone();
         if self.video {
@@ -89,6 +109,7 @@ impl PredecessorCatalog {
             || self.lane_close
             || self.lane_report_refs
             || self.lane_report_bytes
+            || self.ask_user_refs
             || self.lane_detach
             || self.candidate_send
             || self.module_fix.is_some()
@@ -192,6 +213,9 @@ impl PredecessorCatalog {
         if self.lane_close {
             return super::lane_close_archive_description::old_tools(successor);
         }
+        if self.ask_user_refs {
+            return super::ask_user_refs::old_tools(successor);
+        }
         if self.lane_report_bytes {
             return super::lane_report_bytes::old_tools(successor);
         }
@@ -281,7 +305,7 @@ impl AgentModel for PredecessorModel {
                 &self.catalog.invocation(invocation),
                 role,
                 messages,
-                &self.catalog.tools(tools),
+                &self.catalog.offered(invocation, tools),
             )
             .await
     }
@@ -298,7 +322,7 @@ impl AgentModel for PredecessorModel {
                 &self.catalog.invocation(invocation),
                 role,
                 messages,
-                &self.catalog.tools(tools),
+                &self.catalog.offered(invocation, tools),
                 bus,
             )
             .await

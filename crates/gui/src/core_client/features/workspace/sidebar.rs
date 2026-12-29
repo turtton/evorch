@@ -494,7 +494,7 @@ fn lane_lists<'a>(
     let rows = tree::order_lanes(rows, |row| {
         menu.is_some_and(|menu| menu.current_close(&row.summary.id).is_some())
     });
-    // Every lane list starts open at one page; only hiding it is kept.
+    // Every lane list starts open at one page, unless the session file kept it hidden.
     tree::limit_lanes(&rows, |lead| {
         if closed_lanes.contains(lead) {
             tree::LaneView::Collapsed
@@ -851,7 +851,7 @@ fn sum_hidden(left: Hidden, right: Hidden) -> Hidden {
     }
 }
 
-/// The controls of a thread's lane list that show, limit and hide it, drawn in the tree row
+/// The controls of a thread's lane list that show, extend and shorten it, drawn in the tree row
 /// they hang in. Each label is cut to the width left, so a narrow sidebar never overflows.
 fn lane_controls(
     ui: &mut Ui,
@@ -873,24 +873,26 @@ fn lane_controls(
         }
         return;
     }
+    let shown = group.total - group.omitted_lanes;
     if group.omitted_lanes > 0
         && ui
             .add(ghost(muted(format!("See more ({})", group.omitted_lanes))).truncate())
             .on_hover_text(format!("{} more \u{b7} closed last", tree::LANE_PAGE))
             .clicked()
     {
-        let shown = group.total - group.omitted_lanes + tree::LANE_PAGE;
-        ui.ctx().data_mut(|data| data.insert_temp(limit, shown));
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(limit, shown + tree::LANE_PAGE));
     }
-    // Short on the row, which a narrow sidebar leaves little of; named in full for assistive
-    // technology and on hover.
-    let hide = ui
-        .add(ghost(muted("Hide")).truncate())
-        .on_hover_text("Hide lanes: collapse the lanes of this thread");
-    accessible(&hide, "Hide lanes");
-    if hide.clicked() {
-        closed.insert(lead.to_owned());
-        ui.ctx().data_mut(|data| data.remove::<usize>(limit));
+    if shown > tree::LANE_PAGE
+        && ui
+            .add(ghost(muted("Less")).truncate())
+            .on_hover_text("Show fewer lanes")
+            .clicked()
+    {
+        // Back to the page boundary before the last lane shown, so one press always shows
+        // fewer, however many lanes have gone since "See more".
+        let fewer = (shown - 1) / tree::LANE_PAGE * tree::LANE_PAGE;
+        ui.ctx().data_mut(|data| data.insert_temp(limit, fewer));
     }
 }
 

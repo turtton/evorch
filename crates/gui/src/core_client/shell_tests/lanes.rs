@@ -554,7 +554,13 @@ fn a_lane_card_names_what_wants_attention_and_offers_the_operation_that_clears_i
     screen.harness.get_by_label(LANE_TITLE).click();
     screen.settle_lanes_with(&detail);
     screen.harness.get_by_label("blocked");
-    screen.harness.get_by_label("Question: Which fixture user?");
+    // The question is left to the dock and the Lanes tab.
+    assert!(
+        screen
+            .harness
+            .query_by_label("Question: Which fixture user?")
+            .is_none()
+    );
     screen
         .harness
         .get_by_label("Wake paused: 3 notices in a row woke no progress");
@@ -584,7 +590,8 @@ fn a_lane_card_names_what_wants_attention_and_offers_the_operation_that_clears_i
 // Given: thr-4, whose lane has more questions than the lead may have open, and one whose
 //        notices are held and whose lead is stalled
 // When: thr-4 is selected
-// Then: the card says each in its own words and offers no way to resume or retry, since nothing
+// Then: the card names the limit and the held notices, leaves the stall to the Lanes tab, and
+//       offers no way to resume or retry, since nothing
 //       here can lift a question limit
 #[test]
 fn a_lane_card_says_a_question_limit_and_a_stall_and_offers_no_retry() {
@@ -606,9 +613,12 @@ fn a_lane_card_says_a_question_limit_and_a_stall_and_offers_no_retry() {
     screen
         .harness
         .get_by_label("Question limit: 8 questions are open");
-    screen
-        .harness
-        .get_by_label("Stalled: no report for 2 hours");
+    assert!(
+        screen
+            .harness
+            .query_by_label("Stalled: no report for 2 hours")
+            .is_none()
+    );
     screen
         .harness
         .get_by_label("Notices held: 2 notices wait for the lead");
@@ -1246,4 +1256,84 @@ fn a_lane_row_dropped_on_an_archived_root_orchestrator_is_moved_to_it() {
             confirmed_live_lead: None,
         } if lead_thread_id.as_str() == "thr-7" && expected_lead_root_run_id.as_str() == "run-7"
     ));
+}
+
+/// The lane's detail with a pending question, a stall and a failure on its attention list.
+fn attention_detail() -> serde_json::Value {
+    let mut detail = held_detail();
+    detail["delivery"] = json!({"held": false, "pending_count": 0});
+    detail["attention"] = json!([
+        {"tag": "question_pending", "summary": "Which redirect target?", "revision": "1",
+            "since": "1", "available_actions": ["inspect"]},
+        {"tag": "stall", "summary": "stall", "revision": "1", "since": "1",
+            "available_actions": ["inspect", "continue"]},
+        {"tag": "failed", "summary": "The test suite failed", "revision": "1", "since": "1",
+            "available_actions": ["inspect"]}]);
+    detail
+}
+
+// Given: thr-4, a lane with a pending question, a stall and a failure
+// When: its conversation is drawn
+// Then: the card under the title has no routing, question or stall line, and keeps the failure
+#[test]
+fn a_lane_conversation_header_has_no_routing_question_or_stall_line() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.mark_lane("thr-4");
+    screen.harness.state_mut().selected = Some(ThreadId::new("thr-4").unwrap());
+    for _ in 0..3 {
+        screen.settle();
+        screen.settle_lanes_with(&attention_detail());
+    }
+    screen.capture("lane-header");
+    screen.harness.get_by_label("Failed: The test suite failed");
+    for label in [
+        "Questions → lead first",
+        "About lane routing",
+        "Question: Which redirect target?",
+        "Stalled: stall",
+    ] {
+        assert!(
+            screen.harness.query_by_label(label).is_none(),
+            "{label} is still drawn"
+        );
+    }
+}
+
+// Given: a phone on thr-4, a lane whose attention list holds only a question and a stall
+// When: its details are collapsed, then opened
+// Then: the row raises no Attention chip and the card draws no routing, question or stall line
+#[test]
+fn a_phone_lane_has_no_attention_for_a_question_and_a_stall() {
+    let mut detail = attention_detail();
+    detail["attention"]
+        .as_array_mut()
+        .expect("the attention list")
+        .truncate(2);
+    let mut screen = super::web_shell::web_screen(
+        egui::vec2(390.0, 844.0),
+        crate::core_client::web_shell::WebShell::default().with_route(
+            crate::core_client::web_shell::Route::Conversation(ThreadId::new("thr-4").unwrap()),
+        ),
+    );
+    screen.mark_lane("thr-4");
+    for _ in 0..3 {
+        screen.settle();
+        screen.settle_lanes_with(&detail);
+    }
+    screen.capture("lane-phone-collapsed");
+    assert!(screen.harness.query_by_label("Attention").is_none());
+    screen.harness.get_by_label("Show lane details").click();
+    screen.settle_lanes_with(&detail);
+    screen.capture("lane-phone-open");
+    screen.harness.get_by_label("Brief");
+    for label in [
+        "Questions → lead first",
+        "Question: Which redirect target?",
+        "Stalled: stall",
+    ] {
+        assert!(
+            screen.harness.query_by_label(label).is_none(),
+            "{label} is still drawn"
+        );
+    }
 }

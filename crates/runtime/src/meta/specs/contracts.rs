@@ -127,7 +127,10 @@ fn schemas_and_actual_argument_parsers_agree_on_required_fields() {
     );
     contract::<meta::questions::AskArgs>(
         "ask_user",
-        json!({"title":"Plan the release","questions":[{"heading":"Scope","body":"Which implementation scope should I take?","options":["A","B"],"blocking":false}]}),
+        json!({"title":"Plan the release","questions":[{"heading":"Scope","body":"Which implementation scope should I take?","options":["A","B"],"blocking":false}],
+            "refs":[{"kind":"lane_report","lane_id":"lane-1","seq":1},{"kind":"artifact","id":"artifact-0123456789abcdef0123456789abcdef"},
+                {"kind":"pull_request","repo":"owner/repo","number":7},{"kind":"plan_task","task_id":"plan:1"},{"kind":"run","run_id":"run-2"}],
+            "supersedes":"qgroup-g"}),
     );
     contract::<meta::questions::SubagentQuestionsArgs>(
         "subagent_questions",

@@ -589,3 +589,31 @@ fn video_batches_keep_their_text_and_never_index_a_frame_or_a_reference() {
         }
     }
 }
+
+#[test]
+fn an_ask_user_call_keeps_only_refs_that_name_no_plan_task() {
+    let artifact = json!({"kind":"artifact","id":"artifact-1"});
+    let run = json!({"kind":"run","run_id":"run-1"});
+    for (refs, kept) in [
+        (
+            json!([{"kind":"plan_task","task_id":"t1"}, artifact, run]),
+            Some(json!([artifact, run])),
+        ),
+        (
+            json!([{"kind":"artifact","task_id":"t1"}, {"kind":"other"}, "t1", 7, artifact]),
+            Some(json!([artifact])),
+        ),
+        (json!([{"kind":"plan_task","task_id":7}]), None),
+        (json!({"kind":"plan_task","task_id":"t1"}), None),
+        (json!("t1"), None),
+        (json!([]), None),
+    ] {
+        let mut input = json!({"title":"scope","questions":[{"body":"task_id?"}],"refs":refs});
+        drop_plan_task_id(Some("ask_user"), &mut input);
+        let mut expected = json!({"title":"scope","questions":[{"body":"task_id?"}]});
+        if let Some(kept) = kept {
+            expected["refs"] = kept;
+        }
+        assert_eq!(input, expected);
+    }
+}

@@ -19,8 +19,7 @@ use super::click_ops;
 use super::connection::Action;
 use super::features::diagnostics::metrics::{
     THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
-    context_metric, generation_rate_value, rate_value, tps_tooltip, tps_value, ttft_text,
-    wall_text,
+    context_metric, rate_value, tps_tooltip, tps_value, ttft_text, wall_text,
 };
 use super::features::diagnostics::{ContextTarget, WallSample, cost_hint, cost_text, total_cost};
 use super::features::execution::queued_input::QueueView;
@@ -2068,18 +2067,11 @@ fn status_metrics(
         average.tokens_per_second_x10,
     );
     if latest_tps.is_some() || average_tps.is_some() {
-        let hint = tps_tooltip(
-            &format!(
-                "Latest: {} tok/s; average: {} tok/s",
-                generation_rate_value(latest.generation_tokens_per_second_x10),
-                generation_rate_value(average.generation_tokens_per_second_x10),
-            ),
-            &format!(
-                "Latest: {} tok/s; average: {} tok/s",
-                rate_value(latest.tokens_per_second_x10),
-                rate_value(average.tokens_per_second_x10),
-            ),
-        );
+        let hint = tps_tooltip(&format!(
+            "Latest: {} tok/s; average: {} tok/s",
+            rate_value(latest.generation_tokens_per_second_x10),
+            rate_value(average.generation_tokens_per_second_x10),
+        ));
         metric_detailed(
             ui,
             &format!(
@@ -2259,13 +2251,13 @@ mod tests {
                 );
             });
         harness.run();
-        harness.get_by_label("TPS — tok/s (avg ~78.9)");
+        harness.get_by_label("TPS — tok/s (avg 78.9)");
         harness.get_by_label("TTFT — (avg 900ms)");
         harness.get_by_label("ctx 25%");
         assert!(harness.query_by_label("ctx 100%").is_none());
         assert!(
             harness
-                .query_by_label("TPS ~45.6 tok/s (avg ~78.9)")
+                .query_by_label("TPS 45.6 tok/s (avg 78.9)")
                 .is_none()
         );
         assert!(
@@ -2321,12 +2313,11 @@ mod tests {
                 );
             });
         harness.run();
-        harness.get_by_label("TPS ~45.6 tok/s (avg ~78.9)").hover();
+        harness.get_by_label("TPS 45.6 tok/s (avg 78.9)").hover();
         harness.run();
         harness.get_by_label_contains("Generation: output speed after first token");
-        harness.get_by_label_contains("Latest: ~45.6 tok/s; average: ~78.9 tok/s");
-        harness.get_by_label_contains("Effective: output tokens ÷ total request time");
-        harness.get_by_label_contains("Latest: 33.3 tok/s; average: 50.0 tok/s");
+        harness.get_by_label_contains("Latest: 45.6 tok/s; average: 78.9 tok/s");
+        assert!(harness.query_by_label_contains("Effective").is_none());
     }
 
     #[test]
@@ -2358,6 +2349,7 @@ mod tests {
             .allow_missing_glyphs()
             .with_size(egui::vec2(260.0, 160.0))
             .build_ui(|ui| {
+                ui.style_mut().interaction.tooltip_delay = 0.0;
                 status_strip(
                     ui,
                     &cache,
@@ -2372,7 +2364,10 @@ mod tests {
                 );
             });
         harness.run();
-        harness.get_by_label("TPS 33.3 tok/s (avg 50.0)");
+        harness.get_by_label("TPS 33.3 tok/s (avg 50.0)").hover();
+        harness.run();
+        harness.get_by_label_contains("Latest: — tok/s; average: — tok/s");
+        assert!(harness.query_by_label_contains("Effective").is_none());
     }
 
     // Given: a current root whose latest request read 150 of 200 input tokens from the cache,

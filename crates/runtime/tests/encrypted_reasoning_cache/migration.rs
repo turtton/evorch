@@ -298,17 +298,13 @@ async fn a_blob_of_another_account_is_summarized_again_once() {
 /// the cache key included, is the same.
 fn assert_only_the_tool_container_differs(old: &Value, new: &Value) {
     let tools = new["tools"].as_array().expect("tools");
-    // The ask_user limits were raised since that release: that wording is the only difference
-    // inside the definitions.
-    let mut old_tools = old["tools"].clone();
-    assert_eq!(
-        crate::recovery_activation_cache::take_raised_question_limits(&mut old_tools),
-        2
-    );
     assert_eq!(tools.len(), 1, "one namespace: {new}");
     assert_eq!(tools[0]["type"], "namespace");
+    // `ask_user` has changed since that release; nothing else in the catalog has.
+    let mut expected = old["tools"].clone();
+    crate::recovery_activation_cache::take_current_ask_user(crate::Wire::Codex, &mut expected);
     assert_eq!(
-        tools[0]["tools"], old_tools,
+        tools[0]["tools"], expected,
         "the same tool definitions in the same order"
     );
     let rest = |body: &Value| {

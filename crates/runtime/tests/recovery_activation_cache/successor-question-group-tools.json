@@ -253,8 +253,8 @@
                 "type": "boolean"
               },
               "body": {
-                "description": "Nonblank; up to 4096 UTF-8 bytes. Complete on its own.",
-                "maxLength": 4096,
+                "description": "Nonblank; up to 2048 UTF-8 bytes. Complete on its own.",
+                "maxLength": 2048,
                 "minLength": 1,
                 "type": "string"
               },
@@ -286,8 +286,8 @@
           "type": "array"
         },
         "title": {
-          "description": "Nonblank; up to 4096 UTF-8 bytes. What the whole group is for.",
-          "maxLength": 4096,
+          "description": "Nonblank; up to 2048 UTF-8 bytes. What the whole group is for.",
+          "maxLength": 2048,
           "minLength": 1,
           "type": "string"
         }

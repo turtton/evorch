@@ -7,8 +7,7 @@ use crate::core_client::features::diagnostics::{
     WallSample, cost_hint, cost_text,
     metrics::{
         RUN_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
-        context_metric, generation_rate_value, rate_value, tps_tooltip, tps_value, ttft_text,
-        wall_text,
+        context_metric, rate_value, tps_tooltip, tps_value, ttft_text, wall_text,
     },
 };
 use crate::core_client::subagent_panes::scope::role_name;
@@ -84,13 +83,8 @@ fn metrics(ui: &mut egui::Ui, shown: CardMetrics<'_>) {
             let hint = tps_tooltip(
                 &format!(
                     "Average: {} tok/s; latest: {} tok/s",
-                    generation_rate_value(average.generation_tokens_per_second_x10),
-                    generation_rate_value(latest.generation_tokens_per_second_x10),
-                ),
-                &format!(
-                    "Average: {} tok/s; latest: {} tok/s",
-                    rate_value(average.tokens_per_second_x10),
-                    rate_value(latest.tokens_per_second_x10),
+                    rate_value(average.generation_tokens_per_second_x10),
+                    rate_value(latest.generation_tokens_per_second_x10),
                 ),
             );
             metric_detailed(ui, &format!("TPS avg {average_tps} tok/s"), &hint, false);
@@ -353,17 +347,16 @@ mod tests {
             });
         harness.run();
         harness.get_by_label("cache 75.0%");
-        harness.get_by_label("TPS avg ~98.7 tok/s");
+        harness.get_by_label("TPS avg 98.7 tok/s");
         harness.get_by_label("TTFT avg 900ms");
         harness.get_by_label("ctx 25%");
         assert!(harness.query_by_label("TTFT 840ms").is_none());
         let away = egui::pos2(220.0, 200.0);
-        harness.get_by_label("TPS avg ~98.7 tok/s").hover();
+        harness.get_by_label("TPS avg 98.7 tok/s").hover();
         harness.run();
         harness.get_by_label_contains("Generation: output speed after first token");
-        harness.get_by_label_contains("Average: ~98.7 tok/s; latest: ~123.4 tok/s");
-        harness.get_by_label_contains("Effective: output tokens ÷ total request time");
-        harness.get_by_label_contains("Average: 50.0 tok/s; latest: 33.3 tok/s");
+        harness.get_by_label_contains("Average: 98.7 tok/s; latest: 123.4 tok/s");
+        assert!(harness.query_by_label_contains("Effective").is_none());
         harness.hover_at(away);
         harness.run();
         harness.get_by_label("TTFT avg 900ms").hover();
@@ -446,8 +439,7 @@ mod tests {
         harness.run();
         harness.get_by_label_contains("Generation: output speed after first token");
         harness.get_by_label_contains("Average: — tok/s; latest: — tok/s");
-        harness.get_by_label_contains("Effective: output tokens ÷ total request time");
-        harness.get_by_label_contains("Average: 50.0 tok/s; latest: 33.3 tok/s");
+        assert!(harness.query_by_label_contains("Effective").is_none());
     }
 
     // Given: a run whose latest request changed an input nothing explains

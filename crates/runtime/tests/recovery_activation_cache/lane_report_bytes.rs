@@ -3,7 +3,7 @@
 //! as they were. A restart onto this build therefore has the tools-only outcomes of the other
 //! catalog changes (planned handoff, non-handoff restart, same build claiming a difference).
 //! The unchanged-catalog control is `LaneReportRefsUnchanged`, which already runs a lane root.
-use super::lane_report_refs::{fixture, non_handoff_case};
+use super::lane_report_refs::{AUDITED, fixture, legacy_call, non_handoff_case};
 use super::*;
 use providers::ToolSpec;
 
@@ -97,6 +97,7 @@ async fn non_handoff_lane_report_bytes_restart_keeps_history_and_reuses_prefix()
     for wire in WIRES {
         non_handoff_case(
             wire,
+            (legacy_call(), AUDITED),
             wait_schema::PredecessorCatalog {
                 lane_report_bytes: true,
                 ..Default::default()

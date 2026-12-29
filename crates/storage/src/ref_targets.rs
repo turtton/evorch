@@ -1,4 +1,8 @@
-//! Whether a thread owns what a reference names: its artifact, or its link to a pull request.
+//! Whether a thread owns what a reference names: its artifact, its link to a pull request, a
+//! task of its plan, or a report or run within its scope.
+use event_bus::PlanTaskStatus;
+use event_bus::lane::LaneReport;
+
 use crate::artifact_refs::ArtifactRef;
 use crate::pull_requests::{PullRequestKey, PullRequestLink};
 use crate::threads::ThreadRow;
@@ -9,6 +13,9 @@ use crate::{Database, StorageError};
 pub enum RefTargetKey {
     Artifact { artifact_id: String },
     PullRequest { key: PullRequestKey },
+    LaneReport { lane_id: String, seq: u64 },
+    PlanTask { task_id: String },
+    Run { run_id: String },
 }
 
 /// What the database holds for a target its owner has. The owner is a live thread.
@@ -21,6 +28,18 @@ pub enum RefTargetFacts {
     },
     /// The owner's active link to the pull request.
     PullRequest { link: PullRequestLink },
+    /// A report of a lane within the owner's scope.
+    LaneReport {
+        lane_thread_id: String,
+        report: Box<LaneReport>,
+    },
+    /// A task of the owner's plan.
+    PlanTask {
+        title: String,
+        status: Option<PlanTaskStatus>,
+    },
+    /// The thread of a run within the owner's scope.
+    Run { thread_id: String },
 }
 
 /// Why the owner has no such target.
@@ -30,6 +49,9 @@ pub enum RefTargetMiss {
     OwnerGone,
     NotIndexed,
     NotLinked,
+    /// The target belongs to a thread outside the owner's scope.
+    OutOfScope,
+    Absent,
 }
 
 impl Database {
