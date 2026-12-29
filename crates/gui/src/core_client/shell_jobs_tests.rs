@@ -721,11 +721,7 @@ fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
 #[test]
 fn status_stays_readable_on_the_selected_row_in_every_theme() {
     use crate::theme::style::{ThemePreset, visuals_for};
-    for preset in [
-        ThemePreset::Graphite,
-        ThemePreset::HighContrast,
-        ThemePreset::TokyoNight,
-    ] {
+    for preset in ThemePreset::ALL {
         let (visuals, palette) = (visuals_for(preset), preset.palette());
         let fill = selected_fill(&palette);
         for tone in [Tone::Running, Tone::Success, Tone::Failure, Tone::Stopped] {
@@ -750,11 +746,7 @@ fn status_colours_follow_the_state_colours_of_the_preset() {
     let mut first = ctx.run_ui(egui::RawInput::default(), |_| {});
     first.textures_delta.clear();
     let font = egui::FontId::monospace(12.0);
-    for preset in [
-        ThemePreset::Graphite,
-        ThemePreset::HighContrast,
-        ThemePreset::TokyoNight,
-    ] {
+    for preset in ThemePreset::ALL {
         let (visuals, palette) = (visuals_for(preset), preset.palette());
         install_palette(palette);
         let cases = [
