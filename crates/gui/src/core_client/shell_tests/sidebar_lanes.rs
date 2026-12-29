@@ -3,6 +3,9 @@
 use super::*;
 use workbench_protocol::namespaces::{LanesQuery, lanes::ListLanes};
 
+use crate::core_client::features::workspace::NarrowLine;
+use crate::core_client::web_shell::{Route, WebShell};
+
 /// Lanes thr-1 has besides thr-4, "Lane 1" to "Lane 7", each newer than the one before and
 /// all newer than thr-4. Lanes 4 to 7 are closed.
 const NEW_LANES: [(&str, u64, bool); 7] = [
@@ -23,6 +26,18 @@ fn lane_row(title: &str) -> String {
     format!("↳ {title}")
 }
 
+/// Adds `NEW_LANES` to the threads, as lanes of thr-1.
+fn add_new_lanes(shared: &mut Shared) {
+    for (title, updated, _) in NEW_LANES {
+        let id = thread_id(title);
+        let thread: ThreadSummary = view(json!({
+            "id": id, "project": "proj-1", "title": title, "state": "idle",
+            "lead_thread": "thr-1", "revision": "3", "updated_at": updated.to_string(),
+        }));
+        shared.cache.threads.insert(id, thread);
+    }
+}
+
 /// The window with `NEW_LANES` under thr-1, whose lane list the person hid or not.
 fn lanes_screen(hidden: bool) -> Screen {
     lanes_screen_sized(hidden, egui::vec2(1440.0, 900.0))
@@ -37,14 +52,7 @@ fn lanes_screen_sized(hidden: bool, size: egui::Vec2) -> Screen {
             None,
         ),
         |shared| {
-            for (title, updated, _) in NEW_LANES {
-                let id = thread_id(title);
-                let thread: ThreadSummary = view(json!({
-                    "id": id, "project": "proj-1", "title": title, "state": "idle",
-                    "lead_thread": "thr-1", "revision": "3", "updated_at": updated.to_string(),
-                }));
-                shared.cache.threads.insert(id, thread);
-            }
+            add_new_lanes(shared);
             if let Some(workspace) = shared.features.workspace_mut() {
                 workspace.restore_closed_lanes(hidden.then(|| "thr-1".to_owned()));
             }
@@ -301,6 +309,48 @@ fn lanes_run_newest_first_with_the_closed_ones_last_and_the_oldest_left_out() {
             .count(),
         4
     );
+}
+
+// Given: a live handoff lane of thr-1 and an archived one of the archived thr-5, as the core
+//        projects them: no lead, their own family, the source as display parent
+// When: the sidebar is drawn and its Archived section is opened
+// Then: each is a child row of its source that still offers its own controls: Pin and Archive
+//       on the live one, Restore on the archived one
+#[test]
+fn a_nested_handoff_lane_keeps_its_own_row_controls() {
+    let mut screen = screen_patched(|shared| {
+        for (id, title, source, archived) in [
+            ("thr-handoff", "Handed off", "thr-1", false),
+            ("thr-old-handoff", "Old handoff", "thr-5", true),
+        ] {
+            let thread: ThreadSummary = view(json!({
+                "id": id, "project": "proj-1", "title": title, "state": "idle",
+                "lane": true, "archived": archived,
+                "tree": {"parent_thread": source, "lineage": "escalation", "family": id},
+                "revision": "3", "updated_at": "1793799000000",
+            }));
+            shared.cache.threads.insert(id.into(), thread);
+        }
+    });
+    screen.settle_with_listed_lanes();
+    screen.harness.get_by_label_contains("Archived (").click();
+    screen.harness.run_steps(2);
+    screen.settle_with_listed_lanes();
+    for (title, controls) in [
+        ("↳ Handed off", &["☆", "Archive"][..]),
+        ("↳ Old handoff", &["Restore"][..]),
+    ] {
+        let row = screen.harness.get_by_label(title).rect();
+        for control in controls {
+            assert!(
+                screen
+                    .harness
+                    .query_all_by_label(control)
+                    .any(|node| row.y_range().contains(node.rect().center().y)),
+                "{control} on {title}"
+            );
+        }
+    }
 }
 
 /// Adds a lane thread `id` titled `title` that hangs under `lead`.
@@ -734,4 +784,178 @@ fn a_lane_left_out_or_hidden_shows_what_it_asks_on_the_thread(ask: Ask) {
     screen.settle_with_listed_lanes();
     assert!(screen.harness.query_by_label("↳ Other lane 1").is_none());
     assert_label_is_on_thr_7_row(&screen, &hidden_note);
+}
+
+/// The narrow Web's list of proj-1's threads, with `NEW_LANES` under thr-1.
+fn narrow_screen() -> Screen {
+    HELD_LANE_QUERIES.with_borrow_mut(Vec::clear);
+    let route = Route::Threads(ProjectId::new("proj-1").unwrap());
+    super::web_shell::web_screen_from(
+        egui::vec2(390.0, 844.0),
+        WebShell::default().with_route(route),
+        |shared| {
+            add_new_lanes(shared);
+            // As the core marks them, so that a row says it is a lane's.
+            for thread in shared.cache.threads.values_mut() {
+                thread.lane = thread.lead_thread.is_some();
+            }
+        },
+    )
+}
+
+impl Screen {
+    /// The thread rows of the narrow list from the top, each with whether it is set in.
+    fn narrow_rows(&self) -> Vec<(String, bool)> {
+        let row = |title: &str| {
+            let label = format!("{title}, ");
+            Some(self.harness.query_by_label_contains(&label)?.rect())
+        };
+        let edge = row("Fix login redirect").expect("the lead's row").min.x;
+        let mut shown: Vec<(f32, String, bool)> = [
+            "Fix login redirect",
+            "Auth regression tests",
+            "Try a session-scoped redirect",
+            "Rebuild the search index",
+            "Migrate the lane table",
+            "Refactor storage writer",
+        ]
+        .into_iter()
+        .chain(NEW_LANES.iter().map(|(title, ..)| *title))
+        .filter_map(|title| {
+            let rect = row(title)?;
+            Some((rect.min.y, title.to_owned(), rect.min.x > edge))
+        })
+        .collect();
+        shown.sort_by(|left, right| left.0.total_cmp(&right.0));
+        shown
+            .into_iter()
+            .map(|(_, title, nested)| (title, nested))
+            .collect()
+    }
+
+    fn press_label(&mut self, label: &str) {
+        self.harness.get_by_label(label).click();
+        self.harness.run_steps(2);
+        self.settle_with_listed_lanes();
+    }
+}
+
+/// thr-1 with `lanes` set in under it, then proj-1's other threads as the flat list has them.
+fn narrow_list(lanes: &[&str]) -> Vec<(String, bool)> {
+    let row = |title: &&str, nested| ((*title).to_owned(), nested);
+    std::iter::once(row(&"Fix login redirect", false))
+        .chain(lanes.iter().map(|title| row(title, true)))
+        .chain(
+            [
+                "Try a session-scoped redirect",
+                "Rebuild the search index",
+                "Migrate the lane table",
+                // Pinned, which does not move a row of this list.
+                "Refactor storage writer",
+            ]
+            .iter()
+            .map(|title| row(title, false)),
+        )
+        .collect()
+}
+
+// Given: a phone on proj-1's threads, thr-1 with eight lanes of which four are closed
+// When: the lanes are read, "See more" and "Less" are pressed, then the list is one hidden
+//       before and "Show lanes" is pressed
+// Then: the lanes are set in under thr-1 in the sidebar's order and page, the controls follow
+//       them, the other threads stay flat, and what is hidden is what the sidebar keeps too
+#[test]
+fn the_narrow_web_list_groups_lanes_under_their_lead_as_the_sidebar_does() {
+    let mut screen = narrow_screen();
+    screen.settle_with_listed_lanes();
+    assert_eq!(
+        screen.narrow_rows(),
+        narrow_list(&[
+            "Lane 3",
+            "Lane 2",
+            "Lane 1",
+            "Auth regression tests",
+            "Lane 7"
+        ])
+    );
+    let y = |screen: &Screen, label: &str| screen.harness.get_by_label_contains(label).rect().min.y;
+    let controls = y(&screen, "See more (3)");
+    assert!(y(&screen, "Lane 7, ") < controls);
+    assert!(controls < y(&screen, "Try a session-scoped redirect, "));
+    screen.capture("web-phone-lanes");
+
+    screen.press_label("See more (3)");
+    assert_eq!(
+        screen.narrow_rows(),
+        narrow_list(&[
+            "Lane 3",
+            "Lane 2",
+            "Lane 1",
+            "Auth regression tests",
+            "Lane 7",
+            "Lane 6",
+            "Lane 5",
+            "Lane 4",
+        ])
+    );
+
+    screen.press_label("Less");
+    assert_eq!(screen.narrow_rows().len(), narrow_list(&[]).len() + 5);
+    screen.harness.get_by_label("See more (3)");
+
+    // As a session file brings back a list hidden before.
+    if let Some(workspace) = screen.shared.lock().unwrap().features.workspace_mut() {
+        workspace.restore_closed_lanes(["thr-1".to_owned()]);
+    }
+    screen.harness.run_steps(2);
+    screen.settle_with_listed_lanes();
+    assert_eq!(screen.narrow_rows(), narrow_list(&[]));
+    screen.capture("web-phone-lanes-hidden");
+    {
+        let shared = screen.shared.lock().unwrap();
+        let workspace = shared.features.workspace().unwrap();
+        // thr-4 waits for an approval: hidden, it still marks its lead's row.
+        let [live, _] = workspace.narrow_threads(&screen.harness.ctx, &shared.cache, "proj-1");
+        assert!(live.lines.iter().any(|line| matches!(
+            line,
+            NarrowLine::Thread { id, hidden, .. } if id.as_str() == "thr-1" && hidden.approval
+        )));
+    }
+
+    screen.press_label("Show lanes (8)");
+    assert_eq!(screen.narrow_rows().len(), narrow_list(&[]).len() + 5);
+    screen.harness.get_by_label("See more (3)");
+    let shared = screen.shared.lock().unwrap();
+    assert!(
+        shared
+            .features
+            .workspace()
+            .unwrap()
+            .closed_lanes()
+            .is_empty()
+    );
+}
+
+// Given: a phone on proj-1's threads with lanes grouped under thr-1
+// When: a lane's row, the lead's row or another thread's row is pressed
+// Then: that conversation is opened
+#[test]
+fn a_row_of_the_grouped_narrow_list_opens_its_conversation() {
+    for (title, thread) in [
+        ("Lane 2", "thr-lane-2"),
+        ("Fix login redirect", "thr-1"),
+        ("Rebuild the search index", "thr-6"),
+    ] {
+        let mut screen = narrow_screen();
+        screen.settle_with_listed_lanes();
+        screen
+            .harness
+            .get_by_label_contains(&format!("{title}, "))
+            .click();
+        screen.harness.run_steps(2);
+        screen.settle();
+        let selected = screen.harness.state().selected.as_ref();
+        assert_eq!(selected.map(ThreadId::as_str), Some(thread), "{title}");
+        screen.harness.get_by_label("Message");
+    }
 }

@@ -242,7 +242,6 @@ async fn the_refusal_of_a_release_is_not_remembered() {
             None,
             None,
             None,
-            None,
             Some(&held),
             None,
             Some(&call),

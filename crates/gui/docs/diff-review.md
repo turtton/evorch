@@ -43,8 +43,8 @@ The existing aggregation priority is unchanged:
 
 Graphite colors: Active = accent blue, Paused = gray, Stopped = amber,
 Running = cyan (`#22d3ee`), Waiting = blue (`#60a5fa`), Done = green, Error = red.
-Tokyo Night uses the same semantic roles with its own palette; Running and Waiting
-are distinct in both palettes.
+Tokyo Night and Catppuccin Mocha use the same semantic roles with their own palettes;
+Running and Waiting are distinct in every palette.
 
 The dot's hover tooltip and accessibility label retain the status name. Redundant
 always-visible status text is omitted, including on narrow rows. An unanswered user

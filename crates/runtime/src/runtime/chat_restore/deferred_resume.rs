@@ -331,3 +331,111 @@ impl AgentRuntime {
             }));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ChatContinuation, wake_of};
+    use super::*;
+    use crate::ModelPreferenceUpdate::Keep;
+    use crate::sdk_entry::Wake;
+    use std::path::{Path, PathBuf};
+
+    fn observation(confirms_stop: bool) -> ChatResumeObservation {
+        ChatResumeObservation {
+            run: RunId::new(1),
+            execution: None,
+            interrupt: None,
+            graceful_stop: false,
+            cancelled: false,
+            cancellation_generation: None,
+            refusal: None,
+            confirms_stop,
+        }
+    }
+
+    // Given: every kind of continuation, with no resume fence, an unmarked observation, the
+    //        user's explicit Continue, and the same Continue deferred until a graceful Stop ended
+    // When: the restore classifies who woke the run
+    // Then: only a message and the explicit, not deferred Continue are the user's wake
+    #[test]
+    fn only_a_message_or_the_users_own_continue_is_a_human_wake() {
+        let observed = |confirms| ResumeFence::observed(observation(confirms));
+        let deferred = |confirms| ResumeFence {
+            source: ResumeFenceSource::Deferred,
+            observation: observation(confirms),
+            valid: Arc::new(AtomicBool::new(true)),
+        };
+        let fences = [
+            None,
+            Some(observed(false)),
+            Some(observed(true)),
+            Some(deferred(false)),
+            Some(deferred(true)),
+        ];
+        let followup = ChatContinuation::Followup("go on".into(), Keep);
+        let retained = ChatContinuation::Retained {
+            incarnation: "incarnation".into(),
+            archive_revision: 1,
+            input: Some(("go on".into(), Keep)),
+        };
+        let classify = |continuation: &ChatContinuation| {
+            fences
+                .iter()
+                .map(|fence| wake_of(continuation, fence.as_ref()) == Wake::Human)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(classify(&followup), [true; 5]);
+        assert_eq!(
+            classify(&ChatContinuation::Resume),
+            [false, false, true, false, false]
+        );
+        assert_eq!(classify(&ChatContinuation::Wake), [false; 5]);
+        assert_eq!(classify(&retained), [false; 5]);
+    }
+
+    fn production_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "tests" {
+                    production_sources(&path, out);
+                }
+            } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    // Given: the production sources of every crate
+    // When: they are searched for the mark that makes a Continue the user's explicit one
+    // Then: only the host's Continue command sets it, so no other path can pass as the user
+    #[test]
+    fn only_the_hosts_continue_command_marks_a_resume_as_the_users() {
+        let crates =
+            Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("the crates directory")
+                .to_path_buf();
+        let mut files = Vec::new();
+        for member in std::fs::read_dir(&crates).unwrap().flatten() {
+            let source = member.path().join("src");
+            if source.is_dir() {
+                production_sources(&source, &mut files);
+            }
+        }
+        let mark = concat!(".confirming_", "stop()");
+        let mut callers: Vec<_> = files
+            .iter()
+            .filter(|path| std::fs::read_to_string(path).unwrap().contains(mark))
+            .map(|path| path.strip_prefix(&crates).unwrap().to_path_buf())
+            .collect();
+        callers.sort();
+
+        assert_eq!(
+            callers,
+            [PathBuf::from("workbench-host/src/commands/chat.rs")]
+        );
+    }
+}

@@ -20,8 +20,8 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 use workbench_protocol::namespaces::settings::{
-    BindingSettingsView, CredentialRef, ModelKind, OpenaiCompatibleKind, ProviderInput,
-    ProviderKind, RouteCandidateView, SaveRouting,
+    BindingSettingsView, CategoryBinding, CredentialRef, ModelKind, OpenaiCompatibleKind,
+    ProviderInput, ProviderKind, RouteCandidateView, SaveRouting,
 };
 
 const DOCUMENT: &str = "version = 3\n";
@@ -3163,4 +3163,285 @@ fn a_routing_save_whose_apply_failed_is_saved_but_never_called_applied() {
     );
     assert!(screen.query_by_label(STALE_DRAFT).is_none());
     assert!(screen.query_by_label_contains("Unsaved").is_none());
+}
+
+// Given: a core that offers the learning categories, with the extraction model already saved
+// When: the Agent roles tab is drawn, a review model is picked, and the role is saved
+// Then: the self-improvement section shows both models, the save names the Reviewer with the
+//       picked route, and the learning categories are not also listed as overrides
+#[test]
+fn the_self_improvement_section_shows_and_saves_both_learning_models() {
+    let mut view = routes_view('a');
+    for (address, category, chain) in [
+        ("worker", "lesson", &["fast"][..]),
+        ("reviewer", "lesson_review", &[][..]),
+    ] {
+        let role = view
+            .roles
+            .iter_mut()
+            .find(|role| role.role == address)
+            .unwrap();
+        role.categories = vec![CategoryBinding {
+            category: category.into(),
+            binding: view_role(address, chain).binding,
+        }];
+    }
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Agent roles", view);
+    for label in ["Lesson extraction route", "Lesson review route"] {
+        screen.get_by_label(label).scroll_to_me();
+        screen.run();
+    }
+    assert_eq!(
+        screen
+            .get_by_label("Lesson extraction route")
+            .value()
+            .as_deref(),
+        Some("fast")
+    );
+    assert_eq!(
+        screen
+            .get_by_label("Lesson review route")
+            .value()
+            .as_deref(),
+        Some("Default (Reviewer)")
+    );
+    assert!(
+        screen
+            .query_by_label("Add Lesson extraction route fallback")
+            .is_none()
+    );
+
+    click(&mut screen, "Lesson review route");
+    screen.get_by_label("slow").click();
+    screen.run();
+    assert!(
+        screen
+            .query_by_label("Edit category lesson_review")
+            .is_none()
+    );
+    click(&mut screen, "Save role");
+    let SettingsCommand::SaveRoleBinding(roles) = typed_save(&mut screen) else {
+        panic!("a role save was expected");
+    };
+    assert_eq!(roles.role, "reviewer");
+    let saved: Vec<_> = roles
+        .categories
+        .iter()
+        .map(|c| (c.category.as_str(), c.binding.models[0].route.as_str()))
+        .collect();
+    assert_eq!(saved, [("lesson_review", "slow")]);
+}
+
+fn handle_at(screen: &mut Harness<'static, Screen>, name: &str) -> egui::Rect {
+    screen.get_by_label(&format!("Reorder {name}")).rect()
+}
+
+/// Picks up the handle of `name` and holds it at `to`, without releasing.
+fn hold(screen: &mut Harness<'static, Screen>, name: &str, to: egui::Pos2) {
+    let from = handle_at(screen, name).center();
+    screen.hover_at(from);
+    screen.step();
+    screen.drag_at(from);
+    screen.step();
+    screen.hover_at(to);
+    screen.step();
+}
+
+fn drag_to(screen: &mut Harness<'static, Screen>, name: &str, to: egui::Pos2) {
+    hold(screen, name, to);
+    screen.drop_at(to);
+    screen.step();
+    screen.run();
+}
+
+/// Saves what is drawn when `EVORCH_GUI_CAPTURE_DIR` names a directory (for review).
+fn capture(screen: &mut Harness<'static, Screen>, name: &str) {
+    if let Ok(dir) = std::env::var("EVORCH_GUI_CAPTURE_DIR") {
+        let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+        screen.render().unwrap().save(path).unwrap();
+    }
+}
+
+fn route_models(screen: &mut Harness<'static, Screen>) -> Vec<String> {
+    let modal = settings(screen).modal.as_ref().expect("the modal");
+    let routing = modal.routing.as_ref().expect("the routing draft");
+    routing.model.routes["fast"]
+        .iter()
+        .map(|candidate| candidate.model.clone().unwrap_or_default())
+        .collect()
+}
+
+// Given: a route of three candidates
+// When: their handles are dragged within the list, out of it, under Escape and by touch, then
+//       moved by the keyboard, and the route is saved
+// Then: a drop in the list inserts the candidate there and the others keep their order; a drop
+//       outside or a cancelled drag changes nothing; the save carries the order shown
+#[test]
+fn candidates_are_reordered_by_their_handles() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    screen.set_size(egui::vec2(1100.0, 800.0));
+    let mut view = bindings_view('a');
+    view.providers = vec![view_provider(
+        "local",
+        ProviderKind::OpenaiCompatible,
+        "a",
+        &[
+            ("a", ModelKind::Chat),
+            ("b", ModelKind::Chat),
+            ("c", ModelKind::Chat),
+        ],
+        false,
+    )];
+    view.routes[0].candidates = ["a", "b", "c"]
+        .map(|model| candidate("local", Some(model), ModelKind::Chat))
+        .to_vec();
+    open_with(&mut screen, "Routing", view);
+    open_route(&mut screen, "fast");
+    screen.get_by_label("Reorder candidate 3").scroll_to_me();
+    screen.run();
+    assert!(screen.query_by_label_contains("Move candidate").is_none());
+    let top = |screen: &mut Harness<'static, Screen>| handle_at(screen, "candidate 1").center_top();
+    let bottom =
+        |screen: &mut Harness<'static, Screen>| handle_at(screen, "candidate 3").center_bottom();
+
+    let outside = egui::pos2(5.0, 5.0);
+    drag_to(&mut screen, "candidate 1", outside);
+    assert_eq!(route_models(&mut screen), ["a", "b", "c"], "outside");
+
+    let end = bottom(&mut screen);
+    hold(&mut screen, "candidate 1", end);
+    capture(&mut screen, "routing_reorder_mid_drag");
+    screen.key_press(egui::Key::Escape);
+    screen.step();
+    screen.drop_at(end);
+    screen.run();
+    assert_eq!(route_models(&mut screen), ["a", "b", "c"], "cancelled");
+
+    // A touch the system cancels sends no release, only `PointerGone`; a tap follows.
+    hold(&mut screen, "candidate 1", end);
+    screen.event(egui::Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase: egui::TouchPhase::Cancel,
+        pos: end,
+        force: None,
+    });
+    screen.event(egui::Event::PointerGone);
+    screen.run();
+    assert!(screen.ctx.dragged_id().is_none(), "the drag ended");
+    screen.hover_at(end);
+    screen.drag_at(end);
+    screen.step();
+    screen.drop_at(end);
+    screen.run();
+    assert_eq!(route_models(&mut screen), ["a", "b", "c"], "touch cancel");
+    screen.get_by_label("Reorder candidate 1");
+    capture(&mut screen, "routing_reorder_handles");
+
+    drag_to(&mut screen, "candidate 1", end);
+    assert_eq!(route_models(&mut screen), ["b", "c", "a"], "first to last");
+    let start = top(&mut screen);
+    drag_to(&mut screen, "candidate 3", start);
+    assert_eq!(route_models(&mut screen), ["a", "b", "c"], "last to first");
+    let above_third = handle_at(&mut screen, "candidate 3").center_top();
+    drag_to(&mut screen, "candidate 1", above_third);
+    assert_eq!(
+        route_models(&mut screen),
+        ["b", "a", "c"],
+        "into the middle"
+    );
+
+    hold(&mut screen, "candidate 1", end);
+    screen.drop_at(end);
+    screen.remove_cursor();
+    screen.step();
+    screen.run();
+    assert_eq!(route_models(&mut screen), ["a", "c", "b"], "touch release");
+
+    screen.get_by_label("Reorder candidate 1").focus();
+    screen.run();
+    screen.key_press(egui::Key::ArrowDown);
+    screen.run();
+    assert_eq!(route_models(&mut screen), ["c", "a", "b"]);
+    screen.key_press(egui::Key::ArrowDown);
+    screen.run();
+    assert_eq!(route_models(&mut screen), ["c", "b", "a"], "focus follows");
+
+    click(&mut screen, "Save routing");
+    let save = typed_routing(&mut screen);
+    let sent: Vec<_> = save.edits[0]
+        .candidates
+        .iter()
+        .map(|candidate| candidate.model.as_deref())
+        .collect();
+    assert_eq!(sent, [Some("c"), Some("b"), Some("a")]);
+}
+
+// Given: a Worker with a model chain of three routes and a final-review chain of two
+// When: a fallback is dragged above the head, the head onto the other chain, and the role saved
+// Then: the chain takes the new order, a drop on the other chain changes neither, and the save
+//       carries the order shown
+#[test]
+fn role_fallbacks_are_reordered_by_their_handles() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    screen.set_size(egui::vec2(1100.0, 1600.0));
+    let mut view = worker_review_view(&["fast", "slow", "mid"], &["fast", "slow"]);
+    view.routes.push(slow_route());
+    view.routes.push(view_route(
+        "mid",
+        vec![candidate("local", None, ModelKind::Chat)],
+    ));
+    open_with(&mut screen, "Agent roles", view);
+    pick_role(&mut screen, "Worker");
+    // The middle entry is scrolled to, so that both ends of the chain are in view.
+    screen
+        .get_by_label("Reorder Role route fallback 1")
+        .scroll_to_me();
+    screen.run();
+    assert!(screen.query_by_label("Move Role route up").is_none());
+
+    let head = handle_at(&mut screen, "Role route").center_top();
+    hold(&mut screen, "Role route fallback 2", head);
+    capture(&mut screen, "roles_reorder_mid_drag");
+    screen.drop_at(head);
+    screen.step();
+    screen.run();
+    capture(&mut screen, "roles_reorder_handles");
+
+    // With the wheel turned while an entry is held, the pane scrolls under it.
+    let held = handle_at(&mut screen, "Role route fallback 2").center();
+    hold(
+        &mut screen,
+        "Role route fallback 2",
+        held + egui::vec2(0.0, 12.0),
+    );
+    screen.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
+        delta: egui::vec2(0.0, -120.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    screen.run_steps(10);
+    let scrolled = handle_at(&mut screen, "Role route fallback 2").center();
+    assert!(scrolled.y < held.y - 60.0, "{held:?} {scrolled:?}");
+    let other = handle_at(&mut screen, "Final-review route").center_bottom();
+    screen.hover_at(other);
+    screen.step();
+    screen.drop_at(other);
+    screen.run();
+
+    click(&mut screen, "Save role");
+    let SettingsCommand::SaveRoleBinding(sent) = typed_save(&mut screen) else {
+        panic!("a role save was expected");
+    };
+    let routes = |chain: &[workbench_protocol::namespaces::settings::ChainEntry]| {
+        chain
+            .iter()
+            .map(|entry| entry.route.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(routes(&sent.binding.models), ["mid", "fast", "slow"]);
+    assert_eq!(routes(&sent.binding.review_models), ["fast", "slow"]);
 }

@@ -85,6 +85,10 @@ pub(crate) struct RestoredState {
     /// (see [`SdkUnsentFirst`]) and admission consumed it. Never saved, never carried by a fork,
     /// a new run or a restore at start.
     pub(crate) sdk_unsent_basis: bool,
+    /// Who woke this restore, and the safe point its consumed restart intent proves for it, when
+    /// both let a completed tool batch be summarized ([`crate::sdk_entry`]). Never saved.
+    pub(crate) sdk_wake: crate::sdk_entry::Wake,
+    pub(crate) sdk_safe_stop: Option<crate::checkpoint::CheckpointBoundary>,
     /// The saved cause of the record's Error end, or of an earlier one its checkpoints carry.
     /// Only the run that owns the record takes it over ([`crate::end_cause::inherited`]).
     pub(crate) previous_end_cause: Option<crate::end_cause::SavedEndCause>,
@@ -218,6 +222,8 @@ impl RestoredState {
             cache_observation: descriptor.cache_observation,
             reasoning_pin: descriptor.reasoning_pin,
             sdk_unsent_basis: false,
+            sdk_wake: Default::default(),
+            sdk_safe_stop: None,
             previous_end_cause: descriptor
                 .end_cause
                 .map(|cause| crate::end_cause::SavedEndCause {

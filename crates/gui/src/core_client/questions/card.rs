@@ -3,6 +3,7 @@
 
 use egui::{Key, RichText, Ui};
 use workbench_protocol::commands::{AnswerUserQuestionGroup, Command, QuestionGroupAnswer};
+use workbench_protocol::ids::{ProjectId, ThreadId};
 use workbench_protocol::namespaces::QuestionsCommand;
 use workbench_protocol::views::{QuestionContextPlacement, QuestionContextReport};
 
@@ -10,6 +11,7 @@ use super::{GroupState, MAX_ANSWER_BYTES, QuestionGroup, QuestionsState, valid_a
 use crate::core_client::cache::{Cache, QuestionContext};
 use crate::core_client::click_ops::{self, Kind};
 use crate::core_client::connection::Action;
+use crate::core_client::ref_chips::{CardCandidate, report_refs};
 use crate::core_client::shell::{CoreTab, Effect};
 use crate::panes::transcript_widgets::request_card;
 use crate::theme::text::muted;
@@ -27,6 +29,8 @@ pub(in crate::core_client) struct CardView<'a> {
     /// answer is named by it, since the same group may be drawn in two places at once. Unlike the
     /// place of the card in the layout, it is the same in one column and in the dock.
     pub place: &'static str,
+    /// The conversation the window has selected, for what the reports' references offer.
+    pub selected: Option<(&'a ProjectId, &'a ThreadId)>,
 }
 
 /// How tall a card may be.
@@ -205,7 +209,20 @@ fn card_body(
     let gid = group.id.as_str();
     let size = group.members.len();
     let current = group.members[active];
-    let context = view.cache.question_contexts.get(gid);
+    // Every group's context is read (the core knows which have reports). A thread known not to
+    // be a lane has none, so its card says neither that they are awaited nor that the read
+    // failed, and keeps its layout.
+    let plain = view
+        .cache
+        .threads
+        .get(group.thread().as_str())
+        .is_some_and(|thread| !thread.lane);
+    let context = view
+        .cache
+        .question_contexts
+        .get(gid)
+        .filter(|context| !(plain && matches!(context, QuestionContext::Failed(_))));
+    let awaited = !plain && state.context_requested(group.id);
     let sent = group.state() == GroupState::Answered;
     ui.add(egui::Label::new(RichText::new(group.title()).strong()).wrap());
     if let Some(note) = &group.members[0].lead_note {
@@ -220,7 +237,7 @@ fn card_body(
             },
         );
     }
-    context_lines(ui, gid, context, state.context_requested(group.id), false);
+    context_lines(ui, gid, view, context, awaited, false, effects);
     heading_tabs(ui, state, group, active);
     // The reports above can appear or disappear while this label is selected. Its egui
     // selection must not be transferred to the next label when that changes the widget order.
@@ -247,7 +264,7 @@ fn card_body(
         over_limit_note(ui, state.draft(gid, current.id.as_str()));
         send_row(ui, state, group, view, active, effects);
     }
-    context_lines(ui, gid, context, state.context_requested(group.id), true);
+    context_lines(ui, gid, view, context, awaited, true, effects);
 }
 
 /// A part of the card that can be folded under its `title`. Whether it is open is kept per
@@ -646,14 +663,17 @@ fn send_row(
 }
 
 /// The lane's reports around the group: those from before it was asked above the question,
-/// those from after below it, each folded under a heading that counts them. Nothing is drawn
-/// for a group without reports; a read that failed says so and leaves the question answerable.
+/// those from after below it, each folded under a heading that counts them, each with its
+/// references. Nothing is drawn for a group without reports; a read that failed says so and
+/// leaves the question answerable.
 fn context_lines(
     ui: &mut Ui,
     gid: &str,
+    view: &CardView<'_>,
     context: Option<&QuestionContext>,
     requested: bool,
     after: bool,
+    effects: &mut Vec<Effect>,
 ) {
     match context {
         Some(QuestionContext::Loaded(found)) => {
@@ -691,6 +711,7 @@ fn context_lines(
                 ("before", "Reported before the questions")
             };
             let title = format!("{title} ({})", reports.len());
+            let mut chips = Vec::new();
             section(ui, gid, part, title, false, |ui| {
                 for report in reports {
                     let referenced = if report.explicit {
@@ -705,8 +726,21 @@ fn context_lines(
                         )))
                         .wrap(),
                     );
+                    if !report.refs.is_empty() || report.unreadable_refs > 0 {
+                        ui.push_id((report.lane_thread.as_str(), report.seq.0), |ui| {
+                            report_refs(
+                                ui,
+                                view.cache,
+                                &report.refs,
+                                report.unreadable_refs,
+                                view.selected,
+                                &mut chips,
+                            );
+                        });
+                    }
                 }
             });
+            effects.extend(chips.into_iter().map(CardCandidate::effect));
         }
         Some(QuestionContext::Failed(reason)) if !after => {
             ui.add(

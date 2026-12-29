@@ -67,7 +67,7 @@ are additional to the no-default-features build gate.
 - unapproved_server_is_skipped_and_run_continues
 - worker_is_default_and_other_roles_do_not_connect
 - stdio_limit_is_shared_across_project_runs_and_gui_test
-- benchmark_never_prepares_mcp
+- a_new_run_prepares_mcp_once
 - credential_failure_reasons_remain_distinct_without_fallback
 - missing_environment_is_safe_and_consistent_for_env_and_args
 - revocation_denies_existing_session_without_changing_snapshot

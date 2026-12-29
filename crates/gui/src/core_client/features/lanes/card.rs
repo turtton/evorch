@@ -4,11 +4,14 @@
 //! workbench's lane card.
 use egui::{Label, RichText, Sense, Ui};
 use workbench_protocol::{
-    ids::ThreadId,
+    ids::{ProjectId, ThreadId},
     lane_attention::LaneAttentionAction,
     namespaces::lanes::{LaneAttentionTag, LaneDetail, LaneReportStatus, LaneSummary},
 };
 
+use crate::core_client::cache::Cache;
+use crate::core_client::conversation::layout_probe;
+use crate::core_client::ref_chips::{CardCandidate, report_refs};
 use crate::panes::lane_widgets::{
     ABOUT_ROUTING, CONTINUE_LEAD, CONTINUE_LEAD_HOVER, RESUME_HOVER, RESUME_NOTIFICATIONS,
     attention_tag_label, brief_body, close_record_badge, held_line, held_short, needs_you_badge,
@@ -21,6 +24,20 @@ use crate::theme::tokens::palette;
 use crate::theme::widgets::info_mark;
 
 const OLDER_BRIEF_SHORT: &str = "Ready is for an older brief";
+
+/// The most of a conversation's lane card the references of the report take; more scrolls
+/// inside it, since that card is drawn above the composer in a header that does not scroll.
+pub(in crate::core_client) const CONV_REFS_MAX: f32 = 160.0;
+/// The same bound as a share of the height left when the card starts, for a short window.
+const CONV_REFS_SHARE: f32 = 0.25;
+
+/// What the references of the latest report are drawn from and into.
+pub struct LaneRefs<'a> {
+    pub cache: &'a Cache,
+    /// The conversation the window has selected.
+    pub selected: Option<(&'a ProjectId, &'a ThreadId)>,
+    pub asked: &'a mut Vec<CardCandidate>,
+}
 
 pub struct LaneCardView<'a> {
     pub lead: &'a ThreadId,
@@ -90,8 +107,14 @@ fn note(ui: &mut Ui, text: RichText, hover: impl Into<String>) -> egui::Response
 
 /// Draws the lane, with the operations `place` offers. The core always runs lane delivery,
 /// so the routing line says where questions and notices go with delivery running.
-pub fn lane_body(ui: &mut Ui, view: &LaneCardView<'_>, place: CardPlace) -> Option<CardChoice> {
+pub fn lane_body(
+    ui: &mut Ui,
+    view: &LaneCardView<'_>,
+    place: CardPlace,
+    refs: LaneRefs<'_>,
+) -> Option<CardChoice> {
     let mut choice = None;
+    let refs_room = CONV_REFS_MAX.min(ui.available_height() * CONV_REFS_SHARE);
     let summary = view.summary;
     let ready = view.detail.and_then(|detail| detail.ready.as_ref());
     // What a Ready that is not for an older brief says about itself. It sits on the Ready
@@ -192,6 +215,35 @@ pub fn lane_body(ui: &mut Ui, view: &LaneCardView<'_>, place: CardPlace) -> Opti
                     needs_you_badge(ui);
                 }
             });
+            if !report.artifact_refs.is_empty() || report.unreadable_refs > 0 {
+                let mut draw = |ui: &mut Ui| {
+                    report_refs(
+                        ui,
+                        refs.cache,
+                        &report.artifact_refs,
+                        report.unreadable_refs,
+                        refs.selected,
+                        refs.asked,
+                    );
+                };
+                match place {
+                    CardPlace::LanesTab => draw(ui),
+                    CardPlace::Conversation { .. } => {
+                        let shown = egui::ScrollArea::vertical()
+                            .id_salt(("lane-card-refs", summary.lane_id.as_str()))
+                            // The default minimum (64 points) can exceed the room.
+                            .min_scrolled_height(0.0)
+                            .max_height(refs_room)
+                            .auto_shrink([false, true])
+                            .show(ui, draw);
+                        layout_probe::record(
+                            ui.ctx(),
+                            layout_probe::Slot::LaneRefs,
+                            shown.inner_rect,
+                        );
+                    }
+                }
+            }
         }
         if let Some(ready) = ready {
             if ready.brief_changed_since {

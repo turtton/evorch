@@ -507,7 +507,6 @@ async fn a_release_is_not_passed_by_a_head_that_cannot_serve_here() {
                 None,
                 None,
                 None,
-                None,
                 Some(&held),
                 None,
                 None,

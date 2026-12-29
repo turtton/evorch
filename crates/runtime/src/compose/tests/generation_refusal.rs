@@ -654,7 +654,6 @@ async fn a_release_whose_held_member_refuses_ends_before_any_fallback() {
                 None,
                 None,
                 None,
-                None,
                 Some(&held),
                 None,
                 None,

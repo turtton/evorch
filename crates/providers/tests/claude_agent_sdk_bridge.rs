@@ -18,6 +18,8 @@
 mod mock;
 #[path = "claude_agent_sdk_bridge/rejection.rs"]
 mod rejection;
+// Shared with the other SDK tests (`#[path]`): this file uses only part of it.
+#[allow(dead_code)]
 #[path = "claude_agent_sdk_bridge/tree.rs"]
 mod tree;
 

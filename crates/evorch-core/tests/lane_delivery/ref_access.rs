@@ -8,6 +8,9 @@
 use super::*;
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::{Command as Process, Stdio};
+use workbench_protocol::namespaces::questions::QuestionGroupContextQuery;
+use workbench_protocol::namespaces::{QuestionsQuery, QuestionsReply};
+use workbench_protocol::{RefResolution, RefUnavailableReason, ReportRefView};
 
 const PROBE_ENV: &str = "EVORCH_REF_PROBE";
 const INNER: &str = "ref_access::the_traced_lane_flow";
@@ -176,9 +179,77 @@ async fn the_traced_lane_flow() {
     completed(&mut core, "list").await;
     assert!(core.saw(lead, REPORT), "the lead received the report");
 
-    // The screen reads the lane and the close dialog, and a person closes it.
+    // The lane root asks and its lead hands the question to the person, so that the question's
+    // context shows the report too.
+    core.script(
+        lane.root_run_id,
+        tool(
+            "ask",
+            "ask_user",
+            serde_json::json!({"title": "Which way?", "questions": [{"heading": "Scope", "body": "Which way?", "blocking": false}]}),
+        ),
+        "ask",
+    );
+    completed(&mut core, "ask").await;
+    let asked = loop {
+        if let Some(asked) = core.questions.first() {
+            break asked.clone();
+        }
+        core.next_event().await;
+    };
+    core.script(
+        lead,
+        tool(
+            "route",
+            "lane_answer",
+            serde_json::json!({
+                "group_id": asked.group_id,
+                "management_revision": asked.management_revision.unwrap(),
+                "routing_revision": asked.routing_revision,
+                "operation_id": "route",
+                "action": {"kind": "route_to_user", "note": "your call"},
+            }),
+        ),
+        "route the question",
+    );
+    completed(&mut core, "route").await;
+
+    // The screen reads the lane, the question's context and the close dialog, and a person
+    // closes it. Both reads resolve the references: the unindexed artifact stops at the
+    // database, and the pull request is read from it alone.
+    let resolved = |refs: &[ReportRefView]| {
+        refs.iter()
+            .map(|reference| match &reference.resolution {
+                None => None,
+                Some(RefResolution::Unavailable { reason }) => Some(*reason),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        None,
+        None,
+        Some(RefUnavailableReason::NotFound),
+        Some(RefUnavailableReason::Unlinked),
+        None,
+    ];
     let detail = core.lane_detail(&lane.lane_id);
-    assert_eq!(detail.latest_report.unwrap().artifact_refs.len(), 5);
+    assert_eq!(
+        resolved(&detail.latest_report.unwrap().artifact_refs),
+        expected
+    );
+    let QueryReply::Questions(QuestionsReply::GroupContext(context)) = core.query(
+        "context",
+        Query::Questions(QuestionsQuery::GetQuestionGroupContext(
+            QuestionGroupContextQuery {
+                thread: ThreadId::new(&lane.thread_id).unwrap(),
+                group_id: QuestionGroupId::new(&asked.group_id).unwrap(),
+            },
+        )),
+    ) else {
+        panic!("a group context was expected");
+    };
+    assert_eq!(resolved(&context.reports[0].refs), expected);
     core.close_by_hand(&lane.lane_id, "close-ref-lane");
 
     // The same calls on control targets, from another thread of the same process.

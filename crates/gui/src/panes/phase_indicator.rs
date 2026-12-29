@@ -80,7 +80,11 @@ mod tests {
         APPROVAL_HINT, IDLE_HINT, QUESTION_HINT, STOPPED_HINT, ThreadRunPhase,
     };
 
-    const PRESETS: [ThemePreset; 2] = [ThemePreset::Graphite, ThemePreset::TokyoNight];
+    const PRESETS: [ThemePreset; 3] = [
+        ThemePreset::Graphite,
+        ThemePreset::TokyoNight,
+        ThemePreset::CatppuccinMocha,
+    ];
 
     const PHASES: [ThreadRunPhase; 9] = [
         ThreadRunPhase::Pending,

@@ -48,3 +48,11 @@ the local changes). Each keeps its upstream license files.
 | `egui-winit` 0.38.0 | <https://github.com/emilk/egui> | Emil Ernerfeldt | `vendor/egui-winit/LICENSE-MIT`, `LICENSE-APACHE` (egui repository root, tag `0.38.0`) |
 | `egui_commonmark` 0.27.0 | <https://github.com/lampsitter/egui_commonmark> | Erlend Walstad | `vendor/egui_commonmark/LICENSE-MIT`, `LICENSE-APACHE` |
 | `egui_commonmark_backend` 0.27.0 | same | Erlend Walstad | `vendor/egui_commonmark_backend/LICENSE-MIT`, `LICENSE-APACHE` |
+
+## Catppuccin (MIT)
+
+- Upstream: <https://github.com/catppuccin/palette>, version 1.8.0.
+- License: MIT. Copyright (c) 2021 Catppuccin. The permission notice is the one in
+  [`LICENSE-MIT`](LICENSE-MIT).
+- Used in `Palette::catppuccin_mocha()` of `crates/gui/src/theme/tokens.rs`: colour values of
+  the Mocha flavor, for the Catppuccin Mocha theme. evorch is not affiliated with Catppuccin.

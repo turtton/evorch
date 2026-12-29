@@ -21,6 +21,7 @@ use crate::limits::{
 };
 use crate::namespaces::artifacts::ArtifactPresentationView;
 use crate::namespaces::conversation::{ReminderDeliveryView, ThreadReminderSummary};
+use crate::refs::{ReportRefView, check_report_refs};
 use crate::validation::{ValidationError, check_bytes, check_count, check_text};
 use crate::wire::{
     ByteOffset, InstanceEpoch, MessageCount, QuestionOrder, Revision, Sequence, UnixMillis,
@@ -403,6 +404,13 @@ pub struct QuestionContextReport {
     pub explicit: bool,
     pub summary: String,
     pub created_at: UnixMillis,
+    /// The report's references, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<ReportRefView>,
+    /// Stored references of this report that cannot be shown as they were written, so they
+    /// are left out of `refs`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unreadable_refs: u32,
 }
 
 /// The reports around a question group, bounded. Read-only: a group without reports is
@@ -417,16 +425,17 @@ pub struct QuestionGroupContextView {
     pub unreadable_reports: u32,
 }
 
-fn is_zero(value: &u32) -> bool {
+pub(crate) fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
 impl QuestionGroupContextView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         check_count("reports", self.reports.len(), MAX_QUESTION_CONTEXT_REPORTS)?;
-        self.reports
-            .iter()
-            .try_for_each(|r| check_bytes("summary", &r.summary, MAX_TITLE_BYTES, true))
+        self.reports.iter().try_for_each(|r| {
+            check_bytes("summary", &r.summary, MAX_TITLE_BYTES, true)?;
+            check_report_refs(&r.refs, r.unreadable_refs)
+        })
     }
 }
 

@@ -304,6 +304,9 @@ pub struct FeatureFrame {
     pub previews: Vec<ArtifactRef>,
     /// Images the Artifacts pane asked to open in the View pane.
     pub images: Vec<super::transcript::artifacts::OpenArtifact>,
+    /// What the reference chips a feature drew ask of the window, as the conversation's
+    /// artifact cards do.
+    pub cards: Vec<super::ref_chips::CardCandidate>,
     /// The verified HTML read the Browser pane asked for or gave up.
     pub html: Vec<HtmlAction>,
     pub observations: Vec<workbench_protocol::namespaces::browser::observation::ObservationTarget>,
@@ -410,6 +413,13 @@ impl FeatureContext<'_> {
     pub fn open_image(&mut self, open: super::transcript::artifacts::OpenArtifact) {
         if self.feature == FeatureId::Artifacts {
             self.frame.images.push(open);
+        }
+    }
+
+    /// Lanes only: what the reference chips of a lane's report ask of the window.
+    pub fn card_candidates(&mut self, asked: Vec<super::ref_chips::CardCandidate>) {
+        if self.feature == FeatureId::Lanes {
+            self.frame.cards.extend(asked);
         }
     }
 
@@ -1159,6 +1169,15 @@ impl Features {
             .is_some_and(|artifacts| artifacts.want_previews(egui_ctx, images, pages))
     }
 
+    /// The image cards in view in the frame last drawn, for the end-to-end tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn wanted_previews(&mut self) -> Vec<ArtifactRef> {
+        self.features
+            .iter_mut()
+            .find_map(|f| f.as_artifacts_mut())
+            .map_or_else(Vec::new, |artifacts| artifacts.wanted_previews().to_vec())
+    }
+
     pub fn execution_mut(&mut self) -> Option<&mut execution::ExecutionFeature> {
         self.features.iter_mut().find_map(|f| f.as_execution_mut())
     }
@@ -1465,13 +1484,7 @@ fn render_selector(
     view: FeatureView<'_>,
 ) -> SelectorOutcome {
     let mut frame = FeatureFrame::default();
-    // The sidebar offers lane operations only while the lanes feature can send them.
-    let menu = features
-        .iter()
-        .find(|f| f.id() == FeatureId::Lanes)
-        .filter(|f| is_available(f.as_ref(), view.connected, view.capabilities))
-        .and_then(|f| f.as_lanes())
-        .map(lanes::LanesFeature::menu);
+    share_lane_menu(features, view);
     // The badges and "Link PR…" are offered only while the pull requests feature can read.
     let pull_requests = features
         .iter()
@@ -1480,7 +1493,6 @@ fn render_selector(
         .and_then(|f| f.as_pull_requests())
         .map(pull_requests::PullRequestsFeature::menu);
     if let Some(workspace) = features.iter_mut().find_map(|f| f.as_workspace_mut()) {
-        workspace.set_lane_menu(menu);
         workspace.set_pull_request_menu(pull_requests);
     }
     for feature in features
@@ -1503,6 +1515,20 @@ fn render_selector(
     SelectorOutcome {
         replaced: false,
         frame,
+    }
+}
+
+/// Gives the workspace feature the lane menu as it stands. The sidebar and the Web's list of
+/// threads offer lane operations only while the lanes feature can send them.
+fn share_lane_menu(features: &mut [Box<dyn Feature>], view: FeatureView<'_>) {
+    let menu = features
+        .iter()
+        .find(|f| f.id() == FeatureId::Lanes)
+        .filter(|f| is_available(f.as_ref(), view.connected, view.capabilities))
+        .and_then(|f| f.as_lanes())
+        .map(lanes::LanesFeature::menu);
+    if let Some(workspace) = features.iter_mut().find_map(|f| f.as_workspace_mut()) {
+        workspace.set_lane_menu(menu);
     }
 }
 
@@ -1577,6 +1603,25 @@ impl<'a> DockPass<'a> {
         } else {
             workspace.ask(thread, intent);
         }
+    }
+
+    /// The workspace feature while it is available, to change what it keeps of the window.
+    pub(super) fn workspace_mut(&mut self) -> Option<&mut workspace::WorkspaceFeature> {
+        if !self.is_available(FeatureId::Workspace) {
+            return None;
+        }
+        self.features.iter_mut().find_map(|f| f.as_workspace_mut())
+    }
+
+    /// For the Web's list of threads, which is drawn before the selector's pass hands the
+    /// lane menu over: without it the first frame would ask for no lane.
+    pub(super) fn share_lane_menu(&mut self) {
+        share_lane_menu(self.features, self.view);
+    }
+
+    /// What a row of the Web's list of threads asked of the lanes feature.
+    pub fn lane(&mut self, intent: lanes::LaneIntent) {
+        self.frame.lanes.push(intent);
     }
 
     pub(super) fn want_thread_detail(&mut self, thread: &ThreadId) {
@@ -2185,6 +2230,7 @@ impl FeatureFrame {
         self.data.extend(other.data);
         self.previews.extend(other.previews);
         self.images.extend(other.images);
+        self.cards.extend(other.cards);
         self.html.extend(other.html);
         self.lanes.extend(other.lanes);
         self.pull_requests.extend(other.pull_requests);

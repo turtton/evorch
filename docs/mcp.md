@@ -546,8 +546,7 @@ visible to anyone who can read the project files.
   within a 30-second budget for the whole preparation. A server that runs past
   the budget is skipped as unavailable, and so are the ones after it.
 - If `.agents/evorch/mcp.toml` cannot be read, no server is prepared and a warning is
-  recorded; the run continues without MCP tools. Benchmark runs never prepare
-  MCP servers.
+  recorded; the run continues without MCP tools.
 - **Approving, editing the configuration, or saving a secret affects new runs.**
   A tool list is fixed when a run starts. A conversation that is already running
   keeps its tools, even if the server is approved afterwards, edited,

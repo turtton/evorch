@@ -534,14 +534,18 @@ async fn held_facts_follow_only_the_binding_they_were_refused_on() {
     assert_eq!(carried(&rig), Some(facts.to_vec()), "the verified binding");
     assert!(!rig.view().spent);
     assert_eq!(
-        held_retry(&rig.run, &[restart()]),
+        held_retry(&rig.run, &[restart()], false),
         Some((n, sha(b"binding-a")))
     );
     assert_eq!(
-        held_retry(&rig.run, &[BoundaryFact::Cold(RestartFact::default())]),
+        held_retry(
+            &rig.run,
+            &[BoundaryFact::Cold(RestartFact::default())],
+            false
+        ),
         None
     );
-    assert_eq!(held_retry(&rig.run, &[]), None);
+    assert_eq!(held_retry(&rig.run, &[], false), None);
 
     rig.put(BINDING_FILE, b"binding-b");
     assert_eq!(carried(&rig), None, "another binding");
@@ -678,4 +682,64 @@ async fn a_new_core_starts_with_no_hold() {
     assert_eq!(current_refusal(&rig.run), None);
     assert!(!retains(&rig.run));
     assert!(rig.path(LAUNCH_FILE).exists(), "nothing was removed");
+}
+
+// Given: what a core holds after refusing the summary of a run no restart activated (its batch
+//        alone), after a summary that keeps no fact, and after a restart's summary of a batch
+// When: a later stage asks whether it retries the refusal
+// Then: an unactivated stage is a retry only of the very batch alone (its calls, their order and
+//       the stop point); nothing else is, and a restart keeps its own rule
+#[tokio::test]
+async fn an_unactivated_batch_is_retried_only_over_the_very_batch() {
+    use crate::sdk_boundary::StopPoint;
+    let rig = Rig::new("u11").await;
+    rig.put(LAUNCH_FILE, b"launch");
+    rig.put(BINDING_FILE, b"binding");
+    let batch = |calls: &[&str], stopped_at| BoundaryFact::CompletedBatch {
+        calls: calls.iter().map(|call| (*call).to_owned()).collect(),
+        stopped_at,
+    };
+    let held = batch(&["c1", "c2"], StopPoint::ToolsApplied);
+    let verified = Some(sha(b"binding"));
+
+    let n = rig.refuse(
+        StopCause::NotRecorded,
+        std::slice::from_ref(&held),
+        verified,
+    );
+    assert_eq!(
+        held_retry(&rig.run, std::slice::from_ref(&held), true),
+        Some((n, sha(b"binding")))
+    );
+    for other in [
+        batch(&["c2", "c1"], StopPoint::ToolsApplied),
+        batch(&["c1"], StopPoint::ToolsApplied),
+        batch(&["c1", "c2"], StopPoint::BeforeModelRequest),
+    ] {
+        assert_eq!(held_retry(&rig.run, &[other], true), None);
+    }
+    assert_eq!(
+        held_retry(&rig.run, std::slice::from_ref(&held), false),
+        None
+    );
+    assert_eq!(held_retry(&rig.run, &[], true), None);
+    assert_eq!(held_retry(&rig.run, &[restart(), held.clone()], true), None);
+
+    rig.refuse(StopCause::NotRecorded, &[], verified);
+    assert_eq!(held_retry(&rig.run, &[], true), None, "a hold with no fact");
+    assert_eq!(
+        held_retry(&rig.run, std::slice::from_ref(&held), true),
+        None
+    );
+
+    let restarted = [restart(), held.clone()];
+    let n = rig.refuse(StopCause::NotRecorded, &restarted, verified);
+    assert_eq!(
+        held_retry(&rig.run, &restarted, false),
+        Some((n, sha(b"binding")))
+    );
+    assert_eq!(
+        held_retry(&rig.run, std::slice::from_ref(&held), true),
+        None
+    );
 }

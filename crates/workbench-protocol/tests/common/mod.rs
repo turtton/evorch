@@ -864,6 +864,27 @@ pub fn query_replies() -> Vec<QueryReply> {
                 explicit: true,
                 summary: "Two environments exist".into(),
                 created_at: UnixMillis(1_700_000_000_000),
+                // Every resolution state and every reason a reference can be unavailable for.
+                refs: serde_json::from_value(serde_json::json!([
+                    {"claim": {"kind": "artifact", "id": "artifact-0123456789abcdef0123456789abcdef"},
+                        "resolution": {"state": "unavailable", "reason": "not_found"}},
+                    {"claim": {"kind": "pull_request", "repo": "turtton/evorch", "number": "7"},
+                        "resolution": {"state": "unavailable", "reason": "unlinked"}},
+                    {"claim": {"kind": "artifact", "id": "artifact-0123456789abcdef0123456789abcdef"},
+                        "resolution": {"state": "unavailable", "reason": "denied"}},
+                    {"claim": {"kind": "artifact", "id": "artifact-0123456789abcdef0123456789abcdef"},
+                        "resolution": {"state": "unavailable", "reason": "unverified"}},
+                    {"claim": {"kind": "pull_request", "repo": "turtton/evorch", "number": "8"},
+                        "resolution": {"state": "unavailable", "reason": "unreadable"}},
+                    {"claim": {"kind": "pull_request", "repo": "turtton/evorch", "number": "9"},
+                        "resolution": {"state": "pull_request", "card": {
+                            "pull_request": {"provider": "github", "host": "github.com",
+                                "repository": "turtton/evorch", "number": "9"},
+                            "link_revision": "1"}}},
+                    {"claim": {"kind": "path", "path": "out/report.html"}}
+                ]))
+                .unwrap(),
+                unreadable_refs: 1,
             }],
             unreadable_reports: 2,
         })),

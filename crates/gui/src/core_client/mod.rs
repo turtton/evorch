@@ -18,6 +18,7 @@ mod conversation_links;
 mod disconnect_log;
 mod find;
 mod follow_end;
+mod ref_chips;
 mod reminders;
 mod reread;
 #[cfg(not(target_arch = "wasm32"))]
@@ -66,6 +67,14 @@ pub use transcript::read_image::image_path as read_image_path;
 #[cfg(feature = "test-support")]
 pub fn conversation_log_rect(ctx: &egui::Context) -> Option<egui::Rect> {
     conversation::layout_probe::rect(ctx, conversation::layout_probe::Slot::Log)
+}
+
+/// Where the composer, the question dock and the lane card's references were drawn last, for
+/// the end-to-end tests.
+#[cfg(feature = "test-support")]
+pub fn conversation_input_rects(ctx: &egui::Context) -> [Option<egui::Rect>; 3] {
+    use conversation::layout_probe::{Slot, rect};
+    [Slot::Composer, Slot::Dock, Slot::LaneRefs].map(|slot| rect(ctx, slot))
 }
 pub mod transcript_shell_output;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1981,6 +1990,15 @@ impl CoreClientScreen {
         #[cfg(not(target_arch = "wasm32"))]
         self.close_after_update(ctx);
         self.close.observe(ctx);
+        // A stop may take long: a window covered or minimized meanwhile still closes.
+        self.close.close_when_stopped(
+            ctx,
+            &self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clean_stop,
+        );
         if !ctx.input(|input| input.viewport().minimized.unwrap_or(false)) {
             return;
         }
@@ -2387,14 +2405,10 @@ impl CoreClientScreen {
                 .zip(root.as_ref().or_else(|| current.map(|run| &run.id)))
                 .and_then(|(thread, root)| {
                     let execution = pass.execution_mut()?;
-                    let model = execution.run_model(root).map(str::to_owned);
-                    if model.is_none() {
-                        let live = current.is_some_and(|run| {
-                            &run.thread == thread && conversation::is_active(run.phase)
-                        });
-                        execution.want_model(thread.clone(), root.clone(), live);
-                    }
-                    model
+                    let live = current.is_some_and(|run| {
+                        &run.thread == thread && conversation::is_active(run.phase)
+                    });
+                    execution.root_model(thread, root, live).map(str::to_owned)
                 });
             self.attention
                 .observe(thread, current, &s.cache, &self.run_tabs);
@@ -2599,6 +2613,11 @@ impl CoreClientScreen {
             std::mem::take(&mut frame.settings)
                 .into_iter()
                 .map(shell::Effect::Settings),
+        );
+        effects.extend(
+            std::mem::take(&mut frame.cards)
+                .into_iter()
+                .map(ref_chips::CardCandidate::effect),
         );
         let web_reset = self.web.is_some()
             && effects
@@ -3086,7 +3105,19 @@ fn apply_effect(
     {
         match effect {
             shell::Effect::Send(action) => {
-                enqueue(actions, shared, *action);
+                let context = match &*action {
+                    Action::QuestionContext(_, group) => Some(group.clone()),
+                    _ => None,
+                };
+                // While the cut is replaced the read is left out on purpose, and the new cut
+                // is asked anyway.
+                let syncing = shared.syncing();
+                if !enqueue(actions, shared, *action)
+                    && !syncing
+                    && let Some(group) = context
+                {
+                    conversation.questions.context_not_sent(&group);
+                }
             }
             shell::Effect::ReadWebBodies(ids) => enqueue_web_bodies(actions, shared, ids),
             shell::Effect::Outbox(intent) => apply_outbox(actions, shared, intent),
@@ -3455,6 +3486,7 @@ mod navigation_tests {
             html: Vec::new(),
             previews: Vec::new(),
             images: Vec::new(),
+            cards: Vec::new(),
             observations: Vec::new(),
             lanes: Vec::new(),
             pull_requests: Vec::new(),

@@ -12,11 +12,7 @@ use gui::theme::{
 #[test]
 fn widget_states_use_palette_roles_when_each_preset_is_built() {
     // Given: every supported preset without mutating the global palette.
-    for preset in [
-        ThemePreset::Graphite,
-        ThemePreset::HighContrast,
-        ThemePreset::TokyoNight,
-    ] {
+    for preset in ThemePreset::ALL {
         let p = preset.palette();
         // When: the style is built.
         let v = style_for(preset).visuals;

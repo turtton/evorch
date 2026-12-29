@@ -6,9 +6,14 @@ use crate::theme::style::ThemePreset;
 use crate::theme::tokens::{PROVIDER_MODAL_MAX_WIDTH, SP_2, SP_4, palette};
 use crate::theme::widgets::surface_frame;
 
-pub const PRESETS: [(&str, &str, ThemePreset); 3] = [
+pub const PRESETS: [(&str, &str, ThemePreset); 4] = [
     ("graphite", "Graphite", ThemePreset::Graphite),
     ("tokyo-night", "Tokyo Night", ThemePreset::TokyoNight),
+    (
+        "catppuccin-mocha",
+        "Catppuccin Mocha",
+        ThemePreset::CatppuccinMocha,
+    ),
     ("high-contrast", "High Contrast", ThemePreset::HighContrast),
 ];
 
@@ -93,7 +98,7 @@ mod tests {
         harness.run_steps(5);
         assert_eq!(harness.query_all_by_label(HIGH_CONTRAST_HINT).count(), 1);
 
-        for other in ["Graphite", "Tokyo Night"] {
+        for other in ["Graphite", "Tokyo Night", "Catppuccin Mocha"] {
             let mut harness = modal_harness();
             harness.get_by_label(other).hover();
             harness.run_steps(5);

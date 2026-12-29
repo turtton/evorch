@@ -6,6 +6,7 @@ use egui::Ui;
 use super::card::{CardView, Fit, group_card};
 use super::{GroupState, QuestionGroup, QuestionsState, groups};
 use crate::core_client::cache::Cache;
+use crate::core_client::features::Selection;
 use crate::core_client::shell::Effect;
 use crate::theme::text::h3;
 use crate::theme::tokens::*;
@@ -17,6 +18,7 @@ pub(in crate::core_client) fn show(
     state: &mut QuestionsState,
     cache: &Cache,
     connected: bool,
+    selection: &Selection,
     effects: &mut Vec<Effect>,
 ) {
     state.forget_settled(cache);
@@ -73,6 +75,7 @@ pub(in crate::core_client) fn show(
                 connected,
                 details: false,
                 place: "questions",
+                selected: selection.project.as_ref().zip(selection.thread.as_ref()),
             };
             // The card fills the pane at most, its frame and title still and the rest
             // scrolling inside it; a pane too short for that scrolls the whole card.

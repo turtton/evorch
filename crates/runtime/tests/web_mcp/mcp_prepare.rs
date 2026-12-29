@@ -562,51 +562,27 @@ impl McpRunService for ServiceSpy {
         panic!("new run")
     }
 }
-struct Capture;
-#[async_trait]
-impl runtime::benchmark::BenchmarkRecorder for Capture {
-    async fn capture(&self, _: &runtime::benchmark::BenchmarkCheckpoint) -> Result<(), String> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
-async fn benchmark_never_prepares_mcp() {
-    for benchmark in [false, true] {
-        let root = project("");
-        let spy = Arc::new(ServiceSpy(AtomicUsize::new(0)));
-        let bus = Arc::new(EventBus::new(64));
-        let model = Arc::new(Model {
-            observed: Mutex::new(Vec::new()),
-            observed_schemas: Mutex::new(Vec::new()),
-        });
-        let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model)
-            .with_mcp_service(spy.clone());
-        let runtime = if benchmark {
-            runtime
-                .with_benchmark_recorder(
-                    runtime::benchmark::BenchmarkSelector {
-                        role: Role::Worker,
-                        category: None,
-                        occurrence: 1,
-                    },
-                    Arc::new(Capture),
-                )
-                .unwrap()
-        } else {
-            runtime
-        };
-        let run = runtime.delegate_background(
-            Role::Worker,
-            "test".into(),
-            RunConfig {
-                project_root: Some(root.path().to_owned()),
-                ..RunConfig::default()
-            },
-        );
-        runtime.wait(run).await.unwrap();
-        assert_eq!(spy.0.load(Ordering::SeqCst), usize::from(!benchmark));
-    }
+async fn a_new_run_prepares_mcp_once() {
+    let root = project("");
+    let spy = Arc::new(ServiceSpy(AtomicUsize::new(0)));
+    let bus = Arc::new(EventBus::new(64));
+    let model = Arc::new(Model {
+        observed: Mutex::new(Vec::new()),
+        observed_schemas: Mutex::new(Vec::new()),
+    });
+    let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model)
+        .with_mcp_service(spy.clone());
+    let run = runtime.delegate_background(
+        Role::Worker,
+        "test".into(),
+        RunConfig {
+            project_root: Some(root.path().to_owned()),
+            ..RunConfig::default()
+        },
+    );
+    runtime.wait(run).await.unwrap();
+    assert_eq!(spy.0.load(Ordering::SeqCst), 1);
 }
 #[async_trait]
 impl AgentModel for Model {

@@ -22,6 +22,8 @@ struct Model {
     extract_released: tokio::sync::Notify,
     /// An extraction that never looks at its source, so its job fails.
     skip_source: std::sync::atomic::AtomicBool,
+    /// The category and the explicitly selected model of every learning request.
+    selected: std::sync::Mutex<std::collections::BTreeSet<(String, Option<String>)>>,
 }
 fn result(messages: &[Message], id: &str) -> Option<Value> {
     messages
@@ -89,6 +91,13 @@ impl AgentModel for Model {
         };
         if role == Role::Evaluator && result(messages, "eval-list").is_none() {
             return Ok(tool("eval-list", "eval_list_threads", json!({})));
+        }
+        if let Some(category @ ("lesson" | "lesson_review")) = invocation.category.as_deref() {
+            let preference = invocation.model_preference.as_ref();
+            self.selected.lock().unwrap().insert((
+                category.to_owned(),
+                preference.map(|p| format!("{}/{}", p.profile, p.model.as_deref().unwrap_or("-"))),
+            ));
         }
         match invocation.category.as_deref() {
             Some("lesson") => {
@@ -1063,4 +1072,95 @@ async fn settled_outcome(
         .await
         .unwrap()
         .clone()
+}
+
+const LEARNING_ROUTES: &str = r#"
+[[routing.routes.worker]]
+profile = "local"
+[[routing.routes.cheap]]
+profile = "local"
+model = "cheap"
+[agents.worker.categories.quick]
+models = [{route = "worker", reasoning_effort = "high"}]
+"#;
+
+// Given: no lesson binding, a lesson binding, and a lesson binding naming no route
+// When: the extraction route is resolved
+// Then: worker quick's, then the chosen route and effort, then none, with the key named
+#[test]
+fn extraction_uses_the_lesson_binding_and_else_worker_quick() {
+    let resolved = |extra: &str| {
+        let config: config::Config = toml::from_str(&format!("{LEARNING_ROUTES}{extra}")).unwrap();
+        let route = learning::learning_route(&config).map(|p| (p.model, p.reasoning_effort));
+        (route, config)
+    };
+    let (unset, _) = resolved("");
+    assert_eq!(unset, Some((None, Some("high".into()))));
+    // A lesson category without a chain is still unset.
+    let (preset_only, _) = resolved("[agents.worker.categories.lesson]\npreset = \"x\"\n");
+    assert_eq!(preset_only, unset);
+    let (set, _) = resolved(
+        "[agents.worker.categories.lesson]\nmodels = [{route = \"cheap\", reasoning_effort = \"low\"}]\n",
+    );
+    assert_eq!(set, Some((Some("cheap".into()), Some("low".into()))));
+    let (unknown, config) =
+        resolved("[agents.worker.categories.lesson]\nmodels = [{route = \"nope\"}]\n");
+    assert_eq!(unknown, None);
+    let problems: Vec<_> = config
+        .chain_problems()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("agents.worker.categories.lesson.models")),
+        "{problems:?}"
+    );
+}
+
+// Given: a core with and without a lesson binding
+// When: a run is learned from
+// Then: extraction selects worker quick's model or the chosen one, and the review selects
+// nothing explicitly, so it runs on its own category binding
+#[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
+async fn a_booted_core_extracts_with_the_chosen_model() {
+    for (binding, extraction) in [
+        ("", "local/-"),
+        (
+            "[[routing.routes.cheap]]\nprofile = \"local\"\nmodel = \"cheap\"\n\
+             [agents.worker.categories.lesson]\nmodels = [{route = \"cheap\"}]\n\
+             [agents.reviewer.categories.lesson_review]\nmodels = [{route = \"cheap\"}]\n",
+            "local/cheap",
+        ),
+    ] {
+        let dir = test_socket_dir::SplitDir::new();
+        let root = dir.path();
+        write_config(root);
+        let path = root.join("config.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("models = [\"test\"]", "models = [\"test\", \"cheap\"]");
+        std::fs::write(&path, format!("{text}{binding}")).unwrap();
+        let model = Arc::new(Model::default());
+        let mut boot = open(&dir, model.clone()).await;
+        let run =
+            boot.runtime
+                .delegate_background(Role::Worker, "evidence".into(), RunConfig::default());
+        boot.runtime.wait(run).await.unwrap();
+        boot.runtime.wait_learning(run).await.unwrap().unwrap();
+        boot.shutdown().await.unwrap();
+        assert_eq!(
+            *model.selected.lock().unwrap(),
+            [
+                ("lesson".to_owned(), Some(extraction.to_owned())),
+                ("lesson_review".to_owned(), None),
+            ]
+            .into()
+        );
+    }
 }

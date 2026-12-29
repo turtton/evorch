@@ -14,16 +14,21 @@
 //! thread's menu in the Projects tab ([`LanesFeature::menu`], [`LaneIntent`]) and the lane
 //! card of a lane thread's conversation ([`LanesFeature::card`], [`LaneCardAction`]). Both
 //! read through a directory of the lanes the core listed or announced, by lane thread. The
-//! tab's lists are read only while the tab is shown; what the menu and the card need is read
-//! whenever they ask.
+//! tab's lists are read only while the tab is shown (the list of managed lanes also while the
+//! lead's board is, see [`board`]); what the menu and the card need is read whenever they ask.
 use std::collections::{BTreeMap, BTreeSet};
 
+mod board;
 mod card;
 mod close;
 mod move_lane;
 
 pub use crate::panes::lane_widgets::CloseChoice;
-pub use card::{CardChoice, CardPlace, LaneCardView, lane_body};
+pub use board::{
+    AttentionGroupView, AttentionSummary, BOARD_TICK, BoardView, HeaderView, LaneAttention,
+    MAX_EXPANDED, RowView, TreeView, link_phase, run_strip, subtree_runs,
+};
+pub use card::{CardChoice, CardPlace, LaneCardView, LaneRefs, lane_body};
 pub use move_lane::{LaneObserved, management_refusal_text};
 
 use super::layout::{
@@ -34,6 +39,7 @@ use super::{
     Availability, Feature, FeatureContext, FeatureError, FeatureId, FeatureReply, Navigation,
     Visibility,
 };
+use crate::core_client::tool_activity::Clock;
 use crate::panes::lane_widgets::{
     MEANING, STALE_NOTICE, already_closed_notice, closed_notice, not_recorded, policy_badge,
     policy_word, report_unreadable_badge, status_badge,
@@ -56,8 +62,8 @@ use workbench_protocol::{
         ManagedLanePolicy,
     },
     namespaces::{
-        ExecutionQuery, ExecutionReply, LanesCommand, LanesEvent, LanesQuery, LanesReply,
-        LanesResult,
+        ExecutionEvent, ExecutionQuery, ExecutionReply, LanesCommand, LanesEvent, LanesQuery,
+        LanesReply, LanesResult, QuestionsEvent,
         execution::{RunDetailsQuery, RunScope},
         lanes::{
             LaneDetail, LaneStartState, LaneSummary, ListLanes, ResumeLaneDeliveries,
@@ -132,6 +138,18 @@ enum Pending {
     CardCommand {
         thread: ThreadId,
         label: &'static str,
+    },
+    /// The lead's conversation plan, for the board's header.
+    BoardHeader,
+    /// A page of the attention of the lead's lanes: the first one, or one after those of
+    /// `generation`.
+    BoardAttention {
+        first: bool,
+        generation: u64,
+    },
+    /// A page of the plan tree of an expanded lane.
+    BoardTree {
+        lane: LaneId,
     },
 }
 
@@ -340,6 +358,13 @@ pub struct LanesFeature {
     thread: Option<ThreadId>,
     lanes: Vec<LaneSummary>,
     next_cursor: Option<PageCursor>,
+    /// Pages of managed lanes loaded now, and how many were shown or asked for: a refresh
+    /// re-reads the pages loaded before, as the detached list does.
+    managed_pages: usize,
+    managed_target_pages: usize,
+    /// The board and Decisions read model of the selected lead (see [`board`]).
+    board: board::LeadBoard,
+    clock: Clock,
     opened: Option<LaneId>,
     detail: Option<LaneDetail>,
     /// The tab lead's latest root run, as the core last listed it.
@@ -484,7 +509,30 @@ impl LanesFeature {
         self.next_tag
     }
 
+    /// The reads of the lane list and of the board are for what the screen held: their
+    /// answers are not to be applied any more. Commands keep their tags.
+    fn forget_reads(&mut self) {
+        let sent_at = &mut self.sent_at;
+        self.pending.retain(|tag, pending| {
+            let forgotten = matches!(
+                pending,
+                Pending::List { .. }
+                    | Pending::BoardHeader
+                    | Pending::BoardAttention { .. }
+                    | Pending::BoardTree { .. }
+            );
+            if forgotten {
+                sent_at.remove(tag);
+            }
+            !forgotten
+        });
+        self.managed_pages = 0;
+        self.managed_target_pages = 0;
+        self.board.clear_data();
+    }
+
     fn switch_thread(&mut self, thread: Option<ThreadId>) {
+        self.forget_reads();
         self.thread = thread;
         self.lanes.clear();
         self.next_cursor = None;
@@ -514,12 +562,70 @@ impl LanesFeature {
     /// A read of the lead's lanes is asked for or on its way: the end of the list asks for
     /// no page meanwhile.
     fn list_reading(&self) -> bool {
-        self.list_stale
-            || self.more_requested
-            || self
-                .pending
-                .values()
-                .any(|pending| matches!(pending, Pending::List { .. }))
+        self.list_stale || self.more_requested || self.board.list_restart || self.list_in_flight()
+    }
+
+    /// A read of the lead's lanes is sent and not answered: the next one waits for it.
+    fn list_in_flight(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::List { .. }))
+    }
+
+    /// Sends the next read of the lead's lanes, one at a time: the next page of a running
+    /// refresh, then a refresh from the first page, then a page asked for.
+    fn read_managed(&mut self, ctx: &mut FeatureContext<'_>) {
+        let Some(thread) = self.thread.clone() else {
+            return;
+        };
+        if !(self.list_stale || self.more_requested || self.board.list_restart)
+            || self.list_in_flight()
+        {
+            return;
+        }
+        // A running walk goes first: a refresh from the first page waits for it.
+        let walking = self.more_requested
+            && self.managed_pages < self.managed_target_pages
+            && !self.board.list_restart;
+        let append = !self.board.list_restart && (walking || !self.list_stale);
+        if !append {
+            // Only a refresh asked for anew may restart after a conflict again.
+            if self.list_stale {
+                self.board.list_conflict_retried = false;
+                self.list_stale = false;
+            }
+            self.board.list_restart = false;
+            self.managed_target_pages = self
+                .managed_target_pages
+                .max(self.managed_pages.max(1) + usize::from(self.more_requested));
+        }
+        self.more_requested = false;
+        let cursor = append.then(|| self.next_cursor.clone()).flatten();
+        // A request for more with no cursor left (the scope changed, a refresh
+        // answered) is not a request for the first page.
+        if append {
+            if cursor.is_none() {
+                return;
+            }
+            self.managed_target_pages = self.managed_target_pages.max(self.managed_pages + 1);
+        }
+        self.list_failure = None;
+        let tag = self.tag(Pending::List {
+            thread: thread.clone(),
+            append,
+        });
+        ctx.query(tag, list_query(thread, false, cursor));
+    }
+
+    /// Whether the list answer was read before a relation changed; it is then not applied.
+    fn discard_voided_list(&mut self) -> bool {
+        if !std::mem::take(&mut self.board.list_void) {
+            return false;
+        }
+        self.managed_pages = 0;
+        self.more_requested = false;
+        self.list_stale = true;
+        true
     }
 
     fn detached_reading(&self) -> bool {
@@ -860,22 +966,7 @@ impl LanesFeature {
         let Some(thread) = self.thread.clone() else {
             return;
         };
-        if self.list_stale || self.more_requested {
-            let append = self.more_requested && !self.list_stale;
-            self.list_stale = false;
-            self.more_requested = false;
-            let cursor = append.then(|| self.next_cursor.clone()).flatten();
-            // A request for more with no cursor left (the scope changed, a refresh
-            // answered) is not a request for the first page.
-            if !append || cursor.is_some() {
-                self.list_failure = None;
-                let tag = self.tag(Pending::List {
-                    thread: thread.clone(),
-                    append,
-                });
-                ctx.query(tag, list_query(thread.clone(), false, cursor));
-            }
-        }
+        self.read_managed(ctx);
         if self.detached_stale || self.detached_more_requested {
             let append = self.detached_more_requested && !self.detached_stale;
             if !append {
@@ -1152,6 +1243,12 @@ impl LanesFeature {
             .filter(|_| detail.summary.lead_thread_id.as_ref() == Some(&lead));
         let mut choice = None;
         let mut open = false;
+        let mut asked = Vec::new();
+        let lead_project = ctx
+            .cache()
+            .threads
+            .get(lead.as_str())
+            .map(|thread| thread.project.clone());
         let top = ui.cursor().min;
         reveal_once(
             ui,
@@ -1183,9 +1280,15 @@ impl LanesFeature {
                 can_resume: root.is_some(),
                 status: "",
             };
-            choice = lane_body(ui, &view, CardPlace::LanesTab);
+            let refs = LaneRefs {
+                cache: ctx.cache(),
+                selected: lead_project.as_ref().map(|project| (project, &lead)),
+                asked: &mut asked,
+            };
+            choice = lane_body(ui, &view, CardPlace::LanesTab, refs);
             open = project.is_some() && ui.add(ghost("Open lane")).clicked();
         });
+        ctx.card_candidates(asked);
         if let (Some(CardChoice::ResumeNotifications), Some(root)) = (choice, root) {
             self.command(
                 ctx,
@@ -1411,6 +1514,11 @@ impl LanesFeature {
             return;
         };
         match (pending, reply) {
+            (Pending::BoardHeader, reply) => self.header_answered(tag, reply),
+            (Pending::BoardAttention { first, generation }, reply) => {
+                self.attention_answered(tag, first, generation, reply);
+            }
+            (Pending::BoardTree { lane }, reply) => self.tree_answered(tag, &lane, reply),
             (Pending::Reattach { .. }, FeatureReply::Command(Ok(_))) => {
                 self.clear_unknown_notice(tag);
                 self.status = "Reattach lane: accepted".to_owned();
@@ -1600,9 +1708,14 @@ impl LanesFeature {
                 }
             }
             // A page of a list that failed: the list says so at its end, with a button that
-            // reads it again from the start, and asks for nothing more by itself.
+            // reads it again from the start, and asks for nothing more by itself. A conflict
+            // (the listing changed under the walk) starts the refresh once more first.
             (Pending::List { thread, .. }, FeatureReply::Query(Err(error))) => {
-                if self.thread.as_ref() == Some(&thread) {
+                if self.thread.as_ref() == Some(&thread) && !self.discard_voided_list() {
+                    self.more_requested = false;
+                    if self.board_list_failed(error.code) {
+                        return;
+                    }
                     if self.lanes.is_empty() {
                         self.status.clone_from(&error.message);
                     }
@@ -1637,21 +1750,38 @@ impl LanesFeature {
                 Pending::List { thread, append },
                 FeatureReply::Query(Ok(QueryReply::Lanes(LanesReply::Lanes(page)))),
             ) => {
-                if self.thread.as_ref() != Some(&thread) {
+                if self.thread.as_ref() != Some(&thread) || self.discard_voided_list() {
                     return;
                 }
                 self.remember_read(&page.items);
+                let rows = page
+                    .items
+                    .iter()
+                    .map(|lane| {
+                        let thread = lane.thread_id.clone();
+                        (lane.lane_id.clone(), thread, lane.management_revision)
+                    })
+                    .collect();
                 if append {
                     for lane in page.items {
                         if !self.lanes.iter().any(|l| l.lane_id == lane.lane_id) {
                             self.lanes.push(lane);
                         }
                     }
+                    self.managed_pages += 1;
                 } else {
                     self.lanes = page.items;
+                    self.managed_pages = 1;
                 }
                 self.next_cursor = page.next_cursor;
                 self.list_unreadable = page.unreadable_lanes;
+                self.board_list_applied(!append, rows);
+                // Pages loaded before a refresh are read again, one at a time.
+                if self.managed_pages < self.managed_target_pages && self.next_cursor.is_some() {
+                    self.more_requested = true;
+                } else {
+                    self.board.list_conflict_retried = false;
+                }
             }
             (
                 Pending::Detached { thread, append },
@@ -1745,6 +1875,7 @@ impl Feature for LanesFeature {
     }
 
     fn reset(&mut self) {
+        self.forget_reads();
         self.lanes.clear();
         self.next_cursor = None;
         self.detail = None;
@@ -1789,9 +1920,24 @@ impl Feature for LanesFeature {
         }
     }
 
+    /// The board also reads what questions, plans and runs change.
+    fn listens_to(&self, namespace: &str) -> bool {
+        matches!(namespace, "lanes" | "questions" | "execution")
+    }
+
     fn event(&mut self, event: &UiEvent) {
-        let UiEvent::Lanes(LanesEvent::LaneChanged { lane, also_for }) = event else {
-            return;
+        let (lane, also_for) = match event {
+            UiEvent::Lanes(LanesEvent::LaneChanged { lane, also_for }) => (lane, also_for),
+            UiEvent::Questions(QuestionsEvent::QuestionChanged { question }) => {
+                return self.board_question(question);
+            }
+            UiEvent::Execution(ExecutionEvent::ConversationPlanChanged { thread, .. }) => {
+                return self.board_plan_changed(thread);
+            }
+            UiEvent::Execution(ExecutionEvent::RunChanged { run }) => {
+                return self.board_tree_changed(&run.thread);
+            }
+            _ => return,
         };
         self.event_seq += 1;
         if !self.sent_at.is_empty() {
@@ -1828,6 +1974,7 @@ impl Feature for LanesFeature {
             dialog.stale = true;
         }
         self.move_event(lane);
+        self.board_lane_changed(lane, ours);
     }
 
     /// Notes how many lane events had arrived when a lane read was sent, so that an answer
@@ -1841,6 +1988,9 @@ impl Feature for LanesFeature {
                     | Pending::Lookup { .. }
                     | Pending::LinkLane { .. }
                     | Pending::MoveState { .. }
+                    | Pending::BoardHeader
+                    | Pending::BoardAttention { .. }
+                    | Pending::BoardTree { .. }
             )
         ) {
             self.sent_at.insert(tag, self.event_seq);
@@ -1853,6 +2003,7 @@ impl Feature for LanesFeature {
         self.answering = None;
         if self.sent_at.is_empty() {
             self.changed_at.clear();
+            self.board.lane_changed_at.clear();
         }
     }
 
@@ -1862,6 +2013,7 @@ impl Feature for LanesFeature {
             self.switch_thread(selected);
         }
         self.follow_card(ctx);
+        self.board_pass(ctx, visibility);
         if !visibility.available {
             self.intents.clear();
             self.card_actions.clear();

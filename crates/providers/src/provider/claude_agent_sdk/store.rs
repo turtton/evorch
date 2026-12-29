@@ -638,7 +638,8 @@ const RECOVER_OWNER: &str = "stop the other core that holds this run, or wait fo
 const RECOVER_OUTCOME: &str = "the unanswered tool calls stay with the host's outcome-unknown record and are not dispatched again; start a new run or thread to continue the work.";
 const RECOVER_FIRST_REQUEST: &str = "the record is left as it is and nothing is sent again; start a new run or thread to continue the work. The checkpoint stays committed and no tool was run again.";
 const RECOVER_REQUEST: &str = "the record is left as it is and nothing is sent again; start a new run or thread to continue the work. No tool was run again.";
-const RECOVER_COMPLETED: &str = "a host summary continues it only at the restart that found it.";
+const RECOVER_COMPLETED: &str =
+    "a host summary continues it only where the host can show they were never returned.";
 
 fn refuse(cause: Cause, reason: impl Into<String>, recovery: &'static str) -> Refusal {
     Refusal {
@@ -1152,7 +1153,7 @@ impl Binding {
         candidate(
             Reason::CompletedBatch,
             format!(
-                "Start a new run or thread to continue; no result is lost and no tool runs again. The {} tool call(s) of its last step finished on the host, but their results never reached its SDK session.",
+                "Start a new run or thread to continue; no result is lost and no tool runs again. The {} tool call(s) of its last step finished on the host; its SDK session cannot be resumed with them.",
                 self.pending.len()
             ),
             RECOVER_COMPLETED,
@@ -1496,6 +1497,14 @@ impl RunDir {
         file.sync_all()?;
         std::fs::rename(&tmp, self.0.join(BINDING_FILE))?;
         std::fs::File::open(&self.0)?.sync_all()
+    }
+
+    /// Removes the record alone, keeping the copy. A missing record is already done.
+    pub(super) fn remove_record(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(self.0.join(BINDING_FILE)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Ends a run's directory. A run that is deleted (its thread is gone) leaves nothing.
@@ -3704,6 +3713,18 @@ mod tests {
                     )
                     .expect_err("refused")
             };
+        // The first turn of a session started from nothing: no position, no turn answered.
+        let first = Binding {
+            sdk: None,
+            turns: 0,
+            in_flight: Some(InFlight { turn: 1 }),
+            ..settled()
+        };
+        assert_eq!(
+            refuse_with(&first, &now(&v, &alive), None).cause,
+            Cause::RequestUnknown,
+            "the missing position is not what refuses it"
+        );
         let refusal = refuse_with(&sent, &now(&v, &alive), None);
         assert_eq!(refusal.cause, Cause::RequestUnknown);
         assert!(!refusal.cause.is_candidate());
