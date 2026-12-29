@@ -211,6 +211,9 @@ pub struct ExecutionFeature {
     names: BTreeMap<RunId, String>,
     /// The model (`profile/model`) the core last reported for each live run read so far.
     models: BTreeMap<RunId, String>,
+    /// Root whose model the header has requested since the last thread invalidation.
+    /// A new agent attempt can change it, and the children listing excludes the root.
+    header_roots: BTreeMap<ThreadId, RunId>,
     /// The runs whose names the shell wants and that were not asked for yet.
     wanted_names: BTreeMap<RunId, ThreadId>,
     /// The runs whose names were asked for, so each is asked once per session unless the
@@ -425,6 +428,26 @@ impl ExecutionFeature {
         self.models.get(run).map(String::as_str)
     }
 
+    /// Keep the previous label visible while refreshing. An older read still in
+    /// flight cannot satisfy an invalidation that followed it.
+    pub fn root_model(&mut self, thread: &ThreadId, root: &RunId, live: bool) -> Option<&str> {
+        if self.header_roots.get(thread) != Some(root) {
+            if !self
+                .pending
+                .values()
+                .any(|read| matches!(read, Pending::Name { target, .. } if &target.run == root))
+            {
+                self.header_roots.insert(thread.clone(), root.clone());
+                self.asked_models.remove(root);
+                self.wanted_models
+                    .insert(root.clone(), (thread.clone(), live));
+            }
+        } else if !self.models.contains_key(root) {
+            self.want_model(thread.clone(), root.clone(), live);
+        }
+        self.run_model(root)
+    }
+
     /// Ask the core for `run`'s name in a later `maintain`, once.
     pub fn want_name(&mut self, thread: ThreadId, run: RunId) {
         if !self.names.contains_key(&run) && !self.asked_names.contains(&run) {
@@ -545,7 +568,10 @@ impl ExecutionFeature {
                 self.mark_model_asked_with_name(&run);
                 RunRef { thread, run }
             } else if let Some((run, (thread, live))) = self.wanted_models.pop_first() {
-                if self.models.contains_key(&run) || self.model_asked(&run, live) {
+                // The header can ask again even when the old model is still displayed.
+                if (self.header_roots.get(&thread) != Some(&run) && self.models.contains_key(&run))
+                    || self.model_asked(&run, live)
+                {
                     continue;
                 }
                 self.asked_models.insert(run.clone(), live);
@@ -1156,6 +1182,7 @@ impl Feature for ExecutionFeature {
         let names = &self.names;
         self.asked_names.retain(|run| names.contains_key(run));
         self.asked_models.clear();
+        self.header_roots.clear();
         self.name_refusals.clear();
     }
 
@@ -1171,7 +1198,10 @@ impl Feature for ExecutionFeature {
             ExecutionEvent::BtwChanged { .. } => None,
             ExecutionEvent::CacheMissChanged { .. } => None,
             ExecutionEvent::RunChanged { run } => Some(&run.thread),
-            ExecutionEvent::ThreadExecutionChanged { thread, .. } => Some(thread),
+            ExecutionEvent::ThreadExecutionChanged { thread, .. } => {
+                self.header_roots.remove(thread);
+                Some(thread)
+            }
             ExecutionEvent::ConversationPlanChanged { thread, .. } => Some(thread),
         };
         if changed == self.thread.as_ref() {
@@ -1342,6 +1372,9 @@ impl Feature for ExecutionFeature {
                 if again {
                     self.asked_names.remove(&target.run);
                     self.asked_models.remove(&target.run);
+                    if self.header_roots.get(&target.thread) == Some(&target.run) {
+                        self.header_roots.remove(&target.thread);
+                    }
                     if !agents {
                         self.want_name(target.thread, target.run);
                     }

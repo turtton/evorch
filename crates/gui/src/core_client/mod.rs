@@ -2396,14 +2396,10 @@ impl CoreClientScreen {
                 .zip(root.as_ref().or_else(|| current.map(|run| &run.id)))
                 .and_then(|(thread, root)| {
                     let execution = pass.execution_mut()?;
-                    let model = execution.run_model(root).map(str::to_owned);
-                    if model.is_none() {
-                        let live = current.is_some_and(|run| {
-                            &run.thread == thread && conversation::is_active(run.phase)
-                        });
-                        execution.want_model(thread.clone(), root.clone(), live);
-                    }
-                    model
+                    let live = current.is_some_and(|run| {
+                        &run.thread == thread && conversation::is_active(run.phase)
+                    });
+                    execution.root_model(thread, root, live).map(str::to_owned)
                 });
             self.attention
                 .observe(thread, current, &s.cache, &self.run_tabs);
