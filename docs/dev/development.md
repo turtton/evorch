@@ -18,6 +18,7 @@ For running `cargo` commands inside the evorch sandbox (loading `LIBCLANG_PATH`,
 - Every Cargo sharing the pool must be `turtton.5` or newer: older GC can mistake an active host/sandbox symlink for a dangling link and delete it (fixed in [turtton/cargo v0.103.0-9-turtton.5](https://github.com/turtton/cargo/tree/v0.103.0-9-turtton.5)).
   - After updating the flake, re-enter the host dev shell and restart evorch from that shell.
   - The current floor is [`v0.103.0-9-turtton.9`](https://github.com/turtton/cargo/tree/v0.103.0-9-turtton.9): check `cargo -V` on the host and in the sandbox for `turtton/cargo 0.103.0-9-turtton.9` or newer.
+  - **Follow-up (not done yet):** move the `turtton-cargo` input to `v0.103.0-9-turtton.10` once it is released ([turtton/cargo#23](https://github.com/turtton/cargo/pull/23)). Until then the [`cargo nextest` protection](#tests-run-by-cargo-nextest) below is not in effect.
   - Once all pool users are updated, this GC race no longer requires `CARGO_BUILD_GC_ENABLED=false`, serialized builds, or a fallback to `nix develop .#upstream-cargo`. Adjust job counts for CPU/memory separately.
 - Concurrent builds sharing the pool can rarely stop with an error containing `retry the build` (`… changed after this build checked it …`): another build rebuilt a unit after this build had checked it. Since `turtton.8` Cargo stops instead of linking the rebuilt unit, and nothing was built from the outdated check. Run the same command again to recover.
 - The sandbox does not inherit `RUSTC_WRAPPER` or `sccache` settings. When needed, run `RUSTC_WRAPPER= cargo ...` explicitly; `sccache` configuration and server access are not implicitly shared.
@@ -51,10 +52,28 @@ Status (2026-12-27): the marker does not exist, so early release is **OFF**.
 4. Optionally revert the `turtton-cargo` input.
 5. Resume.
 
+#### Tests run by `cargo nextest`
+
+`cargo nextest` runs the tests after the building Cargo has exited. With `turtton.10` or newer, on Linux and in ON mode, the units of that build and its project build directory stay protected for a direct `cargo nextest run` and for `scripts/guard-cargo.sh run`:
+
+| Event | Protection |
+|---|---|
+| nextest, or the guard's runner, exits | released |
+| only the outer guard shell is killed | kept until the runner exits |
+| the whole job (process group) is killed | released |
+| `kill -9` of nextest alone | released; tests it had started in their own process groups are unprotected |
+| only the pin holder process is killed | released while the run goes on (not supported) |
+
+- The guard lists and then `exec`s the run in one subshell. On Linux with the marker present it names that subshell in `CARGO_FORK_GC_PIN_OWNER`, on the `list` command only. Cargo alone decides whether to use it; `turtton.9` and stock cargo ignore it.
+- Never `export CARGO_FORK_GC_PIN_OWNER` in a shell: the units of every build would stay pinned while that shell lives.
+- `__CARGO_FORK_DEFAULTS_OPT_OUT=1` turns this off only in a debug build of Cargo; released binaries ignore it.
+
 #### Residual risks
 
-- Tests run after Cargo has exited (`cargo nextest`, including through `with-dev-env.sh`) are not protected, and ON mode also removes their accidental protection. A collected binary makes the test fail with `ENOENT`. Do not rebuild the same targets in a worktree while its tests run.
-- `cargo clean -p` and removal of a whole idle project do not look at pins.
+- **Not protected**: running `cargo-nextest` directly; `guard-cargo.sh prepare DIR` or a manual `cargo nextest list` followed by a run in another process; the guard with `--cargo-metadata`/`--binaries-metadata`; non-Linux; plain `cargo test` binaries run by hand after Cargo has exited; `turtton.9` or older for any `cargo nextest` run. ON mode also removes the accidental protection those runs had. A collected binary makes the test fail with `ENOENT`: do not rebuild the same targets in a worktree while its tests run.
+- `cargo clean -p` and removal of a whole idle project do not look at pins (the `cargo nextest` protection above holds the project lock, which does block that removal). Incremental directories and `tmp/` are not covered. A writer can rebuild a unit of the same hash.
+- The guard disables GC for its builds, so they record no last use: after the run their units are among the first to be collected. A guard killed with `SIGKILL` leaves its temporary metadata directory behind.
+- Long runs keep their units, so the pool can grow for their duration.
 - `Blocking waiting for writer` may appear briefly in ON mode while GC examines a unit.
 
 #### Expected steady state
