@@ -25,12 +25,15 @@ use super::features::diagnostics::metrics::{
 use super::features::diagnostics::{ContextTarget, WallSample, cost_hint, cost_text, total_cost};
 use super::features::execution::queued_input::QueueView;
 use super::features::execution::{BtwCardView, ExecutionBand};
-use super::features::lanes::{CardChoice, CardPlace, LaneCardAction, LaneCardView, lane_body};
+use super::features::lanes::{
+    CardChoice, CardPlace, LaneCardAction, LaneCardView, LaneRefs, lane_body,
+};
 use super::features::pull_requests::{PullRequestBar, PullRequestChips};
 use super::features::workspace::{ProjectSkills, RunState, run_state_of};
 use super::features::{FeatureId, Navigation, Selection};
 use super::find::{Change, Target};
 use super::questions;
+use super::ref_chips::CardCandidate;
 use super::run_tabs::RunTab;
 use super::shell::{CoreTab, Effect};
 use super::transcript::{self, Scope, TranscriptView};
@@ -871,6 +874,7 @@ pub fn show(
                         connected: io.connected,
                         details: true,
                         place: "conversation",
+                        selected: Some((&project, &thread)),
                     };
                     let room = questions::card::DockRoom {
                         height: if compact_lane { (room - TOUCH_TARGET).max(0.0) } else { room },
@@ -1431,6 +1435,9 @@ fn lane_card(
         .threads
         .get(card.lead.as_str())
         .map(|lead| lead.project.clone());
+    // The card is drawn in the conversation of its lane's thread, so that one is selected.
+    let lane_thread = cache.threads.get(card.summary.thread_id.as_str());
+    let mut asked = Vec::new();
     let choice = soft_frame(palette().SURFACE)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1440,9 +1447,15 @@ fn lane_card(
                 CardPlace::Conversation {
                     can_continue: lead_project.is_some(),
                 },
+                LaneRefs {
+                    cache,
+                    selected: lane_thread.map(|thread| (&thread.project, &thread.id)),
+                    asked: &mut asked,
+                },
             )
         })
         .inner;
+    effects.extend(asked.into_iter().map(CardCandidate::effect));
     if let Some(reason) = lead_refusal {
         refusal_notice(ui, "Continue lead was refused", reason);
     }

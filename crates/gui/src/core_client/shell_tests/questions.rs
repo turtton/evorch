@@ -1606,3 +1606,173 @@ fn unreadable_lane_reports_are_warned_once_and_the_question_stays_answerable() {
     screen.answer_slot(0, "Production");
     screen.harness.get_by_label_contains("1/3 answers ready");
 }
+
+// Given: a card that asked for its context, and a client queue of one action
+// When: the card asks again into a full queue, the queue drains, and later the cut is replaced
+// Then: the read that did not fit is asked again and sent once; the one left out while the cut
+//       is replaced stays asked
+#[test]
+fn only_a_context_read_that_did_not_fit_the_queue_is_forgotten() {
+    let mut screen = screen_from_outbox(
+        egui::vec2(1440.0, 900.0),
+        super::super::local::LocalPanes::new(
+            Arc::new(crate::diff::FixtureDiffSource::empty()),
+            None,
+        ),
+        1,
+        |shared| {
+            shared.cache.questions.clear();
+            for question in trio(1) {
+                shared.cache.snapshot(SnapshotItem::Question(question));
+            }
+        },
+    );
+    screen.settle();
+    let group = QuestionGroupId::new("qgroup-trio").unwrap();
+    let asked = |screen: &Screen| {
+        let questions = &screen.harness.state().conversation.questions;
+        questions.context_requested(&group)
+    };
+    let drain = |screen: &mut Screen| {
+        let mut reads = 0;
+        while let Ok(action) = screen.actions.try_recv() {
+            reads += usize::from(matches!(action, Action::QuestionContext(..)));
+        }
+        reads
+    };
+    // With room for one action, a frame's read may find the queue taken and be asked again.
+    for _ in 0..5 {
+        drain(&mut screen);
+        screen.harness.step();
+    }
+    assert!(asked(&screen));
+
+    drain(&mut screen);
+    screen.shared.lock().unwrap().cache.lane_changes += 1;
+    let filler = Action::Receipts(ThreadId::new("filler").unwrap());
+    screen.harness.state().actions.try_send(filler).unwrap();
+    screen.harness.step();
+    assert!(!asked(&screen), "the read did not fit the queue");
+
+    let mut reads = drain(&mut screen);
+    for _ in 0..5 {
+        screen.harness.step();
+        reads += drain(&mut screen);
+    }
+    assert_eq!(reads, 1);
+    assert!(asked(&screen));
+
+    // A card drawn while the cut is replaced asks for nothing, so only the effect of a frame
+    // the resync overtook meets the drop: it is handed to the sink here.
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.begin_resync_at(web_time::Instant::now());
+        let window = screen.harness.state_mut();
+        let thread = ThreadId::new("thr-1").unwrap();
+        crate::core_client::apply_effect(
+            &window.actions,
+            &mut window.dock,
+            &mut window.side,
+            &mut window.conversation,
+            &mut window.run_tabs,
+            &window.subagents,
+            &mut shared,
+            shell::Effect::Send(Box::new(Action::QuestionContext(thread, group.clone()))),
+        );
+    }
+    assert_eq!(drain(&mut screen), 0);
+    assert!(asked(&screen), "left out on purpose, not forgotten");
+}
+
+// Given: a question card whose lane reported a page of the selected conversation
+// When: the page is read for the chip and the window's helper, played by hand, captures it
+// Then: the chip shows the picture
+#[cfg(target_os = "linux")]
+#[test]
+fn the_question_cards_page_gets_its_picture_through_the_snapshot_path() {
+    use crate::core_client::connection::html_artifact::HtmlAction;
+    use crate::core_client::features::Feature;
+    use crate::core_client::local_preview::{LocalPreview, fake::Served};
+
+    let mut screen = screen_with_trio(egui::vec2(1440.0, 1500.0));
+    let (wake, woken) = std::sync::mpsc::channel();
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        let QuestionContext::Loaded(mut context) = trio_context() else {
+            unreachable!("the fixture is loaded");
+        };
+        context.reports[0].refs = vec![view(json!({
+            "claim": {"kind": "artifact", "id": "page"},
+            "resolution": {"state": "artifact", "metadata": {
+                "reference": {"project": "proj-1", "thread": "thr-1", "artifact_id": "page",
+                    "digest": "0".repeat(64)},
+                "title": "page.html", "media_type": "text/html", "byte_len": 11,
+            }},
+        }))];
+        shared
+            .cache
+            .question_contexts
+            .insert("qgroup-trio".into(), QuestionContext::Loaded(context));
+        let browser = shared.features.browser_mut().expect("the browser feature");
+        Feature::reset(browser);
+        browser.configure_preview(
+            std::env::temp_dir(),
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        );
+        browser.attach_test_preview(LocalPreview::detached());
+    }
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label_contains("Reported before the questions")
+        .click();
+
+    let png = {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(8, 4, image::Rgba([0, 0, 0, 255]))
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    };
+    let mut captured = false;
+    for _ in 0..20 {
+        screen.harness.run_steps(2);
+        while let Ok(action) = screen.actions.try_recv() {
+            if let Action::Html(HtmlAction::Snapshot(scope, artifact)) = action {
+                let page = Ok((artifact, b"<p>page</p>".to_vec()));
+                screen
+                    .shared
+                    .lock()
+                    .unwrap()
+                    .features
+                    .html_read(scope, page);
+            }
+        }
+        let mut shared = screen.shared.lock().unwrap();
+        let browser = shared.features.browser_mut().expect("the browser feature");
+        let preview = browser.test_preview().expect("the fake owner");
+        while let Some(served) = preview.serve_next() {
+            if let Served::Snapshot { tab, html } = served {
+                assert_eq!(html, b"<p>page</p>");
+                preview.answer_snapshot(tab, Ok(png.clone()));
+                captured = true;
+            }
+        }
+        if captured {
+            break;
+        }
+    }
+    assert!(captured, "the chip asked for a picture of the page");
+    screen.harness.run_steps(2);
+    // The picture is reduced on a thread of its own, which wakes the window when it ends.
+    while screen
+        .harness
+        .query_by_label("Preview of page.html")
+        .is_none()
+    {
+        woken.recv().expect("the reduction signals when it ends");
+        screen.harness.run_steps(2);
+    }
+}

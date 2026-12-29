@@ -28,7 +28,7 @@ pub use board::{
     AttentionGroupView, AttentionSummary, BOARD_TICK, BoardView, HeaderView, LaneAttention,
     MAX_EXPANDED, RowView, TreeView, link_phase, run_strip, subtree_runs,
 };
-pub use card::{CardChoice, CardPlace, LaneCardView, lane_body};
+pub use card::{CardChoice, CardPlace, LaneCardView, LaneRefs, lane_body};
 pub use move_lane::{LaneObserved, management_refusal_text};
 
 use super::layout::{
@@ -1243,6 +1243,12 @@ impl LanesFeature {
             .filter(|_| detail.summary.lead_thread_id.as_ref() == Some(&lead));
         let mut choice = None;
         let mut open = false;
+        let mut asked = Vec::new();
+        let lead_project = ctx
+            .cache()
+            .threads
+            .get(lead.as_str())
+            .map(|thread| thread.project.clone());
         let top = ui.cursor().min;
         reveal_once(
             ui,
@@ -1274,9 +1280,15 @@ impl LanesFeature {
                 can_resume: root.is_some(),
                 status: "",
             };
-            choice = lane_body(ui, &view, CardPlace::LanesTab);
+            let refs = LaneRefs {
+                cache: ctx.cache(),
+                selected: lead_project.as_ref().map(|project| (project, &lead)),
+                asked: &mut asked,
+            };
+            choice = lane_body(ui, &view, CardPlace::LanesTab, refs);
             open = project.is_some() && ui.add(ghost("Open lane")).clicked();
         });
+        ctx.card_candidates(asked);
         if let (Some(CardChoice::ResumeNotifications), Some(root)) = (choice, root) {
             self.command(
                 ctx,

@@ -41,6 +41,8 @@ struct HeldModel(
     Mutex<Option<Arc<QuestionScript>>>,
     /// A script that plans, opens lanes and delegates for the lead's board.
     Mutex<Option<Arc<lead_board::BoardScript>>>,
+    /// The tool calls a test gives to a run, for the reports' references.
+    Mutex<Option<Arc<report_refs::RefScript>>>,
 );
 
 #[async_trait]
@@ -67,6 +69,12 @@ impl runtime::AgentModel for HeldModel {
             return Ok(response);
         }
         let script = self.5.lock().unwrap().clone();
+        if let Some(script) = script
+            && let Some(response) = script.respond(&invocation.run_id, messages)
+        {
+            return Ok(response);
+        }
+        let script = self.6.lock().unwrap().clone();
         if let Some(script) = script
             && let Some(response) = script.respond(&invocation.run_id, messages)
         {
@@ -317,6 +325,8 @@ impl runtime::SandboxFactory for Unisolated {
 mod lane_move;
 #[path = "execution_teams_lanes/lead_board.rs"]
 mod lead_board;
+#[path = "execution_teams_lanes/report_refs.rs"]
+mod report_refs;
 
 const LEAD: &str = "lead";
 const OBJECTIVE: &str = "e2e objective";
@@ -602,6 +612,13 @@ async fn start() -> World {
 
 /// As [`start`], with a `config.toml` the core reads when it boots.
 async fn start_with_config(config: Option<&str>) -> World {
+    start_core(config, None).await
+}
+
+async fn start_core(
+    config: Option<&str>,
+    pull_requests: Option<workbench_host::bootstrap::lane_pr::PullRequestAdapters>,
+) -> World {
     // The sockets live below the directory, so the path stays short.
     let dir = test_socket_dir::SplitDir::new();
     let root_dir = dir.path().canonicalize().unwrap();
@@ -620,19 +637,21 @@ async fn start_with_config(config: Option<&str>) -> World {
         Mutex::new(None),
         Mutex::new(None),
         Mutex::new(None),
+        Mutex::new(None),
     ));
-    let boot = BootstrappedHost::open_with_test_seams(
-        BootstrapOptions {
-            config_dir: root_dir.clone(),
-            project_root: root_dir.clone(),
-            ownership_root: dir.sockets().to_path_buf(),
-        },
-        TestSeams {
-            model: model.clone(),
-            sandbox: Arc::new(Unisolated),
-        },
-    )
-    .await
+    let options = BootstrapOptions {
+        config_dir: root_dir.clone(),
+        project_root: root_dir.clone(),
+        ownership_root: dir.sockets().to_path_buf(),
+    };
+    let seams = TestSeams {
+        model: model.clone(),
+        sandbox: Arc::new(Unisolated),
+    };
+    let boot = match pull_requests {
+        Some(adapters) => BootstrappedHost::open_with_service_seams(options, seams, adapters).await,
+        None => BootstrappedHost::open_with_test_seams(options, seams).await,
+    }
     .unwrap();
 
     let identity = core_instance::ConfigIdentity::new(&root_dir.join("gui-identity")).unwrap();
@@ -789,6 +808,29 @@ struct Desktop {
     held_stops: Vec<Action>,
     /// The lead's board: whether it is shown, and a check of every drawn frame.
     board: Arc<lead_board::BoardWatch>,
+    /// Whether an answer the page sends reaches the actor.
+    forward_answers: bool,
+    /// The data reads the page asked for.
+    data_reads: usize,
+    /// The page's own queue, to fill it.
+    outbox: Option<tokio::sync::mpsc::Sender<Action>>,
+}
+
+/// How a whole page is opened.
+struct PageOptions {
+    /// The room of the queue the page sends into.
+    capacity: usize,
+    /// Draw the page as the Web does.
+    web: Option<gui::core_client::web_shell::WebShell>,
+}
+
+impl Default for PageOptions {
+    fn default() -> Self {
+        Self {
+            capacity: 64,
+            web: None,
+        }
+    }
 }
 
 impl Desktop {
@@ -800,14 +842,27 @@ impl Desktop {
         project: ProjectId,
         thread: &str,
     ) -> Self {
-        let (outbox, inbox) = tokio::sync::mpsc::channel(64);
+        Self::page_with(shared, actions, project, thread, PageOptions::default())
+    }
+
+    fn page_with(
+        shared: Arc<Mutex<Shared>>,
+        actions: tokio::sync::mpsc::Sender<Action>,
+        project: ProjectId,
+        thread: &str,
+        options: PageOptions,
+    ) -> Self {
+        let (outbox, inbox) = tokio::sync::mpsc::channel(options.capacity);
         let mut screen = CoreClientScreen::new(
             shared.clone(),
-            outbox,
+            outbox.clone(),
             Some(project),
             Some(ThreadId::new(thread).unwrap()),
         )
         .without_first_run_onboarding();
+        if let Some(web) = options.web {
+            screen = screen.with_web_shell(web);
+        }
         let harness = Harness::builder()
             // egui_dock 0.23 draws its separators as unnamed splitters.
             .with_accessibility_check(false)
@@ -829,6 +884,9 @@ impl Desktop {
             forward_stops: false,
             held_stops: Vec::new(),
             board: Default::default(),
+            forward_answers: false,
+            data_reads: 0,
+            outbox: Some(outbox),
         }
     }
 
@@ -888,6 +946,9 @@ impl Desktop {
             forward_stops: false,
             held_stops: Vec::new(),
             board,
+            forward_answers: false,
+            data_reads: 0,
+            outbox: None,
         }
     }
 
@@ -942,7 +1003,23 @@ impl Desktop {
                             ),
                         ..
                     } => self.commands.push("send"),
+                    Action::Command {
+                        command:
+                            Command::Questions(
+                                workbench_protocol::namespaces::QuestionsCommand::AnswerUserQuestionGroup(
+                                    _,
+                                ),
+                            ),
+                        ..
+                    } if self.forward_answers => {
+                        self.commands.push("answer");
+                        self.actions.send(action).await.unwrap();
+                    }
                     Action::Command { .. } => self.commands.push("other"),
+                    Action::Data(_) => {
+                        self.data_reads += 1;
+                        self.actions.send(action).await.unwrap();
+                    }
                     Action::Feature(feature) => {
                         if let FeatureRequest::Command(command) = &feature.request {
                             self.sent.push(command_name(command));
