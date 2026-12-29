@@ -523,9 +523,13 @@ async fn every_profile_lists_the_same_roles_and_categories_in_order() {
                 "visual",
                 "writing",
                 "research",
+                "lesson",
             ],
         ),
-        ("reviewer", &["plan-review", "tool-execution"]),
+        (
+            "reviewer",
+            &["plan-review", "tool-execution", "lesson_review"],
+        ),
         ("roles.web_researcher", &[]),
         ("roles.planner", &[]),
         ("roles.advisor", &["requirements", "optimization"]),
@@ -764,6 +768,100 @@ async fn a_role_is_saved_with_its_categories_only() {
     assert_eq!(state, OperationState::Ready, "{message}");
     assert!(!saved(&f).agents.worker.categories.contains_key("wide"));
     assert_eq!(saved(&f).agents.worker.base.generation.temperature, None);
+}
+
+// Given: the two learning categories
+// When: the Worker and Reviewer are saved with a route for each, then with an unknown route,
+// then with the categories cleared
+// Then: each lands under its own key and is shown, the unknown route is refused naming the key,
+// and clearing removes the key
+#[tokio::test(flavor = "multi_thread")]
+async fn the_learning_models_are_saved_shown_and_refused_by_key() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    let category = |name: &str, binding: BindingValue| CategoryBinding {
+        category: name.into(),
+        binding,
+    };
+    for (id, role, name, route) in [
+        ("extraction", "worker", "lesson", "fast"),
+        ("review", "reviewer", "lesson_review", "slow"),
+    ] {
+        let (state, message) = f
+            .save_role(
+                id,
+                role,
+                chain(&["slow"]),
+                vec![category(name, chain(&[route]))],
+            )
+            .await;
+        assert_eq!(state, OperationState::Ready, "{message}");
+    }
+    let config = saved(&f);
+    assert_eq!(
+        config.agents.worker.categories["lesson"].binding.models[0].route,
+        "fast"
+    );
+    assert_eq!(
+        config.agents.reviewer.categories["lesson_review"].models[0].route,
+        "slow"
+    );
+    let view = f.binding_view(None).unwrap();
+    for (address, name, route) in [
+        ("worker", "lesson", "fast"),
+        ("reviewer", "lesson_review", "slow"),
+    ] {
+        let shown = role(&view, address)
+            .categories
+            .iter()
+            .find(|c| c.category == name)
+            .unwrap();
+        assert_eq!(shown.binding.models[0].route, route);
+    }
+
+    let before = f.state();
+    for (id, role, name) in [
+        ("bad-extraction", "worker", "lesson"),
+        ("bad-review", "reviewer", "lesson_review"),
+    ] {
+        let (state, message) = f
+            .save_role(
+                id,
+                role,
+                chain(&["slow"]),
+                vec![category(name, chain(&["nope"]))],
+            )
+            .await;
+        assert_ne!(state, OperationState::Ready, "{message}");
+        assert!(
+            message.contains(&format!("agents.{role}.categories.{name}.models")),
+            "{message}"
+        );
+        assert_eq!(f.state(), before, "{id}");
+    }
+
+    for (id, role, name) in [
+        ("clear-extraction", "worker", "lesson"),
+        ("clear-review", "reviewer", "lesson_review"),
+    ] {
+        let (state, message) = f
+            .save_role(
+                id,
+                role,
+                chain(&["slow"]),
+                vec![category(name, BindingValue::default())],
+            )
+            .await;
+        assert_eq!(state, OperationState::Ready, "{message}");
+    }
+    let config = saved(&f);
+    assert!(!config.agents.worker.categories.contains_key("lesson"));
+    assert!(
+        !config
+            .agents
+            .reviewer
+            .categories
+            .contains_key("lesson_review")
+    );
 }
 
 // Given: the advisor / When: its view is read and its binding saved with a category

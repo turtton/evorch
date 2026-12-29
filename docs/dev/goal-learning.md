@@ -45,5 +45,22 @@ Set `enabled = true`, `collect_lessons = true`, and `auto_on_boundaries = true`
 under `[self_improvement]`, configure a learning route, and restart the core.
 `auto_on_boundaries` defaults to `false`.
 
+## Models
+
+Lesson extraction and lesson review can each use their own route, set in
+Settings > Agent roles > Self-improvement or in the config file:
+
+```toml
+[agents.worker.categories.lesson]      # extraction; unset: the worker's `quick` binding
+models = [{ route = "cheap", reasoning_effort = "low" }]
+
+[agents.reviewer.categories.lesson_review]  # review; unset: the reviewer binding
+models = [{ route = "cheap" }]
+```
+
+Extraction uses only the first entry's first route candidate, with no fallback,
+and reads it at startup, so restart the core after changing it. An extraction
+route that does not exist disables learning.
+
 Snapshot, admission, and pipeline failures emit `LearningPipelineFailed` without
 changing the conversation result. Quota and duplicate skips are normal and silent.
