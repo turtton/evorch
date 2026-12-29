@@ -638,7 +638,8 @@ const RECOVER_OWNER: &str = "stop the other core that holds this run, or wait fo
 const RECOVER_OUTCOME: &str = "the unanswered tool calls stay with the host's outcome-unknown record and are not dispatched again; start a new run or thread to continue the work.";
 const RECOVER_FIRST_REQUEST: &str = "the record is left as it is and nothing is sent again; start a new run or thread to continue the work. The checkpoint stays committed and no tool was run again.";
 const RECOVER_REQUEST: &str = "the record is left as it is and nothing is sent again; start a new run or thread to continue the work. No tool was run again.";
-const RECOVER_COMPLETED: &str = "a host summary continues it only at the restart that found it.";
+const RECOVER_COMPLETED: &str =
+    "a host summary continues it only where the host can show they were never returned.";
 
 fn refuse(cause: Cause, reason: impl Into<String>, recovery: &'static str) -> Refusal {
     Refusal {
@@ -1152,7 +1153,7 @@ impl Binding {
         candidate(
             Reason::CompletedBatch,
             format!(
-                "Start a new run or thread to continue; no result is lost and no tool runs again. The {} tool call(s) of its last step finished on the host, but their results never reached its SDK session.",
+                "Start a new run or thread to continue; no result is lost and no tool runs again. The {} tool call(s) of its last step finished on the host; its SDK session cannot be resumed with them.",
                 self.pending.len()
             ),
             RECOVER_COMPLETED,

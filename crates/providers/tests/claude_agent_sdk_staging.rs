@@ -34,8 +34,8 @@ use providers::{
     ToolSpec,
     provider::claude_agent_sdk::{
         ClaudeAgentSdkClient, HostProc, OFFLINE_ACCOUNT_ID, ProcSource, ProcStat, SdkLaunch,
-        SdkSettings, confirm_stopped, install_host_services, live_sessions, release_run,
-        run_copy_dir, suspend_all, suspend_all_confirmed_for_tests, wait_retired,
+        SdkSettings, confirm_stopped, current_refusal, install_host_services, live_sessions,
+        release_run, run_copy_dir, suspend_all, suspend_all_confirmed_for_tests, wait_retired,
     },
 };
 use sandbox::SpawnLedger;
@@ -498,7 +498,7 @@ async fn staging_with_an_unreadable_binding_never_removes_the_adopted_copy() {
 
 use providers::{
     SummaryBoundaryHost,
-    sdk_boundary::{BoundaryFact, SdkBoundary},
+    sdk_boundary::{BoundaryFact, Finding, RestartFact, SdkBoundary, StopPoint},
 };
 
 fn user(text: &str) -> Message {
@@ -1346,5 +1346,131 @@ async fn the_first_request_of_a_restaged_boundary_never_moves_its_session() {
     assert_ne!(binding_session_id(&run_dir), adopted, "a retry moves it");
     assert_eq!(rig.mock.requests().len(), sent + 1);
     release_run(run);
+    wait_retired().await;
+}
+
+// Given: a session stopped with a tool call waiting (a planned stop of its core), a host history
+//        that holds the call's result, and a boundary of a run no restart activated
+// When: the run is asked about it and staged: under another catalog (with a stop record that
+//       proves nothing, so that a stop judgement would keep a hold), with other calls, without the
+//       batch, and as it is
+// Then: the batch is found only for the saved catalog and the very calls; under another catalog
+//       the stage is refused before the stop is judged, keeping no hold and starting nothing;
+//       as it is, a candidate is staged and nothing is sent
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unactivated_completed_batch_is_summarized_only_beside_the_saved_catalog() {
+    const RUN: &str = "f1-unactivated";
+    let rig = Rig::new().await;
+    let mut before = open_held(&rig, RUN).await;
+    suspend_all_confirmed_for_tests().await;
+    let calls: Vec<String> = before[1]
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 1);
+    before.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_call_id: calls[0].clone(),
+            content: vec![providers::ToolResultContent::Text {
+                text: "read".into(),
+            }],
+            is_error: false,
+        }],
+    });
+    let run_dir = Rig::run_dir(RUN);
+    let binding = std::fs::read(run_dir.join("binding.json")).unwrap();
+    let sent = rig.mock.requests().len();
+    let same = after_request(RUN, "a summary stands here", &[]);
+    let mut changed = same.clone();
+    changed.tools[0].description = "Another description of the host tool".into();
+
+    let batch = |calls: &[String]| BoundaryFact::CompletedBatch {
+        calls: calls.to_vec(),
+        stopped_at: StopPoint::ToolsApplied,
+    };
+    let unactivated = || BoundaryFact::Unactivated {
+        restart: RestartFact::default(),
+        evidence: None,
+    };
+    let boundary = |facts| SdkBoundary::new("boundary-u", RUN, facts).unwrap();
+    let other_calls = vec!["toolu_other".to_owned()];
+    for (request, facts, found, case) in [
+        (
+            &same,
+            vec![unactivated(), batch(&calls)],
+            Some(Finding::CompletedBatch),
+            "the saved catalog and calls",
+        ),
+        (
+            &changed,
+            vec![unactivated(), batch(&calls)],
+            None,
+            "another catalog",
+        ),
+        (
+            &same,
+            vec![unactivated(), batch(&other_calls)],
+            None,
+            "other calls",
+        ),
+        (
+            &same,
+            vec![unactivated()],
+            None,
+            "the saved catalog alone is nothing to ask about",
+        ),
+    ] {
+        let asked = rig
+            .client
+            .restart_summary_finding(request, &before, &boundary(facts))
+            .await
+            .unwrap();
+        assert_eq!(asked, found, "{case}");
+    }
+
+    let summary = vec![
+        unactivated(),
+        batch(&calls),
+        BoundaryFact::Compaction {
+            checkpoint: "ckpt-u".into(),
+        },
+    ];
+    let launch = std::fs::read(run_dir.join("launch.json")).unwrap();
+    std::fs::write(run_dir.join("launch.json"), b"not a launch record").unwrap();
+    let error = rig
+        .client
+        .stage_summary_boundary(&changed, &before, &boundary(summary.clone()))
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("only when the saved session was started with the tool catalog sent now"),
+        "{error}"
+    );
+    assert_eq!(current_refusal(RUN), None, "no hold is kept");
+    assert!(!run_dir.join("stage").exists(), "nothing was launched");
+    std::fs::write(run_dir.join("launch.json"), launch).unwrap();
+
+    let candidate = rig
+        .client
+        .stage_summary_boundary(&same, &before, &boundary(summary))
+        .await
+        .unwrap();
+    assert!(run_dir.join("stage").exists());
+    assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+    assert_eq!(
+        std::fs::read(run_dir.join("binding.json")).unwrap(),
+        binding
+    );
+    drop(candidate);
+    release_run(RUN);
     wait_retired().await;
 }

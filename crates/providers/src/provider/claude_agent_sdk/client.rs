@@ -3515,8 +3515,9 @@ async fn stage(
                 } else {
                     // A stage that carries the facts of a refusal this core still holds is a
                     // retry of it.
-                    let retry =
-                        restart.and_then(|_| stop::hold::held_retry(&step.run_id, held_facts));
+                    let retry = restart.and_then(|_| {
+                        stop::hold::held_retry(&step.run_id, held_facts, catalog_only)
+                    });
                     let ((id, digest, finding, sealed_catalog, sent_build), verified) =
                         verify_record(
                             step,
@@ -3540,6 +3541,18 @@ async fn stage(
                                 "the session record is not the one the refused recovery verified",
                             ),
                         ));
+                    }
+                    // Without a restart activation a completed batch is replaced only beside an
+                    // unchanged catalog. Refused before the stop is judged, so that this
+                    // combination keeps no hold.
+                    if catalog_only
+                        && completed.is_some()
+                        && digest.as_deref() != Some(catalog_digest.as_str())
+                    {
+                        return Err(unavailable(format!(
+                            "{}: without a restart activation a completed tool batch is summarized only when the saved session was started with the tool catalog sent now; nothing was sent",
+                            step.run_id
+                        )));
                     }
                     if let (Some(_), Some(run_dir)) = (restart, &run_dir) {
                         // The one place a restart summary is judged for its old session's stop:
@@ -4022,10 +4035,16 @@ fn restart_finding(
     let Ok(Some(binding)) = run_dir.read() else {
         return Ok(None);
     };
-    // A run restored without an activation whose record names the catalog the request sends has
-    // nothing to ask about: neither the bundle nor the transcript copy is read for it.
-    if unactivated && binding.catalog_digest == catalog_digest {
-        return Ok(None);
+    if unactivated {
+        let same_catalog = binding.catalog_digest == catalog_digest;
+        match completed {
+            // A run restored without an activation whose record names the catalog the request
+            // sends has nothing to ask about: neither the bundle nor the transcript copy is read.
+            None if same_catalog => return Ok(None),
+            // Its completed batch is replaced only beside that same catalog.
+            Some(_) if !same_catalog => return Ok(None),
+            _ => {}
+        }
     }
     let judged = judge_with_seal(
         step,
@@ -4039,21 +4058,17 @@ fn restart_finding(
     )?;
     let known = proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some()
         || convert::is_catalog_digest(&binding.catalog_digest);
-    Ok(judged.err().and_then(|refusal| {
-        if unactivated {
-            return refusal.catalog_finding(known);
-        }
-        match completed {
-            Some(calls) => refusal.completed_batch_finding(&binding.pending, calls, known),
-            None => restart_copy_finding(
-                &refusal,
-                &binding,
-                before,
-                restart,
-                catalog_digest,
-                copy_entry,
-            ),
-        }
+    Ok(judged.err().and_then(|refusal| match completed {
+        Some(calls) => refusal.completed_batch_finding(&binding.pending, calls, known),
+        None if unactivated => refusal.catalog_finding(known),
+        None => restart_copy_finding(
+            &refusal,
+            &binding,
+            before,
+            restart,
+            catalog_digest,
+            copy_entry,
+        ),
     }))
 }
 
@@ -6290,8 +6305,8 @@ mod tests {
     }
 
     // Given: every combination of the facts a boundary can declare (both restarts, a sealed
-    //        wait with and without calls, the checkpoint, a member), in the order given and
-    //        reversed
+    //        wait with and without calls, a batch at each stop point, the checkpoint, a member),
+    //        in the order given and reversed
     // When: the boundary is read as the one a summary stages
     // Then: only a host compaction (alone or with a member switch), or a restart (with a sealed wait that
     //       names its calls, or none) and the checkpoint, is a summary boundary, and it names the
@@ -6308,6 +6323,10 @@ mod tests {
             BoundaryFact::CompletedBatch {
                 calls: vec!["toolu_2".into()],
                 stopped_at: crate::sdk_boundary::StopPoint::BeforeModelRequest,
+            },
+            BoundaryFact::CompletedBatch {
+                calls: vec!["toolu_2".into()],
+                stopped_at: crate::sdk_boundary::StopPoint::ToolsApplied,
             },
             BoundaryFact::Compaction {
                 checkpoint: "ckpt-1".into(),
@@ -6362,10 +6381,29 @@ mod tests {
                     assert_eq!(read.checkpoint, "ckpt-1");
                     assert_eq!(read.seal.is_some(), sealed);
                     assert_eq!(read.completed.is_some(), batch);
+                    let applied = has(&|f| {
+                        matches!(
+                            f,
+                            BoundaryFact::CompletedBatch {
+                                stopped_at: crate::sdk_boundary::StopPoint::ToolsApplied,
+                                ..
+                            }
+                        )
+                    });
                     assert_eq!(
                         read.provenance.finding.as_deref(),
-                        batch.then_some("completed_batch:before_model_request")
+                        batch.then_some(if applied {
+                            "completed_batch:tools_applied"
+                        } else {
+                            "completed_batch:before_model_request"
+                        })
                     );
+                    if unactivated && batch {
+                        assert!(
+                            applied,
+                            "an unactivated batch is one stopped right after it"
+                        );
+                    }
                     assert!(!(sealed && batch), "an open wait and a finished batch");
                     assert_eq!(read.restart_copy, restart && !sealed && !batch);
                     assert_eq!(read.catalog_only, unactivated);
@@ -6393,9 +6431,10 @@ mod tests {
             }
         }
         // The compaction alone, the compaction with a member switch (7b), each restart with the
-        // checkpoint, and each with its sealed wait or its finished batch too, and an unactivated
-        // restore with the checkpoint, each read in both orders.
-        assert_eq!(accepted, 18);
+        // checkpoint, and each with its sealed wait or its finished batch (at either stop point)
+        // too, and an unactivated restore with the checkpoint, alone or with the batch stopped
+        // right after it was applied, each read in both orders.
+        assert_eq!(accepted, 24);
     }
 
     // Given: a record, and restart facts that name an old build with and without the token of

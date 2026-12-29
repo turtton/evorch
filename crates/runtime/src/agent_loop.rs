@@ -296,6 +296,12 @@ pub(crate) struct LoopState {
     /// A finished SDK root run that its user continued: the loop summarizes its history into a
     /// new SDK session before its first request.
     pub(crate) sdk_finished: Option<crate::sdk_finished::FinishedPlan>,
+    /// Who woke this restored run, and the safe point its consumed restart intent proved.
+    pub(crate) sdk_wake: crate::sdk_entry::Wake,
+    pub(crate) sdk_safe_stop: Option<crate::checkpoint::CheckpointBoundary>,
+    /// The finished batch a run restored with no activation may ask a host summary for: kept
+    /// apart from the declared boundary, so that only the summary's query and staging see it.
+    pub(crate) unactivated_batch: Option<providers::sdk_boundary::BoundaryFact>,
     /// Per subscription profile, the number of non-system messages up to and including the first
     /// response of its SDK backend that this run adopted into its history. The run owns it, so a
     /// reload of the model cannot lose it; the saved pins carry it.
@@ -460,6 +466,9 @@ impl LoopState {
             resumed: false,
             completed_turn_end: None,
             sdk_finished: None,
+            sdk_wake: Default::default(),
+            sdk_safe_stop: None,
+            unactivated_batch: None,
             first_sdk_ends: std::collections::BTreeMap::new(),
             pending_user_messages: Vec::new(),
             host_input_ledger: std::sync::Mutex::new(host_inputs::HostInputLedger::restored(
@@ -662,6 +671,10 @@ pub(crate) async fn run_agent(
         Some(state) => state.sdk_finished,
         None => None,
     };
+    let (sdk_wake, sdk_safe_stop) = match &restored {
+        Some(state) => (state.sdk_wake, state.sdk_safe_stop),
+        None => (crate::sdk_entry::Wake::Other, None),
+    };
     let sdk_unsent_basis = match &restored {
         Some(state) => state.sdk_unsent_basis,
         None => task.handoff.is_none(),
@@ -833,6 +846,8 @@ pub(crate) async fn run_agent(
     state.benchmark_replay = benchmark_replay;
     state.video.benchmark = benchmark_mode;
     state.recovery_waits = recovery_waits;
+    state.sdk_wake = sdk_wake;
+    state.sdk_safe_stop = sdk_safe_stop;
     state.declare_restored_sdk_boundary();
     state.resumed = is_restored;
     state.completed_turn_end = completed_turn_end;

@@ -38,6 +38,8 @@ mod restored_catalog;
 #[path = "claude_agent_sdk_restart/stop_continue.rs"]
 mod stop_continue;
 mod support;
+#[path = "claude_agent_sdk_restart/unactivated_batch.rs"]
+mod unactivated_batch;
 #[path = "claude_agent_sdk_restart/web_tools.rs"]
 mod web_tools;
 
