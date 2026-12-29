@@ -426,11 +426,11 @@ async fn an_answer_is_queued_until_the_cluster_has_confirmed_it() {
 
 // Given: a lead with a local question group of four, and a lane on a cluster that holds a group
 //        of five lead-addressed questions, each within the limits of `ask_user`; the first remote
-//        question added to the local page would take it past 16 KiB, and the remote group alone
+//        question added to the local page would take it past 24 KiB, and the remote group alone
 //        does not fit one page
 // When: the lead reads `lane_questions` to the end, every page after the first by the cursor the
 //       one before returned
-// Then: every page's tool result body is a success of at most 16 KiB, the cursor never passes a
+// Then: every page's tool result body is a success of at most 24 KiB, the cursor never passes a
 //       question not yet returned, no page repeats one, all nine come back exactly once, and each
 //       keeps its group, position, size, options in order, text and revisions
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -452,7 +452,7 @@ async fn the_questions_of_both_sources_are_paged_within_the_bytes_of_the_result(
         .await;
     let prompt = |n: usize| QuestionPrompt {
         heading: format!("local {n} {}", "h".repeat(100)),
-        body: format!("local body {n} {}", "b".repeat(2000)),
+        body: format!("local body {n} {}", "b".repeat(4000)),
         options: (0..3)
             .map(|o| format!("option {n}.{o} {}", "o".repeat(240)))
             .collect(),
@@ -476,11 +476,11 @@ async fn the_questions_of_both_sources_are_paged_within_the_bytes_of_the_result(
     let remote: Vec<serde_json::Value> = (0..5)
         .map(|n| {
             serde_json::json!({
-                "id": format!("remote-q-{n}"), "group_id": "remote-group", "group_title": format!("remote {}", "t".repeat(2000)),
+                "id": format!("remote-q-{n}"), "group_id": "remote-group", "group_title": format!("remote {}", "t".repeat(4000)),
                 "group_index": n, "group_size": 5,
                 "management_revision": 1, "routing_revision": 3,
                 "heading": format!("remote {n} {}", "h".repeat(100)),
-                "body": format!("remote body {n} {}", "b".repeat(2000)),
+                "body": format!("remote body {n} {}", "b".repeat(4000)),
                 "options": (0..3).map(|o| format!("remote option {n}.{o} {}", "o".repeat(230))).collect::<Vec<_>>(),
                 "blocking": true, "answer": null
             })
@@ -526,7 +526,11 @@ async fn the_questions_of_both_sources_are_paged_within_the_bytes_of_the_result(
         };
         w.core.call(lead, &call_id, "lane_questions", input).await;
         let body = tool_result_text(&w.core.conversation(lead), &call_id);
-        assert!(body.len() <= 16_384, "page {page} is {} bytes", body.len());
+        assert!(
+            body.len() <= 24 * 1024,
+            "page {page} is {} bytes",
+            body.len()
+        );
         let parsed: serde_json::Value = serde_json::from_str(&body)
             .unwrap_or_else(|e| panic!("page {page} is not a success body: {e}: {body}"));
         let items = parsed["questions"].as_array().unwrap();
