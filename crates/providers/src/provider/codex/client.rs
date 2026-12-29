@@ -617,17 +617,9 @@ impl CodexClient {
 /// Why a Kimi or Moonshot model cannot be served by Codex reasoning summaries, shared by the
 /// send and [`ProviderClient::generation_refusal`].
 fn kimi_refusal(model: &str) -> Option<&'static str> {
-    let model_name = model.rsplit('/').next().unwrap_or_default();
-    ["kimi", "moonshot"]
-        .iter()
-        .any(|prefix| {
-            model_name
-                .get(..prefix.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-        })
-        .then_some(
-            "Kimi full thinking requires an openai-compatible or kimi-subscription provider using openai-completions, not Codex reasoning summaries",
-        )
+    config::model_capabilities::reasoning_replay_legacy(model).then_some(
+        "Kimi full thinking requires an openai-compatible or kimi-subscription provider using openai-completions, not Codex reasoning summaries",
+    )
 }
 
 /// `ProviderAuth` は使用せず、セッションの token bundle から認証します。
