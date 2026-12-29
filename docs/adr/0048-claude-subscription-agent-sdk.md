@@ -486,7 +486,7 @@ This approval satisfies "Adding a case requires user approval" in AGENTS.md **fo
 
 **Not yet covered.** No dates are promised. These items keep their current handling; nothing above changes them.
 - **B**: a failed adopt after the restart-summary commit. The intended behaviour is the interruption rule in the 2026-12-22 subsection (the run ends once, with a visible reason). Not yet covered.
-- **E**: re-entry after a core restart. A run whose summary was refused for its stop is an unactivated restore with no planned or cold fact, so Continue cannot re-enter it for the sealed, completed-batch or copy cases (#2043 known gap; #2046 "deferred (E scope, not scheduled)"). Not yet covered.
+- **E**: re-entry after a core restart. A run whose summary was refused for its stop is an unactivated restore with no planned or cold fact, so Continue cannot re-enter it for the sealed, completed-batch or copy cases (#2043 known gap; #2046 "deferred (E scope, not scheduled)"). Not yet covered. The widened case (2) of 2026-12-29 does not change this: the restore that ran consumed the run's stop evidence.
 - **F**: not covered. (The source texts this section was checked against do not define F further.)
 - **G**: first-request-unknown handling. A first SDK request of unknown outcome with no confirmed SDK answer yet can still be continued on a fresh session by a later Continue (#2051 gap G1). Eligible finished roots are now covered by case (5); G remains open elsewhere.
 
@@ -537,6 +537,36 @@ A failed or interrupted step after the mark, even a failed write of the mark its
 - Unit tests: `crates/providers/src/provider/claude_agent_sdk/intent/tests.rs`, `crates/providers/src/provider/claude_agent_sdk/finished/tests.rs` and `crates/runtime/src/sdk_finished/tests.rs`.
 - `claude_agent_sdk_summary/finished_redo.rs` (Continue input): a Continue-started boundary redone once by an explicit Continue.
 - `claude_agent_sdk_summary/finished_lane.rs` (Continue input): Continue on a closed and on a detached lane root; a received lane input kept unchanged when Continue takes up its pending mark.
+
+### Widened case (2): a root's completed batch restored by its user without an activation (2026-12-29)
+
+**Approval.** `qgroup-b85441057f40c6a444243dbcc7f0e47d` (the extension), `question-db28969727dbe74a1d4b37e92f4b7b3b-0` (split; this subsection covers PR-1a only), `question-6b1958a5a3ae7d9ae4f00706519f6314-0` (resume as it stands, else a host summary, else a visible refusal), `qgroup-704d34efa74cc85a8be2d892e6acbfed`, and the entry rule of 2026-12-28 (`qgroup-693f98e64ed6c48ed6e4ea13e8c4e95b`). Implemented in PR #2250.
+
+**Rule.** A root run restored by `chat_restore` with no restart activation takes one host summary on a new SDK session for its completed batch when all of these hold:
+- its user's message, or the user's own Continue with an empty composer (not a deferred one), restores it. A resume without that mark, a runtime wake, a delivery, a retained wait, a parent send and a child are not the user's wake;
+- its restart intent proves `ToolsApplied` on the very snapshot restored, the saved run is still `Checkpoint` and the restore aborts no wait;
+- the last step is a tool batch whose calls all have results, with no open wait;
+- the provider finds that the session cannot be resumed with the batch, and the session was started with the tool catalog sent now.
+
+A record that resumes as it stands is not summarized. An uncommitted boundary is completed first. Anything else keeps its earlier handling.
+
+Only `ToolsApplied` is evidence: the execution that produced the results writes it before returning them, and a record with pending calls is never resumed as it stands. A `BeforeModelRequest` safe point can also be written by a later execution, so it proves nothing.
+
+**The evidence is used up.** It is read before anything is written, under the manual launch, restore and stop gates. Those gates and the single core per configuration directory (ADR 0045) keep another restore or stop out from the read until admission; the admission's compare-and-swap only verifies the predecessor the admission itself read. The durable write that admits the run consumes it: an ordinary admission saves a new intent with no checkpoint, and the recovery Continue of a run that is not a retained wait drops the checkpoint from the successor intent it saves with the snapshot, whoever woke the run. A retained wait keeps its checkpoint. Nothing runs while the stored intent still names the evidence. An intent that cannot be read proves nothing and is logged.
+
+**Retry after a stop refusal.** Within the same core only, the hold keeps the batch and the user's wake retries it, bound to the same calls, order and stop point and to the binding digest verified at the refusal; a changed or unreadable binding spends the refusal. A catalog difference beside the batch is refused before the stop is judged and keeps no hold. After a core restart nothing is held and the evidence has been used up.
+
+**Checks.** The pending calls match the IDs and order of the host's last batch and each has its result; the host history matches the record; no SDK position stands beside the pending calls; no wait is open; profile, account and settings match; the old process tree is gone; the run is neither busy nor being recovered. The transcript copy is neither verified nor reused: pending calls keep it unread, and the new session starts from the host summary.
+
+**Record.** Method `host_summary`; reasons `unactivated`, `completed_batch`, `compaction`; finding `completed_batch:tools_applied`; the old build as in case (4) and the running build as the new one.
+
+**Refusals.** The runtime adds none: a run outside this rule keeps the refusal of its own request. The completed-batch refusal says that the calls finished on the host and that the SDK session cannot be resumed with them, without claiming that the results never reached it. Interruptions follow the 2026-12-22 subsection.
+
+**Cache.** One history-replacement boundary. System, tools and catalog are unchanged; later turns reuse the new prefix.
+
+**Tests.** `crates/runtime/tests/claude_agent_sdk_restart/unactivated_batch.rs` (pinned SDK, input-derived mock cache), `crates/runtime/src/quiesce/stop_evidence_tests.rs`, and unit tests in `runtime` (`sdk_entry`, `deferred_resume`, `sdk_boundary`, `tools_waiting`) and `providers` (staging, boundary and hold tests).
+
+**Not covered** (PR-1b of #2085): parent sends, runs without this evidence, `BeforeModelRequest` safe points, ended runs beyond case (5), and any trigger that is not the user's.
 
 ## Pin update and bounded live check (2026-12-24, PR #2023)
 
