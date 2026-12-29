@@ -4565,6 +4565,8 @@ enum Position {
 
 /// Why a batch outside the catalog is not held. The order is the priority: the first one is
 /// what the run's terminal reason names, the diagnostic names all of them.
+/// [`Self::MixedBatch`] stands alone: that batch is refused before the hold is judged, and its
+/// diagnostic counts and names only its calls outside the catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HoldBlock {
     UnverifiedBuild,
@@ -4572,6 +4574,7 @@ enum HoldBlock {
     BoundaryUnconfirmed,
     NoConfirmedPosition,
     ConsecutiveLimit,
+    MixedBatch,
 }
 
 impl HoldBlock {
@@ -4582,6 +4585,7 @@ impl HoldBlock {
             Self::BoundaryUnconfirmed => "boundary_unconfirmed",
             Self::NoConfirmedPosition => "no_confirmed_position",
             Self::ConsecutiveLimit => "consecutive_limit",
+            Self::MixedBatch => "mixed_batch",
         }
     }
 }
@@ -4902,6 +4906,31 @@ fn report_foreign(
     }
 }
 
+/// The step of a run's finished inference. A refused mixed batch is reported first, so that the
+/// names outside the catalog can be read from the record; the refusal itself is unchanged.
+fn step_of_answer(
+    run_id: &str,
+    content: &[serde_json::Value],
+    stop_reason: Option<&str>,
+    usage: &serde_json::Value,
+    tools: &[crate::ToolSpec],
+    policy: &ForeignPolicy<'_>,
+) -> Result<convert::Step, ProviderError> {
+    convert::step_of_run(content, stop_reason, usage, tools).map_err(|refused| {
+        if !refused.mixed.is_empty() {
+            report_foreign(
+                run_id,
+                policy,
+                "refused",
+                &[HoldBlock::MixedBatch],
+                &refused.mixed,
+                tools,
+            );
+        }
+        refused.error
+    })
+}
+
 /// A rejected batch whose result the bridge has yet to report: nothing but that report (and the
 /// plan window's observation) may come from the session until it does.
 struct AwaitingRejection {
@@ -5080,7 +5109,14 @@ async fn pump(
                     )
                     .into());
                 }
-                let step = convert::step_of_run(&content, stop_reason.as_deref(), &usage, tools)?;
+                let step = step_of_answer(
+                    run_id,
+                    &content,
+                    stop_reason.as_deref(),
+                    &usage,
+                    tools,
+                    &foreign,
+                )?;
                 if !step.foreign.is_empty() {
                     let blocks = foreign.facts.blocks();
                     if !blocks.is_empty() {
@@ -7091,6 +7127,80 @@ mod tests {
         assert!(line.contains("reason=consecutive_limit"), "{line}");
         assert!(line.contains(" call8=bare:t7 more=4"), "{line}");
         assert!(!line.contains("call9="), "{line}");
+    }
+
+    // Given: a batch of a host call and more calls outside the catalog than a diagnostic names,
+    // one of them with a long name, and a batch refused for its shape only
+    // When: the run's step is built
+    // Then: both are refused with the text of before; only the mixed one is told to the bus,
+    // once, with the bounded names outside the catalog and no host call, input or ID
+    #[test]
+    fn a_refused_mixed_batch_names_only_its_calls_outside_the_catalog() {
+        let bus = EventBus::new(16);
+        let mut events = bus.subscribe();
+        let policy = ForeignPolicy {
+            facts: facts(Origin::Live, InputKind::Turn, Position::Confirmed),
+            catalog_digest: "0123456789abcdef",
+            bus: Some(&bus),
+        };
+        let tools = [tool("read")];
+        let call = |id: &str, name: &str| {
+            json!({"type": "tool_use", "id": id, "name": name,
+                   "input": {"path": "/secret/input"}})
+        };
+        let refused = |content: &[serde_json::Value]| {
+            step_of_answer(
+                "run-1",
+                content,
+                Some("tool_use"),
+                &json!({}),
+                &tools,
+                &policy,
+            )
+            .expect_err("refused")
+            .to_string()
+        };
+
+        let long = "n".repeat(200);
+        let mut mixed = vec![
+            call("toolu_0", "mcp__evorch__read"),
+            call("toolu_1", "Bash"),
+            call("toolu_2", &long),
+        ];
+        mixed.extend((3..11).map(|n| call(&format!("toolu_{n}"), &format!("t{n}"))));
+        assert_eq!(
+            refused(&mixed),
+            "request failed: Claude Agent SDK backend: a tool batch mixes calls of the host \
+             catalog with calls outside it"
+        );
+        let shape = refused(&[call("toolu_1", "Bash"), call("toolu_1", "Task")]);
+        assert!(shape.contains("not of the shape"), "{shape}");
+
+        let details: Vec<String> = events
+            .drain_pending_snapshot()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                event_bus::EventKind::Diagnostic(diagnostic) => {
+                    assert_eq!(
+                        diagnostic.code,
+                        event_bus::event::diagnostic_codes::PROVIDER_TOOL_OUTSIDE_CATALOG
+                    );
+                    assert_eq!(diagnostic.run_id.as_deref(), Some("run-1"));
+                    Some(diagnostic.detail)
+                }
+                _ => None,
+            })
+            .collect();
+        let cut = format!("{}~", "n".repeat(DIAGNOSTIC_NAME_BYTES - 1));
+        assert_eq!(
+            details,
+            [format!(
+                "outcome=refused reason=mixed_batch origin=live input=turn position=confirmed \
+                 streak=0 build=pinned catalog=0123456789ab tools=1 calls=10 \
+                 call1=builtin:Bash call2=bare:{cut} call3=bare:t3 call4=bare:t4 \
+                 call5=bare:t5 call6=bare:t6 call7=bare:t7 call8=bare:t8 more=2"
+            )]
+        );
     }
 
     /// The text the run ends with for a provider error, as the runtime composes it for one
