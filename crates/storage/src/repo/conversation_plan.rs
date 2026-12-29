@@ -796,6 +796,27 @@ fn tree_page_in(
     })
 }
 
+/// A task's title and status in `thread_id`'s plan. Begins no transaction, unlike [`task`], so a
+/// caller's transaction or read snapshot covers it.
+pub(crate) fn plan_node(
+    conn: &Connection,
+    thread_id: &str,
+    task_id: &str,
+) -> Result<Option<(String, Option<PlanTaskStatus>)>, StorageError> {
+    let Some(plan) = plan_row(conn, thread_id)? else {
+        return Ok(None);
+    };
+    conn.query_row(PLAN_NODE_SQL, params![plan.plan_id, task_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })
+    .optional()?
+    .map(|(title, status)| Ok((title, status_of(status)?)))
+    .transpose()
+}
+
+pub(crate) const PLAN_NODE_SQL: &str =
+    "SELECT title, status FROM conversation_plan_nodes WHERE plan_id = ?1 AND task_id = ?2";
+
 pub(crate) fn task(
     conn: &Connection,
     thread_id: &str,

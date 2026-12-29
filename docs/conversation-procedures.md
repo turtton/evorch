@@ -231,7 +231,11 @@ prompt, brief and every other field stay readable at their old refs. Only its to
 `plan_task_id`, which is an ID of the caller's plan, is left out, and the refusal
 result of a named ID that the plan could not take is treated as plan output. A
 `plan_task_id` written inside the prompt or another object is the caller's own
-text and stays. The check is made when history is
+text and stays. An `ask_user` call follows the same rule for its `refs`: a
+`plan_task` element, any element with a `task_id` or without another known kind,
+and a `refs` value that is not an array are left out; its questions and its other
+refs stay readable, and the refusal result of a `plan_task` ref is treated as plan
+output. The check is made when history is
 read, not by who owns the plan, so an owning root also cannot get its plan back
 through these tools; it calls `plan_read`.
 
@@ -249,7 +253,7 @@ through these tools; it calls `plan_read`.
   (4096 bytes), so no half-read JSON is ever searched for the key. A `delegate` or `lane_open`
   call is therefore one ordinary block, with its position, call ID and prompt,
   found by what it says and read in full through its ref. The index rows are a
-  derived copy: raising the extractor version (now 3) makes every row of the
+  derived copy: raising the extractor version (now 4) makes every row of the
   earlier version count as not current, so it adds no hit, count or snippet,
   until the writer extracts the run again from the unchanged saved messages.
   Saved messages, their revisions and provenance, and existing guarded refs are

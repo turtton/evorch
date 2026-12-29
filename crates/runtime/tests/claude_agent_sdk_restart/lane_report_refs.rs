@@ -87,7 +87,7 @@ fn change_catalog(change: Change, tools: &mut Vec<providers::ToolSpec>) {
 
 /// The authority a lane root is restored under: its scope is the lane's, and its model is the
 /// Orchestrator route's, as the lane started it.
-fn lane_config() -> RunConfig {
+pub(super) fn lane_config() -> RunConfig {
     RunConfig {
         model_preference: None,
         lane_scope: Some(event_bus::LaneScope::Lane),
@@ -95,15 +95,19 @@ fn lane_config() -> RunConfig {
     }
 }
 
-struct Lane {
-    run: RunId,
-    id: String,
-    thread: String,
+pub(super) struct Lane {
+    pub(super) run: RunId,
+    pub(super) id: String,
+    pub(super) thread: String,
 }
 
-/// A lane in the rig's ledger whose root the runtime starts the way it recovers an unstarted
-/// lane; returns once the root has answered the brief.
-async fn start_lane(rig: &Rig, events: &mut event_bus::EventReceiver) -> Lane {
+/// A lane in the rig's ledger, led by `origin_thread`, whose root the runtime starts the way it
+/// recovers an unstarted lane; returns once the root has answered the brief.
+pub(super) async fn start_lane(
+    rig: &Rig,
+    events: &mut event_bus::EventReceiver,
+    origin_thread: &str,
+) -> Lane {
     let handle = rig.db.as_ref().unwrap().handle();
     let run = rig.runtime.reserve_run_id();
     let (id, thread) = (format!("lane-{run}"), format!("lane-thread-{run}"));
@@ -111,7 +115,7 @@ async fn start_lane(rig: &Rig, events: &mut event_bus::EventReceiver) -> Lane {
         .create_lane(storage::lanes::NewLane {
             lane_id: id.clone(),
             thread_id: thread.clone(),
-            origin_thread_id: "origin-thread".into(),
+            origin_thread_id: origin_thread.into(),
             origin_run_id: "origin-run".into(),
             creation_key: "lane-report-refs".into(),
             brief: event_bus::lane::LaneBrief {
@@ -223,7 +227,7 @@ async fn lane_report_change(cold: bool, kind: Change) {
     let change = move |tools: &mut Vec<providers::ToolSpec>| change_catalog(kind, tools);
     let rig = wrapped(Some(kind), instructions.clone()).await;
     let mut events = rig.bus.subscribe();
-    let lane = start_lane(&rig, &mut events).await;
+    let lane = start_lane(&rig, &mut events, "origin-thread").await;
     let (run, thread) = (lane.run, lane.thread.as_str());
     let prompt = format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#);
     let captured_pins = std::cell::RefCell::new(Vec::new());
@@ -270,7 +274,11 @@ async fn lane_report_change(cold: bool, kind: Change) {
                 executed: 1,
                 next_process: &next_process,
                 change: &change,
-                lane: Some(LaneRoot { run, thread }),
+                lane: Some(LaneRoot {
+                    run,
+                    thread,
+                    lane_scope: true,
+                }),
             },
             Ack::Seen,
         )

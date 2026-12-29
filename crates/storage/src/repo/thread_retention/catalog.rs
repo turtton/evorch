@@ -206,6 +206,16 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
     ("assistant_references", ReclaimRun, "approved references"),
     ("user_questions", ReclaimRun, "questions asked by the run"),
     ("user_question_links", ReclaimRun, "question recipients"),
+    (
+        "user_question_refs",
+        ReclaimRun,
+        "follows its question through ON DELETE CASCADE",
+    ),
+    (
+        "user_question_supersessions",
+        ReclaimRun,
+        "follows its question through ON DELETE CASCADE",
+    ),
     ("conversation_blocks", ReclaimRun, "search index text"),
     ("thread_index_runs", ReclaimRun, "ends as a deleted row"),
     (

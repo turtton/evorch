@@ -371,8 +371,16 @@ pub(super) fn run_writer_with_index(
                 record_event_failure(&mut state, &result);
                 let _ = reply.send(result);
             }
-            Ok(Command::CreateUserQuestions(questions, reply)) => {
-                let result = crate::repo::user_questions::create_batch(&state.conn, &questions);
+            Ok(Command::CreateUserQuestionGroup(questions, extras, reply)) => {
+                let result =
+                    crate::system_time_to_ns(std::time::SystemTime::now()).and_then(|now| {
+                        crate::repo::user_questions::create_group(
+                            &state.conn,
+                            &questions,
+                            extras.as_deref(),
+                            now,
+                        )
+                    });
                 let _ = reply.send(result);
             }
             Ok(Command::BindUserQuestions(source, target, ids, reply)) => {

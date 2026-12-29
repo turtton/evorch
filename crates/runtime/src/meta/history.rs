@@ -63,10 +63,10 @@ pub(super) fn read(state: &LoopState, input: Value) -> DispatchResult {
     }
 }
 
-/// Replaces plan tool input and output, results whose tool is unknown and the refusal of a
-/// `plan_task_id` with a placeholder, and drops the top-level `plan_task_id` from a `delegate`
-/// call, which keeps its prompt and every other field. Records are kept, so offsets, counts and
-/// the other records read exactly as before.
+/// Replaces plan tool input and output, results whose tool is unknown and the refusal of a named
+/// plan task with a placeholder, and drops the plan task a `delegate` or `ask_user` call names,
+/// which keeps every other field. Records are kept, so offsets, counts and the other records read
+/// exactly as before.
 fn hide_plan_io(records: &mut [Value]) {
     let mut tools: HashMap<String, Option<String>> = HashMap::new();
     for content in records.iter().map(|record| &record["content"]) {
@@ -538,6 +538,59 @@ mod tests {
         // The saved messages are what they were.
         assert_eq!(saved, serde_json::to_string(&history).unwrap());
         assert!(saved.contains("PLANLINK-ID"));
+    }
+
+    #[test]
+    fn an_ask_user_call_loses_its_plan_ref_and_the_refusal_of_one_is_replaced_in_place() {
+        use providers::{ContentBlock, Message, Role, ToolResultContent};
+        let call = |id: &str, refs: Value| ContentBlock::ToolUse {
+            id: id.into(),
+            name: "ask_user".into(),
+            input: json!({"title": "ASKTITLE", "refs": refs}),
+        };
+        let result = |id: &str, text: String| ContentBlock::ToolResult {
+            tool_call_id: id.into(),
+            content: vec![ToolResultContent::Text { text }],
+            is_error: true,
+        };
+        let task = json!({"kind": "plan_task", "task_id": "PLANREF-ID"});
+        let artifact = json!({"kind": "artifact", "id": "artifact-kept"});
+        let history = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    call("a0", json!([task, artifact])),
+                    call("a1", task.clone()),
+                    call("a2", json!([{"kind": "run", "task_id": "PLANREF-ID"}])),
+                ],
+            },
+            Message {
+                role: Role::User,
+                content: vec![
+                    result(
+                        "a0",
+                        format!(
+                            "{} 1 cannot be used: PLANREF-REFUSAL",
+                            crate::meta::ASK_PLAN_REF_REFUSAL
+                        ),
+                    ),
+                    result("a1", "invalid arguments: refs".into()),
+                    result("a2", "invalid arguments: refs[0]".into()),
+                ],
+            },
+        ];
+        let mut records = crate::continuity::evidence_records(&history);
+        hide_plan_io(&mut records);
+        let content = |index: usize| records[index]["content"].clone();
+        assert_eq!(records.len(), 6);
+        assert_eq!(content(0)["input"]["refs"], json!([artifact]));
+        for index in [1, 2] {
+            assert_eq!(content(index)["input"], json!({"title": "ASKTITLE"}));
+        }
+        assert_eq!(content(3)["type"], "omitted");
+        assert_eq!(content(4)["content"][0]["text"], "invalid arguments: refs");
+        let shown = serde_json::to_string(&records).unwrap();
+        assert!(!shown.contains("PLANREF"), "{shown}");
     }
 
     #[test]

@@ -3765,10 +3765,11 @@ async fn after_the_second_boundary(
     assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
 
-/// The window at which the proactive threshold (0.75) is 9,000 estimated tokens: the requests
+/// The window at which the proactive threshold (0.75) is 9,369 estimated tokens: the requests
 /// of the long read call stay below it, the input after the call is above it (measured on this
-/// rig: 8.6k, then 9.7k), and the run measures below it again once the first checkpoint is made.
-const REPEAT_WINDOW: u64 = 12_000;
+/// rig: 8.6k, then 9.7k, before the `ask_user` definition grew by 1,474 bytes, 369 tokens, which
+/// the threshold includes), and the run measures below it again once the first checkpoint is made.
+const REPEAT_WINDOW: u64 = 12_492;
 
 // Given: a chat served by the SDK backend whose context crosses the automatic threshold at a
 //        turn boundary, falls below it after the checkpoint (which re-arms the trigger) and
@@ -4865,11 +4866,12 @@ async fn a_run_restored_before_b_was_sent_builds_the_same_b_with_the_batch_drawn
 }
 
 /// The window at which the hard-window retry is tested in the middle of a turn (threshold 0.75:
-/// 9,000). After the first checkpoint (a manual one, which carries the long read's row) the
+/// about 9,277). After the first checkpoint (a manual one, which carries the long read's row) the
 /// context stays above the threshold and below the window at every request until the read that
 /// takes the turn over the window: the request that starts that turn estimates below the window,
-/// the request that follows its tool result above it.
-const MID_TURN_WINDOW: u64 = 12_000;
+/// the request that follows its tool result above it. The window includes the 369 tokens (1,474
+/// bytes) the `ask_user` definition grew by.
+const MID_TURN_WINDOW: u64 = 12_369;
 
 /// The older long input (kept above the threshold and below the window) that the retry's
 /// checkpoint leaves out.

@@ -43,6 +43,18 @@ impl QuestionDelivery {
     }
 }
 
+/// Replaces a cached question without taking it back. A creation publishes its pending copy
+/// after its commit, so an answer can be cached first; a terminal state is final and a
+/// routing revision only grows.
+fn merge_question(cached: &mut UserQuestion, incoming: &UserQuestion) {
+    if (cached.is_terminal() && !incoming.is_terminal())
+        || incoming.routing_revision < cached.routing_revision
+    {
+        return;
+    }
+    cached.clone_from(incoming);
+}
+
 impl AgentRuntime {
     /// Refreshed at durable question mutations and run admission, not on wakes.
     pub(crate) fn cache_wait_question(&self, question: &UserQuestion) {
@@ -53,13 +65,13 @@ impl AgentRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for questions in state.wait_questions.values_mut() {
             if let Some(old) = questions.iter_mut().find(|q| q.id == question.id) {
-                *old = question.clone();
+                merge_question(old, question);
             }
         }
         if let Ok(run) = question.run_id.parse() {
             let questions = state.wait_questions.entry(run).or_default();
             if let Some(old) = questions.iter_mut().find(|q| q.id == question.id) {
-                *old = question.clone();
+                merge_question(old, question);
             } else {
                 questions.push(question.clone());
             }

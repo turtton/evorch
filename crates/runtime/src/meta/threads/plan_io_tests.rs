@@ -735,3 +735,127 @@ fn a_leaf_named_by_a_lane_open_is_dropped_but_its_brief_and_neighbouring_results
         assert!(read.contains(kept), "{kept}: {read}");
     }
 }
+
+const REF_TASK: &str = "PLANREFCANARY-t4";
+
+fn ask_call(id: &str, title: &str, refs: Value) -> ContentBlock {
+    call_use(
+        id,
+        "ask_user",
+        json!({"title": title, "questions": [{"heading": "Scope", "body": "ASKBODY which?"}], "refs": refs}),
+    )
+}
+
+/// The calls of X1: a valid plan ref beside an artifact, a plan ref with an extra field, a
+/// numeric task ID, a task the plan lacks, `refs` that is not an array, and an artifact element
+/// carrying a task ID. The refusals are the ones `ask_user` answers with.
+fn asker() -> Vec<Message> {
+    let task = json!({"kind": "plan_task", "task_id": REF_TASK});
+    let artifact = json!({"kind": "artifact", "id": "artifact-VISIBLEREF"});
+    let shape = "invalid arguments: ask_user input does not match the schema at refs[0]";
+    let plan = format!(
+        "{} 1 cannot be used: it does not name a task of this conversation's plan PLANREFREFUSAL",
+        crate::meta::ASK_PLAN_REF_REFUSAL
+    );
+    vec![
+        user(vec![text("ORDINARYTEXT kickoff asker")]),
+        assistant(vec![
+            ask_call("a0", "TITLE-0", json!([task, artifact])),
+            ask_call(
+                "a1",
+                "TITLE-1",
+                json!([{"kind": "plan_task", "task_id": REF_TASK, "extra": 1}]),
+            ),
+            ask_call(
+                "a2",
+                "TITLE-2",
+                json!([{"kind": "plan_task", "task_id": 80_417_263}]),
+            ),
+            ask_call("a3", "TITLE-3", json!([task])),
+            ask_call("a4", "TITLE-4", task.clone()),
+            ask_call(
+                "a5",
+                "TITLE-5",
+                json!([{"kind": "artifact", "task_id": REF_TASK}, artifact]),
+            ),
+        ]),
+        user(vec![
+            call_result("a0", "ASKOK-0", false),
+            call_result("a1", shape, true),
+            call_result("a2", shape, true),
+            call_result("a3", &plan, true),
+            call_result("a4", shape, true),
+            call_result("a5", shape, true),
+        ]),
+    ]
+}
+
+#[test]
+fn a_task_named_by_an_ask_user_ref_is_in_none_of_the_thread_tools() {
+    let f = Fixture::new();
+    f.thread("lead", Some(f.project.path()), "run-600", |_| {});
+    f.native_run("run-600", Some("lead"), None, asker());
+    f.native_run(
+        "run-601",
+        None,
+        Some("run-600"),
+        vec![user(vec![text("BRIEFTEXT child")])],
+    );
+    f.index("run-600");
+    f.index("run-601");
+    let who: Who<'_> = ("run-601", Some("lead"), Some(f.project.path()));
+    let call = |tool: &str, input: Value| f.call(who, tool, input).unwrap();
+    let search = |query: &str| {
+        call(
+            "thread_search",
+            json!({"query": query, "kinds": ["tool_use", "tool_result"]}),
+        )
+    };
+    let hidden = [REF_TASK, "PLANREFCANARY", "80417263", "PLANREFREFUSAL"];
+    for query in hidden {
+        assert_eq!(count(&search(query)), 0, "{query}");
+        let grep = call("thread_grep", json!({"thread": "lead", "pattern": query}));
+        assert_eq!(grep["total_hits"], 0, "{query}: {grep}");
+    }
+    // Every call stays a block of its own, with its questions and its other refs.
+    assert_eq!(count(&search("ASKBODY")), 6);
+    assert_eq!(count(&search("VISIBLEREF")), 2);
+    let read = call("thread_read", json!({"thread": "lead", "view": "messages"})).to_string();
+    let mut reads = vec![read.clone()];
+    for at in 0..6 {
+        reads.push(
+            call(
+                "thread_read",
+                json!({"thread":"lead","view":"messages","around":format!("run-600#1.{at}"),"before":1,"after":8}),
+            )
+            .to_string(),
+        );
+    }
+    for shown in &reads {
+        for value in hidden {
+            assert!(!shown.contains(value), "{value}: {shown}");
+        }
+    }
+    for kept in [
+        "TITLE-0",
+        "TITLE-5",
+        "VISIBLEREF",
+        "ASKOK-0",
+        "schema at refs[0]",
+    ] {
+        assert!(read.contains(kept), "{kept}: {read}");
+    }
+    let snippets: Vec<String> = search("TITLE-3")["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|thread| thread["snippets"].to_string())
+        .collect();
+    assert!(!snippets.concat().contains(REF_TASK), "{snippets:?}");
+    // The saved messages are what they were.
+    let saved = f
+        .store()
+        .restore_record("run-600".parse().unwrap())
+        .unwrap();
+    assert!(saved.unwrap().messages_json.contains(REF_TASK));
+}
