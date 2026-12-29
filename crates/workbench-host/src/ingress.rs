@@ -70,6 +70,8 @@ pub struct CommandHost {
     pub(crate) federation: bool,
     /// How a user's send waits for a held sidebar lock (see [`crate::send_lock`]).
     send_lock_wait: std::sync::Arc<dyn crate::send_lock::SendLockWait>,
+    /// Always `None` outside tests; see [`crate::refs`].
+    pub(crate) ref_hook: crate::refs::RefHook,
 }
 
 /// What the handshake reports about the host, read without taking the host lock.
@@ -528,7 +530,14 @@ impl CommandHost {
             receipts: Receipts::default(),
             projects: Box::new(StaticProjects::default()),
             send_lock_wait: std::sync::Arc::new(crate::send_lock::Sleep),
+            ref_hook: None,
         }
+    }
+
+    /// Acts in the middle of a reference resolution.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_ref_hook_for_test(&mut self, hook: crate::refs::RefHook) {
+        self.ref_hook = hook;
     }
 
     /// Replaces how a user's send waits for the sidebar lock.

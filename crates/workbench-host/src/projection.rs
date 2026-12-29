@@ -1,6 +1,7 @@
 //! Core-local read projection and its single publication boundary.
 use crate::{
     queries::{self, Bodies, Models, Pager},
+    refs::{RefRead, ReportRefs},
     subscriptions::{self, Subscriber, Subscription, SubscriptionLimits},
 };
 use event_bus::{EventKind, RecvError};
@@ -1773,8 +1774,12 @@ impl Projection {
     ) -> Result<QuestionsReply, WorkbenchError> {
         let q = match q {
             QuestionsQuery::ListQuestions(q) => q,
-            QuestionsQuery::GetQuestionGroupContext(context) => {
-                return self.question_group_context(context);
+            // Reads artifact files, so the host prepares it with `prepare_ref_query`.
+            QuestionsQuery::GetQuestionGroupContext(_) => {
+                return Err(queries::error(
+                    ErrorCode::Internal,
+                    "question group context runs outside the host lock",
+                ));
             }
             QuestionsQuery::GetLegacyPendingQuestions(legacy) => {
                 return self.legacy_pending_questions(query, legacy);
@@ -1836,10 +1841,13 @@ impl Projection {
 
     /// The lane reports around one question group. Only a group the user can see is
     /// readable: one that waits on a lead, or belongs to another conversation, is unknown here.
-    fn question_group_context(
+    /// The references of the reports are read in the same snapshot and are still to be
+    /// resolved; the second value holds them, one per report.
+    pub(crate) fn question_group_context_parts(
         &self,
         context: &QuestionGroupContextQuery,
-    ) -> Result<QuestionsReply, WorkbenchError> {
+        request: &mut RefRead<'_>,
+    ) -> Result<(QuestionGroupContextView, Vec<ReportRefs>), WorkbenchError> {
         let visible = self.with_models(|m| {
             Ok(m.questions.values().any(|view| {
                 view.group.id == context.group_id
@@ -1853,23 +1861,32 @@ impl Projection {
                 "unknown question group",
             ));
         }
-        let reports = self
-            .runtime
-            .with_storage_reader(|db| db.question_group_reports(context.group_id.as_str()))
-            .map_err(queries::storage_error)?
-            .flatten();
-        let unreadable_reports = reports.as_ref().map_or(0, |found| {
-            u32::try_from(found.unreadable.len()).unwrap_or(u32::MAX)
-        });
-        let reports = reports
-            .map(|found| {
-                let lane_thread = ThreadId::new(&found.lane_thread_id).ok();
-                found
-                    .reports
-                    .into_iter()
-                    .filter_map(|row| {
-                        Some(QuestionContextReport {
-                            lane_thread: lane_thread.clone()?,
+        let mut view = QuestionGroupContextView {
+            group: context.group_id.clone(),
+            reports: Vec::new(),
+            unreadable_reports: 0,
+        };
+        let mut refs = Vec::new();
+        self.runtime
+            .with_storage_reader(|db| {
+                // One snapshot: the reports and what they refer to are one commit.
+                db.read_snapshot(|db| {
+                    let Some(found) = db.question_group_reports(context.group_id.as_str())? else {
+                        return Ok(());
+                    };
+                    view.unreadable_reports =
+                        u32::try_from(found.unreadable.len()).unwrap_or(u32::MAX);
+                    let Ok(lane_thread) = ThreadId::new(&found.lane_thread_id) else {
+                        return Ok(());
+                    };
+                    for row in found.reports.into_iter().take(MAX_QUESTION_CONTEXT_REPORTS) {
+                        refs.push(request.report(
+                            db,
+                            &found.lane_thread_id,
+                            &row.report.artifact_refs,
+                        )?);
+                        view.reports.push(QuestionContextReport {
+                            lane_thread: lane_thread.clone(),
                             seq: Sequence(row.report.report_seq),
                             placement: if row.after {
                                 QuestionContextPlacement::After
@@ -1881,17 +1898,16 @@ impl Projection {
                             created_at: UnixMillis(
                                 (row.report.created_at_ns.max(0) / 1_000_000) as u64,
                             ),
-                        })
-                    })
-                    .take(MAX_QUESTION_CONTEXT_REPORTS)
-                    .collect()
+                            // Filled once the artifact files were checked.
+                            refs: Vec::new(),
+                            unreadable_refs: 0,
+                        });
+                    }
+                    Ok(())
+                })
             })
-            .unwrap_or_default();
-        Ok(QuestionsReply::GroupContext(QuestionGroupContextView {
-            group: context.group_id.clone(),
-            reports,
-            unreadable_reports,
-        }))
+            .map_err(queries::storage_error)?;
+        Ok((view, refs))
     }
 
     /// The approval input is read by the host, which owns the registry check.

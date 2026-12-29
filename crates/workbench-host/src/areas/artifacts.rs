@@ -2,7 +2,49 @@
 mod content;
 use super::browser::renderer::RendererOwner;
 pub(crate) use content::{metadata, not_found, preview_html, storage_error};
+use std::path::Path;
 use std::sync::Arc;
+use workbench_protocol::errors::WorkbenchError;
+use workbench_protocol::ids::ProjectId;
+use workbench_protocol::namespaces::artifacts::ArtifactRef;
+
+/// Whether `stored` is a thread of `project`, whose directory is `root`.
+pub(crate) fn thread_matches(
+    root: Option<&Path>,
+    project: &ProjectId,
+    stored: &storage::threads::ThreadRow,
+) -> bool {
+    root.is_some_and(|root| {
+        stored.project_id.as_deref() == Some(project.as_str())
+            && stored.project_root.as_deref().map(Path::new) == Some(root)
+    })
+}
+
+/// The stored record of `reference`, held against its claim and its index row. Reads only the
+/// artifact's files; `before_load` runs right before the read.
+pub(crate) fn check_record(
+    store: &runtime::artifacts::ArtifactStore,
+    reference: &ArtifactRef,
+    indexed: &storage::artifact_refs::ArtifactRef,
+    before_load: impl FnOnce(),
+) -> Result<runtime::artifacts::ArtifactRecord, WorkbenchError> {
+    before_load();
+    let record = store
+        .load(&reference.artifact_id)
+        .map_err(|_| not_found())?;
+    if record.artifact_id != reference.artifact_id
+        || record.sha256 != reference.digest
+        || record.thread_id.as_deref() != Some(reference.thread.as_str())
+        || indexed
+            .run_id
+            .as_ref()
+            .is_some_and(|run| run != &record.run_id)
+        || !content::supported_type(&record)
+    {
+        return Err(not_found());
+    }
+    Ok(record)
+}
 
 #[derive(Default)]
 pub struct ArtifactsArea {
@@ -28,24 +70,8 @@ impl ArtifactsArea {
         if indexed.sha256 != reference.digest {
             return Err(not_found());
         }
-        let record = self
-            .store
-            .as_ref()
-            .ok_or_else(storage_error)?
-            .load(&reference.artifact_id)
-            .map_err(|_| not_found())?;
-        if record.artifact_id != reference.artifact_id
-            || record.sha256 != reference.digest
-            || record.thread_id.as_deref() != Some(reference.thread.as_str())
-            || indexed
-                .run_id
-                .as_ref()
-                .is_some_and(|run| run != &record.run_id)
-            || !content::supported_type(&record)
-        {
-            return Err(not_found());
-        }
-        Ok(record)
+        let store = self.store.as_ref().ok_or_else(storage_error)?;
+        check_record(store, reference, &indexed, || {})
     }
 
     pub(crate) fn read_content(

@@ -75,25 +75,68 @@
         "latest_report": {
           "artifact_refs": [
             {
-              "id": "artifact-0123456789abcdef0123456789abcdef",
-              "kind": "artifact"
+              "claim": {
+                "id": "artifact-0123456789abcdef0123456789abcdef",
+                "kind": "artifact"
+              },
+              "resolution": {
+                "metadata": {
+                  "byte_len": 7,
+                  "media_type": "text/html",
+                  "reference": {
+                    "artifact_id": "artifact-0123456789abcdef0123456789abcdef",
+                    "digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "project": "p1",
+                    "thread": "thread-2"
+                  },
+                  "title": "report"
+                },
+                "state": "artifact"
+              }
             },
             {
-              "kind": "pull_request",
-              "number": "1930",
-              "repo": "turtton/evorch"
+              "claim": {
+                "kind": "pull_request",
+                "number": "1930",
+                "repo": "turtton/evorch"
+              },
+              "resolution": {
+                "card": {
+                  "base_branch": "main",
+                  "checks": "pending",
+                  "fetch_failed": true,
+                  "head_branch": "feature",
+                  "link_revision": "2",
+                  "pull_request": {
+                    "host": "github.com",
+                    "number": "1930",
+                    "provider": "github",
+                    "repository": "turtton/evorch"
+                  },
+                  "review": "review_required",
+                  "state": "open",
+                  "title": "a change"
+                },
+                "state": "pull_request"
+              }
             },
             {
-              "kind": "path",
-              "path": "out/report.html"
+              "claim": {
+                "kind": "path",
+                "path": "out/report.html"
+              }
             },
             {
-              "kind": "url",
-              "url": "https://example.test/pull/1"
+              "claim": {
+                "kind": "url",
+                "url": "https://example.test/pull/1"
+              }
             },
             {
-              "kind": "text",
-              "text": "artifact:one"
+              "claim": {
+                "kind": "text",
+                "text": "artifact:one"
+              }
             }
           ],
           "brief_revision": "1",
@@ -102,7 +145,8 @@
           "needs_human": false,
           "seq": "4",
           "status": "ready",
-          "summary": "done"
+          "summary": "done",
+          "unreadable_refs": 1
         },
         "ready": {
           "brief_changed_since": true,

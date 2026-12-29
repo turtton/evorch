@@ -38,6 +38,7 @@ pub mod projects;
 pub mod provenance;
 pub mod queries;
 pub mod receipts;
+mod refs;
 pub mod scratch_archive;
 pub mod send_lock;
 mod setup;
@@ -48,4 +49,7 @@ pub mod thread_retention;
 pub use ingress::CommandHost;
 /// The Q1 leaf, built and registered by the composition root.
 pub use ingress::namespaces::lifecycle::quarantine::{QuarantineFacade, StorageQuarantineStore};
+pub use ingress::namespaces::refs::RefQueryJob;
 pub use ingress::namespaces::workspace::ThreadSearchJob;
+#[cfg(any(test, feature = "test-support"))]
+pub use refs::{RefHook, RefHookPoint};

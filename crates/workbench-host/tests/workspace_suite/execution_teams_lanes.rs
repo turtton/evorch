@@ -260,6 +260,8 @@ fn page_request(limit: u32, cursor: Option<PageCursor>) -> PageRequest {
 
 #[path = "execution_teams_lanes/lead_attention.rs"]
 mod lead_attention;
+#[path = "execution_teams_lanes/report_refs.rs"]
+mod report_refs;
 
 #[tokio::test]
 async fn a_live_run_and_its_saved_record_are_one_run_and_history_outlives_the_runtime() {
@@ -1492,8 +1494,10 @@ async fn the_lane_detail_shows_typed_references_and_an_earlier_builds_strings_as
         )
         .unwrap();
     let typed = f.lane_detail(&lane).latest_report.unwrap().artifact_refs;
+    let resolutions: Vec<_> = typed.iter().map(|r| r.resolution.clone()).collect();
+    let claims: Vec<_> = typed.into_iter().map(|r| r.claim).collect();
     assert_eq!(
-        typed,
+        claims,
         [
             View::PullRequest {
                 repo: "turtton/evorch".into(),
@@ -1504,6 +1508,11 @@ async fn the_lane_detail_shows_typed_references_and_an_earlier_builds_strings_as
             },
         ]
     );
+    // The lane thread holds no link to it; a path is only shown.
+    let unlinked = workbench_protocol::RefResolution::Unavailable {
+        reason: workbench_protocol::RefUnavailableReason::Unlinked,
+    };
+    assert_eq!(resolutions, [Some(unlinked), None]);
     f.storage
         .handle()
         .append_lane_report(&lane, 1, report_input("later", json!([]), &[]), 20)
@@ -1516,6 +1525,8 @@ async fn the_lane_detail_shows_typed_references_and_an_earlier_builds_strings_as
         ),
     );
     let legacy = f.lane_detail(&lane).latest_report.unwrap().artifact_refs;
+    assert!(legacy.iter().all(|r| r.resolution.is_none()));
+    let legacy: Vec<_> = legacy.into_iter().map(|r| r.claim).collect();
     assert_eq!(
         legacy,
         [

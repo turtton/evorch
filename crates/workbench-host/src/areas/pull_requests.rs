@@ -851,7 +851,7 @@ fn translate(event: &PullRequestEvent) -> Option<PullRequestsEvent> {
     })
 }
 
-fn reference(key: &stored::PullRequestKey) -> PullRequestRef {
+pub(crate) fn reference(key: &stored::PullRequestKey) -> PullRequestRef {
     PullRequestRef {
         provider: key.provider.as_str().to_owned(),
         host: key.host.clone(),
@@ -912,7 +912,7 @@ fn link_view(link: &stored::PullRequestLink) -> (LinkView, bool) {
     (view, dropped)
 }
 
-fn state_view(state: stored::PullRequestState) -> PullRequestState {
+pub(crate) fn state_view(state: stored::PullRequestState) -> PullRequestState {
     match state {
         stored::PullRequestState::Open => PullRequestState::Open,
         stored::PullRequestState::Closed => PullRequestState::Closed,
@@ -920,7 +920,16 @@ fn state_view(state: stored::PullRequestState) -> PullRequestState {
     }
 }
 
-fn verdict_view(checks: &[stored::PullRequestCheck], complete: bool) -> ChecksVerdict {
+pub(crate) fn review_view(decision: stored::ReviewDecision) -> ReviewDecision {
+    match decision {
+        stored::ReviewDecision::Approved => ReviewDecision::Approved,
+        stored::ReviewDecision::ChangesRequested => ReviewDecision::ChangesRequested,
+        stored::ReviewDecision::ReviewRequired => ReviewDecision::ReviewRequired,
+        stored::ReviewDecision::None => ReviewDecision::None,
+    }
+}
+
+pub(crate) fn verdict_view(checks: &[stored::PullRequestCheck], complete: bool) -> ChecksVerdict {
     use runtime::pull_requests::diff::{ChecksVerdict as Verdict, checks_verdict_of};
     match checks_verdict_of(checks, complete) {
         Verdict::Unknown => ChecksVerdict::Unknown,
@@ -1058,12 +1067,7 @@ fn snapshot_view(snapshot: &stored::PullRequestSnapshot) -> SnapshotView {
                 })
                 .collect(),
             checks_complete: facts.checks_complete,
-            review_decision: match facts.review_decision {
-                stored::ReviewDecision::Approved => ReviewDecision::Approved,
-                stored::ReviewDecision::ChangesRequested => ReviewDecision::ChangesRequested,
-                stored::ReviewDecision::ReviewRequired => ReviewDecision::ReviewRequired,
-                stored::ReviewDecision::None => ReviewDecision::None,
-            },
+            review_decision: review_view(facts.review_decision),
         }),
         title: snapshot
             .display

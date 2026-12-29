@@ -1,6 +1,6 @@
 //! Surface and stored thread/project checks precede artifact disk access.
 use crate::{
-    areas::artifacts::{metadata, not_found, storage_error},
+    areas::artifacts::{metadata, not_found, storage_error, thread_matches},
     ingress::CommandHost,
 };
 use workbench_protocol::{
@@ -32,7 +32,7 @@ pub(super) fn local_surface(provenance: &Provenance) -> Result<(), WorkbenchErro
     }
     Ok(())
 }
-fn metadata_surface(provenance: &Provenance) -> Result<(), WorkbenchError> {
+pub(super) fn metadata_surface(provenance: &Provenance) -> Result<(), WorkbenchError> {
     provenance.validate().map_err(|_| surface_denied())?;
     if provenance.actor != Actor::Human
         || provenance.client_id.is_none()
@@ -171,9 +171,7 @@ impl CommandHost {
             .map_err(|_| storage_error())?
             .flatten()
             .ok_or_else(not_found)?;
-        if stored.project_id.as_deref() != Some(project.as_str())
-            || stored.project_root.as_deref().map(std::path::Path::new) != Some(root.as_path())
-        {
+        if !thread_matches(Some(&root), project, &stored) {
             return Err(not_found());
         }
         Ok(())
