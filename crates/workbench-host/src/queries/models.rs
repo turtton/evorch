@@ -13,6 +13,7 @@ use workbench_protocol::{
         MAX_LEAD_NOTE_BYTES, MAX_QUESTION_BODY_BYTES, MAX_QUESTION_HEADING_BYTES,
         MAX_QUESTION_TITLE_BYTES,
     },
+    namespaces::workspace::LineageType,
     views::*,
     wire::*,
 };
@@ -140,7 +141,10 @@ pub(crate) fn collect(
                     let thread_key = row.thread_id.as_str();
                     // A lane row that exists but cannot be read still makes the thread a
                     // lane; only its lead, which the row names, is unknown.
-                    let (in_ledger, lead_thread) = match lookup(
+                    // `handoff_origin`: a handoff's lane that has no lead is listed under the
+                    // thread it came from (ADR 0044 §10). Display only: no stored record names
+                    // that parent, so its family and management stay its own.
+                    let (in_ledger, lead_thread, handoff_origin) = match lookup(
                         db.lane_by_thread(thread_key),
                         &mut skips,
                         SkipKind::Lane,
@@ -151,9 +155,14 @@ pub(crate) fn collect(
                             lane.lead_thread_id
                                 .as_deref()
                                 .and_then(|id| ThreadId::new(id).ok()),
+                            // Only a handoff records an escalation source on a lane.
+                            (lane.lead_thread_id.is_none()
+                                && row.escalation_source_run_id.is_some())
+                            .then(|| ThreadId::new(&lane.origin_thread_id).ok())
+                            .flatten(),
                         ),
-                        Lookup::Absent => (false, None),
-                        Lookup::Unreadable => (true, None),
+                        Lookup::Absent => (false, None, None),
+                        Lookup::Unreadable => (true, None, None),
                     };
                     let is_lane = crate::lane::belongs_to_lane(in_ledger, row.lineage_kind);
                     // The sidebar owns these flags. Without it (or for a thread it
@@ -188,7 +197,14 @@ pub(crate) fn collect(
                         state: ThreadState::Idle,
                         archived,
                         pinned,
-                        tree: effective.map(|view| Box::new(view.tree.clone())),
+                        tree: effective.map(|view| {
+                            let mut tree = view.tree.clone();
+                            if let Some(origin) = handoff_origin {
+                                tree.parent_thread = Some(origin);
+                                tree.lineage = Some(LineageType::Escalation);
+                            }
+                            Box::new(tree)
+                        }),
                         lead_thread,
                         branch_origin,
                         lane: is_lane,
@@ -819,6 +835,139 @@ mod tests {
         };
         assert_eq!(skip.detail, "kind=lane count=1");
         assert_eq!(skip.thread_id.as_deref(), Some("broken-thread"));
+        storage.close();
+    }
+
+    // Given: stored records of a handoff's lane and of a `lane_open` lane without a lead, both
+    //        opened from one thread
+    // When: the Projects collection is read, then again while a lead manages the handoff's lane
+    //       and after it is detached
+    // Then: only the handoff's lane names its origin as parent, as an escalation and in its own
+    //       family, and only while it has no lead; the stored row still names no parent
+    #[tokio::test]
+    async fn a_handoff_lane_without_a_lead_is_projected_under_its_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("host.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let writer = storage.handle();
+        let store = workspace_state::SidebarStore::new(dir.path().join("sidebar.json"));
+        let mut document = workspace_state::SidebarDocument::default();
+        let project = workspace_state::ProjectId::new("p1");
+        document
+            .sidebar
+            .add_project(project.clone(), "repo", &root)
+            .unwrap();
+        for id in ["source", "lead"] {
+            document
+                .sidebar
+                .create_thread(
+                    workspace_state::ThreadId::new(id),
+                    project.clone(),
+                    id.to_string(),
+                )
+                .unwrap();
+            writer
+                .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                    thread_id: id.into(),
+                    project_id: Some("p1".into()),
+                    project_root: Some(root.to_string_lossy().into_owned()),
+                    ..Default::default()
+                }])
+                .unwrap();
+        }
+        store.write(&store.lock().unwrap(), &document).unwrap();
+        for id in ["handoff", "opened"] {
+            writer
+                .create_lane(NewLane {
+                    lane_id: id.into(),
+                    thread_id: id.into(),
+                    origin_thread_id: "source".into(),
+                    origin_run_id: "run-1".into(),
+                    creation_key: id.into(),
+                    brief: LaneBrief {
+                        verification_requirements: Default::default(),
+                        objective: "Carry on".into(),
+                        inputs: vec![],
+                        deliverables: vec![],
+                        acceptance_criteria: vec!["Done".into()],
+                        constraints: vec![],
+                        workspace: Default::default(),
+                        report_policy: LanePolicy::Detached,
+                    },
+                    start_seed: "seed".into(),
+                    project_id: Some("p1".into()),
+                    project_root: Some(root.to_string_lossy().into_owned()),
+                    title: Some(id.into()),
+                    at_ns: 1,
+                })
+                .unwrap();
+        }
+        writer
+            .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                thread_id: "handoff".into(),
+                lineage_kind: Some(storage::threads::ThreadLineageKind::Lane),
+                escalation_source_run_id: Some("run-1".into()),
+                ..Default::default()
+            }])
+            .unwrap();
+
+        let bus = Arc::new(event_bus::EventBus::new(16));
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            Arc::new(Idle),
+        );
+        let db = storage::Database::open(&config).unwrap();
+        let reader = SidebarArchiveReader::at_path(store.path());
+        let tree_of = |thread: &str| {
+            let (models, _) = collect(
+                &runtime,
+                Some(&db),
+                &[(ProjectId::new("p1").unwrap(), root.clone())],
+                &BTreeMap::new(),
+                Some(&reader),
+            )
+            .unwrap();
+            *models.threads[thread].summary.tree.clone().unwrap()
+        };
+        let parent = |thread: &str| {
+            tree_of(thread)
+                .parent_thread
+                .map(|id| id.as_str().to_owned())
+        };
+
+        let handoff = tree_of("handoff");
+        assert_eq!(parent("handoff").as_deref(), Some("source"));
+        assert_eq!(handoff.lineage, Some(LineageType::Escalation));
+        assert_eq!(
+            handoff.family.as_ref().map(|id| id.as_str()),
+            Some("handoff")
+        );
+        assert_eq!(parent("opened"), None);
+        assert_eq!(
+            db.thread("handoff").unwrap().unwrap().parent_thread_id,
+            None
+        );
+
+        let sql = rusqlite::Connection::open(&config.db_path).unwrap();
+        for (lead, policy, expected) in [
+            (Some("lead"), "attached", None),
+            (None, "detached", Some("source")),
+        ] {
+            assert_eq!(
+                sql.execute(
+                    "UPDATE lanes SET lead_thread_id=?1, policy=?2 WHERE lane_id='handoff'",
+                    rusqlite::params![lead, policy],
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(parent("handoff").as_deref(), expected, "{policy}");
+        }
         storage.close();
     }
 

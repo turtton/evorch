@@ -28,8 +28,11 @@ pub struct ThreadRow<'a> {
     pub summary: &'a ThreadSummary,
     /// Always use the summary in the list: a cached detail can outlive a rename.
     pub title: &'a str,
-    /// Hangs under no displayed parent: only roots pin and archive.
+    /// Hangs under no displayed parent.
     pub display_root: bool,
+    /// Pins, archives and restores itself: a displayed root, or a lane without a lead,
+    /// which is its own family even where it hangs under the thread it was handed off from.
+    pub own_controls: bool,
     /// Why it hangs under its parent; `None` for a root.
     pub kind: Option<BranchKind>,
     pub status: RowStatus,
@@ -326,6 +329,7 @@ pub fn project_tree<'a>(
     }
     let shown_version = |id: &'a str| visible[roots[id]];
 
+    let without_lead = |id: &str| threads[id].lane && threads[id].lead_thread.is_none();
     // A thread hangs under its version root's parent, shown as that group's version.
     let display_parent = |id: &'a str| -> Option<&'a str> {
         let root = roots[id];
@@ -334,10 +338,15 @@ pub fn project_tree<'a>(
             .as_ref()
             .or_else(|| tree(root).and_then(|d| d.parent_thread.as_ref()))?
             .as_str();
-        Some(match threads.get_key_value(parent) {
-            Some((&parent, _)) => shown_version(parent),
-            None => parent,
-        })
+        let listed = threads
+            .get_key_value(parent)
+            .map(|(&parent, _)| shown_version(parent));
+        // A lane without a lead does not follow its parent's archive: it hangs under one
+        // listed in its own section and is a root otherwise.
+        if without_lead(id) {
+            return listed.filter(|parent| threads[parent].archived == threads[id].archived);
+        }
+        Some(listed.unwrap_or(parent))
     };
     let kind = |id: &'a str| -> Option<BranchKind> {
         let root = roots[id];
@@ -408,6 +417,7 @@ pub fn project_tree<'a>(
             summary,
             title: summary.title.as_str(),
             display_root: parent.is_none(),
+            own_controls: parent.is_none() || without_lead(id),
             kind: kind(id).filter(|_| parent.is_some()),
             status,
             root: root.map(|run| &run.id),
@@ -852,6 +862,100 @@ mod tests {
             ]
         );
         assert!(tree.main[0].0.display_root && !tree.main[1].0.display_root);
+    }
+
+    /// A lane without a lead that a handoff made, as the core projects it: its own family,
+    /// with the thread it came from as its display parent.
+    fn handed_off(world: &mut World, lane: &str, source: &str, archived: bool) {
+        world.cache.threads.get_mut(lane).unwrap().lane = true;
+        world.detail(ThreadDetail {
+            family: Some(ThreadId::new(lane).unwrap()),
+            archived,
+            ..child(lane, source, LineageType::Escalation)
+        });
+    }
+
+    // Given: a source thread with a lane it handed off to, a lane without a lead that no handoff
+    //        made, and a handoff lane whose source is not listed
+    // When: the tree is built
+    // Then: only the first hangs under the source, as an escalation that keeps its own controls;
+    //       the others are roots
+    #[test]
+    fn a_handoff_lane_hangs_under_its_source_and_keeps_its_own_controls() {
+        let mut world = World::new(&[("source", 10), ("handoff", 9), ("opened", 8), ("orphan", 7)]);
+        world.detail(detail("source")).detail(detail("opened"));
+        world.cache.threads.get_mut("opened").unwrap().lane = true;
+        handed_off(&mut world, "handoff", "source", false);
+        handed_off(&mut world, "orphan", "handoff-source-run-1", false);
+        let tree = world.tree();
+        assert_eq!(
+            shape(&tree.main),
+            [("source", 0), ("handoff", 1), ("opened", 0), ("orphan", 0)]
+        );
+        let handoff = find(&tree.main, "handoff");
+        assert_eq!(handoff.kind, Some(BranchKind::Escalation));
+        assert!(!handoff.display_root && handoff.own_controls);
+        for id in ["opened", "orphan"] {
+            let row = find(&tree.main, id);
+            assert!(
+                row.display_root && row.own_controls && row.kind.is_none(),
+                "{id}"
+            );
+        }
+    }
+
+    // Given: a handoff lane whose source, or which itself, is archived, or both are
+    // When: the tree is built
+    // Then: it hangs under its source only in the section that lists both; apart from it, it is
+    //       a root that pins like one
+    #[test]
+    fn a_handoff_lane_hangs_under_its_source_only_in_the_same_section() {
+        for (source_archived, lane_archived) in [(true, false), (false, true), (true, true)] {
+            let mut world = World::new(&[("newer", 30), ("source", 10), ("handoff", 9)]);
+            world.detail(detail("newer")).detail(ThreadDetail {
+                archived: source_archived,
+                ..detail("source")
+            });
+            handed_off(&mut world, "handoff", "source", lane_archived);
+            world.cache.threads.get_mut("handoff").unwrap().pinned = true;
+            let tree = world.tree();
+            let section = if lane_archived {
+                &tree.archived
+            } else {
+                &tree.main
+            };
+            let handoff = find(section, "handoff");
+            let nested = source_archived && lane_archived;
+            assert_eq!(
+                handoff.display_root, !nested,
+                "{source_archived} {lane_archived}"
+            );
+            assert_eq!(handoff.kind, nested.then_some(BranchKind::Escalation));
+            assert!(handoff.own_controls);
+            if !lane_archived {
+                assert_eq!(shape(&tree.main), [("handoff", 0), ("newer", 0)]);
+            }
+        }
+    }
+
+    // Given: a handoff lane that a lead then manages
+    // When: the tree is built
+    // Then: it hangs under the lead as any lane, without controls of its own
+    #[test]
+    fn a_handoff_lane_with_a_lead_hangs_under_the_lead() {
+        let mut world = World::new(&[("lead", 10), ("source", 9), ("handoff", 8)]);
+        world.detail(detail("lead")).detail(detail("source"));
+        handed_off(&mut world, "handoff", "source", false);
+        world.cache.threads.get_mut("handoff").unwrap().lead_thread =
+            Some(ThreadId::new("lead").unwrap());
+        let tree = world.tree();
+        assert_eq!(
+            shape(&tree.main),
+            [("lead", 0), ("handoff", 1), ("source", 0)]
+        );
+        let handoff = find(&tree.main, "handoff");
+        assert_eq!(handoff.kind, Some(BranchKind::Lane));
+        assert!(!handoff.own_controls);
     }
 
     // Given: a root rewound once, whose rewound-away version has a fork

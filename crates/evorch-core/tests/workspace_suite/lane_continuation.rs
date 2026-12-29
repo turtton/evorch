@@ -20,7 +20,7 @@ use workbench_protocol::namespaces::execution::invocation::{
     EndInvocation, EndReason, InvocationOwnership, InvocationRole, InvocationStarted,
     StartInvocation,
 };
-use workbench_protocol::namespaces::workspace::{RenameThread, WorkspaceCommand};
+use workbench_protocol::namespaces::workspace::{LineageType, RenameThread, WorkspaceCommand};
 use workbench_protocol::namespaces::{
     ConversationCommand, ExecutionCommand, ExecutionResult, WorkspaceQuery, WorkspaceReply,
 };
@@ -599,6 +599,36 @@ async fn lane_and_its_runtime_history_fork_are_not_retained_waiting_roots() {
     })
     .unwrap()
     .unwrap();
+    // The client is shown the handoff's lane under its source thread although no record
+    // names that parent; a `lane_open` lane stays under its lead alone.
+    let summary = |core: &mut Core, id: &str, thread: &str| {
+        let ReplyPayload::Query(QueryReply::Workspace(WorkspaceReply::Thread(view))) = core
+            .request(
+                id,
+                RequestBody::Query(Query::Workspace(WorkspaceQuery::GetThread(ThreadTarget {
+                    thread: ThreadId::new(thread).unwrap(),
+                }))),
+            )
+        else {
+            panic!("expected {thread}");
+        };
+        view.summary
+    };
+    let shown = summary(
+        &mut core,
+        "handoff-lane",
+        &event_bus::escalation_thread_id(&handoff.target_run_id),
+    );
+    assert!(shown.lane && shown.lead_thread.is_none());
+    let tree = shown.tree.unwrap();
+    assert_eq!(
+        tree.parent_thread,
+        Some(ThreadId::new("handoff-source").unwrap())
+    );
+    assert_eq!(tree.lineage, Some(LineageType::Escalation));
+    let opened = summary(&mut core, "opened-lane", &lane.thread_id);
+    assert!(opened.lead_thread.is_some());
+    assert_eq!(opened.tree.unwrap().parent_thread, None);
     core.boot.shutdown().await.unwrap();
 }
 

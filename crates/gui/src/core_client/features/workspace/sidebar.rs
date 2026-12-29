@@ -564,7 +564,7 @@ fn draw_tree(
                     let note = if archived {
                         ui.spacing_mut().item_spacing.x = SP_1;
                         let restoring = scope.presses.progress(row.id(), Control::Archive);
-                        if row.display_root && restore_button(ui, restoring).clicked() {
+                        if row.own_controls && restore_button(ui, restoring).clicked() {
                             requests
                                 .asks
                                 .push((row.id().to_owned(), Intent::Archive(false)));
@@ -578,7 +578,7 @@ fn draw_tree(
                                 status: row.status,
                                 own: row.own,
                                 hidden,
-                                display_root: row.display_root,
+                                own_controls: row.own_controls,
                                 // An unresolved row still cannot offer a family operation.
                                 family_running: row.family_running || !row.has_sidebar_record,
                                 pinned: row.pinned,
