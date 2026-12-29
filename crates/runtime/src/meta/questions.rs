@@ -1,6 +1,9 @@
 use super::{DispatchResult, EmptyArgs, error, parse, serialize};
 use crate::{AgentRuntime, agent_loop::LoopState};
+use event_bus::lane::LaneArtifactRef;
 use serde::Deserialize;
+use storage::pull_requests::PullRequestKey;
+use storage::question_refs::{AskRef, MAX_QUESTION_REFS, SupersedeRejection};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,10 +73,110 @@ pub(super) const MAX_OPTION_BYTES: usize = 256;
 pub(super) struct AskArgs {
     title: String,
     questions: Vec<crate::runtime::questions::QuestionPrompt>,
+    #[serde(default)]
+    refs: Vec<serde_json::Value>,
+    supersedes: Option<String>,
 }
 
-fn parse_batch(input: serde_json::Value) -> Result<AskArgs, String> {
-    let args = parse::<AskArgs>(input)?;
+/// One element of `ask_user`'s `refs`.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum AskRefArg {
+    LaneReport { lane_id: String, seq: u64 },
+    Artifact { id: String },
+    PullRequest { repo: String, number: u64 },
+    PlanTask { task_id: String },
+    Run { run_id: String },
+}
+
+impl AskRefArg {
+    fn checked(self) -> Option<AskRef> {
+        match self {
+            Self::LaneReport { lane_id, seq } => {
+                ((1..=128).contains(&lane_id.len()) && lane_id.is_ascii() && seq >= 1)
+                    .then_some(AskRef::LaneReport { lane_id, seq })
+            }
+            Self::Artifact { id } => {
+                let claim = LaneArtifactRef::Artifact { id };
+                claim.validate().ok()?;
+                match claim {
+                    LaneArtifactRef::Artifact { id } => Some(AskRef::Artifact { id }),
+                    _ => None,
+                }
+            }
+            Self::PullRequest { repo, number } => {
+                let claim = LaneArtifactRef::PullRequest { repo, number };
+                claim.validate().ok()?;
+                let LaneArtifactRef::PullRequest { repo, number } = claim else {
+                    return None;
+                };
+                let key = PullRequestKey::github(&repo, number).ok()?;
+                Some(AskRef::PullRequest { key })
+            }
+            Self::PlanTask { task_id } => ((1..=256).contains(&task_id.len())
+                && !task_id.chars().any(|c| c.is_whitespace() || c.is_control()))
+            .then_some(AskRef::PlanTask { task_id }),
+            Self::Run { run_id } => crate::meta::parse_run_id(&run_id)
+                .is_ok()
+                .then_some(AskRef::Run { run_id }),
+        }
+    }
+}
+
+/// What a `plan_task` refusal starts with; saved results that do are left out of history reads.
+pub(crate) const ASK_PLAN_REF_REFUSAL: &str = "invalid_request: plan_task ref";
+/// The whole diagnostic for `ask_user` input with `refs` that does not parse: it echoes no value.
+const SCHEMA_REFUSAL: &str = "invalid arguments: ask_user input does not match the schema";
+
+/// The pre-validation diagnostic for `ask_user` input with `refs`: instance paths only, with
+/// everything below one ref cut to that ref.
+pub(crate) fn ask_schema_refusal(paths: &[String]) -> String {
+    let mut named = Vec::new();
+    for path in paths {
+        let name = match path.strip_prefix("/refs/") {
+            Some(rest) => format!("refs[{}]", rest.split('/').next().unwrap_or_default()),
+            None if path == "/refs" => "refs".into(),
+            None if path.is_empty() => "the top level".into(),
+            None => path.clone(),
+        };
+        if !named.contains(&name) {
+            named.push(name);
+        }
+    }
+    format!("{SCHEMA_REFUSAL} at {}", named.join(", "))
+}
+
+fn parse_refs(values: &[serde_json::Value]) -> Result<Vec<AskRef>, String> {
+    if values.len() > MAX_QUESTION_REFS {
+        return Err(format!(
+            "invalid arguments: refs must contain at most {MAX_QUESTION_REFS} items"
+        ));
+    }
+    let mut refs = Vec::with_capacity(values.len());
+    for (index, value) in values.iter().enumerate() {
+        let named = AskRefArg::deserialize(value)
+            .ok()
+            .and_then(AskRefArg::checked)
+            .ok_or_else(|| format!("invalid arguments: refs[{index}] is not a valid ref"))?;
+        if refs.contains(&named) {
+            return Err(format!(
+                "invalid arguments: refs[{index}] repeats an earlier ref"
+            ));
+        }
+        refs.push(named);
+    }
+    Ok(refs)
+}
+
+fn parse_batch(input: serde_json::Value) -> Result<(AskArgs, Vec<AskRef>), String> {
+    let has_refs = input.get("refs").is_some();
+    let args = parse::<AskArgs>(input).map_err(|error| {
+        if has_refs {
+            SCHEMA_REFUSAL.to_owned()
+        } else {
+            error
+        }
+    })?;
     if !(1..=MAX_QUESTIONS).contains(&args.questions.len()) {
         return Err(format!("questions must contain 1..={MAX_QUESTIONS} items"));
     }
@@ -105,7 +208,15 @@ fn parse_batch(input: serde_json::Value) -> Result<AskArgs, String> {
             ));
         }
     }
-    Ok(args)
+    let refs = parse_refs(&args.refs)?;
+    if args
+        .supersedes
+        .as_deref()
+        .is_some_and(|group| event_bus::UserQuestion::group_id_prefix(group).is_none())
+    {
+        return Err("invalid arguments: supersedes is not a question group ID".into());
+    }
+    Ok((args, refs))
 }
 
 pub(super) fn ask_user(
@@ -113,11 +224,32 @@ pub(super) fn ask_user(
     runtime: &AgentRuntime,
     input: serde_json::Value,
 ) -> DispatchResult {
-    let args = match parse_batch(input) {
-        Ok(a) => a,
+    let (args, refs) = match parse_batch(input) {
+        Ok(parsed) => parsed,
         Err(e) => return error(e),
     };
-    match runtime.request_user_questions(state.caller_run_id(), args.title, args.questions) {
+    let created = if refs.is_empty() && args.supersedes.is_none() {
+        runtime.request_user_questions(state.caller_run_id(), args.title, args.questions)
+    } else if !crate::conversation_plan::conversation_root(state) {
+        Err("refs and supersedes are available only to a conversation or lane root".into())
+    } else if args.supersedes.is_some() && state.run_config().lane_scope.is_some() {
+        Err(format!(
+            "supersede_rejected: {}",
+            SupersedeRejection::LaneRouted.as_str()
+        ))
+    } else {
+        runtime.request_user_question_group(
+            &crate::conversation_plan::Caller {
+                run: state.caller_run_id(),
+                mailbox: &state.task.mailbox,
+            },
+            args.title,
+            args.questions,
+            refs,
+            args.supersedes,
+        )
+    };
+    match created {
         Ok(storage::lane_delivery::LaneQuestionCreated::Created(questions)) => {
             let results: Vec<_> = questions.iter().map(|q| {
                 let delivery = if matches!(
@@ -269,13 +401,13 @@ mod batch_tests {
             question(json!({}))
         ]}))
         .unwrap();
-        assert_eq!(args.title.len(), 2048);
-        assert_eq!(args.questions.len(), 5);
-        assert_eq!(args.questions[0].heading.len(), 128);
-        assert_eq!(args.questions[0].body.len(), 2048);
-        assert_eq!(args.questions[0].options[0].len(), 256);
-        assert!(args.questions[0].blocking);
-        assert!(!args.questions[2].blocking);
+        assert_eq!(args.0.title.len(), 2048);
+        assert_eq!(args.0.questions.len(), 5);
+        assert_eq!(args.0.questions[0].heading.len(), 128);
+        assert_eq!(args.0.questions[0].body.len(), 2048);
+        assert_eq!(args.0.questions[0].options[0].len(), 256);
+        assert!(args.0.questions[0].blocking);
+        assert!(!args.0.questions[2].blocking);
     }
 
     #[test]

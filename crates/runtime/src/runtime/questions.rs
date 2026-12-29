@@ -4,6 +4,7 @@ use event_bus::{AgentRunPhase, AnswerOrigin, Event, ToolEvent, UserQuestion};
 use storage::{
     StorageError,
     lane_delivery::{LaneQuestionCreated, QuestionCapacityBlocked},
+    question_refs::{AskExtras, AskRef, QuestionRefOrigin},
 };
 
 pub(crate) use event_bus::QuestionPrompt;
@@ -12,6 +13,9 @@ pub(crate) use event_bus::QuestionPrompt;
 #[path = "questions_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "questions/ask_group_tests.rs"]
+mod ask_group_tests;
 mod continuation;
 pub(super) mod delivery;
 mod forwarding;
@@ -100,6 +104,41 @@ impl From<String> for AnswerQuestionError {
 impl From<&str> for AnswerQuestionError {
     fn from(reason: &str) -> Self {
         Self::Failed(reason.into())
+    }
+}
+
+/// What a creation leaves to publish.
+enum CommittedQuestions {
+    Created {
+        questions: Vec<UserQuestion>,
+        /// The members of the group this one closed.
+        replaced: Vec<UserQuestion>,
+    },
+    Blocked {
+        diagnostic: QuestionCapacityBlocked,
+        /// Set for a lane root, whose lane shows the refusal.
+        lane_thread: Option<String>,
+    },
+}
+
+/// The model-facing text of a refused creation; it never carries a named target.
+fn creation_error(error: StorageError) -> String {
+    match error {
+        StorageError::QuestionRef {
+            index,
+            kind: "plan_task",
+            ..
+        } => format!(
+            "{} {} cannot be used: it does not name a task of this conversation's plan",
+            crate::meta::ASK_PLAN_REF_REFUSAL,
+            index + 1
+        ),
+        StorageError::QuestionRef { index, kind, .. } => format!(
+            "ref_rejected: ref {} ({kind}) is not in this conversation's scope, does not exist or cannot be read",
+            index + 1
+        ),
+        StorageError::Supersede(reason) => format!("supersede_rejected: {}", reason.as_str()),
+        error => error.to_string(),
     }
 }
 
@@ -246,6 +285,34 @@ impl AgentRuntime {
         )
     }
 
+    /// [`Self::request_user_questions`] with references or a replaced group, for a
+    /// conversation or lane root. The thread's plan authority gate is held from the root
+    /// check through the writer commit, so the root binding cannot move between them.
+    pub(crate) fn request_user_question_group(
+        &self,
+        caller: &crate::conversation_plan::Caller<'_>,
+        group_title: String,
+        prompts: Vec<QuestionPrompt>,
+        refs: Vec<AskRef>,
+        supersedes: Option<String>,
+    ) -> Result<LaneQuestionCreated<Vec<UserQuestion>>, String> {
+        let _retention_admission = self.retention_run_admission(caller.run);
+        let binding = routing::LaneQuestionBindingSource::lane_question_binding(self);
+        let committed = self.with_plan_authority(caller, |_, thread| {
+            let extras = AskExtras {
+                asking_thread: thread.into(),
+                caller_run: caller.run.to_string(),
+                refs: refs
+                    .into_iter()
+                    .map(|named| (named, QuestionRefOrigin::Lead))
+                    .collect(),
+                supersedes,
+            };
+            self.commit_questions(caller.run, group_title, prompts, binding, Some(extras))
+        })?;
+        Ok(self.publish_questions(caller.run, committed))
+    }
+
     fn request_questions_with_binding(
         &self,
         run: RunId,
@@ -253,6 +320,19 @@ impl AgentRuntime {
         prompts: Vec<QuestionPrompt>,
         binding: event_bus::lane::LaneDeliveryBinding,
     ) -> Result<LaneQuestionCreated<Vec<UserQuestion>>, String> {
+        let committed = self.commit_questions(run, group_title, prompts, binding, None)?;
+        Ok(self.publish_questions(run, committed))
+    }
+
+    /// Writes one group and nothing else.
+    fn commit_questions(
+        &self,
+        run: RunId,
+        group_title: String,
+        prompts: Vec<QuestionPrompt>,
+        binding: event_bus::lane::LaneDeliveryBinding,
+        extras: Option<AskExtras>,
+    ) -> Result<CommittedQuestions, String> {
         self.validate_run_mutation(run).map_err(|e| e.to_string())?;
         let store = self
             .shared
@@ -309,51 +389,98 @@ impl AgentRuntime {
                 None
             }
         };
-        let questions = if let Some(lane) = lane {
+        #[cfg(test)]
+        if let Ok(execution) = self.execution_snapshot(run) {
+            self.execution_hook(super::cancellation::HookPoint::AskBeforeCommit, &execution);
+        }
+        if let Some(lane) = lane {
             let lane_thread = lane.thread_id.clone();
             let requester = event_bus::lane::QuestionRequester {
                 run_id: run.to_string(),
                 root_run_id: root.to_string(),
                 thread_id: lane.thread_id,
             };
-            match store
+            return match store
                 .handle
-                .create_lane_questions(lane.lane_id, questions, requester, binding, at_ns)
-                .map_err(|e| e.to_string())?
+                .create_lane_question_group(
+                    lane.lane_id,
+                    questions,
+                    requester,
+                    binding,
+                    at_ns,
+                    extras,
+                )
+                .map_err(creation_error)?
             {
-                LaneQuestionCreated::Created(questions) => questions,
-                blocked @ LaneQuestionCreated::CapacityBlocked(_) => {
+                LaneQuestionCreated::Created(questions) => Ok(CommittedQuestions::Created {
+                    questions,
+                    replaced: Vec::new(),
+                }),
+                LaneQuestionCreated::CapacityBlocked(diagnostic) => {
+                    Ok(CommittedQuestions::Blocked {
+                        diagnostic,
+                        lane_thread: Some(lane_thread),
+                    })
+                }
+            };
+        }
+        match store
+            .handle
+            .create_user_question_group(questions.clone(), extras)
+        {
+            Ok(created) => Ok(CommittedQuestions::Created {
+                questions,
+                replaced: created.replaced,
+            }),
+            Err(StorageError::QuestionCapacity(capacity)) => Ok(CommittedQuestions::Blocked {
+                diagnostic: QuestionCapacityBlocked {
+                    requester_run_id: run.to_string(),
+                    capacity,
+                    attempts: 1,
+                    first_at_ns: at_ns,
+                    last_at_ns: at_ns,
+                },
+                lane_thread: None,
+            }),
+            Err(error) => Err(creation_error(error)),
+        }
+    }
+
+    /// What follows a committed group, with no lock held.
+    fn publish_questions(
+        &self,
+        run: RunId,
+        committed: CommittedQuestions,
+    ) -> LaneQuestionCreated<Vec<UserQuestion>> {
+        let (questions, replaced) = match committed {
+            CommittedQuestions::Blocked {
+                diagnostic,
+                lane_thread,
+            } => {
+                if let Some(lane_thread) = lane_thread {
                     self.lane_state_changed(
                         &lane_thread,
                         event_bus::DiagnosticSeverity::Warning,
                         "question_capacity_blocked",
                         &run.to_string(),
                     );
-                    return Ok(blocked);
                 }
+                return LaneQuestionCreated::CapacityBlocked(diagnostic);
             }
-        } else {
-            match store.handle.create_user_questions(questions.clone()) {
-                Ok(()) => questions,
-                Err(StorageError::QuestionCapacity(capacity)) => {
-                    return Ok(LaneQuestionCreated::CapacityBlocked(
-                        QuestionCapacityBlocked {
-                            requester_run_id: run.to_string(),
-                            capacity,
-                            attempts: 1,
-                            first_at_ns: at_ns,
-                            last_at_ns: at_ns,
-                        },
-                    ));
-                }
-                Err(error) => return Err(error.to_string()),
-            }
+            CommittedQuestions::Created {
+                questions,
+                replaced,
+            } => (questions, replaced),
         };
-        for question in &questions {
+        #[cfg(test)]
+        if let Ok(execution) = self.execution_snapshot(run) {
+            self.execution_hook(super::cancellation::HookPoint::AskAfterCommit, &execution);
+        }
+        for question in replaced.iter().chain(&questions) {
             self.cache_wait_question(question);
         }
         self.queue_subagent_question(&questions);
-        for question in &questions {
+        for question in replaced.iter().chain(&questions) {
             self.shared
                 .bus
                 .emit(Event::new(ToolEvent::UserQuestionUpdated {
@@ -370,7 +497,7 @@ impl AgentRuntime {
         {
             routing::LaneQuestionBindingSource::schedule_lane_question_delivery(self, thread_id);
         }
-        Ok(LaneQuestionCreated::Created(questions))
+        LaneQuestionCreated::Created(questions)
     }
 
     /// Read clarification requests owned by one direct child. The parent can
