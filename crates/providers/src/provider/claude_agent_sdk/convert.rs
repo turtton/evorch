@@ -439,12 +439,30 @@ pub(super) struct Step {
     pub foreign: Vec<ForeignCall>,
 }
 
+/// Why [`step_of_run`] refuses a step.
+#[derive(Debug)]
+pub(super) struct Refused {
+    pub error: ProviderError,
+    /// The calls outside the catalog of a refused mixed batch, for its diagnostic only (empty for
+    /// every other refusal).
+    pub mixed: Vec<ForeignCall>,
+}
+
+impl From<ProviderError> for Refused {
+    fn from(error: ProviderError) -> Self {
+        Self {
+            error,
+            mixed: Vec::new(),
+        }
+    }
+}
+
 pub(super) fn step_from_completed(
     content: &[Value],
     stop_reason: Option<&str>,
     usage: &Value,
 ) -> Result<Step, ProviderError> {
-    build_step(content, stop_reason, usage, None)
+    build_step(content, stop_reason, usage, None).map_err(|refused| refused.error)
 }
 
 /// [`step_from_completed`] for a run's step: a call whose name is not a tool of `tools` under
@@ -455,7 +473,7 @@ pub(super) fn step_of_run(
     stop_reason: Option<&str>,
     usage: &Value,
     tools: &[ToolSpec],
-) -> Result<Step, ProviderError> {
+) -> Result<Step, Refused> {
     build_step(content, stop_reason, usage, Some(tools))
 }
 
@@ -464,7 +482,7 @@ fn build_step(
     stop_reason: Option<&str>,
     usage: &Value,
     catalog: Option<&[ToolSpec]>,
-) -> Result<Step, ProviderError> {
+) -> Result<Step, Refused> {
     let mut blocks = Vec::new();
     let mut calls = Vec::new();
     let mut foreign: Vec<ForeignCall> = Vec::new();
@@ -491,7 +509,9 @@ fn build_step(
                 let host = raw.strip_prefix(TOOL_PREFIX);
                 match (catalog, host) {
                     (None, None) => {
-                        return Err(refuse("a tool call is outside the host catalog namespace"));
+                        return Err(
+                            refuse("a tool call is outside the host catalog namespace").into()
+                        );
                     }
                     (Some(tools), host)
                         if !host.is_some_and(|name| tools.iter().any(|tool| tool.name == name)) =>
@@ -520,15 +540,17 @@ fn build_step(
             other => {
                 return Err(refuse(format!(
                     "the model produced a {other:?} block this backend cannot carry"
-                )));
+                ))
+                .into());
             }
         }
     }
     if !foreign.is_empty() {
         if hosted > 0 {
-            return Err(refuse(
-                "a tool batch mixes calls of the host catalog with calls outside it",
-            ));
+            return Err(Refused {
+                error: refuse("a tool batch mixes calls of the host catalog with calls outside it"),
+                mixed: foreign,
+            });
         }
         let mut ids: Vec<&str> = foreign.iter().map(|call| call.id.as_str()).collect();
         ids.sort_unstable();
@@ -539,7 +561,8 @@ fn build_step(
         {
             return Err(refuse(
                 "a tool batch outside the host catalog is not of the shape this build continues",
-            ));
+            )
+            .into());
         }
     }
     let (usage, usage_reported) = usage_of(usage);
@@ -1308,6 +1331,7 @@ mod tests {
 
     fn run_step_of(content: &[Value], stop_reason: Option<&str>) -> Result<Step, ProviderError> {
         step_of_run(content, stop_reason, &json!({}), &[spec("read")])
+            .map_err(|refused| refused.error)
     }
 
     // Given: a batch whose calls are all outside the host catalog
