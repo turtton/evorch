@@ -1,0 +1,31 @@
+{
+  "openai": {
+    "id": "openai",
+    "name": "OpenAI",
+    "models": {
+      "gpt-4o": {
+        "id": "gpt-4o",
+        "name": "GPT-4o",
+        "modalities": {"input": ["text", "image", "pdf"], "output": ["text"]},
+        "limit": {"context": 128000, "output": 16384}
+      },
+      "gpt-4o-text": {
+        "id": "gpt-4o-text",
+        "name": "GPT-4o text only",
+        "modalities": {"input": ["text"], "output": ["text"]},
+        "limit": {"context": 128000, "output": 16384}
+      },
+      "gpt-4o-empty": {
+        "id": "gpt-4o-empty",
+        "name": "GPT-4o empty modalities",
+        "modalities": {"input": [], "output": ["text"]},
+        "limit": {"context": 128000, "output": 16384}
+      },
+      "gpt-4o-nomod": {
+        "id": "gpt-4o-nomod",
+        "name": "GPT-4o without modalities",
+        "limit": {"context": 128000, "output": 16384}
+      }
+    }
+  }
+}

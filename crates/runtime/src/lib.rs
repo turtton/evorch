@@ -213,3 +213,9 @@ pub use prompt::model_preset::{FrozenModelSystem, InitialPromptSelection, ModelP
 mod codex_nullable_catalog_tests;
 #[cfg(test)]
 mod golden;
+
+#[cfg(test)]
+use config::types::provider as corpus_defaults;
+#[cfg(test)]
+#[path = "../../config/shared-test-support/model_id_corpus.rs"]
+mod model_id_corpus;
