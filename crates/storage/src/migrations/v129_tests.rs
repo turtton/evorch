@@ -53,15 +53,15 @@ fn snapshot_row(db: &Connection) -> Vec<(String, Value)> {
         .unwrap()
 }
 
-// Given: a v127 database with a fetched pull request
-// When: v128 is applied, undone and applied again
+// Given: a v128 database with a fetched pull request
+// When: v129 is applied, undone and applied again
 // Then: only three empty columns are added to the snapshot; everything that was stored stays as
 // it was and reads with no totals, and applying it again after the undo gives the same schema
 // and rows
 #[test]
 fn the_diff_totals_columns_are_additive_and_removable() {
     let db = Connection::open_in_memory().unwrap();
-    apply_up_to(&db, 127).unwrap();
+    apply_up_to(&db, 128).unwrap();
     db.execute_batch(
         "INSERT INTO pull_request_snapshots(provider,host,repository,number,state,base_branch,
             head_branch,head_sha,review_decision,fetched_at_ns,success_seq,fetch_seq,title)
@@ -73,7 +73,7 @@ fn the_diff_totals_columns_are_additive_and_removable() {
     let counts = row_counts(&db, &before);
     let row = snapshot_row(&db);
 
-    apply_up_to(&db, 128).unwrap();
+    apply_up_to(&db, 129).unwrap();
     let upgraded = objects(&db);
     let upgraded_row = snapshot_row(&db);
     assert_eq!(upgraded.len(), before.len());
@@ -88,11 +88,11 @@ fn the_diff_totals_columns_are_additive_and_removable() {
     assert!(old.facts.is_some());
     assert_eq!(old.display.diff_totals, None, "an old row is not damaged");
 
-    db.execute_batch(include_str!("../../undo/undo_v128.sql"))
+    db.execute_batch(include_str!("../../undo/undo_v129.sql"))
         .unwrap();
-    db.pragma_update(None, "user_version", 127).unwrap();
+    db.pragma_update(None, "user_version", 128).unwrap();
     assert_eq!(snapshot_row(&db), row);
-    apply_up_to(&db, 128).unwrap();
+    apply_up_to(&db, 129).unwrap();
     assert_eq!(objects(&db), upgraded);
     assert_eq!(row_counts(&db, &upgraded), counts);
     assert_eq!(snapshot_row(&db), upgraded_row);
