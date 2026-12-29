@@ -471,37 +471,40 @@ async fn priority_is_sent_when_no_entry_was_fetched() {
     }
 }
 
-// Given: a catalog with a Lite and a regular model / When: asked whether a request may
-// forbid tool calls / Then: only the regular model can promise it, and a failed catalog
-// read keeps the legacy shape and so the promise
 #[tokio::test]
-async fn only_a_regular_model_can_forbid_tool_calls() {
-    let server = MockServer::start().await;
-    mount_catalog(
-        &server,
-        ResponseTemplate::new(200).set_body_raw(CATALOG, "application/json"),
-    )
-    .await;
-    let client = client(&server, seeded_store(), None);
-    assert!(
-        !client
-            .supports_tool_choice_none(&chat("gpt-6-astra", "hi"))
-            .await
-    );
-    assert!(
-        client
-            .supports_tool_choice_none(&chat("gpt-5.5", "hi"))
-            .await
-    );
-
-    let failing = MockServer::start().await;
-    mount_catalog(&failing, ResponseTemplate::new(500).set_body_string("down")).await;
-    let failed = self::client(&failing, seeded_store(), None);
-    assert!(
-        failed
-            .supports_tool_choice_none(&chat("gpt-6-astra", "hi"))
-            .await
-    );
+async fn forbidding_tool_calls_keeps_the_catalog_selected_wire_shape() {
+    for (model, catalog, lite) in [
+        (
+            "gpt-6-astra",
+            ResponseTemplate::new(200).set_body_raw(CATALOG, "application/json"),
+            true,
+        ),
+        (
+            "gpt-5.5",
+            ResponseTemplate::new(200).set_body_raw(CATALOG, "application/json"),
+            false,
+        ),
+        (
+            "gpt-6-astra",
+            ResponseTemplate::new(500).set_body_string("down"),
+            false,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        mount_catalog(&server, catalog).await;
+        mount_responses(&server).await;
+        let client = client(&server, seeded_store(), None);
+        let mut request = chat(model, "hi");
+        assert!(client.supports_tool_choice_none(&request).await);
+        request.tool_choice = Some(providers::ToolChoice::None);
+        client.send(&ProviderAuth::new(""), &request).await.unwrap();
+        let sent = codex_support::response_requests(&server).await;
+        assert_eq!(sent.len(), 1);
+        let body = body(&sent[0]);
+        assert_eq!(body["tool_choice"], "none");
+        assert_eq!(body.get("tools").is_none(), lite);
+        assert_eq!(body["input"][0]["type"] == "additional_tools", lite);
+    }
 }
 
 // A profile label is not catalog identity. Direct API calls (metadata and repeated
