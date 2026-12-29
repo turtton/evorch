@@ -367,6 +367,42 @@ async fn ask_user_change(cold: bool, lane: bool) {
     finish(restarted).await;
 }
 
+/// The SDK backend's calls are dispatched by the same agent loop, so a refused ref is named by
+/// its position only there too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_ref_of_an_sdk_call_is_named_by_position_only() {
+    const SECRET: &str = "zzsecretzz";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat_as(Role::Orchestrator, THREAD, "opening question");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let input = json!({
+        "title": "title",
+        "questions": [{"heading": "Scope", "body": "Which scope?"}],
+        "refs": [{"kind": "plan_task", "task_id": SECRET, "extra": SECRET}],
+    });
+    let prompt = format!(
+        "go [call-many:{}]",
+        json!([{"name": "ask_user", "input": input}])
+    );
+    turn_of(&rig, &mut events, run, &prompt).await;
+    let request = rig.mock.requests().last().unwrap().clone();
+    let result = request.tool_results.last().expect("the call has a result");
+    assert!(result.is_error);
+    assert!(
+        result
+            .text
+            .contains("invalid arguments: ask_user input does not match the schema at refs[0]")
+            && !result.text.contains(SECRET),
+        "{}",
+        result.text
+    );
+    assert!(stored(&rig, run).0.is_empty());
+    rig.runtime.cancel(run).unwrap();
+    rig.runtime.wait(run).await.unwrap();
+    rig.settle().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_planned_handoff_of_a_conversation_root_onto_typed_question_refs_resumes_the_same_sdk_session()
  {
