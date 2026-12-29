@@ -74,13 +74,21 @@ impl QuestionRefTarget {
     }
 
     pub(crate) fn encode(&self) -> Result<String, StorageError> {
-        serde_json::to_string(self).map_err(|error| StorageError::Serialization(error.to_string()))
+        serde_json::to_string(self)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)).into())
     }
 
     pub(crate) fn decode(kind: &str, target: &str) -> Result<Self, StorageError> {
         fn body<T: serde::de::DeserializeOwned>(target: &str) -> Result<T, StorageError> {
-            serde_json::from_str(target)
-                .map_err(|error| StorageError::Serialization(error.to_string()))
+            // The `target` column of `GROUP_REFS_SQL`; the parse error stays the source.
+            serde_json::from_str(target).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+                .into()
+            })
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
