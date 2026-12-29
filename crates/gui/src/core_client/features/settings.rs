@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::auth::{self as auth_controller, AuthFeature};
+use super::reshown::{Reshown, Shown};
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
 use crate::model::provider_defaults::new_provider_defaults;
 use crate::panes::provider_widgets::provider_kind_label;
@@ -211,6 +212,11 @@ pub struct SettingsFeature {
     /// A modal or provider save was refused as stale against the snapshot this screen holds.
     refresh_after_stale: bool,
     quiet_refreshes: BTreeSet<OperationId>,
+    file_shown: Reshown,
+    /// The file is to be read again because the Config file tab is looked at again.
+    file_outdated: bool,
+    /// The read that asked for. It says nothing and holds no button back.
+    file_refresh: Option<OperationId>,
     /// The revision each running provider save or delete quoted.
     provider_quoted: BTreeMap<OperationId, SettingsRevision>,
     /// Closing was asked while edits were unsaved; the footer asks whether to discard them.
@@ -222,6 +228,18 @@ pub struct SettingsFeature {
     /// The provider quotas the footer holds, for the stop state under each provider of the list.
     /// Set before each draw from the diagnostics feature; it is not asked for here.
     quota_profiles: Vec<workbench_protocol::namespaces::diagnostics::ProviderQuota>,
+}
+
+#[cfg(test)]
+impl SettingsFeature {
+    /// A screen whose Config file tab was looked at before, for a test that is not about the read
+    /// its first drawing makes.
+    pub(super) fn file_read() -> Self {
+        Self {
+            file_shown: Reshown::drawn(),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for SettingsFeature {
@@ -263,6 +281,9 @@ impl Default for SettingsFeature {
             confirm_delete: None,
             refresh_after_stale: false,
             quiet_refreshes: BTreeSet::new(),
+            file_shown: Reshown::default(),
+            file_outdated: false,
+            file_refresh: None,
             provider_quoted: BTreeMap::new(),
             confirm_close: false,
             initial_routing: Default::default(),
@@ -305,7 +326,7 @@ impl SettingsFeature {
     pub(in crate::core_client::features) fn with_clock(now: fn() -> u64) -> Self {
         Self {
             auth: AuthFeature::with_clock(now),
-            ..Self::default()
+            ..Self::file_read()
         }
     }
 }
@@ -325,11 +346,12 @@ fn problem_label(problem: SettingsProblem) -> &'static str {
 const STALE_REREAD: &str =
     "The settings were changed elsewhere. Reading them again; your edits are kept.";
 
+/// What the Config file tab says while its unsaved text was written over another version.
+const STALE_TEXT: &str = "The settings were changed elsewhere. Your edits are kept but cannot be saved over the new version: copy what you need, then discard them to load it.";
+
 fn failure_label(code: ErrorCode) -> &'static str {
     match code {
-        ErrorCode::StaleRevision => {
-            "The settings were changed elsewhere. Re-read them before saving."
-        }
+        ErrorCode::StaleRevision => "The settings were changed elsewhere. Nothing was saved.",
         ErrorCode::PermissionDenied => "The settings were not saved: this change is not permitted.",
         ErrorCode::InvalidRequest => "The settings could not be saved (they are not valid).",
         ErrorCode::StorageUnavailable => "The settings file cannot be written.",
@@ -416,6 +438,7 @@ impl SettingsFeature {
         self.operations.iter().any(|(id, view)| {
             !view.operation.state.is_final()
                 && !self.lost.contains(id)
+                && self.file_refresh.as_ref() != Some(id)
                 && view.kind != SettingsOperationKind::FetchProviderModels
         })
     }
@@ -518,7 +541,7 @@ impl SettingsFeature {
             Some("The result of the save could not be confirmed (the core may have restarted). Check what was saved.".into()),
         );
         self.saving.remove(id);
-        self.quiet_refreshes.remove(id);
+        self.refresh_forgotten(id);
         self.finish_request_limit_save(id, false);
         self.finish_resident_limit_save(id, false);
         self.provider_quoted.remove(id);
@@ -629,7 +652,7 @@ impl SettingsFeature {
         if state.is_final() && !saved {
             self.saving.remove(&id);
         }
-        let quiet_refresh = state.is_final() && self.quiet_refreshes.remove(&id);
+        let quiet_refresh = state.is_final() && self.refresh_forgotten(&id);
         let provider_quoted = if state.is_final() {
             self.provider_quoted.remove(&id)
         } else {
@@ -758,12 +781,17 @@ impl SettingsFeature {
                 {
                     modal.stale(save);
                 }
-                // The core keeps its cached snapshot until it re-reads the file, and the modal
-                // hides the tab's re-read button; a whole-file save is left to that button.
+                // The core keeps its cached snapshot until it re-reads the file.
                 let quoted = modal_save
                     .as_ref()
                     .map(|save| save.expected_revision.clone())
-                    .or(provider_quoted);
+                    .or(provider_quoted)
+                    .or_else(|| {
+                        self.draft
+                            .as_ref()
+                            .filter(|_| kind == SettingsOperationKind::SaveDocument)
+                            .map(|draft| draft.based_on.clone())
+                    });
                 if code == ErrorCode::StaleRevision
                     && let Some(quoted) = quoted
                     && self
@@ -815,8 +843,7 @@ impl SettingsFeature {
         } else if let Some(draft) = &self.draft
             && draft.based_on != snapshot.revision
         {
-            self.status =
-                "The settings were changed elsewhere. Re-read them to save your edits.".into();
+            self.status = STALE_TEXT.into();
         }
         if let Some(modal) = &mut self.modal {
             modal.follow(&snapshot);
@@ -882,6 +909,26 @@ impl SettingsFeature {
         );
         let tag = self.tag(Pending::Command(id));
         ctx.command(tag, Command::Settings(command));
+    }
+
+    /// Has the core read the settings file again without saying so: what changed arrives as a
+    /// snapshot, and no edit is dropped for it.
+    fn refresh_quietly(&mut self, ctx: &mut FeatureContext<'_>) -> OperationId {
+        let operation_id = new_operation();
+        self.quiet_refreshes.insert(operation_id.clone());
+        self.send(
+            ctx,
+            SettingsCommand::RefreshSettings(RefreshSettings {
+                operation_id: operation_id.clone(),
+            }),
+        );
+        operation_id
+    }
+
+    /// Nothing waits for the read `id` any more; whether it was a quiet one.
+    fn refresh_forgotten(&mut self, id: &OperationId) -> bool {
+        self.file_refresh.take_if(|refresh| refresh == id);
+        self.quiet_refreshes.remove(id)
     }
 
     fn send_document(
@@ -1114,7 +1161,7 @@ impl Feature for SettingsFeature {
                         self.feature_save_dropped(&id, Some(error.message.clone()));
                         self.operations.remove(&id);
                         self.saving.remove(&id);
-                        self.quiet_refreshes.remove(&id);
+                        self.refresh_forgotten(&id);
                         self.provider_quoted.remove(&id);
                         self.modal_saves.remove(&id);
                         if let Some(modal) = &mut self.modal {
@@ -1203,12 +1250,10 @@ impl Feature for SettingsFeature {
         }
         self.request_wanted_capabilities(ctx);
         if std::mem::take(&mut self.refresh_after_stale) {
-            let operation_id = new_operation();
-            self.quiet_refreshes.insert(operation_id.clone());
-            self.send(
-                ctx,
-                SettingsCommand::RefreshSettings(RefreshSettings { operation_id }),
-            );
+            self.file_outdated = false;
+            self.refresh_quietly(ctx);
+        } else if self.file_refresh.is_none() && std::mem::take(&mut self.file_outdated) {
+            self.file_refresh = Some(self.refresh_quietly(ctx));
         }
         for id in std::mem::take(&mut self.to_check) {
             let tag = self.tag(Pending::Operation(id.clone()));

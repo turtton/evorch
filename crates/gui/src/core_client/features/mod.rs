@@ -102,6 +102,7 @@ pub mod settings;
 pub mod workspace;
 
 mod layout;
+mod reshown;
 
 use std::collections::BTreeSet;
 use web_time::Instant;
@@ -1840,12 +1841,15 @@ impl<'a> DockPass<'a> {
     }
 
     /// The Subagents tab shows `thread`: the evaluations that name it are read, when this is the
-    /// first time for it, in the evaluation feature's own context.
-    pub fn related_observe(&mut self, thread: &ThreadId) {
-        self.with_evaluation(|evaluation, ctx| evaluation.related_observe(thread, ctx));
+    /// first time for it or there may be more to see, in the evaluation feature's own context.
+    pub fn related_observe(&mut self, thread: &ThreadId, egui: &egui::Context) {
+        self.with_evaluation(|evaluation, ctx| {
+            evaluation.related_drawn(egui);
+            evaluation.related_observe(thread, ctx);
+        });
     }
 
-    /// The person asked for the evaluations of the thread to be read again.
+    /// The person asked for the evaluations of the thread to be read again after a failure.
     pub fn related_refresh(&mut self) {
         self.with_evaluation(|evaluation, ctx| evaluation.related_refresh(ctx));
     }

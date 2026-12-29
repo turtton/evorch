@@ -113,6 +113,16 @@ fn answer_diagnostics(screen: &mut Screen, tag: u64, reply: DiagnosticsReply) {
     answer(screen, tag, QueryReply::Diagnostics(reply));
 }
 
+/// The core's answer to `tag` is lost, or refused, with `message`.
+fn refuse(screen: &mut Screen, tag: u64, message: &str) {
+    screen.shared.lock().unwrap().features.reply(
+        FeatureId::Diagnostics,
+        tag,
+        FeatureReply::Query(Err(FeatureError::new(message))),
+    );
+    screen.harness.run_steps(2);
+}
+
 fn preview_reply(get: &GetContextPreview, data: Option<ContextPreview>) -> DiagnosticsReply {
     DiagnosticsReply::ContextPreview(Box::new(ReadOutcome {
         operation: operation(
@@ -308,11 +318,12 @@ fn the_gear_opens_the_context_tab_on_the_preview() {
         "the Preview reads no run: {now:?}"
     );
     assert_eq!(now.len(), 3, "{now:?}");
-    for label in ["Run", "Preview", "Compare roles", "Refresh"] {
+    for label in ["Run", "Preview", "Compare roles"] {
         screen
             .harness
             .get_by_role_and_label(egui::accesskit::Role::Button, label);
     }
+    assert!(screen.harness.query_by_label("Refresh").is_none());
 }
 
 // Given: the Preview answered
@@ -400,9 +411,9 @@ fn a_sections_text_is_read_when_its_row_is_opened_in_a_720_pane() {
 }
 
 // Given: a section opened and the core answering Conflict, as it does once a rules file changed
-// Then: the row says the preview changed and offers Refresh, which reads the preview again
+// Then: the preview is read again by itself, and the row, still open, shows the text of the new one
 #[test]
-fn a_section_of_a_changed_preview_is_refused_and_refreshed() {
+fn a_section_of_a_changed_preview_is_read_from_the_new_one() {
     let mut screen = opened(WIDE);
     screen
         .harness
@@ -425,29 +436,114 @@ fn a_section_of_a_changed_preview_is_refused_and_refreshed() {
             data: None,
         })),
     );
-    assert!(
-        screen
-            .harness
-            .query_all_by_label_contains("The preview changed since the list was read")
-            .next()
-            .is_some()
+    let again = asked(&mut screen);
+    let [(tag, get)] = &previews(&again)[..] else {
+        panic!("one preview read was expected: {again:?}");
+    };
+    let mut now = orchestrator();
+    now.snapshot_ref = REF_B.into();
+    answer_diagnostics(&mut screen, *tag, preview_reply(get, Some(now)));
+    let again = asked(&mut screen);
+    assert!(previews(&again).is_empty(), "{again:?}");
+    let [(tag, get)] = &sections(&again)[..] else {
+        panic!("one section read was expected: {again:?}");
+    };
+    assert_eq!(get.snapshot_ref, REF_B);
+    answer_diagnostics(
+        &mut screen,
+        *tag,
+        DiagnosticsReply::ContextSection(Box::new(ReadOutcome {
+            operation: operation(&get.operation_id, OperationState::Ready),
+            data: Some(ContextSectionBody {
+                snapshot_ref: get.snapshot_ref.clone(),
+                index: 1,
+                text: BoundedText {
+                    text: "Always run the new tests".into(),
+                    total_bytes: 24,
+                    truncated: false,
+                },
+            }),
+        })),
     );
-    // The tab's own Refresh is first; the row's, which says why, follows it.
+    screen.harness.get_by_label("Always run the new tests");
+}
+
+// Given: a section open, its text read
+// When: the preview is read again and differs, and then the section cannot be read again
+// Then: the text left on screen is said to be from before the change, while it is read again and
+//       beside the failure, which offers a Retry
+#[test]
+fn a_text_left_from_an_earlier_preview_says_so() {
+    const BEFORE: &str = "The text below is from before the preview changed.";
+    let mut screen = opened(WIDE);
     screen
         .harness
-        .get_all_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
-        .last()
-        .expect("the row's Refresh")
+        .get_by_label("Rules · 300 · From Rules file")
         .click();
-    let again = asked(&mut screen);
-    assert_eq!(previews(&again).len(), 1, "{again:?}");
-    assert!(
-        screen
-            .harness
-            .query_by_label("Always run the tests")
-            .is_none()
-            && sections(&again).is_empty()
+    let now = asked(&mut screen);
+    let [(tag, get)] = &sections(&now)[..] else {
+        panic!("{now:?}");
+    };
+    answer_diagnostics(
+        &mut screen,
+        *tag,
+        DiagnosticsReply::ContextSection(Box::new(ReadOutcome {
+            operation: operation(&get.operation_id, OperationState::Ready),
+            data: Some(ContextSectionBody {
+                snapshot_ref: get.snapshot_ref.clone(),
+                index: 1,
+                text: BoundedText {
+                    text: "Always run the tests".into(),
+                    total_bytes: 20,
+                    truncated: false,
+                },
+            }),
+        })),
     );
+    assert!(screen.harness.query_by_label(BEFORE).is_none());
+
+    screen.harness.input_mut().focused = false;
+    screen.harness.run_steps(1);
+    screen.harness.input_mut().focused = true;
+    let again = asked(&mut screen);
+    let [(tag, get)] = &previews(&again)[..] else {
+        panic!("one preview read was expected: {again:?}");
+    };
+    let mut changed = orchestrator();
+    changed.snapshot_ref = REF_B.into();
+    answer_diagnostics(&mut screen, *tag, preview_reply(get, Some(changed)));
+    let again = asked(&mut screen);
+    let [(tag, _)] = &sections(&again)[..] else {
+        panic!("one section read was expected: {again:?}");
+    };
+    screen.harness.get_by_label("Always run the tests");
+    screen.harness.get_by_label(BEFORE);
+    assert!(screen.harness.query_by_label("Retry").is_none());
+
+    refuse(&mut screen, *tag, "connection lost");
+    screen.harness.get_by_label("connection lost");
+    screen.harness.get_by_label(BEFORE);
+    screen.harness.get_by_label("Always run the tests");
+    screen.harness.get_by_label("Retry").click();
+    assert_eq!(sections(&asked(&mut screen)).len(), 1);
+}
+
+// Given: the Preview answered / When: the person leaves the window and comes back
+// Then: the preview, the categories and the skills are read again once, beside what is shown
+#[test]
+fn coming_back_to_the_window_reads_the_preview_again_in_place() {
+    let mut screen = opened(WIDE);
+    assert!(asked(&mut screen).is_empty());
+    screen.harness.input_mut().focused = false;
+    screen.harness.run_steps(1);
+    screen.harness.input_mut().focused = true;
+    let now = asked(&mut screen);
+    assert_eq!(previews(&now).len(), 1, "{now:?}");
+    assert_eq!(settings_reads(&now).len(), 1);
+    assert_eq!(skill_reads(&now).len(), 1);
+    assert_eq!(now.len(), 3, "{now:?}");
+    screen.harness.get_by_label("Rules · 300 · From Rules file");
+    assert!(asked(&mut screen).is_empty());
 }
 
 // Given: the Preview

@@ -5,7 +5,9 @@
 use super::*;
 use crate::core_client::features::FeatureAction;
 use crate::core_client::features::FeatureError;
-use crate::core_client::features::execution::tests::{Screen, answer, asked, query_of, screen};
+use crate::core_client::features::execution::tests::{
+    Screen, answer, asked, come_back, query_of, screen,
+};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use std::time::Duration;
@@ -488,7 +490,7 @@ pub(super) fn report_answer(id: &OperationId, text: &str) -> FeatureReply {
 }
 
 #[test]
-fn refresh_on_a_report_page_re_reads_the_group_and_the_report_and_stays() {
+fn coming_back_to_a_report_page_re_reads_the_group_and_the_report_and_stays() {
     let (mut screen, tag, get) = screen_with_group_asked();
     let finished = || {
         detail(
@@ -514,7 +516,7 @@ fn refresh_on_a_report_page_re_reads_the_group_and_the_report_and_stays() {
     );
     screen.get_by_label_contains("first reading");
 
-    screen.get_by_label("Refresh").click();
+    come_back(&mut screen);
     let again = asked(&mut screen);
     let group_again = again
         .iter()
@@ -533,8 +535,9 @@ fn refresh_on_a_report_page_re_reads_the_group_and_the_report_and_stays() {
         })
         .expect("the report is re-read");
     assert_eq!(report_again.1.member.as_str(), "member-a");
-    // While both are in flight the page stays the member's, never the threads list.
-    screen.get_by_label("Trials");
+    // While both are in flight the page stays the member's with its report, never the threads list.
+    screen.get_by_label_contains("first reading");
+    screen.get_by_label_contains("Trials ");
     assert!(screen.query_by_label("Threads").is_none());
 
     answer(
@@ -673,7 +676,7 @@ pub(super) fn open_group_on(
 // When: its page is drawn, then the Failed chip is chosen
 // Then: one card per thread is titled by the thread's name (its id when unknown) and named by
 //       its phase; the cards read running, failed, unverified, finished; the chips count the
-//       members; the page is live and has no Refresh; the chip narrows the cards
+//       members; the page is live; the chip narrows the cards
 #[test]
 fn a_group_is_cards_sorted_by_state_and_narrowed_by_the_chips() {
     let mut failed = member_in("m-failed", 2, "thr-c", EvaluationMemberPhase::Failed);
@@ -722,7 +725,6 @@ fn a_group_is_cards_sorted_by_state_and_narrowed_by_the_chips() {
     screen.get_by_label("thr-c: Failed").hover();
     screen.run_steps(6);
     screen.get_by_label("thread thr-c\nmember m-failed");
-    assert!(screen.query_by_label("Refresh").is_none());
 
     screen.get_by_label("Failed 1").click();
     screen.run_steps(2);
@@ -796,7 +798,8 @@ fn a_running_group_is_read_again_in_place_until_it_finishes() {
 
 // Given: a group that is not running
 // When: its page is drawn
-// Then: it is not read again and not live, and it keeps Refresh, which reads it again
+// Then: it is not read again by the clock and not live, and has no Refresh; it is read again,
+//       once and in place, when the person comes back to the window
 #[test]
 fn a_finished_group_is_not_read_again() {
     let feature = EvaluationFeature {
@@ -813,12 +816,11 @@ fn a_finished_group_is_not_read_again() {
     );
     assert!(asked(&mut screen).is_empty());
     assert!(screen.query_by_label("Live").is_none());
-    screen.get_by_label("Refresh").click();
-    let again = asked(&mut screen);
-    assert!(again.iter().any(|ask| matches!(
-        query_of(ask),
-        Query::Evaluation(EvaluationQuery::GetEvaluation(_))
-    )));
+    assert!(screen.query_by_label("Refresh").is_none());
+    come_back(&mut screen);
+    assert_eq!(gets(&asked(&mut screen)).len(), 1);
+    screen.get_by_label("thr-b: Finished");
+    assert!(screen.query_by_label("Loading…").is_none());
 }
 
 // Given: a finished group that has a notice, a thread with unusable files, a failed thread and
@@ -920,11 +922,7 @@ pub(super) fn answer_first_list(
 /// `g-a` (running, read) and `g-b` (finished) listed on a wide screen, `g-a` opened by the
 /// person, and its reread, which is due at once, asked and left waiting. Returns the reread.
 fn live_group_a() -> (Harness<'static, Screen>, u64, GetEvaluation) {
-    let feature = EvaluationFeature {
-        poll: Duration::ZERO,
-        ..EvaluationFeature::manual()
-    };
-    let mut screen = screen_of(feature, None, WIDE);
+    let mut screen = screen_of(EvaluationFeature::manual(), None, WIDE);
     answer_first_list(
         &mut screen,
         vec![
@@ -945,6 +943,9 @@ fn live_group_a() -> (Harness<'static, Screen>, u64, GetEvaluation) {
             detail_of("g-a", EvaluationGroupPhase::Running, vec![running_member()]),
         ),
     );
+    // Only from here on: before, the list is read again for the group that runs in it.
+    let feature = screen.state_mut().feature.as_evaluation_mut().unwrap();
+    feature.poll = Duration::ZERO;
     let reread = gets(&asked(&mut screen));
     let [(tag, get)] = reread.as_slice() else {
         panic!("one reread of g-a was expected, got {reread:?}");
@@ -973,7 +974,7 @@ fn press(screen: &mut Harness<'static, Screen>, at: egui::Pos2, pressed: bool) {
 //        that has a group that could not be read first, then a list with nothing to open
 // When: the groups are first read
 // Then: the running group is opened, else the first that could be read; with nothing readable
-//       nothing is asked, and the group that turns up after Refresh is opened
+//       nothing is asked, and the group that turns up in a later read is opened
 #[test]
 fn the_first_running_group_is_opened_by_itself_else_the_first_that_was_read() {
     let mut screen = screen_of(EvaluationFeature::default(), None, NARROW);
@@ -1005,7 +1006,7 @@ fn the_first_running_group_is_opened_by_itself_else_the_first_that_was_read() {
     let mut screen = screen_of(EvaluationFeature::default(), None, WIDE);
     answer_first_list(&mut screen, Vec::new());
     assert!(asked(&mut screen).is_empty(), "nothing to open");
-    screen.get_by_label("Refresh").click();
+    come_back(&mut screen);
     let again = asked(&mut screen);
     let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&again[0]) else {
         panic!("a list was expected");
@@ -1024,10 +1025,10 @@ fn the_first_running_group_is_opened_by_itself_else_the_first_that_was_read() {
 }
 
 // Given: the first group opened by itself, and another opened by the person
-// When: Refresh brings a running group to the front of the list
+// When: a later read brings a running group to the front of the list
 // Then: the person's group stays open and nothing is opened for the new one
 #[test]
-fn a_refresh_after_the_person_chose_does_not_open_another_group() {
+fn a_reread_after_the_person_chose_does_not_open_another_group() {
     let mut screen = screen_of(EvaluationFeature::default(), None, WIDE);
     answer_first_list(
         &mut screen,
@@ -1057,7 +1058,7 @@ fn a_refresh_after_the_person_chose_does_not_open_another_group() {
         ),
     );
 
-    screen.get_by_label("Refresh").click();
+    come_back(&mut screen);
     let again = asked(&mut screen);
     let list = again.iter().find(|act| is_list(act)).expect("a list");
     let Query::Evaluation(EvaluationQuery::ListEvaluations(list_ask)) = query_of(list) else {
@@ -1085,7 +1086,7 @@ fn a_refresh_after_the_person_chose_does_not_open_another_group() {
 }
 
 // Given: a group opened in one column, then the way back to the groups
-// When: Refresh brings the groups again
+// When: the groups are read again
 // Then: the link back shows the groups and the group is not opened again by itself
 #[test]
 fn the_link_back_ends_the_opening_by_itself() {
@@ -1104,7 +1105,7 @@ fn the_link_back_ends_the_opening_by_itself() {
     assert!(asked(&mut screen).is_empty());
     screen.get_by_label("g-ok: Finished");
 
-    screen.get_by_label("Refresh").click();
+    come_back(&mut screen);
     let again = asked(&mut screen);
     let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&again[0]) else {
         panic!("a list was expected");
@@ -1176,7 +1177,7 @@ fn a_row_says_how_far_its_group_is_and_only_a_readable_record_opens() {
 
 // Given: a group that runs and is open
 // When: it is read again several times by itself
-// Then: only the group is asked for each time; the list is read on request only
+// Then: only the group is asked for each time; its row follows it without the list
 #[test]
 fn a_running_group_is_read_again_without_the_list() {
     let (mut screen, tag, get) = live_group_a();
@@ -1187,7 +1188,7 @@ fn a_running_group_is_read_again_without_the_list() {
         assert!(!acts.is_empty(), "a running group is read again");
         assert!(
             !acts.iter().any(is_list),
-            "the list is read on request only"
+            "the open group's row follows its detail"
         );
         let next = gets(&acts);
         let [(tag, get)] = next.as_slice() else {
@@ -1198,12 +1199,13 @@ fn a_running_group_is_read_again_without_the_list() {
 }
 
 // Given: a group that runs, its reread left waiting
-// When: Refresh is pressed
-// Then: only the list is asked for: what the screen reads by itself is left to it
+// When: the person comes back to the window, twice
+// Then: the list is asked for once, and the group not while its reread is under way
 #[test]
-fn refresh_while_a_group_runs_asks_for_the_list_alone() {
+fn coming_back_while_a_reread_is_out_asks_for_the_list_alone() {
     let (mut screen, _, _) = live_group_a();
-    screen.get_by_label("Refresh").click();
+    come_back(&mut screen);
+    come_back(&mut screen);
     let acts = asked(&mut screen);
     assert!(acts.len() == 1 && is_list(&acts[0]), "{acts:?}");
 }
@@ -1300,14 +1302,14 @@ fn a_row_follows_the_read_that_began_last() {
 }
 
 // Given: a running group open and read again, with the reread left waiting
-// When: Refresh reads the list, which says the group finished, and then the late reread says
+// When: the list is read again and says the group finished, and then the late reread says
 //       it still runs
 // Then: the row says Finished: the list was begun after the reread, and nothing the screen
 //       received was changed
 #[test]
 fn a_late_reread_does_not_cover_a_newer_list() {
     let (mut screen, tag, get) = live_group_a();
-    screen.get_by_label("Refresh").click();
+    come_back(&mut screen);
     let acts = asked(&mut screen);
     let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&acts[0]) else {
         panic!("a list was expected");
@@ -1334,7 +1336,7 @@ fn a_late_reread_does_not_cover_a_newer_list() {
 fn a_group_that_became_unusable_is_not_covered_by_an_older_detail() {
     for presence in [ArtifactPresence::Problem, ArtifactPresence::Missing] {
         let (mut screen, tag, get) = live_group_a();
-        screen.get_by_label("Refresh").click();
+        come_back(&mut screen);
         let acts = asked(&mut screen);
         let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&acts[0]) else {
             panic!("a list was expected");
@@ -1370,7 +1372,7 @@ fn a_group_that_became_unusable_is_not_covered_by_an_older_detail() {
 // Given: a running group A open and read again, the reread waiting, and the row of group B
 // When: B's row is pressed and the reread's answer arrives before the release, in frames of
 //       one event each
-// Then: the frame that takes the release asks for B once and for nothing else
+// Then: the frame that takes the release asks for B once and not for A
 #[test]
 fn choosing_another_group_asks_for_it_once_even_when_a_reread_has_just_come_in() {
     let (mut screen, tag, get) = live_group_a();
@@ -1384,7 +1386,7 @@ fn choosing_another_group_asks_for_it_once_even_when_a_reread_has_just_come_in()
     press(&mut screen, at, false);
     let acts = std::mem::take(&mut screen.state_mut().frame.actions);
     let read = gets(&acts);
-    assert!(acts.len() == 1 && read.len() == 1, "{acts:?}");
+    assert_eq!(read.len(), 1, "{acts:?}");
     assert_eq!(read[0].1.group.as_str(), "g-b");
 }
 

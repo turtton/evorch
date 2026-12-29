@@ -1068,6 +1068,118 @@ async fn a_detach_reaches_the_lead_that_detached_the_lane_and_the_lane_thread_wh
     core.boot.shutdown().await.unwrap();
 }
 
+/// What the close dialog of a lane relies on: its preview counts a question that no client is told
+/// of, because it is not for the user, and the committed row of the call that asked it names the
+/// tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_childs_question_to_its_parent_reaches_clients_as_a_committed_call_and_is_counted_then() {
+    use workbench_protocol::events::UiEvent;
+    use workbench_protocol::namespaces::{
+        ConversationEvent, LanesQuery, LanesReply, QuestionsEvent, lanes::LaneClosePreview,
+    };
+
+    let mut core = Core::open().await;
+    let lead = core.start_lead();
+    core.phase(&[lead], AgentRunPhase::Waiting).await;
+    let lane = core
+        .boot
+        .runtime
+        .open_lane(lead, "question-lane", brief())
+        .unwrap();
+    core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
+        .await;
+    let first_call = Held {
+        entered: Arc::default(),
+        release: Arc::default(),
+    };
+    let child = {
+        // The child's first model call takes this lock: it finds the entry whenever it comes.
+        let mut held = core.model.held.lock().unwrap();
+        let child = core
+            .boot
+            .runtime
+            .delegate_background_as_child(
+                lane.root_run_id,
+                Role::Worker,
+                "work for the lane",
+                runtime::RunConfig::default(),
+            )
+            .unwrap();
+        held.insert(child.to_string(), first_call.clone());
+        child
+    };
+    core.model.scripted.lock().unwrap().insert(
+        child.to_string(),
+        tool(
+            "ask",
+            "ask_user",
+            serde_json::json!({"title":"Which scope?","questions":[{"heading":"Scope","body":"Which scope?","blocking":false}]}),
+        ),
+    );
+    first_call.entered.notified().await;
+    let preview = |core: &Core| -> LaneClosePreview {
+        let QueryReply::Lanes(LanesReply::LaneClosePreview(preview)) = core.query(
+            "close-preview",
+            Query::Lanes(LanesQuery::GetLaneClosePreview {
+                lane_id: workbench_protocol::lane_attention::LaneId::new(&lane.lane_id).unwrap(),
+            }),
+        ) else {
+            panic!("a close preview was expected");
+        };
+        *preview
+    };
+    let before = preview(&core);
+    assert_eq!(before.open_question_count, 0);
+
+    // A run's rows are announced once the projection holds the run.
+    core.boot
+        .host
+        .lock()
+        .unwrap()
+        .projection()
+        .refresh()
+        .unwrap();
+    let mut client = core.client();
+    // The child stays at work after the call, so that whether it works does not change either.
+    let next_call = core.hold_next_call(child);
+    first_call.release.notify_one();
+    let not_announced = |event: &UiEvent| {
+        assert!(
+            !matches!(
+                event,
+                UiEvent::Questions(QuestionsEvent::QuestionChanged { .. })
+            ),
+            "{event:?}"
+        );
+    };
+    client
+        .until("the committed row of ask_user", |event| {
+            not_announced(event);
+            let UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) = event
+            else {
+                return None;
+            };
+            let tool = message.tool.as_ref()?;
+            (tool.tool_name == "ask_user").then(|| {
+                assert_eq!(message.run.as_str(), child.to_string());
+                assert_eq!(message.thread.as_str(), lane.thread_id);
+            })
+        })
+        .await;
+    let after = preview(&core);
+    assert_eq!(after.open_question_count, 1);
+    assert_eq!(
+        LaneClosePreview {
+            open_question_count: 0,
+            ..after
+        },
+        before,
+        "nothing else the dialog shows, and no revision a close names, tells of it"
+    );
+    next_call.release.notify_one();
+    core.boot.shutdown().await.unwrap();
+}
+
 impl Core {
     /// A person ends the lane from the screen, with the revisions the close dialog read.
     fn close_by_hand(&self, lane_id: &str, request_id: &str) {

@@ -12,6 +12,7 @@ use crate::core_client::{
     features::{
         FeatureFrame, FeatureRequest, FeatureView, Selection,
         data::{Blob, DataInbox, DataKey, DataRequest},
+        execution::tests::tool_committed,
     },
 };
 use egui_kittest::{
@@ -414,7 +415,7 @@ fn showing_the_list_again_reads_it_once_from_the_first_page_and_keeps_the_open_t
 }
 
 #[test]
-fn a_failed_list_is_read_again_when_shown_again_and_the_reload_button_stays() {
+fn a_failed_list_is_read_again_when_shown_again_and_has_a_retry_while_it_fails() {
     let mut rig = Rig::new("t1");
     rig.maintain_as(true);
     let mut harness = harness(rig);
@@ -425,9 +426,8 @@ fn a_failed_list_is_read_again_when_shown_again_and_the_reload_button_stays() {
         .feature
         .reply(tag, err(FeatureError::new("the core is busy")));
     frames(&mut harness);
-    harness.get_by_label("Reload artifacts").click();
+    harness.get_by_label("Retry loading artifacts").click();
     let sent = frames(&mut harness);
-    assert_eq!(sent.queries.len(), 1, "the retained Reload still reads");
     let (tag, _) = only_query(&sent);
     harness
         .state_mut()
@@ -435,7 +435,122 @@ fn a_failed_list_is_read_again_when_shown_again_and_the_reload_button_stays() {
         .reply(tag, err(FeatureError::new("still busy")));
     harness.state_mut().maintain_as(false);
     harness.state_mut().maintain_as(true);
-    assert_eq!(frames(&mut harness).queries.len(), 1);
+    let sent = frames(&mut harness);
+    let (tag, _) = only_query(&sent);
+    harness
+        .state_mut()
+        .feature
+        .reply(tag, list(vec![memo("t1", 1)], None));
+    assert!(frames(&mut harness).queries.is_empty());
+    assert!(harness.query_by_label("Retry loading artifacts").is_none());
+}
+
+/// The `n`th artifact of the thread, titled by its number.
+fn memo(thread_name: &str, n: u8) -> ArtifactMetadata {
+    meta(
+        &reference(thread_name, n),
+        &format!("memo-{n}.txt"),
+        "text/plain",
+        2,
+    )
+}
+
+fn rows_shown(harness: &Harness<'static, Rig>) -> usize {
+    harness.query_all_by_label_contains("memo-").count()
+}
+
+// Given: a thread's artifacts on screen
+// When: a run of the thread stores artifacts, two of them while the list is being read, and
+//       another thread's run does too
+// Then: the list is read again by itself, one read at a time and once more for what came
+//       meanwhile; the rows stay until the answer replaces them, and there is no Reload
+#[test]
+fn a_stored_artifact_has_the_list_read_again_in_place() {
+    let stored = |harness: &mut Harness<'static, Rig>, thread: &str, tool: &str| {
+        harness
+            .state_mut()
+            .feature
+            .event(&tool_committed(thread, tool));
+    };
+    let mut harness = harness(Rig::new("t1"));
+    let (tag, _) = {
+        let sent = frames(&mut harness);
+        (only_query(&sent).0, ())
+    };
+    harness
+        .state_mut()
+        .feature
+        .reply(tag, list(vec![memo("t1", 1)], None));
+    assert!(frames(&mut harness).queries.is_empty());
+    assert!(harness.query_by_label_contains("Reload").is_none());
+
+    stored(&mut harness, "t2", STORES_ARTIFACTS);
+    stored(&mut harness, "t1", "shell");
+    assert!(frames(&mut harness).queries.is_empty());
+    stored(&mut harness, "t1", STORES_ARTIFACTS);
+    let sent = frames(&mut harness);
+    let (tag, query) = only_query(&sent);
+    assert!(matches!(query, ArtifactsQuery::List { after: None, .. }));
+    assert_eq!(rows_shown(&harness), 1, "the row stays");
+
+    stored(&mut harness, "t1", STORES_ARTIFACTS);
+    stored(&mut harness, "t1", STORES_ARTIFACTS);
+    assert!(frames(&mut harness).queries.is_empty(), "one at a time");
+    let two = vec![memo("t1", 1), memo("t1", 2)];
+    harness.state_mut().feature.reply(tag, list(two, None));
+    let sent = frames(&mut harness);
+    only_query(&sent);
+    assert_eq!(rows_shown(&harness), 2);
+}
+
+// Given: two pages of artifacts on screen
+// When: another one is stored, and the first page is read again
+// Then: the second is asked for before the rows are replaced: none of those held is lost for a
+//       moment, and a read that fails leaves them
+#[test]
+fn a_list_read_again_goes_as_far_as_the_rows_that_were_held() {
+    let mut harness = harness(Rig::new("t1"));
+    for (row, next) in [(1, Some("cursor-1")), (2, None)] {
+        let sent = frames(&mut harness);
+        let (tag, _) = only_query(&sent);
+        harness
+            .state_mut()
+            .feature
+            .reply(tag, list(vec![memo("t1", row)], next));
+    }
+    assert!(frames(&mut harness).queries.is_empty());
+    assert_eq!(rows_shown(&harness), 2);
+
+    let store = tool_committed("t1", STORES_ARTIFACTS);
+    harness.state_mut().feature.event(&store);
+    let sent = frames(&mut harness);
+    let (tag, _) = only_query(&sent);
+    harness
+        .state_mut()
+        .feature
+        .reply(tag, list(vec![memo("t1", 3)], Some("cursor-2")));
+    let sent = frames(&mut harness);
+    let (tag, query) = only_query(&sent);
+    assert!(
+        matches!(query, ArtifactsQuery::List { after: Some(after), .. } if after == "cursor-2")
+    );
+    assert_eq!(rows_shown(&harness), 2);
+    assert!(harness.query_by_label_contains("memo-3").is_none());
+    harness
+        .state_mut()
+        .feature
+        .reply(tag, err(FeatureError::new("busy")));
+    assert!(frames(&mut harness).queries.is_empty());
+    assert_eq!(rows_shown(&harness), 2, "the rows held are still there");
+
+    harness.get_by_label("Retry loading artifacts").click();
+    let sent = frames(&mut harness);
+    let (tag, query) = only_query(&sent);
+    assert!(matches!(query, ArtifactsQuery::List { after: None, .. }));
+    let all = vec![memo("t1", 1), memo("t1", 2), memo("t1", 3)];
+    harness.state_mut().feature.reply(tag, list(all, None));
+    assert!(frames(&mut harness).queries.is_empty());
+    assert_eq!(rows_shown(&harness), 3);
 }
 
 #[test]
@@ -881,6 +996,14 @@ fn a_refused_get_and_a_reply_for_another_digest_are_not_shown_as_content() {
         harness.state().body(),
         Body::Failed(Problem::Gone)
     ));
+    // The row it was opened from may be out of date: the list is read again.
+    let sent = frames(&mut harness);
+    let (tag, query) = only_query(&sent);
+    assert!(matches!(query, ArtifactsQuery::List { after: None, .. }));
+    harness.state_mut().feature.reply(
+        tag,
+        list(vec![meta(&note, "memo.txt", "text/plain", 20)], None),
+    );
 
     // The core answers `Get` with the metadata of another digest.
     let mut other = note.clone();

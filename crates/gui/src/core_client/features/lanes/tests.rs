@@ -3,10 +3,12 @@
 //! an answer for a lane or lead no longer shown is dropped.
 use super::*;
 use crate::core_client::features::execution::tests::{
-    Screen, answer, asked, command_of, ok_command, query_of, query_reply, screen,
+    Screen, answer, asked, command_of, ok_command, query_of, query_reply, screen, tool_committed,
 };
 use crate::core_client::features::{FeatureAction, FeatureRequest};
-use crate::panes::lane_widgets::STALE_NOTICE;
+use crate::panes::lane_widgets::{
+    CHANGED_ACKNOWLEDGE, CHANGED_WARNING, CHECKING_BLOCKER, NOT_SENT_NOTICE, STALE_NOTICE,
+};
 use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
@@ -676,6 +678,17 @@ fn an_answer_for_another_lead_or_lane_is_dropped_and_events_of_other_leads_are_i
 }
 
 fn preview(management: u64, request: u64, ready_brief: u64) -> FeatureReply {
+    preview_showing(management, request, ready_brief, 2, true)
+}
+
+/// [`preview`] with `questions` open, and a run of the lane that works or not.
+fn preview_showing(
+    management: u64,
+    request: u64,
+    ready_brief: u64,
+    questions: u32,
+    running: bool,
+) -> FeatureReply {
     query_reply(
         json!({"type": "lanes", "payload": {"type": "lane_close_preview", "payload": {
         "lane_id": "l1", "thread_id": "thread-l1", "objective": "the whole objective",
@@ -684,7 +697,7 @@ fn preview(management: u64, request: u64, ready_brief: u64) -> FeatureReply {
         "ready": {"report_seq": "4", "brief_revision": ready_brief.to_string(),
             "summary": "all done", "artifact_refs": ["https://example.test/pull/1"],
             "artifact_ref_count": 3},
-        "open_question_count": 2, "running": true}}}),
+        "open_question_count": questions, "running": running}}}),
     )
 }
 
@@ -728,7 +741,10 @@ fn disabled(
     screen: &egui_kittest::Harness<'static, crate::core_client::features::execution::tests::Screen>,
     label: &str,
 ) -> bool {
-    screen.get_by_label(label).accesskit_node().is_disabled()
+    screen
+        .get_by_role_and_label(Role::Button, label)
+        .accesskit_node()
+        .is_disabled()
 }
 
 /// A screen with lane `l1` listed and its close dialog open on the preview `reply`.
@@ -794,8 +810,7 @@ fn a_close_reads_the_preview_and_sends_the_revisions_it_named_once() {
     assert!(disabled(&screen, "Close lane"));
     type_reason(&mut screen, "  done by hand  ");
     assert!(!disabled(&screen, "Close lane"));
-    screen.get_by_label("Close lane").click();
-    let sent = asked(&mut screen);
+    let sent = confirm(&mut screen, "Close lane", preview(7, 9, 1));
     assert_eq!(sent.len(), 1);
     let close = close_of(&sent[0]);
     assert_eq!(close.lane_id.as_str(), "l1");
@@ -835,10 +850,7 @@ fn a_discard_is_sent_as_a_discard_and_an_already_closed_answer_says_so() {
     assert!(screen.query_by_label(close::NO_READY_WARNING).is_none());
     assert!(screen.query_by_label(close::OLDER_BRIEF_WARNING).is_none());
     type_reason(&mut screen, "not needed");
-    screen
-        .get_by_role_and_label(Role::Button, "Discard lane")
-        .click();
-    let sent = asked(&mut screen);
+    let sent = confirm(&mut screen, "Discard lane", preview(3, 5, 2));
     assert_eq!(
         close_of(&sent[0]).kind,
         workbench_protocol::lane_management::HumanLaneCloseKind::Discard
@@ -847,12 +859,70 @@ fn a_discard_is_sent_as_a_discard_and_an_already_closed_answer_says_so() {
     screen.get_by_label("The lane was already ended (discarded); nothing was recorded.");
 }
 
+fn previews_asked(asked: &[FeatureAction]) -> Vec<u64> {
+    asked
+        .iter()
+        .filter(|a| matches!(&a.request, FeatureRequest::Query(q) if is_preview(q)))
+        .map(|a| a.tag)
+        .collect()
+}
+
+/// Presses `button` of the dialog and answers the read made before anything is sent with `reply`:
+/// what is asked for then.
+fn confirm(
+    screen: &mut egui_kittest::Harness<
+        'static,
+        crate::core_client::features::execution::tests::Screen,
+    >,
+    button: &str,
+    reply: FeatureReply,
+) -> Vec<FeatureAction> {
+    let read = press(screen, button);
+    answer(screen, read, reply);
+    asked(screen)
+}
+
+/// Presses `button` of the dialog: the one thing asked for is the lane, read once more.
+fn press(
+    screen: &mut egui_kittest::Harness<
+        'static,
+        crate::core_client::features::execution::tests::Screen,
+    >,
+    button: &str,
+) -> u64 {
+    screen.get_by_role_and_label(Role::Button, button).click();
+    let first = asked(screen);
+    assert_eq!(commands_asked(&first), 0);
+    let read = previews_asked(&first);
+    assert_eq!(read.len(), 1);
+    read[0]
+}
+
+fn commands_asked(asked: &[FeatureAction]) -> usize {
+    asked
+        .iter()
+        .filter(|a| matches!(a.request, FeatureRequest::Command(_)))
+        .count()
+}
+
+/// The core's notice that lane `l1` is at `management`.
+fn lane_moved(management: u64) -> UiEvent {
+    UiEvent::Lanes(LanesEvent::LaneChanged {
+        lane: serde_json::from_value(summary("l1", "attached", management)).unwrap(),
+        also_for: vec![],
+    })
+}
+
+// Given: a close the ledger refused because the lane had moved
+// When: the refusal arrives
+// Then: the lane is read again without a press and the close is not sent again; the new state
+//       can be confirmed only once the person says they read it, and with its own revisions
 #[test]
-fn a_stale_refusal_is_shown_and_only_a_reload_makes_a_new_screen_the_one_to_confirm() {
+fn a_stale_refusal_reads_the_lane_again_and_the_new_state_has_to_be_read_first() {
     let mut screen = with_close_dialog("Close by human decision…", preview(3, 5, 2));
+    assert!(screen.query_by_label("Reload").is_none());
     type_reason(&mut screen, "done");
-    screen.get_by_label("Close lane").click();
-    let sent = asked(&mut screen);
+    let sent = confirm(&mut screen, "Close lane", preview(3, 5, 2));
     let mut refusal = FeatureError::new("stale_request");
     refusal.code = Some(workbench_protocol::errors::ErrorCode::StaleRevision);
     answer(
@@ -861,33 +931,37 @@ fn a_stale_refusal_is_shown_and_only_a_reload_makes_a_new_screen_the_one_to_conf
         FeatureReply::Command(Err(refusal)),
     );
     screen.get_by_label(STALE_NOTICE);
-    // Nothing is resent by itself, and the old screen cannot be confirmed again.
     let after = asked(&mut screen);
-    assert!(
-        !after
-            .iter()
-            .any(|a| matches!(a.request, FeatureRequest::Command(_)))
-    );
+    assert_eq!(commands_asked(&after), 0);
+    let read = previews_asked(&after);
+    assert_eq!(read.len(), 1);
     assert!(disabled(&screen, "Close lane"));
 
-    screen.get_by_label("Reload").click();
-    let reread = asked(&mut screen);
-    answer(&mut screen, tag_of(&reread, is_preview), preview(4, 6, 2));
-    assert!(!disabled(&screen, "Close lane"));
+    answer(&mut screen, read[0], preview(4, 6, 2));
     screen.run_steps(4);
+    screen.get_by_label(CHANGED_WARNING);
+    assert!(
+        disabled(&screen, "Close lane"),
+        "not read by the person yet"
+    );
     screen.get_by_label("Close lane").click();
-    let again = asked(&mut screen);
+    assert_eq!(commands_asked(&asked(&mut screen)), 0);
+
+    screen.get_by_label(CHANGED_ACKNOWLEDGE).click();
+    screen.run_steps(4);
+    assert!(screen.query_by_label(CHANGED_WARNING).is_none());
+    let again = confirm(&mut screen, "Close lane", preview(4, 6, 2));
     let close = close_of(&again[0]);
     assert_eq!(close.expected_management_revision, Revision(4));
     assert_eq!(close.expected_request_revision, Revision(6));
+    assert_eq!(close.note, "done", "what was typed is kept");
 }
 
 #[test]
 fn a_lost_answer_is_not_a_success_and_the_ledger_is_read_again() {
     let mut screen = with_close_dialog("Close by human decision…", preview(3, 5, 2));
     type_reason(&mut screen, "done");
-    screen.get_by_label("Close lane").click();
-    let sent = asked(&mut screen);
+    let sent = confirm(&mut screen, "Close lane", preview(3, 5, 2));
     answer(
         &mut screen,
         sent[0].tag,
@@ -979,19 +1053,465 @@ fn a_standing_close_is_a_badge_not_something_to_record_again_and_detached_lanes_
     );
 }
 
+// Given: the dialog open on a lane, its reason typed
+// When: the core announces changes of the lane, two of them while a read is under way
+// Then: the lane is read again once, and once more for what came meanwhile; until the person
+//       says they read the state on screen, nothing can be confirmed, and what they said counts
+//       for that state only
 #[test]
-fn a_lane_that_moved_while_the_dialog_is_open_must_be_reloaded_before_confirming() {
+fn a_lane_that_moved_while_the_dialog_is_open_is_read_again_and_confirmed_anew() {
     let mut screen = with_close_dialog("Close by human decision…", preview(3, 5, 2));
     type_reason(&mut screen, "done");
     assert!(!disabled(&screen, "Close lane"));
-    let moved = UiEvent::Lanes(LanesEvent::LaneChanged {
-        lane: serde_json::from_value(summary("l1", "attached", 4)).unwrap(),
-        also_for: vec![],
-    });
-    screen.state_mut().feature.event(&moved);
+    screen.state_mut().feature.event(&lane_moved(4));
     screen.run_steps(2);
     screen.get_by_label(crate::panes::lane_widgets::STALE_BLOCKER);
     assert!(disabled(&screen, "Close lane"));
+    screen.get_by_label("the whole objective");
+    let read = previews_asked(&asked(&mut screen));
+    assert_eq!(read.len(), 1);
+
+    screen.state_mut().feature.event(&lane_moved(5));
+    screen.state_mut().feature.event(&lane_moved(6));
+    assert!(previews_asked(&asked(&mut screen)).is_empty());
+    answer(&mut screen, read[0], preview(4, 5, 2));
+    let read = previews_asked(&asked(&mut screen));
+    assert_eq!(read.len(), 1);
+    // What came is known to be outdated as well, so it is not offered to be decided on.
+    screen.get_by_label(crate::panes::lane_widgets::STALE_BLOCKER);
+    assert!(screen.query_by_label(CHANGED_ACKNOWLEDGE).is_none());
+    assert!(disabled(&screen, "Close lane"));
+    answer(&mut screen, read[0], preview(6, 5, 2));
+    screen.run_steps(2);
+    screen.get_by_label(CHANGED_WARNING);
+    assert!(disabled(&screen, "Close lane"));
+    assert!(previews_asked(&asked(&mut screen)).is_empty());
+
+    screen.get_by_label(CHANGED_ACKNOWLEDGE).click();
+    screen.run_steps(2);
+    let sent = confirm(&mut screen, "Close lane", preview(6, 5, 2));
+    assert_eq!(close_of(&sent[0]).expected_management_revision, Revision(6));
+}
+
+/// Hands `event` to the feature the way the core's events reach it: only what it listens to.
+fn announce(
+    screen: &mut egui_kittest::Harness<
+        'static,
+        crate::core_client::features::execution::tests::Screen,
+    >,
+    event: &UiEvent,
+) {
+    let feature = &mut screen.state_mut().feature;
+    assert!(feature.listens_to(event.namespace()), "{event:?}");
+    feature.event(event);
+    screen.run_steps(2);
+}
+
+/// A question of `run`, a run of `thread` under `root`, for the user to answer.
+fn question_asked(run: &str, thread: &str, root: &str) -> UiEvent {
+    UiEvent::Questions(QuestionsEvent::QuestionChanged {
+        question: serde_json::from_value(json!({
+            "id": format!("q-{run}"),
+            "requester": {"run": run, "thread": thread, "root_run": root},
+            "target": {"type": "user"},
+            "management_revision": "1", "routing_revision": "1", "blocking": true,
+            "group": {"id": "qgroup-1", "title": "t", "index": 0, "size": 1},
+            "heading": "h", "body": "b", "options": [], "revision": "1", "sequence": "1",
+            "raised_by": {"actor": "agent", "agent_run_id": run, "surface": "none"},
+        }))
+        .unwrap(),
+    })
+}
+
+fn run_changed(run: &str, thread: &str, phase: &str) -> UiEvent {
+    UiEvent::Execution(ExecutionEvent::RunChanged {
+        run: serde_json::from_value(json!({"id": run, "thread": thread, "role": "worker",
+            "phase": phase, "revision": "1"}))
+        .unwrap(),
+    })
+}
+
+// Given: the dialog open on a lane, its reason typed
+// When: runs of the lane ask questions, which moves no revision of the lane, the second while
+//       the lane is read again for the first; a run of another lane asks one too
+// Then: from the first question on nothing can be confirmed; the lane is read once for it and
+//       once more for the second, and the new count has to be read before the close is sent
+#[test]
+fn a_new_question_of_a_lanes_run_alone_has_the_lane_read_again_and_confirmed_anew() {
+    let mut screen = with_close_dialog(
+        "Close by human decision…",
+        preview_showing(3, 5, 2, 2, true),
+    );
+    type_reason(&mut screen, "done");
+    announce(&mut screen, &question_asked("run-x", "thread-l2", "run-y"));
+    assert!(previews_asked(&asked(&mut screen)).is_empty());
+    assert!(!disabled(&screen, "Close lane"));
+
+    announce(
+        &mut screen,
+        &question_asked("run-child", "thread-l1", "run-lane"),
+    );
+    assert!(disabled(&screen, "Close lane"));
+    screen.get_by_label("Close lane").click();
+    let sent = asked(&mut screen);
+    assert_eq!(commands_asked(&sent), 0);
+    let read = previews_asked(&sent);
+    assert_eq!(read.len(), 1);
+    announce(
+        &mut screen,
+        &question_asked("run-child-2", "thread-l1", "run-lane"),
+    );
+    assert!(previews_asked(&asked(&mut screen)).is_empty());
+
+    answer(&mut screen, read[0], preview_showing(3, 5, 2, 3, true));
+    assert!(disabled(&screen, "Close lane"));
+    let read = previews_asked(&asked(&mut screen));
+    assert_eq!(read.len(), 1);
+    answer(&mut screen, read[0], preview_showing(3, 5, 2, 4, true));
+    screen.run_steps(2);
+    screen.get_by_label("4 questions from this lane are still unanswered. They stay open.");
+    screen.get_by_label(CHANGED_WARNING);
+    assert!(disabled(&screen, "Close lane"));
+    assert!(previews_asked(&asked(&mut screen)).is_empty());
+
+    screen.get_by_label(CHANGED_ACKNOWLEDGE).click();
+    screen.run_steps(2);
+    let sent = confirm(&mut screen, "Close lane", preview_showing(3, 5, 2, 4, true));
+    assert_eq!(commands_asked(&sent), 1);
+    assert_eq!(close_of(&sent[0]).expected_management_revision, Revision(3));
+}
+
+/// [`tool_committed`] of a call that failed.
+fn tool_failed(thread: &str, tool: &str) -> UiEvent {
+    let mut event = tool_committed(thread, tool);
+    if let UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) = &mut event {
+        message.tool.as_mut().unwrap().status = workbench_protocol::views::ToolCallStatus::Failed;
+    }
+    event
+}
+
+// Given: the dialog open on a lane, its reason typed
+// When: a child run of the lane asks its parent, which the core announces as no question because
+//       it is not for the user: the committed row of the call is all that is told. Later the
+//       parent and the lead answer, and an answer fails. Rows of other tools, and of runs that
+//       are not the lane's or its lead's, come before
+// Then: each such row has the lane read once, and only the number of questions being another,
+//       nothing can be confirmed before it was read
+#[test]
+fn a_committed_question_call_alone_has_the_lane_read_again_and_confirmed_anew() {
+    let mut screen = with_close_dialog(
+        "Close by human decision…",
+        preview_showing(3, 5, 2, 2, true),
+    );
+    type_reason(&mut screen, "done");
+    for event in [
+        tool_committed("thread-l1", "read"),
+        tool_failed("thread-l1", "shell"),
+        tool_committed("thread-l2", "ask_user"),
+        tool_committed("lead", "ask_user"),
+        tool_committed("thread-l1", "lane_answer"),
+    ] {
+        announce(&mut screen, &event);
+        assert!(previews_asked(&asked(&mut screen)).is_empty(), "{event:?}");
+        assert!(!disabled(&screen, "Close lane"));
+    }
+
+    for (event, questions) in [
+        (tool_committed("thread-l1", "ask_user"), 3),
+        (tool_committed("thread-l1", "answer_subagent_question"), 2),
+        (tool_committed("lead", "lane_answer"), 1),
+        (tool_failed("thread-l1", "answer_subagent_question"), 0),
+    ] {
+        announce(&mut screen, &event);
+        assert!(disabled(&screen, "Close lane"), "{event:?}");
+        screen.get_by_label("Close lane").click();
+        let sent = asked(&mut screen);
+        assert_eq!(commands_asked(&sent), 0, "{event:?}");
+        let read = previews_asked(&sent);
+        assert_eq!(read.len(), 1, "{event:?}");
+        answer(
+            &mut screen,
+            read[0],
+            preview_showing(3, 5, 2, questions, true),
+        );
+        screen.run_steps(2);
+        screen.get_by_label(CHANGED_WARNING);
+        assert!(disabled(&screen, "Close lane"), "{event:?}");
+        assert!(previews_asked(&asked(&mut screen)).is_empty(), "{event:?}");
+        screen.get_by_label(CHANGED_ACKNOWLEDGE).click();
+        screen.run_steps(2);
+        assert!(!disabled(&screen, "Close lane"), "{event:?}");
+    }
+    let sent = confirm(&mut screen, "Close lane", preview_showing(3, 5, 2, 0, true));
+    assert_eq!(commands_asked(&sent), 1);
+}
+
+/// What opens each confirmation, its button, and what it records.
+const ENDINGS: [(
+    &str,
+    &str,
+    workbench_protocol::lane_management::HumanLaneCloseKind,
+); 2] = [
+    (
+        "Close by human decision…",
+        "Close lane",
+        workbench_protocol::lane_management::HumanLaneCloseKind::Complete,
+    ),
+    (
+        "Discard…",
+        "Discard lane",
+        workbench_protocol::lane_management::HumanLaneCloseKind::Discard,
+    ),
+];
+
+// Given: a confirmation that shows two open questions
+// When: it is pressed, and the lane read before anything is sent has three at the same revisions
+// Then: the close is not sent; the person reads the new count and confirms again, and what is
+//       read then has to be that count
+#[test]
+fn a_question_nothing_told_of_is_found_before_the_close_is_sent() {
+    for (open, button, kind) in ENDINGS {
+        let mut screen = with_close_dialog(open, preview_showing(3, 5, 2, 2, true));
+        type_reason(&mut screen, "done");
+        let after = confirm(&mut screen, button, preview_showing(3, 5, 2, 3, true));
+        assert!(after.is_empty(), "{button}: {after:?}");
+        screen.get_by_label("3 questions from this lane are still unanswered. They stay open.");
+        screen.get_by_label(CHANGED_WARNING);
+        screen.get_by_label(NOT_SENT_NOTICE);
+        assert!(disabled(&screen, button));
+        screen.get_by_role_and_label(Role::Button, button).click();
+        assert!(asked(&mut screen).is_empty(), "{button}");
+
+        screen.get_by_label(CHANGED_ACKNOWLEDGE).click();
+        assert!(asked(&mut screen).is_empty(), "saying so sends nothing");
+        let sent = confirm(&mut screen, button, preview_showing(3, 5, 2, 3, true));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(close_of(&sent[0]).kind, kind);
+        assert!(screen.query_by_label(NOT_SENT_NOTICE).is_none());
+    }
+}
+
+// Given: a confirmation pressed twice, and its reason changed after that
+// When: the lane is read as it was shown, and the same answer comes again
+// Then: one read is made and one close is sent, with the reason that was confirmed
+#[test]
+fn a_confirmed_close_is_sent_once_when_the_lane_is_still_as_shown() {
+    for (open, button, kind) in ENDINGS {
+        let mut screen = with_close_dialog(open, preview(3, 5, 2));
+        type_reason(&mut screen, "done");
+        let read = press(&mut screen, button);
+        screen.get_by_label(CHECKING_BLOCKER);
+        assert!(disabled(&screen, button));
+        screen.get_by_role_and_label(Role::Button, button).click();
+        assert!(asked(&mut screen).is_empty(), "{button}");
+        type_reason(&mut screen, " and more");
+
+        answer(&mut screen, read, preview(3, 5, 2));
+        answer(&mut screen, read, preview(3, 5, 2));
+        let sent = asked(&mut screen);
+        assert_eq!(sent.len(), 1, "{button}: {sent:?}");
+        assert_eq!(close_of(&sent[0]).kind, kind);
+        assert_eq!(close_of(&sent[0]).note, "done");
+        assert!(disabled(&screen, button));
+        assert!(asked(&mut screen).is_empty(), "{button}");
+    }
+}
+
+// Given: a read of the lane under way when the confirmation is pressed
+// Then: its answer, made before the press, sends nothing; only that of the read made after it does
+#[test]
+fn a_read_made_before_the_press_does_not_send_the_close() {
+    for (open, button, _) in ENDINGS {
+        let mut screen = with_close_dialog(open, preview(3, 5, 2));
+        type_reason(&mut screen, "done");
+        announce(&mut screen, &lane_moved(3));
+        let before = previews_asked(&asked(&mut screen));
+        assert_eq!(before.len(), 1);
+        let after = press(&mut screen, button);
+        answer(&mut screen, before[0], preview(3, 5, 2));
+        assert!(asked(&mut screen).is_empty(), "{button}");
+        answer(&mut screen, after, preview(3, 5, 2));
+        assert_eq!(commands_asked(&asked(&mut screen)), 1, "{button}");
+    }
+}
+
+// Given: a confirmation pressed, and the lane being read before the close is sent
+// When: that read fails, a change is announced meanwhile (or after its answer, before the close
+//       went out), or the connection is lost or replaced
+// Then: the close is never sent by itself: not for the late answer, nor for a read made later
+//       that finds the lane as it was. The person can confirm again
+#[test]
+fn a_confirmed_close_that_could_not_be_checked_is_dropped() {
+    type Meanwhile = fn(&mut dyn Feature, u64);
+    let cases: [(&str, Meanwhile); 8] = [
+        ("the read fails", |feature, read| {
+            feature.reply(
+                read,
+                FeatureReply::Query(Err(FeatureError::new("the ledger is busy"))),
+            );
+        }),
+        ("the lane moves", |feature, _| feature.event(&lane_moved(4))),
+        ("the lane is announced as it was", |feature, _| {
+            feature.event(&lane_moved(3));
+        }),
+        ("a question for the user", |feature, _| {
+            feature.event(&question_asked("run-child", "thread-l1", "run-lane"));
+        }),
+        ("a question for the parent", |feature, _| {
+            feature.event(&tool_committed("thread-l1", "ask_user"));
+        }),
+        ("a change after the answer", |feature, read| {
+            feature.reply(read, preview(3, 5, 2));
+            feature.event(&tool_committed("thread-l1", "ask_user"));
+        }),
+        ("the connection is lost", |feature, _| {
+            feature.disconnected();
+        }),
+        ("the cut is replaced", |feature, _| feature.reset()),
+    ];
+    for (open, button, _) in ENDINGS {
+        for (case, meanwhile) in cases {
+            let mut screen = with_close_dialog(open, preview(3, 5, 2));
+            type_reason(&mut screen, "done");
+            let read = press(&mut screen, button);
+            meanwhile(&mut *screen.state_mut().feature, read);
+            answer(&mut screen, read, preview(3, 5, 2));
+            screen.get_by_label(NOT_SENT_NOTICE);
+            // Whatever is read from now on, by itself or by a press of Try again, says that the
+            // lane is as it was.
+            for _ in 0..4 {
+                if screen.query_by_label("Try again").is_some() {
+                    screen.get_by_label("Try again").click();
+                }
+                let then = asked(&mut screen);
+                assert_eq!(commands_asked(&then), 0, "{button}: {case}");
+                for tag in previews_asked(&then) {
+                    answer(&mut screen, tag, preview(3, 5, 2));
+                }
+            }
+            assert!(!disabled(&screen, button), "{button}: {case}");
+            let sent = confirm(&mut screen, button, preview(3, 5, 2));
+            assert_eq!(commands_asked(&sent), 1, "{button}: {case}");
+        }
+    }
+}
+
+// Given: a confirmation pressed, and the lane being read before the close is sent
+// When: the dialog is cancelled, and opened again for the same lane
+// Then: the late answer sends nothing, with the dialog gone or another one in its place
+#[test]
+fn a_confirmed_close_that_was_cancelled_is_never_sent() {
+    for (open, button, _) in ENDINGS {
+        let mut screen = with_close_dialog(open, preview(3, 5, 2));
+        type_reason(&mut screen, "done");
+        let read = press(&mut screen, button);
+        screen.get_by_label("Cancel").click();
+        screen.run_steps(2);
+        answer(&mut screen, read, preview(3, 5, 2));
+        assert_eq!(commands_asked(&asked(&mut screen)), 0, "{button}");
+
+        screen.get_by_label(open).click();
+        let shown = previews_asked(&asked(&mut screen));
+        answer(&mut screen, shown[0], preview(3, 5, 2));
+        type_reason(&mut screen, "done");
+        let first = press(&mut screen, button);
+        screen.get_by_label("Cancel").click();
+        screen.run_steps(2);
+        screen.get_by_label(open).click();
+        let reopened = previews_asked(&asked(&mut screen));
+        answer(&mut screen, first, preview(3, 5, 2));
+        answer(&mut screen, reopened[0], preview(3, 5, 2));
+        assert_eq!(commands_asked(&asked(&mut screen)), 0, "{button}");
+    }
+}
+
+// Given: the dialog open on a lane whose run works
+// When: the core announces the run's requests, then that it stopped working, and the run of
+//       another thread
+// Then: only the change of what the dialog says has the lane read again, and it is confirmed anew
+#[test]
+fn a_run_that_starts_or_stops_working_has_the_lane_read_again() {
+    let mut screen = with_close_dialog(
+        "Close by human decision…",
+        preview_showing(3, 5, 2, 0, true),
+    );
+    type_reason(&mut screen, "done");
+    for event in [
+        run_changed("run-lane", "thread-l1", "running"),
+        run_changed("run-lane", "thread-l1", "waiting_for_approval"),
+        run_changed("run-x", "thread-l2", "done"),
+    ] {
+        announce(&mut screen, &event);
+        assert!(previews_asked(&asked(&mut screen)).is_empty(), "{event:?}");
+        assert!(!disabled(&screen, "Close lane"));
+    }
+
+    announce(&mut screen, &run_changed("run-lane", "thread-l1", "done"));
+    let read = previews_asked(&asked(&mut screen));
+    assert_eq!(read.len(), 1);
+    assert!(disabled(&screen, "Close lane"));
+    answer(&mut screen, read[0], preview_showing(3, 5, 2, 0, false));
+    screen.run_steps(2);
+    screen.get_by_label(CHANGED_WARNING);
+    assert!(disabled(&screen, "Close lane"));
+}
+
+// Given: a close on its way, and a lane that is read again because it changed
+// When: the ledger refuses the close as stale before that read is answered
+// Then: no second read is made beside it; one follows its answer
+#[test]
+fn a_stale_refusal_during_a_read_asks_once_more_after_it() {
+    let mut screen = with_close_dialog("Close by human decision…", preview(3, 5, 2));
+    type_reason(&mut screen, "done");
+    let sent = confirm(&mut screen, "Close lane", preview(3, 5, 2));
+    announce(&mut screen, &lane_moved(4));
+    let read = previews_asked(&asked(&mut screen));
+    assert_eq!(read.len(), 1);
+    let mut refusal = FeatureError::new("stale_request");
+    refusal.code = Some(workbench_protocol::errors::ErrorCode::StaleRevision);
+    answer(
+        &mut screen,
+        sent[0].tag,
+        FeatureReply::Command(Err(refusal)),
+    );
+    assert!(previews_asked(&asked(&mut screen)).is_empty());
+    answer(&mut screen, read[0], preview(4, 6, 2));
+    let read = previews_asked(&asked(&mut screen));
+    assert_eq!(read.len(), 1);
+    answer(&mut screen, read[0], preview(4, 6, 2));
+    assert!(previews_asked(&asked(&mut screen)).is_empty());
+    screen.get_by_label(CHANGED_WARNING);
+}
+
+// Given: the dialog open on a lane
+// When: a change is announced that leaves what the dialog shows as it was
+// Then: it can be confirmed without a word: the person saw this state
+#[test]
+fn a_change_that_leaves_the_shown_state_asks_for_nothing() {
+    let mut screen = with_close_dialog("Close by human decision…", preview(3, 5, 2));
+    type_reason(&mut screen, "done");
+    screen.state_mut().feature.event(&lane_moved(3));
+    let read = previews_asked(&asked(&mut screen));
+    answer(&mut screen, read[0], preview(3, 5, 2));
+    assert!(screen.query_by_label(CHANGED_WARNING).is_none());
+    assert!(!disabled(&screen, "Close lane"));
+}
+
+// Given: a read of the lane that fails
+// Then: the dialog says why, is not read again by itself, and offers to try again, only while
+//       the failure stands
+#[test]
+fn a_preview_that_could_not_be_read_can_be_tried_again() {
+    let failure = FeatureReply::Query(Err(FeatureError::new("the ledger is busy")));
+    let mut screen = with_close_dialog("Close by human decision…", failure);
+    assert!(previews_asked(&asked(&mut screen)).is_empty());
+    screen.get_by_label("Try again").click();
+    let read = previews_asked(&asked(&mut screen));
+    assert_eq!(read.len(), 1);
+    answer(&mut screen, read[0], preview(3, 5, 2));
+    assert!(screen.query_by_label("Try again").is_none());
+    type_reason(&mut screen, "done");
+    assert!(!disabled(&screen, "Close lane"));
 }
 
 fn open_close_dialog(
@@ -1009,8 +1529,7 @@ fn open_close_dialog(
 fn a_late_answer_to_a_close_that_was_sent_never_acts_on_a_later_confirmation() {
     let mut screen = with_close_dialog("Close by human decision…", preview(3, 5, 2));
     type_reason(&mut screen, "done");
-    screen.get_by_label("Close lane").click();
-    let sent = asked(&mut screen);
+    let sent = confirm(&mut screen, "Close lane", preview(3, 5, 2));
     let first = sent[0].tag;
     // The person gives up waiting, and opens the confirmation of the same lane again.
     screen.get_by_label("Cancel").click();
@@ -1030,8 +1549,7 @@ fn a_late_answer_to_a_close_that_was_sent_never_acts_on_a_later_confirmation() {
     assert!(!disabled(&screen, "Close lane"));
 
     // Had it been recorded instead, the new confirmation is still the one on screen.
-    screen.get_by_label("Close lane").click();
-    let resent = asked(&mut screen);
+    let resent = confirm(&mut screen, "Close lane", preview(4, 6, 2));
     let second = resent
         .iter()
         .find(|a| matches!(a.request, FeatureRequest::Command(_)))
@@ -1045,8 +1563,7 @@ fn a_late_answer_to_a_close_that_was_sent_never_acts_on_a_later_confirmation() {
 fn a_late_close_answer_does_not_finish_the_confirmation_opened_after_it() {
     let mut screen = with_close_dialog("Close by human decision…", preview(3, 5, 2));
     type_reason(&mut screen, "done");
-    screen.get_by_label("Close lane").click();
-    let first = asked(&mut screen)[0].tag;
+    let first = confirm(&mut screen, "Close lane", preview(3, 5, 2))[0].tag;
     screen.get_by_label("Cancel").click();
     let again = open_close_dialog(&mut screen);
     answer(&mut screen, again, preview(4, 6, 2));
@@ -1077,8 +1594,7 @@ fn a_late_preview_of_an_earlier_opening_is_not_what_a_reopened_dialog_confirms()
     );
     answer(&mut screen, new_read, preview(4, 6, 2));
     type_reason(&mut screen, "done");
-    screen.get_by_label("Close lane").click();
-    let sent = asked(&mut screen);
+    let sent = confirm(&mut screen, "Close lane", preview(4, 6, 2));
     let close = close_of(&sent[0]);
     assert_eq!(close.expected_management_revision, Revision(4));
     assert_eq!(close.expected_request_revision, Revision(6));

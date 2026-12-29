@@ -16,7 +16,7 @@ use workbench_protocol::{
     ids::{PageCursor, ThreadId},
     namespaces::diagnostics::{
         ContextCompaction, ContextMessageRole, ContextSegment, ContextWindow, ContextWindowSource,
-        CurrentCost, ReadOutcome, RunContext, UsageDay, UsageModel, UsageSummary,
+        CurrentCost, ReadOutcome, RunContext, UsageChange, UsageDay, UsageModel, UsageSummary,
     },
     operation::{OperationState, OperationView},
     views::Page,
@@ -400,29 +400,40 @@ fn a_failed_periodic_usage_read_keeps_the_last_usage_and_is_retried_by_itself() 
     assert_eq!(*feature.usage_read.phase(), Phase::Ready);
 }
 
-// Given: the three usage views of a thread / Then: only Context, a paged read of one
-//       moment, has a Refresh, and it reads that run again from the first page
+// Given: the views of the tab for a thread / Then: none has a Refresh to press
 #[test]
-fn only_the_context_view_keeps_a_refresh_button() {
+fn no_view_has_a_refresh_button() {
     let mut screen = answered(Some("t1"));
     add_run(&mut screen, "run-1", None, "orchestrator");
     assert!(screen.query_by_label("Refresh").is_none());
+    for name in ["Analysis", "Request events", "Context"] {
+        screen.get_by_role_and_label(Role::Button, name).click();
+        steps(&mut screen);
+        assert!(
+            screen.query_by_label_contains("Refresh").is_none(),
+            "{name}"
+        );
+    }
+}
+
+/// Moves the clock the views wait by; from the first call on it stands still in between.
+fn pass(screen: &mut Harness<'_, Screen>, time: Duration) {
+    let feature = screen.state_mut().feature.as_diagnostics_mut().unwrap();
+    let at = feature.clock.now() + time;
+    feature.set_clock(Clock::from_fn(move || at));
+}
+
+/// The core's notice that a run recorded a request.
+fn recorded(screen: &mut Harness<'_, Screen>, run: &str) {
     screen
-        .get_by_role_and_label(Role::Button, "Analysis")
-        .click();
-    steps(&mut screen);
-    assert!(screen.query_by_label("Refresh").is_none());
-    let _ = asked(&mut screen);
-    screen
-        .get_by_role_and_label(Role::Button, "Context")
-        .click();
-    let first = asked_context(&mut screen);
-    assert_eq!(first.len(), 1);
-    screen.get_by_label("Refresh").click();
-    let again = asked_context(&mut screen);
-    assert_eq!(again.len(), 1);
-    assert_eq!(context_of(&again[0]).run.as_str(), "run-1");
-    assert!(context_of(&again[0]).page.cursor.is_none());
+        .state_mut()
+        .feature
+        .event(&UiEvent::Diagnostics(DiagnosticsEvent::UsageChanged {
+            change: UsageChange {
+                runs: vec![RunId::new(run).unwrap()],
+                all_runs: false,
+            },
+        }));
 }
 
 // Given: an answered tab / When: another range is picked and its read fails

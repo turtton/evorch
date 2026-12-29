@@ -33,11 +33,13 @@ use workbench_protocol::{
     namespaces::diagnostics::{
         ContextMessage, DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, GetLiveUsage,
         GetRunContext, GetRunUsage, GetUsageAnalysis, GetUsageRequests, GetUsageSummary, LiveUsage,
-        RunContextOverview, RunUsage, SystemStats, ThreadUsage, UsageFilter, UsageRange,
-        UsageTotals,
+        RunContext, RunContextOverview, RunUsage, SystemStats, ThreadUsage, UsageFilter,
+        UsageRange, UsageTotals,
     },
+    namespaces::settings::SettingsEvent,
     operation::OperationState,
     queries::{PageRequest, Query, QueryReply},
+    wire::Revision,
 };
 
 mod analysis;
@@ -68,6 +70,15 @@ enum ContextScope {
     Dashboard,
 }
 
+/// The saved context of the run read again beside the one on screen.
+#[derive(Default)]
+struct ContextReread {
+    overview: Option<RunContextOverview>,
+    messages: Vec<ContextMessage>,
+    /// The next page to ask for, while fewer messages were read than the person looks through.
+    next: Option<PageCursor>,
+}
+
 /// What the Context view is to show: a thread's latest run, whatever kind it is, or one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextTarget {
@@ -85,8 +96,9 @@ pub const USAGE_REFRESH: Duration = Duration::from_secs(30);
 /// The open Live view reads again this often, so its minutes keep moving.
 pub const LIVE_REFRESH: Duration = Duration::from_secs(30);
 
-/// The shortest time between two reads of the Live view that a notice asks for. Each
-/// read goes through the ledger of the month, so a busy run must not set the pace.
+/// The shortest time between two reads of the Live view, of the request log or of the Context
+/// view that a notice asks for. Each read goes through the ledger of the month or a whole saved
+/// context, so a busy run must not set the pace.
 pub const LIVE_REASK_GAP: Duration = Duration::from_secs(5);
 
 const RANGES: [(UsageRange, &str); 6] = [
@@ -230,6 +242,15 @@ pub struct DiagnosticsFeature {
     context_mode: context_preview::Mode,
     preview: context_preview::PreviewState,
     context_due: bool,
+    /// The run went on since its saved context was read.
+    context_stale: bool,
+    /// The revision the cache held the run at when its saved context was asked for: a run saves
+    /// its last checkpoint after its last request, so its end counts as well as its requests.
+    context_revision: Option<Revision>,
+    /// When the Context view last began a read of the run, for the gap to the next one.
+    context_asked: Option<Instant>,
+    /// The saved context that is being read again, until it replaces the one on screen.
+    context_reread: Option<ContextReread>,
     more_requested: bool,
     today_read: Read,
     today_request: Option<GetUsageSummary>,
@@ -295,6 +316,10 @@ impl Default for DiagnosticsFeature {
             preview: context_preview::PreviewState::default(),
             next_cursor: None,
             context_due: false,
+            context_stale: false,
+            context_revision: None,
+            context_asked: None,
+            context_reread: None,
             more_requested: false,
             today_read: Read::default(),
             today_request: None,
@@ -657,6 +682,8 @@ impl DiagnosticsFeature {
         self.bodies.reset();
         self.messages_window.reset();
         self.next_cursor = None;
+        self.context_stale = false;
+        self.context_reread = None;
     }
 
     fn begin_context(&mut self, ctx: &mut FeatureContext<'_>) {
@@ -664,6 +691,16 @@ impl DiagnosticsFeature {
         let Some(run) = self.run.clone() else {
             return;
         };
+        self.context_asked = Some(self.clock.now());
+        self.ask_first_page(ctx, run.clone());
+        let request = self.measure.begin(run);
+        self.send_measure(ctx, request);
+    }
+
+    /// Asks for the first page of the run's saved context as it is now.
+    fn ask_first_page(&mut self, ctx: &mut FeatureContext<'_>, run: RunId) {
+        self.context_stale = false;
+        self.context_revision = Self::revision_of(ctx, &run);
         let operation_id: OperationId = self.context_read.begin("diagnostics-context");
         let request = GetRunContext {
             operation_id,
@@ -679,8 +716,116 @@ impl DiagnosticsFeature {
             Query::Diagnostics(DiagnosticsQuery::GetRunContext(request.clone())),
         );
         self.context_request = Some(request);
-        let request = self.measure.begin(run);
-        self.send_measure(ctx, request);
+    }
+
+    fn revision_of(ctx: &FeatureContext<'_>, run: &RunId) -> Option<Revision> {
+        ctx.cache()
+            .runs
+            .get(run.as_str())
+            .map(|summary| summary.revision)
+    }
+
+    /// Whether the person is looking through the messages: replacing the list would move them, or
+    /// take the text they read away.
+    fn reading_messages(&self) -> bool {
+        !self.messages_window.at_top() || self.bodies.any_open()
+    }
+
+    /// Reads again what the run went past, in place: what is on screen stays until the answer
+    /// comes. The size and the chart follow the run at once; the list of messages waits while the
+    /// person looks through it. Never while a read of the view is on its way, and never sooner
+    /// than [`LIVE_REASK_GAP`] after the last one, however many requests the run makes.
+    fn follow_run(
+        &mut self,
+        egui_ctx: &egui::Context,
+        ctx: &mut FeatureContext<'_>,
+        scope: ContextScope,
+    ) {
+        let Some(run) = self.run.clone() else {
+            return;
+        };
+        self.context_stale |= self.context_revision != Self::revision_of(ctx, &run);
+        let scoped = self.scoped_condition(scope).is_some();
+        let chart = if scoped { &self.scoped } else { &self.trend };
+        let context = self.context_stale && !self.reading_messages();
+        if !(context || chart.stale() || self.measure.stale()) {
+            return;
+        }
+        let waiting = [
+            self.context_read.phase(),
+            self.measure.phase(),
+            chart.phase(),
+        ]
+        .contains(&&Phase::Waiting);
+        if waiting || self.context_reread.is_some() || self.paging() {
+            return;
+        }
+        let now = self.clock.now();
+        if let Some(asked) = self.context_asked
+            && now < asked + LIVE_REASK_GAP
+        {
+            egui_ctx.request_repaint_after(asked + LIVE_REASK_GAP - now);
+            return;
+        }
+        self.context_asked = Some(now);
+        if self.measure.stale()
+            && let Some(request) = self.measure.begin_again()
+        {
+            self.send_measure(ctx, request);
+        }
+        let chart = if scoped {
+            &mut self.scoped
+        } else {
+            &mut self.trend
+        };
+        if chart.stale()
+            && let Some(request) = chart.begin_again()
+        {
+            self.send_trend(ctx, request, scoped);
+        }
+        if context {
+            self.context_reread = Some(ContextReread::default());
+            self.ask_first_page(ctx, run);
+        }
+    }
+
+    /// A page of the saved context. The pages of a context that is read again are held back until
+    /// they reach as far as the person looked through the old ones, and then replace them.
+    fn context_arrived(&mut self, context: RunContext, append: bool) {
+        self.context_missing = false;
+        let page = context.messages;
+        let Some(mut reread) = self.context_reread.take() else {
+            if append {
+                self.messages.extend(page.items);
+            } else {
+                self.overview = Some(context.overview);
+                self.messages = page.items;
+            }
+            self.next_cursor = page.next_cursor;
+            return;
+        };
+        if append {
+            reread.messages.extend(page.items);
+        } else if reread.overview.is_none() {
+            reread.overview = Some(context.overview);
+            reread.messages = page.items;
+        } else {
+            // The first page once more, for an answer that crossed its operation's event.
+            self.context_reread = Some(reread);
+            return;
+        }
+        if self.reading_messages()
+            && reread.messages.len() < self.messages.len()
+            && page.next_cursor.is_some()
+        {
+            reread.next = page.next_cursor;
+            self.context_reread = Some(reread);
+            return;
+        }
+        self.bodies.follow(&self.messages, &reread.messages);
+        self.overview = reread.overview;
+        self.messages = reread.messages;
+        self.next_cursor = page.next_cursor;
     }
 
     fn send_measure(&mut self, ctx: &mut FeatureContext<'_>, request: GetRunUsage) {
@@ -739,10 +884,8 @@ impl DiagnosticsFeature {
         }
     }
 
-    /// Returns whether a refresh was asked for. Only the Context view has one: a read of
-    /// one moment, paged, that a replacement would pull from under the reader. The other
-    /// views read again by themselves, a failed read as well.
-    fn toolbar(&mut self, ui: &mut egui::Ui) -> bool {
+    /// No view has a refresh to press: each reads again by itself.
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
         let waiting = *self.active_phase() == Phase::Waiting;
         ui.horizontal_wrapped(|ui| {
             ui.label(h3("Usage"));
@@ -786,13 +929,10 @@ impl DiagnosticsFeature {
                     }
                 }
             }
-            let refresh = self.view == View::Context && ui.button("Refresh").clicked();
             if waiting {
                 crate::theme::widgets::spinner(ui);
             }
-            refresh
-        })
-        .inner
+        });
     }
 
     /// What the filter or the period does to the reads: every view that counts them asks
@@ -926,7 +1066,10 @@ impl DiagnosticsFeature {
             self.keep_choices(ctx);
         }
         if let Some(ask) = (!held)
-            .then(|| self.requests.next_ask(self.range, &self.filter))
+            .then(|| {
+                self.requests
+                    .next_ask(self.range, &self.filter, self.clock.now())
+            })
             .flatten()
         {
             let tag = self.tag(Pending::Requests {
@@ -936,6 +1079,9 @@ impl DiagnosticsFeature {
                 tag,
                 Query::Diagnostics(DiagnosticsQuery::ListUsageRequests(ask.request)),
             );
+        }
+        if let Some(wait) = self.requests.refresh_in(self.clock.now()) {
+            ui.ctx().request_repaint_after(wait);
         }
         let outcome = self
             .requests
@@ -997,8 +1143,7 @@ impl DiagnosticsFeature {
         };
         self.context_mode = context_preview::Mode::Run;
         // The run is the one in hand: the tab is only to be shown, and what was read of it, a
-        // page of its messages the reader is on included, stays. A button pressed again is not
-        // a Refresh.
+        // page of its messages the reader is on included, stays.
         if run.is_some() && run == self.run {
             return;
         }
@@ -1012,35 +1157,29 @@ impl DiagnosticsFeature {
     pub(super) fn render_context_tab(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
         let waiting = self.context_mode == context_preview::Mode::Run
             && *self.context_read.phase() == Phase::Waiting;
-        let refresh = ui
-            .horizontal_wrapped(|ui| {
-                ui.label(h3("Context"));
-                for mode in context_preview::Mode::ALL {
-                    if segment(ui, self.context_mode == mode, mode.label()) {
-                        self.context_mode = mode;
-                    }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(h3("Context"));
+            for mode in context_preview::Mode::ALL {
+                if segment(ui, self.context_mode == mode, mode.label()) {
+                    self.context_mode = mode;
                 }
-                let refresh = ui.button("Refresh").clicked();
-                if waiting {
-                    crate::theme::widgets::spinner(ui);
-                }
-                refresh
-            })
-            .inner;
+            }
+            if waiting {
+                crate::theme::widgets::spinner(ui);
+            }
+        });
         if self.context_mode == context_preview::Mode::Run {
-            self.context_view(ui, ctx, refresh, ContextScope::Detached);
+            self.context_view(ui, ctx, ContextScope::Detached);
         } else {
-            self.preview_view(ui, ctx, refresh);
+            self.preview_view(ui, ctx);
         }
     }
 
     /// The Preview and Compare roles of the Context tab. They ask the core only while they are
     /// drawn, and make no run and no model request: the core composes what it would send and
     /// describes it.
-    fn preview_view(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>, refresh: bool) {
-        if refresh {
-            self.preview.refresh();
-        }
+    fn preview_view(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
+        self.preview.observe(ui.ctx());
         let selection = ctx.selection();
         let scope = context_preview::Scope {
             project: selection.project.clone(),
@@ -1088,7 +1227,6 @@ impl DiagnosticsFeature {
         &mut self,
         ui: &mut egui::Ui,
         ctx: &mut FeatureContext<'_>,
-        refresh: bool,
         scope: ContextScope,
     ) {
         let Some(thread) = ctx.selection().thread.clone() else {
@@ -1128,11 +1266,13 @@ impl DiagnosticsFeature {
         }
         ui.separator();
         // What this view reads by itself (the run just picked or opened, an operation that
-        // settled, the chart) waits for the replacement; a Refresh that was clicked is a read the
-        // person asked for and is made as before.
+        // settled, the chart) waits for the replacement.
         let held = ctx.reads_held();
         let mut first_page = false;
-        if (!held && std::mem::take(&mut self.context_due)) || refresh {
+        if matches!(self.context_read.phase(), Phase::Failed(_)) {
+            self.context_reread = None;
+        }
+        if !held && std::mem::take(&mut self.context_due) {
             first_page = true;
             self.begin_context(ctx);
         } else if !held && self.context_read.take_ask_again() {
@@ -1162,6 +1302,22 @@ impl DiagnosticsFeature {
         }
         if !held {
             self.keep_chart(ctx, scope);
+            if self.bodies.take_changed() && self.context_reread.is_none() {
+                self.context_asked = Some(self.clock.now());
+                self.context_reread = Some(ContextReread::default());
+                if let Some(run) = self.run.clone() {
+                    first_page = true;
+                    self.ask_first_page(ctx, run);
+                }
+            }
+            self.follow_run(ui.ctx(), ctx, scope);
+            if let Some(cursor) = self
+                .context_reread
+                .as_mut()
+                .and_then(|reread| reread.next.take())
+            {
+                self.ask_context(ctx, Some(cursor));
+            }
         }
         self.keep_bodies(ctx);
         // A page past the ones read is asked for with the cursor that is current, and not in
@@ -1245,6 +1401,7 @@ impl DiagnosticsFeature {
     }
 
     fn context_body(&mut self, ui: &mut egui::Ui, scope_note: Option<&str>) {
+        let mut retry_context = false;
         if self.context_missing {
             ui.label(context::NO_CHECKPOINT);
         }
@@ -1257,12 +1414,14 @@ impl DiagnosticsFeature {
                     crate::theme::tokens::palette().ERROR_FG,
                     text,
                 );
+                retry_context = ui.button("Retry").clicked();
             }
             Phase::Waiting if self.overview.is_none() => {
                 crate::theme::widgets::spinner(ui);
             }
             _ => {}
         }
+        self.context_due |= retry_context;
         if let Some(overview) = &self.overview {
             context::summary(ui, overview);
         }
@@ -1279,14 +1438,7 @@ impl DiagnosticsFeature {
         let scoped = scope_note.is_some();
         let chart_source = if scoped { &self.scoped } else { &self.trend };
         let chart = chart_source.summary();
-        let retry = context::trend_section(
-            ui,
-            &chart,
-            chart_source.phase(),
-            chart_source.stale() || self.measure.stale(),
-            &sizes,
-            scope_note,
-        );
+        let retry = context::trend_section(ui, &chart, chart_source.phase(), &sizes, scope_note);
         if retry_measure {
             self.measure.retry();
         }
@@ -1301,6 +1453,9 @@ impl DiagnosticsFeature {
             return;
         };
         context::saved_history(ui, overview, &self.messages);
+        if self.context_stale && self.reading_messages() {
+            ui.label(muted(context::HELD_BACK));
+        }
         if self.bodies.filter_bar(ui) {
             self.messages_window.reset();
         }
@@ -1311,7 +1466,8 @@ impl DiagnosticsFeature {
             .iter()
             .filter(|message| filter.keeps(message))
             .count();
-        let ready = self.context_read.phase() == &Phase::Ready;
+        let rereading = self.context_reread.is_some();
+        let ready = self.context_read.phase() == &Phase::Ready && !rereading;
         if filter != context_body::RoleFilter::All {
             let more = if self.next_cursor.is_some() {
                 "; more follow in the saved context"
@@ -1339,14 +1495,13 @@ impl DiagnosticsFeature {
             unshown: shown < listed,
             more: self.next_cursor.is_some() && ready,
             reading: self.paging() || self.more_requested,
-            finished: ready && listed > 0,
+            finished: (ready || (rereading && self.next_cursor.is_none())) && listed > 0,
             ..Tail::default()
         };
         let messages = &self.messages;
         let bodies = &mut self.bodies;
         let mut action = TailAction::None;
         let mut toggled = None;
-        let mut refresh = false;
         // A body that is open needs room to be read: the pane scrolls to reach the list.
         let mut height = list_height(ui, &["diagnostics-tools"]);
         if bodies.any_open() {
@@ -1369,7 +1524,7 @@ impl DiagnosticsFeature {
                         toggled = Some(message.index);
                     }
                     if open {
-                        refresh |= bodies.show(ui, message, width).refresh;
+                        bodies.show(ui, message, width);
                     }
                 }
                 action = list_tail(ui, &tail);
@@ -1377,9 +1532,6 @@ impl DiagnosticsFeature {
         );
         if let Some(index) = toggled {
             self.bodies.toggle(index);
-        }
-        if refresh {
-            self.context_due = true;
         }
         match action {
             TailAction::Reveal => self.messages_window.reveal(pitch),
@@ -1482,8 +1634,16 @@ impl Feature for DiagnosticsFeature {
         self.context_due = self.run.is_some();
     }
 
+    /// The settings too: a context preview is composed from them.
+    fn listens_to(&self, namespace: &str) -> bool {
+        matches!(namespace, "diagnostics" | "settings")
+    }
+
     fn event(&mut self, event: &UiEvent) {
         self.quotas.event(event);
+        if let UiEvent::Settings(SettingsEvent::SettingsSnapshotChanged { .. }) = event {
+            self.preview.inputs_changed();
+        }
         let UiEvent::Diagnostics(event) = event else {
             return;
         };
@@ -1508,6 +1668,10 @@ impl Feature for DiagnosticsFeature {
                 // The live usage changes with every request; the selected thread's only
                 // when the notice names it, which needs the cache and is decided when asking.
                 self.live_due = true;
+                self.context_stale |= self
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| change.all_runs || change.runs.contains(run));
                 self.requests.notice();
                 self.measure.notice(change);
                 self.trend.notice(change);
@@ -1688,13 +1852,7 @@ impl Feature for DiagnosticsFeature {
                     self.context_read
                         .accept(generation, &outcome.operation, outcome.data)
                 {
-                    if append {
-                        self.messages.extend(context.messages.items);
-                    } else {
-                        self.overview = Some(context.overview);
-                        self.messages = context.messages.items;
-                    }
-                    self.next_cursor = context.messages.next_cursor;
+                    self.context_arrived(context, append);
                 } else if not_found
                     && generation == self.context_read.generation()
                     && matches!(self.context_read.phase(), Phase::Failed(_))
@@ -1726,7 +1884,7 @@ impl Feature for DiagnosticsFeature {
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        let refresh = self.toolbar(ui);
+        self.toolbar(ui);
         ui.horizontal(|ui| {
             for view in View::ALL {
                 if segment(ui, self.view == view, view.label()) {
@@ -1738,7 +1896,7 @@ impl Feature for DiagnosticsFeature {
             if !self.filter.is_empty() {
                 ui.label(muted(filter::CONTEXT_NOTE));
             }
-            self.context_view(ui, ctx, refresh, ContextScope::Dashboard);
+            self.context_view(ui, ctx, ContextScope::Dashboard);
             return;
         }
         self.filter_bar(ui, ctx);

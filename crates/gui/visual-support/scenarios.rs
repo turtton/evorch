@@ -1084,6 +1084,46 @@ impl Built {
                     answered = true;
                     continue;
                 }
+                if let FeatureRequest::Command(workbench_protocol::commands::Command::Settings(
+                    workbench_protocol::namespaces::settings::SettingsCommand::RefreshSettings(
+                        refresh,
+                    ),
+                )) = &request
+                {
+                    // The Config file tab has the core read the file again when it opens; the
+                    // file is the one the snapshot shows.
+                    let ready = workbench_protocol::namespaces::settings::SettingsOperationView {
+                        operation: workbench_protocol::operation::OperationView {
+                            operation_id: refresh.operation_id.clone(),
+                            state: workbench_protocol::operation::OperationState::Ready,
+                            revision: Revision(1),
+                            result: None,
+                        },
+                        kind:
+                            workbench_protocol::namespaces::settings::SettingsOperationKind::Refresh,
+                        revision: None,
+                        message: None,
+                    };
+                    self.shared
+                        .lock()
+                        .map_err(|_| "the shared state is poisoned".to_owned())?
+                        .features
+                        .reply(
+                            feature,
+                            tag,
+                            FeatureReply::Command(Ok(
+                                workbench_protocol::commands::CommandReply::with_result(
+                                    workbench_protocol::commands::CommandResult::Settings(
+                                        workbench_protocol::namespaces::settings::SettingsResult::Operation(
+                                            ready,
+                                        ),
+                                    ),
+                                ),
+                            )),
+                        );
+                    answered = true;
+                    continue;
+                }
                 if let (Some(responder), FeatureRequest::Query(query)) =
                     (self.responder.as_mut(), &request)
                 {

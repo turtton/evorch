@@ -77,6 +77,7 @@ fn drawn(
                                 "checked 2 groups"
                             },
                             note: "Checked 2 groups.",
+                            failed: candidates.is_empty(),
                         }),
                     },
                 );
@@ -91,7 +92,7 @@ fn drawn(
 // When: it is drawn 300, 760 and 800 points wide
 // Then: up to 760, inclusive, one dropdown names both counts; at 800 a row of chips offers
 //       the same two evaluations under their accessible names, with how far the reading
-//       came and a button to read again; neither takes more width than it has
+//       came and no button to read again; neither takes more width than it has
 #[test]
 fn the_evaluations_join_the_runs_in_the_dropdown_and_in_the_row() {
     let evals = evals();
@@ -115,6 +116,7 @@ fn the_evaluations_join_the_runs_in_the_dropdown_and_in_the_row() {
             !dropdown,
             "{width}"
         );
+        assert!(harness.query_by_label("Retry").is_none(), "nothing failed");
     }
 }
 
@@ -127,10 +129,9 @@ fn without_the_evaluation_feature_the_band_is_the_runs_alone() {
     assert!(narrow.query_by_label_contains("Evaluations").is_none());
     let (wide, _) = drawn(800.0, true, None);
     assert!(wide.query_by_label_contains("Evaluations").is_none());
-    assert!(wide.query_by_label("Check again").is_none());
 }
 
-// Given: a band with no finished run and no evaluation found, the reading being partial
+// Given: a band with no finished run and no evaluation found, a read of which failed
 // When: it is drawn 300, 760 and 800 points wide
 // Then: it still offers how far the reading came and the way to read again: the dropdown is
 //       named with a count of none and says the reading's extent; the row has the extent and
@@ -156,7 +157,7 @@ fn with_no_candidate_the_band_still_says_what_was_checked_and_asks_again() {
             "{width}: the row says it; the dropdown has it in its title"
         );
         assert_eq!(
-            harness.query_by_label("Check again").is_some(),
+            harness.query_by_label("Retry").is_some(),
             !dropdown,
             "{width}"
         );

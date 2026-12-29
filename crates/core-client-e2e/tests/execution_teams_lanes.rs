@@ -1815,7 +1815,6 @@ async fn a_lane_closed_from_the_screen_is_the_ledgers_record_for_every_client_an
     let mut events = runtime.event_bus().subscribe();
     world.model.1.send_replace(false);
     desktop.click("Close lane").await;
-    phase_changed(&mut events, world.lead, AgentRunPhase::Running).await;
     let lead_id = world.lead.to_string();
     desktop
         .until(|d| {

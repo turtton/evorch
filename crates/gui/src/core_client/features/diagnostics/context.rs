@@ -29,6 +29,8 @@ const NONE: &str = "—";
 pub(super) const NO_THREAD: &str = "Select a thread to inspect its runs.";
 pub(super) const NO_RUNS: &str = "No runs in this thread yet.";
 pub(super) const NO_CHECKPOINT: &str = "No saved checkpoint for this run yet.";
+/// Said while the run went on and its messages are not read again, because they are being read.
+pub(super) const HELD_BACK: &str = "The run went on since these messages were read. The newer ones are shown once no message is open and the list is at its top.";
 
 const SEGMENT_ORDER: [&str; 4] = ["system", "user", "assistant", "tool result"];
 
@@ -318,7 +320,6 @@ pub(super) fn trend_section(
     ui: &mut egui::Ui,
     summary: &Summary,
     phase: &Phase,
-    stale: bool,
     sizes: &Sizes<'_>,
     scope: Option<&str>,
 ) -> bool {
@@ -345,11 +346,6 @@ pub(super) fn trend_section(
             return retry;
         }
         _ => {}
-    }
-    if stale {
-        ui.label(muted(
-            "Requests were recorded since these were read. Refresh to see them.",
-        ));
     }
     let Some((from, to)) = &summary.period else {
         ui.label(muted(if scope.is_some() {

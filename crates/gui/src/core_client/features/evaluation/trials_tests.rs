@@ -1,12 +1,15 @@
 //! The trials of a member drawn headless: the cards by configuration, the live conversation of a
-//! running trial, what happens when it ends, the notice badge, and which screens keep Refresh.
+//! running trial, what happens when it ends, the notice badge, and what is read again when.
 use super::tests::{
     NARROW, WIDE, answer_first_list, detail, detail_of, gets, group_answer, group_id, is_list,
-    member_in, open_group, open_group_on, read_failed, report_answer, row_with, screen_of, view,
+    list_answer, member_in, open_group, open_group_on, read_failed, report_answer, row_with,
+    screen_of, view,
 };
 use super::*;
 use crate::core_client::features::FeatureAction;
-use crate::core_client::features::execution::tests::{Screen, answer, asked, query_of};
+use crate::core_client::features::execution::tests::{
+    Screen, answer, asked, come_back, query_of, tool_committed,
+};
 use crate::panes::evaluation_widgets::member_phase_label;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -259,24 +262,7 @@ fn the_trials_are_one_column_of_cards_under_a_heading_for_each_configuration() {
     );
     screen.get_by_label("4.2k tokens so far");
     screen.get_by_label("4 turns · 182k tokens · 31 tool calls · 6m 12s");
-    assert!(screen.query_by_label("Refresh").is_none());
     screen.get_by_label("Live");
-}
-
-// Given: a member that has finished
-// When: its page is drawn, with the cards read
-// Then: the page is not read again, and it keeps Refresh, which reads the trials again
-#[test]
-fn a_finished_members_page_keeps_refresh() {
-    let mut screen = member_screen(
-        polling(),
-        EvaluationMemberPhase::Finished,
-        vec![finished("baseline", 1, "completed", 1_000)],
-    );
-    assert!(asked(&mut screen).is_empty());
-    screen.get_by_label("Refresh").click();
-    let acts = asked(&mut screen);
-    assert!(pick_list(&acts).is_some() && has_report_ask(&acts));
 }
 
 fn open_running_trial(
@@ -447,10 +433,6 @@ fn a_trial_that_ends_turns_to_its_summary_once() {
     screen.get_by_label("Passed · cargo test -p gui restart · 41s");
     screen.get_by_label("crates/gui/src/restart.rs (+18 −6)");
     screen.get_by_label("Graded when the report is made.");
-    assert!(
-        screen.query_by_label("Refresh").is_some(),
-        "no longer reading by itself"
-    );
 
     answer(
         &mut screen,
@@ -567,10 +549,11 @@ fn follow_ups_and_answers_are_each_shown_once() {
 }
 
 // Given: a finished trial, open on its Summary
-// When: Refresh is pressed
-// Then: the cards, the summary and the conversation from the start of the window are read again
+// When: the person comes back to the window
+// Then: the cards and the summary are read again beside what is shown; the conversation, which
+//       does not change once its trial ended, is not
 #[test]
-fn refresh_on_a_trial_reads_it_all_again() {
+fn coming_back_to_a_trial_reads_what_may_have_changed() {
     let mut screen = member_screen(
         polling(),
         EvaluationMemberPhase::Finished,
@@ -599,12 +582,12 @@ fn refresh_on_a_trial_reads_it_all_again() {
     screen.get_by_label("$0.84");
     screen.get_by_label("3 of 3 checks passed");
     assert!(asked(&mut screen).is_empty(), "an ended trial is read once");
-    screen.get_by_label("Refresh").click();
+    come_back(&mut screen);
     let acts = asked(&mut screen);
     assert!(pick_list(&acts).is_some());
     assert!(pick_summary(&acts).is_some());
-    let (_, again) = pick_transcript(&acts).expect("the conversation from the window's start");
-    assert!(again.after.is_none());
+    assert!(pick_transcript(&acts).is_none());
+    screen.get_by_label("$0.84");
 }
 
 // ---- the group's notice ------------------------------------------------------------------------
@@ -661,9 +644,7 @@ fn every_notice_is_one_word_with_its_detail_on_hover_and_on_focus() {
         (
             delivered("run-1", EvaluationNoticeThread::Unavailable),
             "Notified",
-            vec![
-                "Notified run run-1. Its thread could not be looked up. Use Refresh to try again.",
-            ],
+            vec!["Notified run run-1. Its thread could not be looked up this time."],
         ),
         (
             EvaluationGroupNotice::HostStopped,
@@ -768,8 +749,7 @@ fn the_notified_badge_opens_the_notified_run_by_pointer_and_by_keyboard() {
 
 // Given: a finished group whose notice is still on its way
 // When: the page is drawn, the group is read, and then the notice arrives
-// Then: the page reads itself again and has no Refresh while it waits, and stops (with Refresh
-//       back) once the notice is there
+// Then: the page reads itself again while it waits, and stops once the notice is there
 #[test]
 fn a_finished_group_is_read_until_its_notice_arrives() {
     let mut pending = detail(
@@ -783,7 +763,6 @@ fn a_finished_group_is_read_until_its_notice_arrives() {
     );
     pending.notice_pending = true;
     let mut screen = open_group(polling(), pending.clone(), &[]);
-    assert!(screen.query_by_label("Refresh").is_none());
     for _ in 0..2 {
         let acts = asked(&mut screen);
         let (tag, get) = pick(&acts, |query| match query {
@@ -809,33 +788,108 @@ fn a_finished_group_is_read_until_its_notice_arrives() {
     answer(&mut screen, tag, group_answer(&get.operation_id, done));
     assert!(asked(&mut screen).is_empty());
     screen.get_by_label("Notified");
-    screen.get_by_label("Refresh");
 }
 
-// Given: a group that was never read
-// When: the page for it is open with the read failed
-// Then: nothing reads it by itself, so Refresh is there, and it reads the group again
+// Given: a group whose first read fails
+// When: the person presses Retry
+// Then: the failure is said and nothing reads the group by itself; the Retry reads it once and
+//       is gone when the group is there
 #[test]
-fn a_page_that_failed_to_read_keeps_refresh() {
-    let mut screen = open_group(
-        polling(),
-        detail(
-            EvaluationGroupPhase::Running,
-            vec![member_in(
-                "m-a",
-                0,
-                "thr-b",
-                EvaluationMemberPhase::RunningTrials,
-            )],
-        ),
-        &[],
+fn a_page_that_failed_to_read_has_a_retry_until_it_is_read() {
+    let mut screen = screen_of(EvaluationFeature::manual(), None, WIDE);
+    answer_first_list(
+        &mut screen,
+        vec![row_with("g-ok", EvaluationGroupPhase::Finished)],
     );
-    screen.get_by_label("Live");
-    assert!(screen.query_by_label("Refresh").is_none());
-    let feature = screen.state_mut().feature.as_evaluation_mut().unwrap();
-    feature.group = None;
-    screen.run_steps(2);
-    screen.get_by_label("Refresh");
+    screen.get_by_label("g-ok: Finished").click();
+    let opened = gets(&asked(&mut screen));
+    assert!(screen.query_by_label("Retry").is_none());
+    answer(&mut screen, opened[0].0, read_failed());
+    screen.get_by_label("the core could not read it");
+    assert!(asked(&mut screen).is_empty());
+
+    screen.get_by_label("Retry").click();
+    let acts = asked(&mut screen);
+    let again = gets(&acts);
+    assert_eq!((acts.len(), again.len()), (1, 1), "{acts:?}");
+    answer(
+        &mut screen,
+        again[0].0,
+        group_answer(
+            &again[0].1.operation_id,
+            detail_of("g-ok", EvaluationGroupPhase::Finished, Vec::new()),
+        ),
+    );
+    assert!(screen.query_by_label("Retry").is_none());
+}
+
+// Given: a list of groups scrolled through two pages, whose third could not be read
+// When: the groups may have changed / Then: that waits, for the rows would move
+// When: Retry is pressed there / Then: the groups are read again at once, and once
+#[test]
+fn a_page_of_groups_that_failed_is_retried_wherever_the_list_is() {
+    fn ask_of(acts: &[FeatureAction]) -> (u64, ListEvaluations) {
+        let list = acts.iter().find(|act| is_list(act)).expect("a list");
+        let Query::Evaluation(EvaluationQuery::ListEvaluations(ask)) = query_of(list) else {
+            unreachable!()
+        };
+        (list.tag, ask.clone())
+    }
+    let page = |ask: &ListEvaluations, from: usize, next: &str| {
+        let rows = (from..from + 40)
+            .map(|n| row_with(&format!("g-{n:03}"), EvaluationGroupPhase::Finished))
+            .collect();
+        let mut reply = list_answer(&ask.operation_id, rows);
+        if let FeatureReply::Query(Ok(QueryReply::Evaluation(EvaluationReply::List(outcome)))) =
+            &mut reply
+        {
+            outcome.data.as_mut().unwrap().groups.next_cursor =
+                Some(workbench_protocol::ids::PageCursor::new(next).unwrap());
+        }
+        reply
+    };
+    // Scrolls down until the end of what is held asks for the next page.
+    let to_the_next_page = |screen: &mut Harness<'static, Screen>| {
+        for _ in 0..40 {
+            screen.hover_at(egui::pos2(100.0, 300.0));
+            screen.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Wheel,
+                delta: egui::vec2(0.0, -400.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            });
+            screen.run_steps(4);
+            let acts = asked(screen);
+            if acts.iter().any(is_list) {
+                return ask_of(&acts);
+            }
+        }
+        panic!("the end of the list asked for nothing");
+    };
+    let mut screen = screen_of(EvaluationFeature::manual(), None, NARROW);
+    screen.state_mut().in_pane = true;
+    let (tag, first) = ask_of(&asked(&mut screen));
+    answer(&mut screen, tag, page(&first, 0, "page-2"));
+    let (tag, second) = to_the_next_page(&mut screen);
+    assert!(second.page.cursor.is_some());
+    answer(&mut screen, tag, page(&second, 40, "page-3"));
+    let (tag, third) = to_the_next_page(&mut screen);
+    assert!(third.page.cursor.is_some());
+    answer(&mut screen, tag, read_failed());
+    screen.get_by_label("the core could not read it");
+
+    come_back(&mut screen);
+    assert!(
+        !asked(&mut screen).iter().any(is_list),
+        "it moves the rows the person reads"
+    );
+    screen.get_by_label("Retry").click();
+    let (tag, again) = ask_of(&asked(&mut screen));
+    assert!(again.page.cursor.is_none());
+    assert!(asked(&mut screen).is_empty());
+    answer(&mut screen, tag, page(&again, 0, "page-2"));
+    assert!(screen.query_by_label("Retry").is_none());
 }
 
 fn lines(from: u64, to: u64) -> Vec<Value> {
@@ -1411,7 +1465,7 @@ fn a_read_asked_before_the_end_does_not_finish_the_reading() {
     screen.get_by_label("the last line");
 }
 
-// ---- a trial left and opened again; Refresh beside the groups -----------------------------------
+// ---- a trial left and opened again; what is read again beside the groups ------------------------
 
 /// The summary and conversation reads of one open trial, left waiting.
 struct OpenReads {
@@ -1647,12 +1701,12 @@ fn an_answer_for_a_trial_left_is_dropped_when_it_is_opened_again() {
     screen.get_by_label("Cost");
 }
 
-// Given: a finished trial open, its first conversation read out, and Refresh pressed so that a
-//        second read for the same window was asked
-// When: the first read fails, for the first time, and then the second answers
-// Then: the failure is not shown and asks nothing more, and the second answer shows its lines
+// Given: a finished trial whose conversation could not be read
+// When: the person comes back to the window, and then presses Retry
+// Then: nothing reads it again before; the Retry, which is there only while a read failed, reads
+//       it from the start
 #[test]
-fn a_failure_for_a_conversation_read_before_refresh_is_dropped() {
+fn a_conversation_that_failed_to_read_has_a_retry_until_it_is_read() {
     let mut screen = member_screen(
         polling(),
         EvaluationMemberPhase::Finished,
@@ -1661,79 +1715,132 @@ fn a_failure_for_a_conversation_read_before_refresh_is_dropped() {
     screen.get_by_label("baseline #1: Completed").click();
     let acts = asked(&mut screen);
     let (first_tag, first) = pick_transcript(&acts).expect("the conversation");
-    screen.get_by_label("Refresh").click();
-    let acts = asked(&mut screen);
-    let (second_tag, second) = pick_transcript(&acts).expect("the conversation from the start");
-    assert_ne!(first.operation_id, second.operation_id);
-    screen.get_by_label("Transcript").click();
-    screen.run_steps(2);
-
-    answer(&mut screen, first_tag, read_failed());
-    assert!(
-        screen
-            .query_by_label("the core could not read it")
-            .is_none()
-    );
-    assert!(
-        asked(&mut screen)
-            .iter()
-            .all(|act| pick_transcript(std::slice::from_ref(act)).is_none()),
-        "no read is made for the failure that was dropped"
-    );
+    let (summary_tag, summary) = pick_summary(&acts).expect("the summary");
     answer(
         &mut screen,
-        second_tag,
+        summary_tag,
+        summary_reply(&summary.operation_id, true),
+    );
+    assert!(screen.query_by_label("Retry").is_none());
+    answer(&mut screen, first_tag, read_failed());
+    assert!(asked(&mut screen).is_empty());
+
+    screen.get_by_label("Retry").click();
+    let acts = asked(&mut screen);
+    assert_eq!(acts.len(), 1, "only what failed is read again: {acts:?}");
+    let (tag, second) = pick_transcript(&acts).expect("the conversation from the start");
+    assert_ne!(first.operation_id, second.operation_id);
+    assert!(second.after.is_none());
+    answer(
+        &mut screen,
+        tag,
         page_reply(
             &second.operation_id,
-            vec![entry(1, "user", "the new conversation")],
+            vec![entry(1, "user", "the conversation")],
             "c1",
             false,
         ),
     );
-    screen.get_by_label("the new conversation");
+    screen.get_by_label("Transcript").click();
+    screen.run_steps(2);
+    screen.get_by_label("the conversation");
+    assert!(screen.query_by_label("Retry").is_none());
+}
+
+// Given: a member that has finished or still runs, on a screen with the groups beside its page
+// When: the person comes back to the window
+// Then: the groups, the group, the report and the trials are read again, once each, and the page
+//       stays as it was meanwhile
+#[test]
+fn beside_the_groups_coming_back_reads_all_that_is_shown_once() {
+    for (phase, state) in [
+        (EvaluationMemberPhase::Finished, "finished"),
+        (EvaluationMemberPhase::RunningTrials, "running"),
+    ] {
+        let feature = EvaluationFeature {
+            poll: Duration::from_secs(86_400),
+            ..EvaluationFeature::manual()
+        };
+        let cards = vec![card("baseline", 1, state, None)];
+        let mut screen = member_screen_on(feature, phase, cards, WIDE);
+        let (tag, report) = {
+            let state = screen.state().feature.as_evaluation().unwrap();
+            let request = state.report_request.clone().unwrap();
+            let tag = *state
+                .pending
+                .iter()
+                .find(|(_, pending)| matches!(pending, super::Pending::Report { .. }))
+                .unwrap()
+                .0;
+            (tag, request)
+        };
+        answer(
+            &mut screen,
+            tag,
+            report_answer(&report.operation_id, "the report"),
+        );
+        assert!(asked(&mut screen).is_empty());
+        come_back(&mut screen);
+        let acts = asked(&mut screen);
+        assert!(acts.iter().any(is_list), "{acts:?}");
+        assert!(!gets(&acts).is_empty(), "{acts:?}");
+        assert!(has_report_ask(&acts), "{acts:?}");
+        assert!(pick_list(&acts).is_some(), "{acts:?}");
+        assert_eq!(acts.len(), 4, "{acts:?}");
+        assert!(screen.query_by_label("Loading…").is_none());
+        assert!(screen.query_by_label("Refresh").is_none());
+    }
+}
+
+// Given: a group in the list that runs and is not the open one
+// When: its time has come / Then: the groups are read again in place, one read at a time, until
+//       none of them runs
+#[test]
+fn a_running_group_in_the_list_has_the_groups_read_again() {
+    let mut screen = screen_of(
+        EvaluationFeature {
+            poll: Duration::ZERO,
+            ..EvaluationFeature::manual()
+        },
+        None,
+        WIDE,
+    );
+    answer_first_list(
+        &mut screen,
+        vec![row_with("g-a", EvaluationGroupPhase::Running)],
+    );
+    let acts = asked(&mut screen);
+    let [list] = acts.as_slice() else {
+        panic!("one read of the groups was expected, got {acts:?}");
+    };
+    let Query::Evaluation(EvaluationQuery::ListEvaluations(get)) = query_of(list) else {
+        panic!("the groups were expected");
+    };
+    screen.get_by_label("g-a: Running");
+    assert!(screen.query_by_label("Loading…").is_none());
+    let done = vec![row_with("g-a", EvaluationGroupPhase::Finished)];
+    answer(&mut screen, list.tag, list_answer(&get.operation_id, done));
+    screen.get_by_label("g-a: Finished");
     assert!(asked(&mut screen).is_empty());
 }
 
-// Given: a member that still runs, on a screen with the groups beside its page
-// When: Refresh is pressed
-// Then: Refresh is there, and only the list is read: the page reads itself again
+// Given: the groups on screen / When: a run's eval_start is committed, and another tool's call
+// Then: the groups are read again once, for the first only
 #[test]
-fn beside_the_groups_a_running_members_refresh_reads_only_the_list() {
-    let feature = EvaluationFeature {
-        poll: Duration::from_secs(86_400),
-        ..EvaluationFeature::manual()
-    };
-    let mut screen = member_screen_on(
-        feature,
-        EvaluationMemberPhase::RunningTrials,
-        vec![card("baseline", 1, "running", None)],
-        WIDE,
+fn a_started_evaluation_has_the_groups_read_again() {
+    let mut screen = screen_of(EvaluationFeature::manual(), None, WIDE);
+    answer_first_list(
+        &mut screen,
+        vec![row_with("g-a", EvaluationGroupPhase::Finished)],
     );
-    asked(&mut screen);
-    screen.get_by_label("Refresh").click();
+    let feature = &mut screen.state_mut().feature;
+    feature.event(&tool_committed("t1", "shell"));
+    assert!(asked(&mut screen).is_empty());
+    let feature = &mut screen.state_mut().feature;
+    feature.event(&tool_committed("t1", "eval_start"));
+    feature.event(&tool_committed("t1", "eval_start"));
     let acts = asked(&mut screen);
     assert!(acts.len() == 1 && is_list(&acts[0]), "{acts:?}");
-}
-
-// Given: a member that has finished, on a screen with the groups beside its page
-// When: Refresh is pressed
-// Then: the groups, the group, the report and the trials are read again
-#[test]
-fn beside_the_groups_a_finished_members_refresh_reads_what_the_page_does_not_read_itself() {
-    let mut screen = member_screen_on(
-        EvaluationFeature::manual(),
-        EvaluationMemberPhase::Finished,
-        vec![finished("baseline", 1, "completed", 1_000)],
-        WIDE,
-    );
-    assert!(asked(&mut screen).is_empty());
-    screen.get_by_label("Refresh").click();
-    let acts = asked(&mut screen);
-    assert!(acts.iter().any(is_list), "{acts:?}");
-    assert!(!gets(&acts).is_empty(), "{acts:?}");
-    assert!(has_report_ask(&acts), "{acts:?}");
-    assert!(pick_list(&acts).is_some(), "{acts:?}");
-    assert_eq!(acts.len(), 4, "{acts:?}");
 }
 
 // ---- the thread's tabs, the trial's panel, the whole-width view and the rail --------------------

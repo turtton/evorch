@@ -224,7 +224,6 @@ fn the_artifacts_tab_lists_and_opens_a_report_in_english() {
         "Artifacts (3)",
     ));
     for label in [
-        "Reload artifacts",
         "Loading…",
         "Open in View",
         "Showing the HTML source; it is not run here.",

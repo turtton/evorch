@@ -203,6 +203,7 @@ pub(super) fn list_of_height<R>(
     store_measure(ui, id, output.content_size.y);
     if let Some(window) = window {
         let viewport = output.inner_rect.intersect(ui.clip_rect()).height();
+        window.scrolled = output.state.unclamped_offset().y > 0.5;
         if window.note_viewport(viewport) {
             ui.ctx().request_repaint();
         }
@@ -235,11 +236,19 @@ pub(super) struct ListWindow {
     /// A step was added: from then on the size of the pane only decides the next step.
     revealed: bool,
     viewport: f32,
+    /// The list was scrolled away from its first row when it was last drawn.
+    scrolled: bool,
 }
 
 impl ListWindow {
     pub(super) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Whether the first row is in view, so that rows put before it move nothing the person
+    /// scrolled to.
+    pub(super) fn at_top(&self) -> bool {
+        !self.scrolled
     }
 
     fn viewport(&self) -> f32 {

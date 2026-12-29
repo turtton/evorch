@@ -64,6 +64,14 @@ impl RunMeasure {
         request
     }
 
+    /// Starts a read of the same run beside the size on screen, which stays until the answer.
+    pub(super) fn begin_again(&mut self) -> Option<GetRunUsage> {
+        let request = self.request.as_mut()?;
+        request.operation_id = self.read.begin("diagnostics-context-measure");
+        self.stale = false;
+        Some(request.clone())
+    }
+
     /// The same question again, once its operation settled.
     pub(super) fn ask_again(&mut self) -> Option<GetRunUsage> {
         if self.read.take_ask_again() {
@@ -88,13 +96,14 @@ impl RunMeasure {
         self.read.event(view);
     }
 
-    /// Requests were recorded for the run: what was read is not the newest any more.
+    /// Requests were recorded for the run: what was read is not the newest any more, and neither
+    /// is what a read on its way will answer.
     pub(super) fn notice(&mut self, change: &UsageChange) {
         let Some(request) = &self.request else {
             return;
         };
         if change.all_runs || change.runs.contains(&request.run) {
-            self.stale = *self.read.phase() == Phase::Ready;
+            self.stale = true;
         }
     }
 
@@ -116,7 +125,6 @@ impl RunMeasure {
                 source: observed.source,
                 time: observed.local_time,
             });
-            self.stale = false;
         }
     }
 

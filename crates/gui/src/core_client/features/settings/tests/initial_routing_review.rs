@@ -8,7 +8,7 @@ use workbench_protocol::namespaces::settings::{
 fn saved_screen(capable: bool) -> Harness<'static, Screen> {
     let mut screen = if capable {
         let mut screen = screen_with_capabilities(
-            Box::<SettingsFeature>::default(),
+            Box::new(SettingsFeature::file_read()),
             None,
             &[
                 Capability::Queries,

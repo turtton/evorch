@@ -302,8 +302,7 @@ pub fn notice_badge_of(
                 ),
                 EvaluationNoticeThread::Unavailable => (
                     vec![format!(
-                        "Notified run {run}. Its thread could not be looked up. Use Refresh to \
-                         try again."
+                        "Notified run {run}. Its thread could not be looked up this time."
                     )],
                     false,
                 ),
