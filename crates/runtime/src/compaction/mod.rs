@@ -325,21 +325,22 @@ pub(crate) async fn compact_restart_found(
 }
 
 /// Whether a restored run with no restart activation and nothing declared has a saved SDK record
-/// that only a host summary can replace for its tool catalog: asks the provider for its finding
-/// on `fact` (an unactivated restore) alone. The question is read-only and moves nothing: the
-/// route is resolved on a copy of the run's affinity (`recovery: true`), so no route or backend
-/// is pinned and the summary destination is not asked; whatever is pinned is pinned later, by the
-/// summary that follows a finding. An error or `None` leaves the run to its own request.
+/// that only a host summary can replace for its tool catalog, or for the completed batch named
+/// beside the unactivated restore: asks the provider for its finding on `facts`. The question
+/// is read-only and moves nothing: the route is resolved on a copy of the run's affinity
+/// (`recovery: true`), so no route or backend is pinned and the summary destination is not
+/// asked; whatever is pinned is pinned later, by the summary that follows a finding. An error or
+/// `None` leaves the run to its own request.
 pub(crate) async fn probe_unactivated_finding(
     state: &LoopState,
-    fact: &providers::sdk_boundary::BoundaryFact,
+    facts: &[providers::sdk_boundary::BoundaryFact],
 ) -> Result<Option<providers::sdk_boundary::Finding>, CompactionError> {
     let before = state.context.visible_messages();
     let invocation = agent_invocation(state);
     let boundary = providers::sdk_boundary::SdkBoundary::new(
         uuid::Uuid::new_v4().to_string(),
         state.task.run_id.to_string(),
-        vec![fact.clone()],
+        facts.to_vec(),
     )?;
     state
         .shared

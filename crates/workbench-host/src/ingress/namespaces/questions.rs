@@ -43,12 +43,18 @@ impl CommandHost {
 
 impl CommandHost {
     /// Question listings are read from the projection; the context of a group is read
-    /// from the authorized group's lane.
+    /// from the authorized group's lane, with the references of its reports resolved.
     pub(in crate::ingress) fn questions_query(
         &self,
         query: &workbench_protocol::queries::Query,
         _namespace_query: &workbench_protocol::namespaces::QuestionsQuery,
+        provenance: &Provenance,
     ) -> Result<workbench_protocol::queries::QueryReply, WorkbenchError> {
+        // A direct caller holds no transport's lock to release, so a reference read runs here.
+        if let Some(prepared) = self.prepare_ref_query(query, provenance) {
+            query.validate(&Default::default())?;
+            return prepared?.run();
+        }
         self.projection.query(query)
     }
 }

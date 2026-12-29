@@ -82,6 +82,7 @@ use tools::ToolExecutor;
 use crate::base_context::{self, InitialSystemPromptError};
 use crate::compaction;
 use crate::compaction::policy::{CompactionLoopState, CompactionSettings, TriggerDecision};
+use crate::end_cause::EndCause;
 use crate::escalation::detector::EscalationDetector;
 use crate::escalation::{EscalationMemo, EscalationSettings};
 use crate::escalation_review::{LoadedBy, LoadedSkillRef};
@@ -229,9 +230,12 @@ fn unobserved_jobs_reminder(jobs: &[String]) -> String {
 }
 
 pub(crate) struct LoopState {
-    pub(crate) intent_activity_failed: std::sync::OnceLock<String>,
+    pub(crate) intent_activity_failed: std::sync::OnceLock<EndCause>,
     /// The storage error behind a failed durable write that ended the run, for the lane report.
-    persistence_failure: Option<String>,
+    persistence_failure: Option<EndCause>,
+    /// The saved cause of this run's earlier Error end, kept by its checkpoints until it ends
+    /// again.
+    pub(crate) previous_end_cause: Option<EndCause>,
     /// Whether this loop recorded a restart checkpoint itself. Any other checkpoint in its
     /// intent came with the capture that restored it.
     pub(crate) recorded_restart_checkpoint: std::sync::atomic::AtomicBool,
@@ -295,6 +299,12 @@ pub(crate) struct LoopState {
     /// A finished SDK root run that its user continued: the loop summarizes its history into a
     /// new SDK session before its first request.
     pub(crate) sdk_finished: Option<crate::sdk_finished::FinishedPlan>,
+    /// Who woke this restored run, and the safe point its consumed restart intent proved.
+    pub(crate) sdk_wake: crate::sdk_entry::Wake,
+    pub(crate) sdk_safe_stop: Option<crate::checkpoint::CheckpointBoundary>,
+    /// The finished batch a run restored with no activation may ask a host summary for: kept
+    /// apart from the declared boundary, so that only the summary's query and staging see it.
+    pub(crate) unactivated_batch: Option<providers::sdk_boundary::BoundaryFact>,
     /// Per subscription profile, the number of non-system messages up to and including the first
     /// response of its SDK backend that this run adopted into its history. The run owns it, so a
     /// reload of the model cannot lose it; the saved pins carry it.
@@ -444,6 +454,7 @@ impl LoopState {
             clean_retired: false,
             intent_activity_failed: std::sync::OnceLock::new(),
             persistence_failure: None,
+            previous_end_cause: None,
             recorded_restart_checkpoint: std::sync::atomic::AtomicBool::new(false),
             inherited_mcp_snapshot: None,
             mcp_cancellation: None,
@@ -462,6 +473,9 @@ impl LoopState {
             resumed: false,
             completed_turn_end: None,
             sdk_finished: None,
+            sdk_wake: Default::default(),
+            sdk_safe_stop: None,
+            unactivated_batch: None,
             first_sdk_ends: std::collections::BTreeMap::new(),
             pending_user_messages: Vec::new(),
             host_input_ledger: std::sync::Mutex::new(host_inputs::HostInputLedger::restored(
@@ -671,10 +685,15 @@ pub(crate) async fn run_agent(
         Some(state) => state.sdk_finished,
         None => None,
     };
+    let (sdk_wake, sdk_safe_stop) = match &restored {
+        Some(state) => (state.sdk_wake, state.sdk_safe_stop),
+        None => (crate::sdk_entry::Wake::Other, None),
+    };
     let sdk_unsent_basis = match &restored {
         Some(state) => state.sdk_unsent_basis,
         None => task.handoff.is_none(),
     };
+    let previous_end_cause = crate::end_cause::inherited(restored.as_ref(), task.run_id);
     let mut restored_prompt_index = None;
     let mut presented_completion = None;
     // Shown once the loop that publishes it exists.
@@ -841,9 +860,12 @@ pub(crate) async fn run_agent(
     state.benchmark_replay = benchmark_replay;
     state.video.benchmark = benchmark_mode;
     state.recovery_waits = recovery_waits;
+    state.sdk_wake = sdk_wake;
+    state.sdk_safe_stop = sdk_safe_stop;
     state.declare_restored_sdk_boundary();
     state.resumed = is_restored;
     state.completed_turn_end = completed_turn_end;
+    state.previous_end_cause = previous_end_cause;
     state.sdk_finished = sdk_finished;
     state.sdk_unsent_basis = sdk_unsent_basis;
     // What the saved run knew: the restored pins are in the model by now.
@@ -1240,7 +1262,9 @@ pub(crate) async fn run_agent(
                 descriptions: Some(&descriptions),
                 skills: state.skills().is_some(),
                 child: state.task.parent.is_some() || benchmark_replay,
-                web: state.runtime().is_some_and(|r| r.web_tools_enabled()),
+                web: state
+                    .runtime()
+                    .is_some_and(|r| r.web_tools_in_catalog(state.last_provider_input.as_ref())),
                 artifacts: state
                     .runtime()
                     .is_some_and(|r| r.artifact_pages().is_some()),
@@ -2177,7 +2201,8 @@ impl LoopState {
                 self.boundary_pending = false;
                 if let Err(error) = crate::restore::persist_checkpoint(self) {
                     self.boundary_pending = true;
-                    self.finish_persistence_error("Cannot persist prepared provider input", error);
+                    let cause = EndCause::from_snapshot(&error, self.intent_activity_failed.get());
+                    self.finish_persistence_error("Cannot persist prepared provider input", cause);
                     return;
                 }
             }
@@ -2709,9 +2734,11 @@ impl LoopState {
                 match crate::restore::persist_tool_intent(self) {
                     Ok(saved) => self.arm_cloud_calls(&saved, &tool_uses),
                     Err(error) => {
+                        let cause =
+                            EndCause::from_snapshot(&error, self.intent_activity_failed.get());
                         self.finish_persistence_error(
                             "Cannot record tool intent before execution",
-                            error,
+                            cause,
                         );
                         return;
                     }
@@ -2746,9 +2773,10 @@ impl LoopState {
             let snapshot = match self.save_checkpoint(&mut write_error) {
                 Ok(snapshot) => snapshot,
                 Err(error @ crate::restore::SnapshotError::AssistantReference(_)) => {
+                    let cause = EndCause::from_snapshot(&error, self.intent_activity_failed.get());
                     self.finish_persistence_error(
                         "Cannot persist required checkpoint state",
-                        error,
+                        cause,
                     );
                     return;
                 }
@@ -3300,7 +3328,7 @@ impl LoopState {
     /// caller that ends the run because nothing was saved.
     fn save_checkpoint(
         &self,
-        write_error: &mut Option<String>,
+        write_error: &mut Option<EndCause>,
     ) -> Result<crate::checkpoint::SnapshotReference, crate::restore::SnapshotError> {
         let snapshot = self.save_checkpoint_reference(write_error)?;
         // A store-backed run must record unknown shell effects before another
@@ -3327,7 +3355,7 @@ impl LoopState {
 
     fn save_checkpoint_reference(
         &self,
-        write_error: &mut Option<String>,
+        write_error: &mut Option<EndCause>,
     ) -> Result<crate::checkpoint::SnapshotReference, crate::restore::SnapshotError> {
         match crate::restore::persist_checkpoint(self) {
             Ok(snapshot) => {
@@ -3343,7 +3371,10 @@ impl LoopState {
             Err(error) => {
                 tracing::warn!(run_id = %self.task.run_id, %error, "context checkpoint failed");
                 self.snapshot_diagnostic(&error);
-                *write_error = Some(error.to_string());
+                *write_error = Some(EndCause::from_snapshot(
+                    &error,
+                    self.intent_activity_failed.get(),
+                ));
                 Ok(crate::checkpoint::SnapshotReference::none(
                     crate::checkpoint::SnapshotNoneReason::WriteFailed,
                 ))
@@ -3511,19 +3542,24 @@ impl LoopState {
 
     /// [`Self::finish_error`] for a failed durable write: both the end reason and the lane
     /// report carry the storage error.
-    pub(crate) fn finish_persistence_error(
-        &mut self,
-        context: &str,
-        cause: impl std::fmt::Display,
-    ) {
-        let cause = cause.to_string();
-        self.finish_error(format!("{context}: {cause}"));
+    pub(crate) fn finish_persistence_error(&mut self, context: &str, cause: EndCause) {
+        self.finish_error(format!("{context}: {}", cause.text));
         self.persistence_failure.get_or_insert(cause);
+    }
+
+    /// The cause a snapshot of `terminal_phase` records: this run's own failure at an Error
+    /// end, the earlier one while it goes on, and none once it ends in any other way.
+    pub(crate) fn end_cause_for(&self, terminal_phase: &str) -> Option<EndCause> {
+        match terminal_phase {
+            "Error" => self.persistence_failure.as_ref().map(EndCause::for_record),
+            "Checkpoint" => self.previous_end_cause.clone(),
+            _ => None,
+        }
     }
 
     /// Ends a run that cannot go on without a save: with [`Self::finish_persistence_error`]
     /// when a write failed, and with `reason` alone when none was made.
-    fn finish_unsaved(&mut self, reason: &str, write_error: Option<String>) {
+    fn finish_unsaved(&mut self, reason: &str, write_error: Option<EndCause>) {
         match write_error {
             Some(cause) => self.finish_persistence_error(reason, cause),
             None => self.finish_error(reason.to_owned()),

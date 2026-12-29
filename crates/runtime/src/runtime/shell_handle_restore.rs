@@ -136,6 +136,9 @@ mod tests {
             reasoning_pin: None,
             sdk_unsent_basis: false,
             cloud_interruptions: None,
+            sdk_wake: Default::default(),
+            sdk_safe_stop: None,
+            previous_end_cause: None,
         };
         assert_eq!(restored_floor(&restored).unwrap(), Some(1000));
     }

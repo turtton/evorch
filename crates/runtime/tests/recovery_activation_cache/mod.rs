@@ -63,6 +63,7 @@ mod video;
 mod wait_liveness;
 mod wait_schema;
 mod wait_union;
+mod web_tools_settings;
 
 #[derive(Clone, Copy)]
 enum SchemaCase {

@@ -46,6 +46,21 @@ enum ChatContinuation {
     },
 }
 
+/// Only its user's message, or the user's own Continue (not a deferred one), is a human wake; a
+/// runtime wake, a delivery and a resume with no such mark are not.
+fn wake_of(
+    continuation: &ChatContinuation,
+    after_stop: Option<&ResumeFence>,
+) -> crate::sdk_entry::Wake {
+    match continuation {
+        ChatContinuation::Followup(..) => crate::sdk_entry::Wake::Human,
+        ChatContinuation::Resume if after_stop.is_some_and(ResumeFence::confirms_explicitly) => {
+            crate::sdk_entry::Wake::Human
+        }
+        _ => crate::sdk_entry::Wake::Other,
+    }
+}
+
 /// A new chat run whose prompt is accepted, waiting to be started.
 struct SeededChat {
     run_id: RunId,
@@ -339,6 +354,7 @@ impl AgentRuntime {
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| providers::RequestTurnContext::unattributed(false).prompt_id)
         });
+        let wake = wake_of(&continuation, after_stop.as_ref());
         let archive_wake = matches!(continuation, ChatContinuation::Retained { .. });
         let operator_resume = !matches!(
             continuation,
@@ -705,7 +721,7 @@ impl AgentRuntime {
             trusted_user: true,
             model_preference_update: update.clone(),
         });
-        let recovery_continue = if let (
+        let mut recovery_continue = if let (
             Some(receipt),
             ChatContinuation::Retained {
                 archive_revision, ..
@@ -914,18 +930,39 @@ impl AgentRuntime {
         // A finished SDK root: what its continuation needs is proved from the saved record, and
         // the accepted input is recorded durably, before the host writes anything for the input.
         if let Some((basis, unanswered_first)) = finished_basis {
-            let accepted = prompt_id
-                .as_deref()
-                .zip(sent)
-                .map(|(prompt_id, text)| finished::Accepted { prompt_id, text });
-            restored.sdk_finished = Some(self.finished_plan(
+            // A Continue carries no message: the host issues the ID of its fixed input.
+            let continue_id = (basis == crate::sdk_finished::Basis::Continue).then(|| {
+                format!(
+                    "{}{}",
+                    crate::sdk_finished::CONTINUE_INPUT_PREFIX,
+                    providers::RequestTurnContext::unattributed(false).prompt_id
+                )
+            });
+            let accepted = match &continue_id {
+                Some(prompt_id) => Some((prompt_id.as_str(), crate::sdk_finished::CONTINUE_INPUT)),
+                None => prompt_id.as_deref().zip(sent),
+            }
+            .map(|(prompt_id, text)| finished::Accepted { prompt_id, text });
+            let plan = self.finished_plan(
                 basis,
                 unanswered_first,
                 &record,
                 &descriptor,
                 &restored,
                 accepted,
-            )?);
+            )?;
+            if plan.continue_input == Some(crate::sdk_finished::ContinueInput::Append) {
+                restored.append_continue_input();
+                record.messages_json =
+                    serde_json::to_string(&restored.messages).map_err(|error| {
+                        fail(RunRestoreFailure::CorruptContext(
+                            CorruptContextError::messages_encode(error),
+                        ))
+                    })?;
+                // The notices of unknown outcomes are saved with it.
+                descriptor.outcome_notices_persisted = true;
+            }
+            restored.sdk_finished = Some(plan);
         }
         if let (Some(prompt), Some(sent)) = (prompt, sent) {
             let after_wait = archived && !descriptor.recovery_waits.is_empty();
@@ -993,6 +1030,23 @@ impl AgentRuntime {
         // restored run the basis for the next record.
         descriptor.sdk_unsent_first = None;
         restored.sdk_unsent_basis = proven_unsent_first;
+        // The stop evidence of a completed tool batch (ADR 0048, case (2)): read before anything
+        // is written, under the gates this restore already holds, and used up by the write that
+        // admits the run.
+        let settlement = match &mut recovery_continue {
+            // A recovery Continue replaces the very intent that holds the evidence, whoever woke
+            // the run. A retained wait keeps its checkpoint, which its recovery reads.
+            Some(recovery) if recovery.fence.archived_waiting.is_none() => {
+                Some(recovery.take_stop_evidence(&bundle.record, abort_waits)?)
+            }
+            None if wake == crate::sdk_entry::Wake::Human => {
+                Some(self.read_stop_evidence(store, run_id, &bundle.record, abort_waits))
+            }
+            Some(_) | None => None,
+        };
+        restored.sdk_wake = wake;
+        restored.sdk_safe_stop =
+            settlement.and_then(|settlement| crate::sdk_entry::check_entry(wake, settlement).ok());
         let reservation = if pending_handoff.is_none() {
             let reservation = SnapshotReservation::new(store, run_id, &record, &descriptor)?;
             descriptor.admission_reservation_id = Some(reservation.id().into());

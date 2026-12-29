@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 /// again would drop the holds of a test running beside this one. Another test that installs them
 /// again (`compose::tests::run_backend`) is kept apart only by the runner's one process per test
 /// (nextest), not by this cell.
-fn host_services() {
+pub(super) fn host_services() {
     static INSTALLED: OnceLock<tempfile::TempDir> = OnceLock::new();
     INSTALLED.get_or_init(|| {
         let base = tempfile::tempdir().unwrap();

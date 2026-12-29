@@ -20,6 +20,9 @@ pub struct RunRestoreDiagnostics {
     pub refusal_reason: Option<String>,
     pub interrupted_tool_calls: Vec<InterruptedToolCall>,
     pub durable_task_id: Option<String>,
+    /// The storage failure that ended the run, as saved. Display only.
+    #[serde(default)]
+    pub end_cause: Option<String>,
 }
 
 impl AgentRuntime {
@@ -81,6 +84,7 @@ impl AgentRuntime {
             refusal_reason: renewable.non_restorable_reason,
             interrupted_tool_calls: descriptor.interrupted_tool_calls,
             durable_task_id: descriptor.durable_task_id,
+            end_cause: descriptor.end_cause.map(|cause| cause.text),
         }))
     }
 }

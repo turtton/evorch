@@ -6,7 +6,23 @@ use workbench_protocol::namespaces::lanes::{
     LaneDetail, LaneReportRefView, MAX_LANE_REPORT_REF_BYTES, MAX_LANE_REPORT_REFS,
 };
 
-fn detail(refs: Value) -> LaneDetail {
+/// Each claim as a reply carries it: an artifact or pull request claim with its resolution.
+fn wrapped(claims: &Value) -> Value {
+    claims
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|claim| match claim["kind"].as_str() {
+            Some("artifact" | "pull_request") => json!({
+                "claim": claim,
+                "resolution": {"state": "unavailable", "reason": "not_found"}
+            }),
+            _ => json!({"claim": claim}),
+        })
+        .collect()
+}
+
+fn detail(claims: Value) -> LaneDetail {
     serde_json::from_value(json!({
         "summary": {
             "lane_id": "lane-1", "thread_id": "thread-2", "lead_thread_id": "thread-1",
@@ -16,7 +32,7 @@ fn detail(refs: Value) -> LaneDetail {
         },
         "latest_report": {
             "seq": "4", "status": "ready", "summary": "done", "needs_human": false,
-            "artifact_refs": refs,
+            "artifact_refs": wrapped(&claims),
             "management_revision": "3", "brief_revision": "1", "created_at": "1700000000001"
         },
         "delivery": {"held": false, "pending_count": 0},

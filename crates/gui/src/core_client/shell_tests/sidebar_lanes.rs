@@ -293,6 +293,48 @@ fn lanes_run_newest_first_with_the_closed_ones_last_and_the_oldest_left_out() {
     );
 }
 
+// Given: a live handoff lane of thr-1 and an archived one of the archived thr-5, as the core
+//        projects them: no lead, their own family, the source as display parent
+// When: the sidebar is drawn and its Archived section is opened
+// Then: each is a child row of its source that still offers its own controls: Pin and Archive
+//       on the live one, Restore on the archived one
+#[test]
+fn a_nested_handoff_lane_keeps_its_own_row_controls() {
+    let mut screen = screen_patched(|shared| {
+        for (id, title, source, archived) in [
+            ("thr-handoff", "Handed off", "thr-1", false),
+            ("thr-old-handoff", "Old handoff", "thr-5", true),
+        ] {
+            let thread: ThreadSummary = view(json!({
+                "id": id, "project": "proj-1", "title": title, "state": "idle",
+                "lane": true, "archived": archived,
+                "tree": {"parent_thread": source, "lineage": "escalation", "family": id},
+                "revision": "3", "updated_at": "1793799000000",
+            }));
+            shared.cache.threads.insert(id.into(), thread);
+        }
+    });
+    screen.settle_with_listed_lanes();
+    screen.harness.get_by_label_contains("Archived (").click();
+    screen.harness.run_steps(2);
+    screen.settle_with_listed_lanes();
+    for (title, controls) in [
+        ("↳ Handed off", &["☆", "Archive"][..]),
+        ("↳ Old handoff", &["Restore"][..]),
+    ] {
+        let row = screen.harness.get_by_label(title).rect();
+        for control in controls {
+            assert!(
+                screen
+                    .harness
+                    .query_all_by_label(control)
+                    .any(|node| row.y_range().contains(node.rect().center().y)),
+                "{control} on {title}"
+            );
+        }
+    }
+}
+
 /// Adds a lane thread `id` titled `title` that hangs under `lead`.
 fn add_lane(shared: &mut Shared, id: &str, title: &str, lead: &str, updated: u64) {
     let thread: ThreadSummary = view(json!({

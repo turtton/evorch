@@ -186,6 +186,7 @@ A newly effective explicit close takes effect in two steps. At once, it stops th
 
 - Attached and summary lanes are nested under the lead, ordered by most recent update. A lane has no individual pin or archive. Its effective archive state comes from the family's archive or its own explicit close once the grace period has ended, and closing never spreads to the lead or to sibling lanes.
 - Detached lanes are top-level independent threads with their own pin and archive. A detached thread can be pinned or archived freely. A detach starts it unpinned and unarchived, without the lead's family state.
+- Addendum (2026-12-29): a lane created by handoff (§16) that has no lead is listed under the thread it was handed off from. This is display only: it remains a detached lane with its own family, pin and archive, no stored record names that thread as its parent, and nothing is reported to it. It keeps its own Pin, Archive and Restore controls there. Archiving the source thread does not archive the lane, which is then listed at the top level while the two are in different sections, as it also is when the source is not listed. Once a lead manages it, it is listed under the lead; after a detach it returns under the source. A `lane_open` lane that is detached stays top-level.
 - A detach keeps the thread ID, conversation, and goal, and changes only display position and family membership. The immutable creator is kept separate from the current display and management parent. Thread search and child listings use the effective archive state.
 - Re-attachment is a user action only: dragging the detached lane onto a root Orchestrator outside the lane in the sidebar. A lead cannot re-attach a lane on its own. A lane that is pinned or archived cannot be re-attached until the user unpins or unarchives it.
 - Old sidebar saves do not revive management relations.
@@ -239,7 +240,7 @@ The system does not force workspace separation between lanes ([ADR 0031](0031-re
 ### 16. Integration with escalation
 
 Recommended public names: `lane_open` (the Orchestrator opens a lane and continues itself) and `handoff_to_lane` (a root Worker moves its work to a detached Orchestrator thread and ends). Both use the same start and save foundation, but only the handoff
-carries the goal, the unanswered questions, and the continuation data. The recipient is a top-level detached thread from the start, so the original Worker keeps no closing duty. If preparation fails, the original Worker is not ended. The work
+carries the goal, the unanswered questions, and the continuation data. The recipient is an independent detached thread from the start, so the original Worker keeps no closing duty; the sidebar lists it under the source thread for display only (§10). If preparation fails, the original Worker is not ended. The work
 transfer is called handoff, which is distinct from a sandbox escalation. The escalation review is not reused or renamed for lane verification.
 
 ### 17. Cache and old runs

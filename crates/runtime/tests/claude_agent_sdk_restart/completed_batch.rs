@@ -9,23 +9,23 @@ use super::*;
 
 /// A run on the SDK backend whose last step called `read`, held for approval when the core is
 /// asked to stop.
-struct Held {
-    rig: Rig,
-    run: RunId,
-    original: Recorded,
-    registry: Arc<sandbox::approval::ApprovalRegistry>,
+pub(super) struct Held {
+    pub(super) rig: Rig,
+    pub(super) run: RunId,
+    pub(super) original: Recorded,
+    pub(super) registry: Arc<sandbox::approval::ApprovalRegistry>,
     /// The approval requests of the run, followed from before the first one.
-    asked: event_bus::EventReceiver,
-    sent_before: usize,
+    pub(super) asked: event_bus::EventReceiver,
+    pub(super) sent_before: usize,
     /// The calls the old session made and never got a result for, in its order, and the first.
-    calls: Vec<String>,
-    call: String,
-    old_session: String,
-    old_copy: std::path::PathBuf,
-    old_lists: Vec<Value>,
+    pub(super) calls: Vec<String>,
+    pub(super) call: String,
+    pub(super) old_session: String,
+    pub(super) old_copy: std::path::PathBuf,
+    pub(super) old_lists: Vec<Value>,
 }
 
-async fn held() -> Held {
+pub(super) async fn held() -> Held {
     held_with(1).await
 }
 
@@ -65,7 +65,7 @@ async fn held_marked(count: usize, marker: &str) -> Held {
 /// The run held for approval, read from what it stored: `earlier` is the number of turns that
 /// ran before the held step and `earlier_executed` the number of calls of the fixture's host tools
 /// among them.
-fn held_of(
+pub(super) fn held_of(
     rig: Rig,
     run: RunId,
     registry: Arc<sandbox::approval::ApprovalRegistry>,
@@ -118,7 +118,7 @@ fn approve_one(registry: &sandbox::approval::ApprovalRegistry) {
 
 /// Answers the approvals of a batch of `count` calls: the held one now, and each later one as the
 /// stopping run asks for it (the requests come in turn).
-fn approve(
+pub(super) fn approve(
     registry: &Arc<sandbox::approval::ApprovalRegistry>,
     count: usize,
     mut asked: event_bus::EventReceiver,
@@ -1111,8 +1111,8 @@ async fn a_finished_batch_beside_a_malformed_saved_catalog_digest_is_refused() {
             binding["catalog_digest"] = Value::String("not-a-digest".to_owned());
         }),
         &[
-            "finished on the host, but their results never reached its SDK session",
-            "only at the restart that found it",
+            "finished on the host; its SDK session cannot be resumed with them",
+            "only where the host can show they were never returned",
         ],
     )
     .await;

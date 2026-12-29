@@ -114,12 +114,13 @@ pub enum QuestionsReply {
 }
 
 impl QuestionsReply {
-    pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
+    pub fn validate(&self, limits: &WireLimits) -> Result<(), ValidationError> {
         match self {
             Self::Questions(page) => page.validate_with(QuestionView::validate),
             Self::GroupContext(context) => context.validate(),
             Self::LegacyPending(page) => page.validate(),
-        }
+        }?;
+        super::browser::validate_wire_size(self, limits)
     }
 }
 

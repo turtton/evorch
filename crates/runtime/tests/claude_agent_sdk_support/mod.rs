@@ -445,6 +445,10 @@ pub fn prompts() -> Arc<runtime::SystemPromptCatalog> {
     ] {
         catalog = catalog.family_section(family, "Use tools and preserve context");
     }
+    catalog = catalog.category_overlay(
+        config::agent_categories::CategoryId::Conversation.as_str(),
+        "Talk with the user.",
+    );
     Arc::new(catalog.build().unwrap())
 }
 

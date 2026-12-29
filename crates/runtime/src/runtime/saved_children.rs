@@ -237,7 +237,11 @@ fn read_saved_child(
             .into(),
         )
     } else {
-        None
+        descriptor
+            .end_cause
+            .as_ref()
+            .filter(|_| phase == Some(AgentRunPhase::Error))
+            .map(crate::end_cause::EndCause::shown_reason)
     };
     let body = if phase == Some(AgentRunPhase::Done) {
         store

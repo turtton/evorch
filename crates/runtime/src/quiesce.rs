@@ -58,6 +58,8 @@ mod restart_tests;
 #[cfg(test)]
 mod restart_transaction_tests;
 #[cfg(test)]
+mod stop_evidence_tests;
+#[cfg(test)]
 mod tests;
 
 mod schema;
@@ -465,6 +467,30 @@ impl Coordinator {
         store.handle.save_resume_intent(record, expected)?;
         Ok(None)
     }
+    /// The intent a restore reads its stop evidence from, looked up as [`Self::admit`] looks up
+    /// the one it replaces: the one held in memory, else the durable row. Read-only, and `admit`'s
+    /// expectation does not depend on it: the caller holds the gates that keep another restore
+    /// or stop of the run out from this read until its admission.
+    pub(crate) fn stop_evidence(
+        &self,
+        run: RunId,
+        store: &RunStore,
+    ) -> Result<Option<ResumeIntent>, String> {
+        let inner = self.lock();
+        if let Some(intent) = inner.intents.get(&run) {
+            return Ok(Some(intent.clone()));
+        }
+        let Some(row) = store
+            .with_database(|db| db.resume_intent(&run.to_string()))
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        if !storage::resume_intent::validate_replay(&row).map_err(|error| error.to_string())? {
+            return Ok(None);
+        }
+        ResumeIntent::decode(row).map(Some)
+    }
     /// Serialized with quiesce. Same incarnation or another live incarnation is
     /// never admitted twice. New input during quiesce remains a durable intent.
     pub(crate) fn admit(
@@ -633,6 +659,17 @@ impl Coordinator {
         store: Option<&RunStore>,
         change: impl FnOnce(&mut ResumeIntent),
     ) -> Result<(), String> {
+        self.update_typed(run, incarnation, store, change)
+            .map_err(|error| error.to_string())
+    }
+    /// [`Self::update`] for a caller that keeps the class of a storage failure.
+    pub(crate) fn update_typed(
+        &self,
+        run: RunId,
+        incarnation: &str,
+        store: Option<&RunStore>,
+        change: impl FnOnce(&mut ResumeIntent),
+    ) -> Result<(), AdmissionError> {
         self.update_with_retention(
             run,
             incarnation,
@@ -661,6 +698,7 @@ impl Coordinator {
                 intent.stop_reason = Some(reason);
             },
         )
+        .map_err(|error| error.to_string())
     }
     fn update_with_retention(
         &self,
@@ -669,7 +707,7 @@ impl Coordinator {
         store: Option<&RunStore>,
         compactions: InactiveCompactions,
         change: impl FnOnce(&mut ResumeIntent),
-    ) -> Result<(), String> {
+    ) -> Result<(), AdmissionError> {
         let mut inner = self.lock();
         let Some(old) = inner
             .intents
@@ -718,7 +756,7 @@ impl Coordinator {
         if let Err(error) = saved {
             inner.set_storage_failure(&error);
             self.changed();
-            return Err(error.to_string());
+            return Err(error);
         }
         if store.is_some() {
             inner.persisted.insert(run);

@@ -2,6 +2,7 @@
 //! route. A card says on its closed row what it holds (its candidates), who uses it and what
 //! is wrong with it. Save and Discard are for every route with unsaved edits, open or not.
 
+use super::reorder::{Reorder, move_entry};
 use super::rows::{
     chip, click_row, error_chip, muted_chip, named_combo, named_row, route_chip, warning_chip,
 };
@@ -589,8 +590,8 @@ fn name_editor(
     });
 }
 
-/// The candidates of the open route as a table: order, provider, model, auto, and the arrows
-/// that reorder them (the only way to). Under each candidate a row of its speed and Daybreak,
+/// The candidates of the open route as a table: order (with the handle that reorders them),
+/// provider, model, auto and the trash. Under each candidate a row of its speed and Daybreak,
 /// from what its own profile and model offer.
 fn candidates(
     ui: &mut egui::Ui,
@@ -622,23 +623,26 @@ fn candidates(
         model.clone().or_else(|| defaults.get(profile).cloned())
     };
     let mut refit = None;
-    let mut movement = None;
     let mut removal = None;
     let mut duplicate = None;
     let mut retarget = None;
     let mut append = false;
     if let Some(candidates) = model.routes.get_mut(key) {
-        egui::Grid::new(("candidates", key))
+        let mut reorder = Reorder::new(ui.scope_id().with(("candidates", key)), candidates.len());
+        let grid = egui::Grid::new(("candidates", key))
             .num_columns(5)
             .spacing(vec2(SP_3, SP_2))
             .show(ui, |ui| {
-                for heading in ["#", "Provider", "Model", "", "Order"] {
+                for heading in ["#", "Provider", "Model", "", ""] {
                     ui.label(muted(heading));
                 }
                 ui.end_row();
                 for (index, candidate) in candidates.iter_mut().enumerate() {
                     let name = format!("{} candidate {}", info.name, index + 1);
-                    ui.label(muted((index + 1).to_string()));
+                    ui.horizontal(|ui| {
+                        reorder.handle(ui, &format!("candidate {}", index + 1));
+                        ui.label(muted((index + 1).to_string()));
+                    });
                     let mut selected = candidate.profile.clone();
                     let combo = egui::ComboBox::from_id_salt(("profile", index))
                         .width(150.0)
@@ -687,43 +691,19 @@ fn candidates(
                     } else {
                         ui.label("");
                     }
-                    ui.horizontal(|ui| {
-                        ui.add_enabled_ui(index > 0, |ui| {
-                            if icon_button(
-                                ui,
-                                icons::ARROW_UP,
-                                &format!("Move candidate {} up", index + 1),
-                            )
-                            .clicked()
-                            {
-                                movement = Some((index, index - 1));
-                            }
-                        });
-                        ui.add_enabled_ui(index + 1 < count, |ui| {
-                            if icon_button(
-                                ui,
-                                icons::ARROW_DOWN,
-                                &format!("Move candidate {} down", index + 1),
-                            )
-                            .clicked()
-                            {
-                                movement = Some((index, index + 1));
-                            }
-                        });
-                        if icon_button(ui, icons::TRASH, &format!("Remove candidate {}", index + 1))
-                            .clicked()
-                        {
-                            removal = Some(index);
-                        }
-                    });
+                    if icon_button(ui, icons::TRASH, &format!("Remove candidate {}", index + 1))
+                        .clicked()
+                    {
+                        removal = Some(index);
+                    }
                     ui.end_row();
                     if attribute_row(ui, &name, index, candidate, &options[index]) {
                         duplicate = Some(index);
                     }
                 }
             });
-        if let Some((from, to)) = movement {
-            candidates.swap(from, to);
+        if let Some((from, to)) = reorder.finish(ui, grid.response.rect) {
+            move_entry(candidates, from, to);
         }
         if let Some(index) = removal {
             candidates.remove(index);
@@ -1303,7 +1283,9 @@ mod attribute_tests {
         assert!(!present(&harness, "sol candidate 2 speed Fast"));
         assert!(!present(&harness, "sol candidate 2 Daybreak Blue"));
 
-        harness.get_by_label("Move candidate 2 up").click();
+        harness.get_by_label("Reorder candidate 2").focus();
+        harness.run_steps(2);
+        harness.key_press(egui::Key::ArrowUp);
         harness.run_steps(3);
         assert_eq!(saved(&harness), vec![plain, two, unread]);
     }

@@ -222,6 +222,37 @@ pub(crate) fn primary_link_id(
         .optional()?)
 }
 
+pub(super) fn active_link_for_key_sql() -> String {
+    format!(
+        "SELECT {LINK_COLUMNS} FROM thread_pull_requests \
+         WHERE thread_id = ?1 AND provider = ?2 AND host = ?3 AND repository = ?4 \
+           AND number = ?5 AND superseded_at_ns IS NULL"
+    )
+}
+
+/// The active link of `thread_id` to the pull request `key`, if it holds one.
+pub(crate) fn active_link_for_key(
+    conn: &Connection,
+    thread_id: &str,
+    key: &PullRequestKey,
+) -> Result<Option<PullRequestLink>, StorageError> {
+    check_id("thread_id", thread_id)?;
+    let key = key.normalized()?;
+    Ok(conn
+        .query_row(
+            &active_link_for_key_sql(),
+            params![
+                thread_id,
+                key.provider.as_str(),
+                key.host,
+                key.repository,
+                key.number
+            ],
+            link_from_row,
+        )
+        .optional()?)
+}
+
 /// The active link of `thread_id` created at `link_revision`, if it is still active.
 pub(crate) fn active_link_at(
     conn: &Connection,

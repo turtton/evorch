@@ -41,9 +41,11 @@ fn started(events: &[Event]) -> Vec<(String, Option<RequestPurpose>)> {
 }
 
 /// Main A, B, then a side question, then main C and D.
-async fn scenario(wire: Wire) -> (Harness, RunId, Vec<Event>, storage::Storage) {
-    let mut harness = harness_with_wire(
+async fn scenario(wire: Wire, lite: bool) -> (Harness, RunId, Vec<Event>, storage::Storage) {
+    let mut harness = harness_with_catalog(
         wire,
+        MODEL,
+        lite.then(lite_capabilities),
         vec![
             text_response("reply A"),
             text_response("reply B"),
@@ -99,8 +101,13 @@ async fn scenario(wire: Wire) -> (Harness, RunId, Vec<Event>, storage::Storage) 
 
 #[tokio::test]
 async fn side_question_leaves_the_main_wire_prefix_and_cache_baseline_alone() {
-    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        let (harness, run, events, _db) = scenario(wire).await;
+    for (wire, lite) in [
+        (Wire::ChatCompletions, false),
+        (Wire::Responses, false),
+        (Wire::Codex, false),
+        (Wire::Codex, true),
+    ] {
+        let (harness, run, events, _db) = scenario(wire, lite).await;
         let requests = wire_requests(&harness);
         assert_eq!(requests.len(), 5, "A, B, side, C, D");
         assert_eq!(harness.mock.remaining_scripts(), 0);
@@ -119,6 +126,10 @@ async fn side_question_leaves_the_main_wire_prefix_and_cache_baseline_alone() {
 
         // The side request is B's input, B's reply and exactly one new question.
         let (main_b, side_items) = (items(b), items(side));
+        if lite {
+            assert_eq!(main_b[0]["type"], "additional_tools");
+            assert!(b["prompt_cache_key"].is_string());
+        }
         assert_eq!(side_items[..main_b.len()], main_b[..]);
         assert_eq!(side_items.len(), main_b.len() + 2);
         let tail = side_items[main_b.len()].to_string();
@@ -212,6 +223,49 @@ async fn side_question_leaves_the_main_wire_prefix_and_cache_baseline_alone() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn codex_lite_side_tool_call_is_refused_without_dispatch_or_retry() {
+    let mut harness = harness_with_catalog(
+        Wire::Codex,
+        MODEL,
+        Some(lite_capabilities()),
+        vec![
+            text_response("reply A"),
+            read_response(0),
+            text_response("reply B"),
+        ],
+        1_000_000,
+        Arc::new(BulkRead),
+        Vec::new(),
+        None,
+        0.5,
+        |_| {},
+    );
+    let _db = attach_store(&mut harness);
+    let run = harness
+        .runtime
+        .delegate_chat("btw", Role::Worker, "turn A".into(), chat_config())
+        .unwrap();
+    through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await;
+    let snapshot = harness.runtime.btw_snapshot(run).unwrap();
+    assert_eq!(
+        snapshot.ask(QUESTION).await.unwrap_err(),
+        runtime::btw::BtwError::UnexpectedToolCall
+    );
+    assert_eq!(harness.mock.remaining_scripts(), 1);
+    harness.runtime.send_message(run, "turn B".into()).unwrap();
+    let events = through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await;
+    harness.runtime.cancel(run).unwrap();
+    harness.runtime.wait(run).await.unwrap();
+    assert!(!events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::Tool(event_bus::ToolEvent::ToolStarted { .. })
+    )));
+    let requests = wire_requests(&harness);
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[2].to_string().contains("call-0"));
 }
 
 fn chat_config() -> RunConfig {

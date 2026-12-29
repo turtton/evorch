@@ -304,6 +304,9 @@ pub struct FeatureFrame {
     pub previews: Vec<ArtifactRef>,
     /// Images the Artifacts pane asked to open in the View pane.
     pub images: Vec<super::transcript::artifacts::OpenArtifact>,
+    /// What the reference chips a feature drew ask of the window, as the conversation's
+    /// artifact cards do.
+    pub cards: Vec<super::ref_chips::CardCandidate>,
     /// The verified HTML read the Browser pane asked for or gave up.
     pub html: Vec<HtmlAction>,
     pub observations: Vec<workbench_protocol::namespaces::browser::observation::ObservationTarget>,
@@ -410,6 +413,13 @@ impl FeatureContext<'_> {
     pub fn open_image(&mut self, open: super::transcript::artifacts::OpenArtifact) {
         if self.feature == FeatureId::Artifacts {
             self.frame.images.push(open);
+        }
+    }
+
+    /// Lanes only: what the reference chips of a lane's report ask of the window.
+    pub fn card_candidates(&mut self, asked: Vec<super::ref_chips::CardCandidate>) {
+        if self.feature == FeatureId::Lanes {
+            self.frame.cards.extend(asked);
         }
     }
 
@@ -1157,6 +1167,15 @@ impl Features {
             .iter_mut()
             .find_map(|f| f.as_artifacts_mut())
             .is_some_and(|artifacts| artifacts.want_previews(egui_ctx, images, pages))
+    }
+
+    /// The image cards in view in the frame last drawn, for the end-to-end tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn wanted_previews(&mut self) -> Vec<ArtifactRef> {
+        self.features
+            .iter_mut()
+            .find_map(|f| f.as_artifacts_mut())
+            .map_or_else(Vec::new, |artifacts| artifacts.wanted_previews().to_vec())
     }
 
     pub fn execution_mut(&mut self) -> Option<&mut execution::ExecutionFeature> {
@@ -2185,6 +2204,7 @@ impl FeatureFrame {
         self.data.extend(other.data);
         self.previews.extend(other.previews);
         self.images.extend(other.images);
+        self.cards.extend(other.cards);
         self.html.extend(other.html);
         self.lanes.extend(other.lanes);
         self.pull_requests.extend(other.pull_requests);

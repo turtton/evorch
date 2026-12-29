@@ -479,9 +479,19 @@ impl SdkBoundary {
                 // A wait that is still open and a batch that finished are two states of a stop.
                 let open_and_done = [BoundaryFactKind::Seal, BoundaryFactKind::CompletedBatch];
                 // A restored run's evidence stands alone: no other fact may share its boundary.
-                // An unactivated restore stands beside the compaction that follows it, nothing
-                // else.
+                // An unactivated restore stands beside the compaction that follows it and beside
+                // the completed batch the run stopped right after applying, nothing else.
                 let unactivated = BoundaryFactKind::Unactivated;
+                let beside_unactivated = |other: &BoundaryFact| {
+                    matches!(
+                        other,
+                        BoundaryFact::Compaction { .. }
+                            | BoundaryFact::CompletedBatch {
+                                stopped_at: StopPoint::ToolsApplied,
+                                ..
+                            }
+                    )
+                };
                 let compaction = BoundaryFactKind::Compaction;
                 // A finished run's continuation stands beside its compaction, nothing else.
                 let finished = BoundaryFactKind::Finished;
@@ -490,8 +500,8 @@ impl SdkBoundary {
                     || (b == finished && a != compaction)
                     || a == BoundaryFactKind::Restored
                     || b == BoundaryFactKind::Restored
-                    || (a == unactivated && b != compaction)
-                    || (b == unactivated && a != compaction)
+                    || (a == unactivated && !beside_unactivated(fact))
+                    || (b == unactivated && !beside_unactivated(earlier))
                     || (restarts.contains(&a) && restarts.contains(&b))
                     || (open_and_done.contains(&a) && open_and_done.contains(&b))
                 {
@@ -809,9 +819,10 @@ mod tests {
 
     // Given: an unactivated restore fact beside each other kind of fact, in both orders
     // When: the declaration is built and, for the ones that stand, claimed
-    // Then: only the compaction may stand beside it, and it proves no tool change of any kind
+    // Then: only the compaction and a batch stopped right after it was applied may stand beside
+    //       it, and it proves no tool change of any kind
     #[test]
-    fn an_unactivated_restore_stands_only_beside_its_compaction_and_proves_nothing() {
+    fn an_unactivated_restore_stands_only_beside_its_compaction_and_applied_batch() {
         let unactivated = || BoundaryFact::Unactivated {
             restart: RestartFact {
                 old_build: Some("a".into()),
@@ -831,7 +842,7 @@ mod tests {
             },
             BoundaryFact::CompletedBatch {
                 calls: vec!["call-1".into()],
-                stopped_at: StopPoint::ToolsApplied,
+                stopped_at: StopPoint::BeforeModelRequest,
             },
             member("m"),
             BoundaryFact::Restored(RestoredFact::default()),
@@ -851,10 +862,18 @@ mod tests {
                 );
             }
         }
+        let applied = || BoundaryFact::CompletedBatch {
+            calls: vec!["call-1".into()],
+            stopped_at: StopPoint::ToolsApplied,
+        };
         for facts in [
             vec![unactivated()],
             vec![unactivated(), compaction()],
             vec![compaction(), unactivated()],
+            vec![unactivated(), applied()],
+            vec![applied(), unactivated()],
+            vec![unactivated(), applied(), compaction()],
+            vec![compaction(), applied(), unactivated()],
         ] {
             let b = boundary(facts);
             assert!(b.kinds().contains(&BoundaryFactKind::Unactivated));
