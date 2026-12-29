@@ -115,6 +115,16 @@ pub enum LaneCursorError {
 pub enum StorageError {
     LearningWriteUnconfirmed,
     QuestionCapacity(crate::lane_delivery::QuestionCapacity),
+    /// One named reference of an `ask_user` group was refused; nothing was stored.
+    QuestionRef {
+        /// Position of the reference in the call.
+        index: usize,
+        /// Its kind, never its target.
+        kind: &'static str,
+        reason: crate::question_refs::QuestionRefRejection,
+    },
+    /// The group to replace could not be replaced; nothing was stored.
+    Supersede(crate::question_refs::SupersedeRejection),
     LaneDeliveryConflict(&'static str),
     ReminderRejected(&'static str),
     /// A federation request was refused by a rule of the link (ADR 0050); nothing was stored.
@@ -265,6 +275,21 @@ impl fmt::Display for StorageError {
                 "question capacity {capacity:?} reached ({})",
                 capacity.limit()
             ),
+            Self::QuestionRef {
+                index,
+                kind,
+                reason,
+            } => write!(
+                formatter,
+                "question ref {} ({kind}) {}",
+                index + 1,
+                match reason {
+                    crate::question_refs::QuestionRefRejection::OutOfScopeOrMissing =>
+                        "is out of scope or missing",
+                    crate::question_refs::QuestionRefRejection::Unreadable => "cannot be read",
+                }
+            ),
+            Self::Supersede(reason) => write!(formatter, "supersede rejected: {}", reason.as_str()),
             Self::LaneManagement(reason) => write!(formatter, "{}", reason.as_str()),
             Self::LaneOperation(reason) => write!(formatter, "{}", reason.as_str()),
             Self::LaneDeliveryConflict(reason) => {
@@ -498,6 +523,8 @@ impl std::error::Error for StorageError {
             Self::SnapshotValidation(rejection) => Some(rejection.cause()),
             Self::Io(_) => Some(&IO_SOURCE),
             Self::QuestionCapacity(_)
+            | Self::QuestionRef { .. }
+            | Self::Supersede(_)
             | Self::LaneManagement(_)
             | Self::LaneOperation(_)
             | Self::LaneDeliveryConflict(_)

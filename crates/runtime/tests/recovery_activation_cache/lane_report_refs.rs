@@ -109,6 +109,7 @@ async fn non_handoff_lane_report_refs_restart_keeps_history_and_reuses_prefix() 
     for wire in WIRES {
         non_handoff_case(
             wire,
+            (legacy_call(), AUDITED),
             wait_schema::PredecessorCatalog {
                 lane_report_refs: true,
                 ..Default::default()
@@ -120,10 +121,12 @@ async fn non_handoff_lane_report_refs_restart_keeps_history_and_reuses_prefix() 
     }
 }
 
-/// A lane root restarted without a handoff onto this build's `lane_report`: `predecessor` is the
-/// previous build's catalog, `old_tools` states it and `assert_transition` checks the boundary.
+/// A lane root restarted without a handoff onto this build's changed tool: `legacy` is the call
+/// the previous build made and its audit key, `predecessor` is that build's catalog, `old_tools`
+/// states it and `assert_transition` checks the boundary.
 pub(super) async fn non_handoff_case(
     wire: Wire,
+    (legacy, audited): (ScriptedResponse, module_fix_category::Audited),
     predecessor: wait_schema::PredecessorCatalog,
     old_tools: fn(&[ToolSpec]) -> Vec<ToolSpec>,
     assert_transition: fn(Wire, &[Value], usize, &[ToolSpec], &[ToolSpec]),
@@ -133,7 +136,7 @@ pub(super) async fn non_handoff_case(
         MODEL,
         None,
         vec![
-            legacy_call(),
+            legacy,
             read_response(0),
             text_response("saved"),
             read_response(2),
@@ -210,7 +213,7 @@ pub(super) async fn non_handoff_case(
         assert!(usage[b].1 >= usage[a].0, "requests {a} and {b}");
     }
     module_fix_category::assert_reexecution_absent_for(
-        AUDITED,
+        audited,
         wire,
         &requests,
         run,

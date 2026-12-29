@@ -36,11 +36,26 @@ pub(super) fn fixed_successor() -> Vec<ToolSpec> {
     fixed
 }
 
+/// [`fixed_successor`] as the current build has it: `ask_user` gained `refs` and `supersedes`
+/// since, and its definition is the written one of that change.
+pub(super) fn fixed_current() -> Vec<ToolSpec> {
+    fixed_successor()
+        .into_iter()
+        .map(|tool| {
+            if tool.name == "ask_user" {
+                super::nullable_oracle::expected(super::ask_user_refs::fixture::successor_unmarked())
+            } else {
+                tool
+            }
+        })
+        .collect()
+}
+
 /// For the tests of older predecessors: each tool the question-group change rewrote is
 /// replaced in `expected` by the fixed definition, marked as the independent Codex oracle
 /// says the current build marks it.
 pub(super) fn take_rewritten(expected: &mut [ToolSpec]) {
-    let fixed = fixed_successor();
+    let fixed = fixed_current();
     for tool in expected
         .iter_mut()
         .filter(|t| CHANGED.contains(&t.name.as_str()))
@@ -61,7 +76,7 @@ pub(super) fn take_rewritten_wire(wire: Wire, expected: &mut Value) {
             .unwrap_or_default()
             .to_owned()
     };
-    let fixed = super::nullable_oracle::expected_all(&fixed_successor());
+    let fixed = super::nullable_oracle::expected_all(&fixed_current());
     let in_wire = wait_schema::wire_tools(wire, &fixed);
     for tool in expected.as_array_mut().unwrap() {
         if CHANGED.contains(&name(tool).as_str()) {
@@ -81,7 +96,7 @@ pub(super) fn take_rewritten_wire(wire: Wire, expected: &mut Value) {
 /// parameters)` after the Codex projection: for the tests that compare words and schemas
 /// one tool at a time.
 pub(super) fn fixed_words(name: &str) -> Option<(String, Value)> {
-    fixed_successor()
+    fixed_current()
         .into_iter()
         .find(|tool| tool.name == name)
         .map(|tool| {
@@ -163,7 +178,7 @@ pub(super) fn assert_transition(
     assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
     assert_eq!(old.len(), new.len());
     // The build under test has exactly the fixed definition of every rewritten tool.
-    for fixed in fixed_successor() {
+    for fixed in fixed_current() {
         if let Some(built) = new.iter().find(|tool| tool.name == fixed.name) {
             assert_eq!(built, &fixed, "{} is not its fixed definition", fixed.name);
         }

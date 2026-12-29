@@ -5,7 +5,14 @@ use runtime::{AgentModel, CurrentRecoveryAuthority};
 use std::collections::BTreeMap;
 
 mod apply_patch_description;
+mod ask_user_catalogs;
+mod ask_user_refs;
 mod ask_user_schema;
+
+/// See [`ask_user_refs::take_current`].
+pub(super) fn take_current_ask_user(wire: Wire, tools: &mut Value) {
+    ask_user_refs::take_current(wire, tools);
+}
 
 /// See [`ask_user_schema::put_back_predecessor_wire`].
 pub(super) fn question_tools_put_back(wire: Wire, tools: &mut Value) -> Value {
@@ -130,6 +137,11 @@ enum SchemaCase {
     /// The same on the catalog of a lane root.
     PlanOmitLaneRoot,
     PlanOmitUnchanged,
+    /// `ask_user` gained `refs` and `supersedes`, on a conversation root.
+    AskUserRefs,
+    /// The same on the catalog of a lane root.
+    AskUserRefsLane,
+    AskUserRefsUnchanged,
     /// The `lane_report` of a lane root took typed `artifact_refs` instead of strings.
     LaneReportRefs,
     LaneReportRefsUnchanged,
@@ -530,6 +542,7 @@ async fn recover_case(
             | SchemaCase::LaneReportRefs
             | SchemaCase::LaneReportRefsUnchanged
             | SchemaCase::LaneReportBytes
+            | SchemaCase::AskUserRefsLane
     )
     .then_some(event_bus::LaneScope::Lane);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
@@ -539,6 +552,13 @@ async fn recover_case(
     let lane_close = matches!(schema_case, SchemaCase::LaneClose);
     let lane_report_refs = matches!(schema_case, SchemaCase::LaneReportRefs);
     let lane_report_bytes = matches!(schema_case, SchemaCase::LaneReportBytes);
+    let ask_user_refs = matches!(
+        schema_case,
+        SchemaCase::AskUserRefs | SchemaCase::AskUserRefsLane
+    );
+    let ask_user_refs_scenario =
+        ask_user_refs || matches!(schema_case, SchemaCase::AskUserRefsUnchanged);
+    let ask_user_refs_root = matches!(schema_case, SchemaCase::AskUserRefs);
     let lane_report_refs_scenario = matches!(
         schema_case,
         SchemaCase::LaneReportRefs
@@ -546,7 +566,9 @@ async fn recover_case(
             | SchemaCase::LaneReportBytes
     );
     // The call the previous build made, and the one tool call whose dispatch is audited.
-    let audited_call = if lane_report_refs_scenario {
+    let audited_call = if ask_user_refs_scenario {
+        ask_user_refs::AUDITED
+    } else if lane_report_refs_scenario {
         lane_report_refs::AUDITED
     } else {
         module_fix_category::AUDITED
@@ -601,7 +623,8 @@ async fn recover_case(
         || lane_open_link;
     let reminder_due = matches!(schema_case, SchemaCase::PlanReminderDue);
     // Both plan scenarios need a conversation root with its trusted thread binding.
-    let plan_conversation = plan_schema || plan_description || lane_scope.is_some();
+    let plan_conversation =
+        plan_schema || plan_description || lane_scope.is_some() || ask_user_refs_root;
     let schema_change = child_completion
         || evaluation_wait
         || evaluator_report
@@ -621,6 +644,7 @@ async fn recover_case(
         || lane_close
         || lane_report_refs
         || lane_report_bytes
+        || ask_user_refs
         || lane_detach
         || lane_answer
         || candidate_send
@@ -643,6 +667,7 @@ async fn recover_case(
                 | SchemaCase::LaneAnswerUnchanged
                 | SchemaCase::LaneCloseUnchanged
                 | SchemaCase::LaneReportRefsUnchanged
+                | SchemaCase::AskUserRefsUnchanged
                 | SchemaCase::LaneDetachUnchanged
                 | SchemaCase::CandidateSendUnchanged
                 | SchemaCase::ModuleFixUnchanged
@@ -723,6 +748,9 @@ async fn recover_case(
     }
     if lane_close {
         script.insert(0, lane_close_archive_description::legacy_call());
+    }
+    if ask_user_refs_scenario {
+        script.insert(0, ask_user_refs::legacy_call());
     }
     if lane_report_refs_scenario {
         script.insert(0, lane_report_refs::legacy_call());
@@ -828,6 +856,7 @@ async fn recover_case(
             lane_close,
             lane_report_refs,
             lane_report_bytes,
+            ask_user_refs,
             lane_detach,
             candidate_send,
             module_fix: module_fix_change.then_some(module_fix_family),
@@ -872,7 +901,8 @@ async fn recover_case(
         predecessor.clone(),
     );
     let mut old_dispatch_audit =
-        (module_fix || lane_report_refs_scenario).then(|| old.event_bus().subscribe());
+        (module_fix || lane_report_refs_scenario || ask_user_refs_scenario)
+            .then(|| old.event_bus().subscribe());
     let attachment = CacheAttachment::new(&old, "wire-recovery-thread");
     let prompt = attachment.prompt("Keep original task");
     // Current-thread test: pin is installed before the admitted task is polled.
@@ -1080,6 +1110,7 @@ async fn recover_case(
             || apply_patch_description
             || module_fix
             || lane_report_refs_scenario
+            || ask_user_refs_scenario
         {
             3
         } else if tools_case {
@@ -1117,7 +1148,8 @@ async fn recover_case(
         successor_prompts(),
     );
     let mut new_dispatch_audit =
-        (module_fix || lane_report_refs_scenario).then(|| restarted.event_bus().subscribe());
+        (module_fix || lane_report_refs_scenario || ask_user_refs_scenario)
+            .then(|| restarted.event_bus().subscribe());
     let fixture_db = storage::Database::open(&config).unwrap();
     let proof = support::inherited_fixture_proof(&fixture_db, &storage.handle())
         .unwrap()
@@ -1172,7 +1204,7 @@ async fn recover_case(
                     .count(),
                 before.len()
             );
-            if module_fix || lane_report_refs_scenario {
+            if module_fix || lane_report_refs_scenario || ask_user_refs_scenario {
                 module_fix_category::assert_dispatched_once_before_for(
                     audited_call,
                     run,
@@ -1633,6 +1665,14 @@ async fn recover_case(
             );
         }
     }
+    if matches!(schema_case, SchemaCase::AskUserRefsUnchanged) {
+        for request in &requests {
+            assert!(
+                request["tools"].to_string().contains("\"ask_user\""),
+                "the unchanged control must carry ask_user"
+            );
+        }
+    }
     if matches!(schema_case, SchemaCase::LaneReportRefsUnchanged) {
         for request in &requests {
             assert!(
@@ -1878,6 +1918,24 @@ async fn recover_case(
                 .unwrap(),
         );
     }
+    if ask_user_refs {
+        ask_user_refs::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    // A lane root's question needs a lane, which this synthetic scope has none of.
+    if ask_user_refs_root {
+        ask_user_refs::assert_question_kept(&config, run, &requests[after_index]);
+    }
     if lane_report_refs {
         lane_report_refs::assert_transition(
             h.wire,
@@ -2118,7 +2176,7 @@ async fn recover_case(
             module_fix_family,
         );
     }
-    if module_fix || lane_report_refs_scenario {
+    if module_fix || lane_report_refs_scenario || ask_user_refs_scenario {
         module_fix_category::assert_reexecution_absent_for(
             audited_call,
             h.wire,

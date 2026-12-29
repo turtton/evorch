@@ -1091,3 +1091,59 @@ mod restored_review {
         }
     }
 }
+
+/// R6 (d): both places of the wait cache keep a terminal state and the newer routing.
+#[tokio::test]
+async fn a_cached_question_never_goes_back() {
+    let f = fixture();
+    let run = f.runtime.reserve_run_id();
+    let inheritor = f.runtime.reserve_run_id();
+    let pending = UserQuestion::new_single(
+        "cache",
+        &run.to_string(),
+        &run.to_string(),
+        "root",
+        "Which scope?",
+        Vec::new(),
+        false,
+    );
+    let routed = |revision| UserQuestion {
+        routing_revision: revision,
+        ..pending.clone()
+    };
+    let answered = UserQuestion {
+        answer: Some("this one".into()),
+        ..pending.clone()
+    };
+    // The requester's own list and a list that holds an inherited copy.
+    let lists = |seed: &UserQuestion| {
+        let mut state = f.runtime.shared.question_delivery.lock().unwrap();
+        state.wait_questions.insert(run, vec![seed.clone()]);
+        state.wait_questions.insert(inheritor, vec![seed.clone()]);
+    };
+    let both = || {
+        [
+            f.runtime.wait_questions(run),
+            f.runtime.wait_questions(inheritor),
+        ]
+    };
+
+    for (cached, incoming, kept) in [
+        (answered.clone(), pending.clone(), answered.clone()),
+        (routed(3), routed(2), routed(3)),
+        (pending.clone(), answered.clone(), answered.clone()),
+        (routed(2), routed(3), routed(3)),
+    ] {
+        lists(&cached);
+        f.runtime.cache_wait_question(&incoming);
+        assert_eq!(both(), [vec![kept.clone()], vec![kept]]);
+    }
+
+    let other = UserQuestion {
+        id: "question-other-0".into(),
+        ..pending.clone()
+    };
+    lists(&pending);
+    f.runtime.cache_wait_question(&other);
+    assert_eq!(f.runtime.wait_questions(run), vec![pending, other]);
+}

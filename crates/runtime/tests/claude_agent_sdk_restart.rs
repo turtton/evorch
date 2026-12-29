@@ -21,6 +21,10 @@ mod evaluator_report_fixture;
 #[macro_use]
 #[path = "claude_agent_sdk_restart/in_flight.rs"]
 mod in_flight;
+#[path = "claude_agent_sdk_restart/ask_user_refs.rs"]
+mod ask_user_refs;
+#[path = "ask_user_refs_fixture/mod.rs"]
+mod ask_user_refs_fixture;
 #[path = "claude_agent_sdk_restart/finished_commit.rs"]
 mod finished_commit;
 #[path = "claude_agent_sdk_restart/lane_report_refs.rs"]
@@ -244,17 +248,18 @@ struct Handoff<'a> {
     next_process: &'a dyn Fn(&Rig) -> Process,
     /// Turns the stopped build's catalog into the successor's.
     change: &'a dyn Fn(&mut Vec<providers::ToolSpec>),
-    /// A lane root the caller already started in the rig (its brief turn done): the chat is that
-    /// run, `prompt` is sent to it as a message, and the recovery recipe and authority are the
-    /// lane's. `None` starts an ordinary chat.
+    /// A root the caller already started in the rig (one turn done): the chat is that run and
+    /// `prompt` is sent to it as a message. `None` starts an ordinary chat.
     lane: Option<LaneRoot<'a>>,
 }
 
-/// A lane root that is running: its run and the thread of its lane.
+/// A root that is running: its run and thread.
 #[derive(Clone, Copy)]
 struct LaneRoot<'a> {
     run: RunId,
     thread: &'a str,
+    /// The run is a lane's root: the recovery recipe and authority are the lane's.
+    lane_scope: bool,
 }
 
 /// A chat with a tool call and result in its history, planned-restarted into the build that
@@ -315,7 +320,9 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
             settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
             policy: ResumePolicy::CoreOwned,
             goal_id: None,
-            lane: lane.map(|_| event_bus::LaneScope::Lane),
+            lane: lane
+                .filter(|root| root.lane_scope)
+                .map(|_| event_bus::LaneScope::Lane),
             descriptor: None,
         },
     )]);

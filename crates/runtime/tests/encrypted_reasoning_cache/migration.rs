@@ -300,8 +300,11 @@ fn assert_only_the_tool_container_differs(old: &Value, new: &Value) {
     let tools = new["tools"].as_array().expect("tools");
     assert_eq!(tools.len(), 1, "one namespace: {new}");
     assert_eq!(tools[0]["type"], "namespace");
+    // `ask_user` has changed since that release; nothing else in the catalog has.
+    let mut expected = old["tools"].clone();
+    crate::recovery_activation_cache::take_current_ask_user(crate::Wire::Codex, &mut expected);
     assert_eq!(
-        tools[0]["tools"], old["tools"],
+        tools[0]["tools"], expected,
         "the same tool definitions in the same order"
     );
     let rest = |body: &Value| {

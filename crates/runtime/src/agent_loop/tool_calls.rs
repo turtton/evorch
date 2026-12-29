@@ -922,8 +922,18 @@ impl LoopState {
                     && let Some(spec) = self.tool_specs.iter().find(|spec| spec.name == name)
                 {
                     permission = permission.and_then(|()| {
-                        tools::ToolExecutor::validate_schema(&name, &spec.input_schema, &input)
-                            .map_err(|error| error.to_string())
+                        // A ref names a target, so a refused one is not echoed back.
+                        if name == "ask_user" && input.get("refs").is_some() {
+                            tools::ToolExecutor::validate_schema_paths(
+                                &name,
+                                &spec.input_schema,
+                                &input,
+                            )
+                            .map_err(|paths| meta::ask_schema_refusal(&paths))
+                        } else {
+                            tools::ToolExecutor::validate_schema(&name, &spec.input_schema, &input)
+                                .map_err(|error| error.to_string())
+                        }
                     });
                 }
                 // A confirmed native call is none of the tools the executor knows.

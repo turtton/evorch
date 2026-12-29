@@ -105,6 +105,7 @@ mod migrations;
 mod projection;
 pub mod pull_request_auto_fix;
 pub mod pull_requests;
+pub mod question_refs;
 mod read;
 pub mod recovery;
 pub mod ref_targets;

@@ -28,6 +28,24 @@ impl ToolExecutor {
         schema::validate_args(&schema::compile(name, schema)?, args)
     }
 
+    /// [`Self::validate_schema`] reporting only where the arguments do not match: the
+    /// instance paths, which carry no argument value.
+    ///
+    /// # Errors
+    /// The instance paths of every violation; empty when the schema does not compile.
+    pub fn validate_schema_paths(
+        name: &str,
+        schema: &serde_json::Value,
+        args: &serde_json::Value,
+    ) -> Result<(), Vec<String>> {
+        let validator = schema::compile(name, schema).map_err(|_| Vec::new())?;
+        let paths: Vec<String> = validator
+            .iter_errors(args)
+            .map(|error| error.instance_path().as_str().to_owned())
+            .collect();
+        if paths.is_empty() { Ok(()) } else { Err(paths) }
+    }
+
     /// Publish a preflight validation failure at its original execution position.
     /// This preserves legacy Started/Completed event pairs without running a tool.
     pub fn report_invalid_call(
