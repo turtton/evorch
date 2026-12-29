@@ -1498,6 +1498,14 @@ impl RunDir {
         std::fs::File::open(&self.0)?.sync_all()
     }
 
+    /// Removes the record alone, keeping the copy. A missing record is already done.
+    pub(super) fn remove_record(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(self.0.join(BINDING_FILE)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     /// Ends a run's directory. A run that is deleted (its thread is gone) leaves nothing.
     ///
     /// A run that only ended (it can be continued under the same ID) never has a summary
@@ -3704,6 +3712,18 @@ mod tests {
                     )
                     .expect_err("refused")
             };
+        // The first turn of a session started from nothing: no position, no turn answered.
+        let first = Binding {
+            sdk: None,
+            turns: 0,
+            in_flight: Some(InFlight { turn: 1 }),
+            ..settled()
+        };
+        assert_eq!(
+            refuse_with(&first, &now(&v, &alive), None).cause,
+            Cause::RequestUnknown,
+            "the missing position is not what refuses it"
+        );
         let refusal = refuse_with(&sent, &now(&v, &alive), None);
         assert_eq!(refusal.cause, Cause::RequestUnknown);
         assert!(!refusal.cause.is_candidate());

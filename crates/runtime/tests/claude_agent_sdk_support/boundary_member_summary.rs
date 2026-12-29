@@ -2512,3 +2512,63 @@ pub async fn product_member_summary_refused_when_the_next_request_is_routed_to_a
     );
     assert_nothing_moved(&rig, run, &seen, &raw_before, &[&mock_b]).await;
 }
+
+/// #1937: the run's very first request, the first of a fresh session, is refused for certain (a
+/// 429). The turn was recorded before it was sent, and that record does not stop the run: the
+/// next member takes the same input on a new session of its own, with no summary.
+pub async fn product_member_fallback_after_429_on_the_first_request_of_a_fresh_session() {
+    let (rig, _presets) = member_rig(TWO).await;
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    rig.mock.rate_limit_response(1);
+    let run = chain_chat(&rig, "sdk-member-first-429");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+
+    let requests = rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the refused request and the next member's"
+    );
+    let (refused, b) = (&requests[0], &requests[1]);
+    assert_eq!((refused.model.as_str(), b.model.as_str()), (MODEL, OPUS));
+    assert_eq!(host_texts(b), host_texts(refused), "the same input");
+    assert_eq!(preset_blocks(b, OPUS_PRESET).len(), 1);
+    assert!(preset_blocks(b, SONNET_PRESET).is_empty());
+    let copy = rig.copy_of(run).unwrap();
+    let binding = binding_of(&copy);
+    assert_eq!(binding["model"], OPUS);
+    assert!(binding["transition"].is_null(), "{binding}");
+    assert!(binding["in_flight"].is_null(), "{binding}");
+
+    turn(&rig, &mut events, run, "F follow-up on the next member").await;
+    turn(&rig, &mut events, run, "N the next normal turn").await;
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 4);
+    let (b, f, n) = (&requests[1], &requests[2], &requests[3]);
+    assert_eq!((f.model.as_str(), n.model.as_str()), (OPUS, OPUS));
+    assert_eq!(prefix_broken(b, f), None);
+    assert_eq!(prefix_broken(f, n), None);
+    assert!(
+        n.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= f.prompt_bytes,
+        "N reused {} of F's {} bytes",
+        n.cached_bytes,
+        f.prompt_bytes
+    );
+    assert!(stored_checkpoints(&rig, run).is_empty(), "no summary");
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    let failures: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(ProviderEvent::RequestFailed { failure, .. }) => Some(*failure),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures, [event_bus::ProviderFailureKind::RateLimited]);
+
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+    assert_eq!(sdk::live_sessions(), 0);
+}
