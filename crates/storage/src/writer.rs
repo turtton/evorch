@@ -152,7 +152,11 @@ enum Command {
     SaveThreadStartState(crate::thread_start::ThreadStartState, ReplyTx<bool>),
     SaveEvalSample(crate::eval_sample::EvalSample, ReplyTx),
     DeleteEvalSample(String, ReplyTx<bool>),
-    CreateUserQuestions(Vec<event_bus::UserQuestion>, ReplyTx),
+    CreateUserQuestionGroup(
+        Vec<event_bus::UserQuestion>,
+        Option<Box<crate::question_refs::AskExtras>>,
+        ReplyTx<crate::question_refs::CreatedGroup>,
+    ),
     BindUserQuestions(String, String, Vec<String>, ReplyTx),
     AnswerUserQuestionGroup(
         String,
@@ -728,7 +732,18 @@ impl StorageHandle {
         &self,
         questions: Vec<event_bus::UserQuestion>,
     ) -> Result<(), StorageError> {
-        self.request(|reply| Command::CreateUserQuestions(questions, reply))
+        self.create_user_question_group(questions, None).map(drop)
+    }
+    /// Inserts one group with what it refers to, closing the group it replaces, in one
+    /// transaction: all of it commits or none of it.
+    pub fn create_user_question_group(
+        &self,
+        questions: Vec<event_bus::UserQuestion>,
+        extras: Option<crate::question_refs::AskExtras>,
+    ) -> Result<crate::question_refs::CreatedGroup, StorageError> {
+        self.request(|reply| {
+            Command::CreateUserQuestionGroup(questions, extras.map(Box::new), reply)
+        })
     }
     /// Link explicitly selected questions from a prior run to its continuation.
     pub fn bind_user_questions(

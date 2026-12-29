@@ -27,7 +27,7 @@ pub(super) fn scope(command: &Command) -> Option<Option<String>> {
         | Command::RecordReviewLineageEdge(..)
         | Command::TransitionHostInputs(..)
         | Command::UpdateHostInputReceipts(..)
-        | Command::CreateUserQuestions(..)
+        | Command::CreateUserQuestionGroup(..)
         | Command::BindUserQuestions(..)
         | Command::AnswerUserQuestionGroup(..)
         | Command::SaveEvalSample(..)

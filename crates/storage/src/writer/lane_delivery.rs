@@ -33,9 +33,29 @@ impl StorageHandle {
         binding: LaneDeliveryBinding,
         at_ns: i64,
     ) -> Result<LaneQuestionCreated<Vec<event_bus::UserQuestion>>, StorageError> {
+        self.create_lane_question_group(lane_id, questions, requester, binding, at_ns, None)
+    }
+
+    /// [`Self::create_lane_questions`] with what the group refers to. A lane-routed group
+    /// cannot replace another one.
+    pub fn create_lane_question_group(
+        &self,
+        lane_id: String,
+        questions: Vec<event_bus::UserQuestion>,
+        requester: QuestionRequester,
+        binding: LaneDeliveryBinding,
+        at_ns: i64,
+        extras: Option<crate::question_refs::AskExtras>,
+    ) -> Result<LaneQuestionCreated<Vec<event_bus::UserQuestion>>, StorageError> {
         self.lane_job(true, move |conn| {
             crate::repo::lane_delivery::create_questions(
-                conn, &lane_id, questions, requester, binding, at_ns,
+                conn,
+                &lane_id,
+                questions,
+                requester,
+                binding,
+                at_ns,
+                extras.as_ref(),
             )
         })
     }
