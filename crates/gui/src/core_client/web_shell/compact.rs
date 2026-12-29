@@ -15,7 +15,7 @@ use crate::core_client::cache::{Cache, Revision};
 use crate::core_client::connection::Action;
 use crate::core_client::conversation;
 use crate::core_client::features::pull_requests::PullRequestIntent;
-use crate::core_client::features::workspace::Intent;
+use crate::core_client::features::workspace::{Intent, LaneGroup, NarrowLine, NarrowSection};
 use crate::core_client::features::{FeatureId, Navigation, Selection};
 use crate::core_client::shell::{CoreTab, Effect, Viewer};
 use crate::core_client::transcript::touch_scroll;
@@ -391,6 +391,13 @@ fn pane_item(ui: &mut Ui, viewer: &mut Viewer<'_, '_>, tab: CoreTab) {
     }
 }
 
+const LANE_INDENT_LEVELS: usize = 3;
+
+/// How far a lane's row is set in under its lead's, per level; deeper levels share the last.
+fn lane_indent(depth: usize) -> f32 {
+    SP_4 * depth.min(LANE_INDENT_LEVELS) as f32
+}
+
 /// A row a finger can press: [`TOUCH_TARGET`] high, tinted when it asks for the person. `key`
 /// names what the row is of (a project, a thread): the row's id, and with it the id of the menu
 /// it opens, follow that and not the place the row is drawn in, which changes when the list
@@ -402,8 +409,21 @@ fn touch_row(
     tone: Option<RowTone>,
     add: impl FnOnce(&mut Ui),
 ) -> egui::Response {
+    indented_touch_row(ui, 0.0, key, label, tone, add)
+}
+
+/// [`touch_row`] set in from the left by `indent`.
+fn indented_touch_row(
+    ui: &mut Ui,
+    indent: f32,
+    key: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    tone: Option<RowTone>,
+    add: impl FnOnce(&mut Ui),
+) -> egui::Response {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, TOUCH_TARGET), Sense::hover());
+    let (mut rect, _) = ui.allocate_exact_size(vec2(width, TOUCH_TARGET), Sense::hover());
+    rect.min.x += indent;
     let response = ui.interact(rect, ui.scope_id().with(("web-row", key)), Sense::click());
     accessible(&response, label);
     let fill = match tone {
@@ -639,16 +659,16 @@ impl ThreadLists {
 
 /// Unlike `show_rows`, the height reserved here is only one section inside the outer scroll
 /// area. The new-conversation button and the animated archive header keep their normal layout.
-fn visible_rows(ui: &mut Ui, ids: &[ThreadId], mut row: impl FnMut(&mut Ui, &ThreadId)) {
+fn visible_rows<T>(ui: &mut Ui, lines: &[T], mut row: impl FnMut(&mut Ui, &T)) {
     let stride = TOUCH_TARGET + ui.spacing().item_spacing.y;
     let top = ui.cursor().top();
     let clip = ui.clip_rect();
     let start = (((clip.top() - top) / stride).floor() as usize)
         .saturating_sub(1)
-        .min(ids.len());
+        .min(lines.len());
     let end = (((clip.bottom() - top) / stride).ceil() as usize)
         .saturating_add(1)
-        .clamp(start, ids.len());
+        .clamp(start, lines.len());
     let skip = |ui: &mut Ui, count| {
         if count != 0 {
             let rect = Rect::from_min_size(
@@ -662,10 +682,64 @@ fn visible_rows(ui: &mut Ui, ids: &[ThreadId], mut row: impl FnMut(&mut Ui, &Thr
         }
     };
     skip(ui, start);
-    for id in &ids[start..end] {
-        row(ui, id);
+    for line in &lines[start..end] {
+        row(ui, line);
     }
-    skip(ui, ids.len() - end);
+    skip(ui, lines.len() - end);
+}
+
+/// The live and the archived lines of the list: flat, or with the lanes under their lead when
+/// the project has any.
+fn sections(
+    ctx: &egui::Context,
+    viewer: &Viewer<'_, '_>,
+    project: &ProjectId,
+    rows: &[ThreadId],
+    archived: &[ThreadId],
+) -> [NarrowSection; 2] {
+    let cache = viewer.io.cache;
+    let has_lanes = rows
+        .iter()
+        .chain(archived)
+        .any(|id| cache.threads[id.as_str()].lead_thread.is_some());
+    if let Some(workspace) = viewer.pass.workspace().filter(|_| has_lanes) {
+        return workspace.narrow_threads(ctx, cache, project.as_str());
+    }
+    [rows, archived].map(|ids| NarrowSection {
+        lines: ids
+            .iter()
+            .map(|id| NarrowLine::Thread {
+                id: id.clone(),
+                depth: 0,
+                hidden: Attention::default(),
+            })
+            .collect(),
+        threads: ids.len(),
+    })
+}
+
+/// The controls of a lane list, in a row as high as a thread's so that the rows out of sight
+/// keep their height.
+fn lane_controls_row(
+    ui: &mut Ui,
+    viewer: &mut Viewer<'_, '_>,
+    project: &ProjectId,
+    lead: &ThreadId,
+    group: &LaneGroup,
+) {
+    let (mut rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), TOUCH_TARGET), Sense::hover());
+    rect.min.x += lane_indent(group.depth);
+    let mut content = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("web-lane-controls", lead))
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    content.spacing_mut().interact_size = vec2(TOUCH_TARGET, TOUCH_TARGET);
+    if let Some(workspace) = viewer.pass.workspace_mut() {
+        workspace.narrow_lane_controls(&mut content, project, lead, group);
+    }
 }
 
 fn threads(
@@ -680,6 +754,8 @@ fn threads(
     let (rows, archived) = project_rows.map_or((&[][..], &[][..]), |rows| {
         (rows.live.as_slice(), rows.archived.as_slice())
     });
+    viewer.pass.share_lane_menu();
+    let [live, shelved] = sections(ui.ctx(), viewer, project, rows, archived);
     let mut navigation = None;
     let mut asks: Vec<(String, Intent)> = Vec::new();
     // Rename was chosen in a row's menu: the sheet is opened after the list is drawn.
@@ -720,15 +796,27 @@ fn threads(
                 None,
             );
         }
-        visible_rows(ui, rows, |ui, id| {
+        visible_rows(ui, &live.lines, |ui, line| {
+            let (id, depth, hidden) = match line {
+                NarrowLine::Thread { id, depth, hidden } => (id, *depth, *hidden),
+                NarrowLine::Lanes { lead, group } => {
+                    lane_controls_row(ui, viewer, project, lead, group);
+                    return;
+                }
+            };
             let thread = &cache.threads[id.as_str()];
             let state = phase(thread.state);
             let p = palette();
+            // Lanes not shown keep what they ask on their lead's row, as in the sidebar.
             let attention = Attention {
                 question: thread.state == ThreadState::WaitingForUser,
                 approval: thread.state == ThreadState::WaitingForApproval,
                 ..Attention::default()
             }
+            .merge(Attention {
+                unread: false,
+                ..hidden
+            })
             .resolve();
             let tone = attention.colors(&p).map(|(_, tone)| tone);
             // Only a root that an automatic wake restarted and that failed again is marked: a
@@ -751,7 +839,8 @@ fn threads(
                 phase_label(state)
             };
             let label = format!("{}, {}", thread.title, state_text);
-            let response = touch_row(ui, ("thread", &thread.id), &label, tone, |ui| {
+            let key = ("thread", &thread.id);
+            let response = indented_touch_row(ui, lane_indent(depth), key, &label, tone, |ui| {
                 ui.label(icon_text(icons::CARET_RIGHT));
                 ui.label(
                     egui::RichText::new(state_text)
@@ -770,33 +859,53 @@ fn threads(
             if response.clicked() {
                 out.go = Some(Route::Conversation(thread.id.clone()));
             }
+            if let Some(lookup) = viewer
+                .pass
+                .workspace()
+                .and_then(|workspace| workspace.narrow_lane_lookup(ui, thread))
+            {
+                viewer.pass.lane(lookup);
+            }
         });
-        if !archived.is_empty() {
-            egui::CollapsingHeader::new(format!("Archived ({})", archived.len()))
+        if shelved.threads > 0 {
+            egui::CollapsingHeader::new(format!("Archived ({})", shelved.threads))
                 .id_salt(("web-archived", project.as_str()))
                 .show(ui, |ui| {
-                    visible_rows(ui, archived, |ui, id| {
+                    visible_rows(ui, &shelved.lines, |ui, line| {
+                        let (id, depth) = match line {
+                            NarrowLine::Thread { id, depth, .. } => (id, *depth),
+                            NarrowLine::Lanes { lead, group } => {
+                                lane_controls_row(ui, viewer, project, lead, group);
+                                return;
+                            }
+                        };
                         let thread = &cache.threads[id.as_str()];
                         let label = format!("{}, archived", thread.title);
                         let mut restore = false;
-                        let response =
-                            touch_row(ui, ("archived", &thread.id), &label, None, |ui| {
-                                restore = ui
-                                    .add(
-                                        egui::Button::new(icons::with_icon(
-                                            icons::ARROW_U_UP_LEFT,
-                                            "Restore",
-                                        ))
-                                        .min_size(vec2(TOUCH_TARGET, TOUCH_TARGET - SP_2)),
-                                    )
-                                    .clicked();
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    ui.add(
-                                        egui::Label::new(muted(thread.title.as_str())).truncate(),
-                                    );
-                                });
+                        let key = ("archived", &thread.id);
+                        let indent = lane_indent(depth);
+                        let response = indented_touch_row(ui, indent, key, &label, None, |ui| {
+                            restore = ui
+                                .add(
+                                    egui::Button::new(icons::with_icon(
+                                        icons::ARROW_U_UP_LEFT,
+                                        "Restore",
+                                    ))
+                                    .min_size(vec2(TOUCH_TARGET, TOUCH_TARGET - SP_2)),
+                                )
+                                .clicked();
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(muted(thread.title.as_str())).truncate());
                             });
+                        });
                         row_menu(id, &response);
+                        if let Some(lookup) = viewer
+                            .pass
+                            .workspace()
+                            .and_then(|workspace| workspace.narrow_lane_lookup(ui, thread))
+                        {
+                            viewer.pass.lane(lookup);
+                        }
                         if restore {
                             asks.push((thread.id.to_string(), Intent::Archive(false)));
                         } else if response.clicked() {

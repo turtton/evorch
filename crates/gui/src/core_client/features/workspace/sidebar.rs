@@ -5,14 +5,14 @@ use egui::collapsing_header::CollapsingState;
 use egui::{Align, Layout, Ui};
 use std::collections::{BTreeMap, BTreeSet};
 use workbench_protocol::ids::{ProjectId, ThreadId};
-use workbench_protocol::views::ProjectSummary;
+use workbench_protocol::views::{ProjectSummary, ThreadSummary};
 
 use super::categories::draw::{CatUi, Entry};
 use super::discord::{self, row_mark};
 use super::lane_drag::{self, Candidate, LaneDrag, LaneDropSlot};
 use super::plan_bar;
 use super::presses::Control;
-use super::tree::{self, ThreadRow};
+use super::tree::{self, LaneGroup, ThreadRow};
 use super::{
     Dialog, Intent, Requests, SidebarModel, THREAD_RENAME_FIELD, ThreadRename, WorkspaceFeature,
 };
@@ -65,7 +65,104 @@ struct Rename<'a> {
     focus: &'a mut bool,
 }
 
+/// A line of the narrow Web's list of threads.
+pub(in crate::core_client) enum NarrowLine {
+    Thread {
+        id: ThreadId,
+        depth: usize,
+        /// What the lanes of this thread that are not shown ask of the person.
+        hidden: Attention,
+    },
+    /// The controls of the lane list of `lead`.
+    Lanes { lead: ThreadId, group: LaneGroup },
+}
+
+/// One section of the narrow Web's list of threads.
+pub(in crate::core_client) struct NarrowSection {
+    pub lines: Vec<NarrowLine>,
+    /// The threads of the section, shown or not.
+    pub threads: usize,
+}
+
 impl WorkspaceFeature {
+    /// The narrow Web's list of `project`'s threads with the lanes under their lead, grouped,
+    /// ordered and limited as the sidebar does: the live section, then the archived one.
+    pub(in crate::core_client) fn narrow_threads(
+        &self,
+        ctx: &egui::Context,
+        cache: &Cache,
+        project: &str,
+    ) -> [NarrowSection; 2] {
+        let tree = tree::listed_tree(
+            cache,
+            project,
+            &self.unread,
+            &self.learning,
+            tree::Listing::Narrow,
+        );
+        [tree.main, tree.archived].map(|rows| {
+            let lanes = lane_lists(
+                ctx,
+                project,
+                &rows,
+                self.lane_menu.as_ref(),
+                &self.view.closed_lanes,
+            );
+            let lines = slots(&lanes)
+                .into_iter()
+                .filter_map(|(slot, _)| match slot {
+                    Slot::Row(index) => {
+                        let (row, depth) = lanes.rows[index];
+                        Some(NarrowLine::Thread {
+                            id: row.summary.id.clone(),
+                            depth,
+                            hidden: lanes
+                                .groups
+                                .get(row.id())
+                                .map(|group| group.omitted.attention)
+                                .unwrap_or_default(),
+                        })
+                    }
+                    Slot::Controls(lead) => Some(NarrowLine::Lanes {
+                        lead: ThreadId::new(lead).ok()?,
+                        group: *lanes.groups.get(lead)?,
+                    }),
+                })
+                .collect();
+            NarrowSection {
+                lines,
+                threads: rows.len(),
+            }
+        })
+    }
+
+    /// The sidebar's controls of a lane list, for the narrow Web's list.
+    pub(in crate::core_client) fn narrow_lane_controls(
+        &mut self,
+        ui: &mut Ui,
+        project: &ProjectId,
+        lead: &ThreadId,
+        group: &LaneGroup,
+    ) {
+        lane_controls(
+            ui,
+            project.as_str(),
+            lead.as_str(),
+            group,
+            &mut self.view.closed_lanes,
+        );
+    }
+
+    /// What a lane row of the narrow Web's list asks for, as the sidebar's rows do: how the
+    /// lane's close stands decides its place.
+    pub(in crate::core_client) fn narrow_lane_lookup(
+        &self,
+        ui: &Ui,
+        thread: &ThreadSummary,
+    ) -> Option<LaneIntent> {
+        lane_lookup(ui, self.lane_menu.as_ref()?, thread)
+    }
+
     pub(super) fn draw_sidebar(
         &mut self,
         ui: &mut Ui,
@@ -343,28 +440,8 @@ fn threads(
             || row.own.approval
             || row.own.unread
     });
-    // Lanes whose close stands go after the others; a lane not read yet counts as open.
-    let closed = |row: &ThreadRow<'_>| {
-        scope
-            .lanes
-            .is_some_and(|menu| menu.current_close(&row.summary.id).is_some())
-    };
-    let rows = tree::order_lanes(&rows, closed);
-    // Every lane list starts open at one page; only hiding it is kept.
-    let lane_view = |lead: &str| {
-        if closed_lanes.contains(lead) {
-            tree::LaneView::Collapsed
-        } else {
-            let shown = ui
-                .ctx()
-                .data(|data| data.get_temp::<usize>(lane_limit_id(project, lead)))
-                .unwrap_or(tree::LANE_PAGE);
-            tree::LaneView::Shown(shown)
-        }
-    };
-    let lanes = tree::limit_lanes(&rows, lane_view);
-    let archived_rows = tree::order_lanes(&tree.archived, closed);
-    let archived_lanes = tree::limit_lanes(&archived_rows, lane_view);
+    let lanes = lane_lists(ui.ctx(), project, &rows, scope.lanes, closed_lanes);
+    let archived_lanes = lane_lists(ui.ctx(), project, &tree.archived, scope.lanes, closed_lanes);
     draw_tree(
         ui,
         scope,
@@ -405,6 +482,31 @@ fn threads(
     }
 }
 
+/// A section's rows with every lane list ordered and limited as it is shown.
+fn lane_lists<'a>(
+    ctx: &egui::Context,
+    project: &str,
+    rows: &[(ThreadRow<'a>, usize)],
+    menu: Option<&LaneMenu>,
+    closed_lanes: &BTreeSet<String>,
+) -> tree::LaneLimit<'a> {
+    // Lanes whose close stands go after the others; a lane not read yet counts as open.
+    let rows = tree::order_lanes(rows, |row| {
+        menu.is_some_and(|menu| menu.current_close(&row.summary.id).is_some())
+    });
+    // Every lane list starts open at one page; only hiding it is kept.
+    tree::limit_lanes(&rows, |lead| {
+        if closed_lanes.contains(lead) {
+            tree::LaneView::Collapsed
+        } else {
+            let shown = ctx
+                .data(|data| data.get_temp::<usize>(lane_limit_id(project, lead)))
+                .unwrap_or(tree::LANE_PAGE);
+            tree::LaneView::Shown(shown)
+        }
+    })
+}
+
 /// Where how many lanes of a thread are shown is kept in egui's temporary data, once "See
 /// more" raised it above a page. It is not kept in the session file.
 fn lane_limit_id(project: &str, lead: &str) -> egui::Id {
@@ -430,18 +532,7 @@ fn draw_tree(
 ) {
     let archived = kind == TreeKind::Archived;
     let rows = &lanes.rows[..];
-    // The lane controls are rows of the tree between the thread rows, so the rails reach them.
-    let slots: Vec<(Slot<'_>, usize)> = rows
-        .iter()
-        .enumerate()
-        .flat_map(|(index, &(_, depth))| {
-            let controls = lanes.controls.get(&index).into_iter().flatten();
-            std::iter::once((Slot::Row(index), depth)).chain(controls.filter_map(|&lead| {
-                let group = lanes.groups.get(lead)?;
-                Some((Slot::Controls(lead), group.depth))
-            }))
-        })
-        .collect();
+    let slots = slots(lanes);
     let rails = TreeRails::new(&slots);
     let clip = ui.clip_rect();
     // Rails bridge the vertical gap between rows so a branch reads as one line.
@@ -735,6 +826,23 @@ enum Slot<'a> {
     Controls(&'a str),
 }
 
+/// The lines of a section with their depths. The lane controls are rows of the tree between
+/// the thread rows, so the rails reach them.
+fn slots<'a>(lanes: &tree::LaneLimit<'a>) -> Vec<(Slot<'a>, usize)> {
+    lanes
+        .rows
+        .iter()
+        .enumerate()
+        .flat_map(|(index, &(_, depth))| {
+            let controls = lanes.controls.get(&index).into_iter().flatten();
+            std::iter::once((Slot::Row(index), depth)).chain(controls.filter_map(|&lead| {
+                let group = lanes.groups.get(lead)?;
+                Some((Slot::Controls(lead), group.depth))
+            }))
+        })
+        .collect()
+}
+
 fn sum_hidden(left: Hidden, right: Hidden) -> Hidden {
     Hidden {
         count: left.count + right.count,
@@ -951,9 +1059,9 @@ const CLOSE_RUNNING_HOVER: &str = "Still running \u{b7} a message clears it";
 /// screen whose lane was not asked for yet asks for it; the hidden pass that only collects
 /// requests asks for nothing. Nothing is drawn for a lane that is unread, refused or not closed.
 fn lane_close_row(ui: &mut Ui, menu: &LaneMenu, row: &ThreadRow<'_>, requests: &mut Requests) {
-    let Some(lead) = &row.summary.lead_thread else {
+    if row.summary.lead_thread.is_none() {
         return;
-    };
+    }
     let thread = &row.summary.id;
     if let Some(kind) = menu.current_close(thread) {
         let (text, hover) = if row.running {
@@ -972,12 +1080,18 @@ fn lane_close_row(ui: &mut Ui, menu: &LaneMenu, row: &ThreadRow<'_>, requests: &
         };
         close_badge(ui, &text, &hover);
     }
-    if !menu.is_known(thread) && ui.is_visible() && ui.is_rect_visible(ui.max_rect()) {
-        requests.lanes.push(LaneIntent::Lookup {
-            thread: thread.clone(),
-            lead: lead.clone(),
-        });
-    }
+    requests.lanes.extend(lane_lookup(ui, menu, row.summary));
+}
+
+/// What a lane row on screen asks for while its lane was not read.
+fn lane_lookup(ui: &Ui, menu: &LaneMenu, summary: &ThreadSummary) -> Option<LaneIntent> {
+    let lead = summary.lead_thread.as_ref()?;
+    let unread =
+        !menu.is_known(&summary.id) && ui.is_visible() && ui.is_rect_visible(ui.max_rect());
+    unread.then(|| LaneIntent::Lookup {
+        thread: summary.id.clone(),
+        lead: lead.clone(),
+    })
 }
 
 /// The lane items of a lane thread's menu: the operations its lead's lane offers, once the
