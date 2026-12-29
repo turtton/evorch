@@ -559,6 +559,15 @@ async fn a_refused_ref_input_is_named_by_position_only() {
         }
     }
 
+    // A task the plan lacks is refused with the text history reads leave out.
+    let input = with_refs(json!([{"kind": "plan_task", "task_id": secret}]));
+    let (turn, failed, output) = h.call(turn, "unknown-task", "ask_user", input).await;
+    assert!(failed);
+    assert!(
+        output.starts_with(crate::meta::ASK_PLAN_REF_REFUSAL) && !output.contains(secret),
+        "{output}"
+    );
+
     // A bad group ID, then an input without refs, which keeps the diagnostic it had.
     let (turn, failed, output) = h
         .call(
