@@ -20,8 +20,8 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 use workbench_protocol::namespaces::settings::{
-    BindingSettingsView, CredentialRef, ModelKind, OpenaiCompatibleKind, ProviderInput,
-    ProviderKind, RouteCandidateView, SaveRouting,
+    BindingSettingsView, CategoryBinding, CredentialRef, ModelKind, OpenaiCompatibleKind,
+    ProviderInput, ProviderKind, RouteCandidateView, SaveRouting,
 };
 
 const DOCUMENT: &str = "version = 3\n";
@@ -3163,4 +3163,72 @@ fn a_routing_save_whose_apply_failed_is_saved_but_never_called_applied() {
     );
     assert!(screen.query_by_label(STALE_DRAFT).is_none());
     assert!(screen.query_by_label_contains("Unsaved").is_none());
+}
+
+// Given: a core that offers the learning categories, with the extraction model already saved
+// When: the Agent roles tab is drawn, a review model is picked, and the role is saved
+// Then: the self-improvement section shows both models, the save names the Reviewer with the
+//       picked route, and the learning categories are not also listed as overrides
+#[test]
+fn the_self_improvement_section_shows_and_saves_both_learning_models() {
+    let mut view = routes_view('a');
+    for (address, category, chain) in [
+        ("worker", "lesson", &["fast"][..]),
+        ("reviewer", "lesson_review", &[][..]),
+    ] {
+        let role = view
+            .roles
+            .iter_mut()
+            .find(|role| role.role == address)
+            .unwrap();
+        role.categories = vec![CategoryBinding {
+            category: category.into(),
+            binding: view_role(address, chain).binding,
+        }];
+    }
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Agent roles", view);
+    for label in ["Lesson extraction route", "Lesson review route"] {
+        screen.get_by_label(label).scroll_to_me();
+        screen.run();
+    }
+    assert_eq!(
+        screen
+            .get_by_label("Lesson extraction route")
+            .value()
+            .as_deref(),
+        Some("fast")
+    );
+    assert_eq!(
+        screen
+            .get_by_label("Lesson review route")
+            .value()
+            .as_deref(),
+        Some("Default (Reviewer)")
+    );
+    assert!(
+        screen
+            .query_by_label("Add Lesson extraction route fallback")
+            .is_none()
+    );
+
+    click(&mut screen, "Lesson review route");
+    screen.get_by_label("slow").click();
+    screen.run();
+    assert!(
+        screen
+            .query_by_label("Edit category lesson_review")
+            .is_none()
+    );
+    click(&mut screen, "Save role");
+    let SettingsCommand::SaveRoleBinding(roles) = typed_save(&mut screen) else {
+        panic!("a role save was expected");
+    };
+    assert_eq!(roles.role, "reviewer");
+    let saved: Vec<_> = roles
+        .categories
+        .iter()
+        .map(|c| (c.category.as_str(), c.binding.models[0].route.as_str()))
+        .collect();
+    assert_eq!(saved, [("lesson_review", "slow")]);
 }

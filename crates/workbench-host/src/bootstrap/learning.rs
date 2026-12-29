@@ -28,10 +28,15 @@ pub fn draft_dir(config: &config::Config, database: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The model route automatic learning would use (the head of the worker's `quick` binding,
-/// resolved to a route that exists). `None` when it does not resolve: learning then never runs.
+/// The model lesson extraction uses: the head of `agents.worker.categories.lesson.models`,
+/// or of the worker's `quick` binding when that is unset. `None` when the head names no route:
+/// learning then never runs, and a chosen route is never silently replaced. The lesson review
+/// needs nothing here, as its run resolves `reviewer.categories.lesson_review` itself.
 pub fn learning_route(config: &config::Config) -> Option<runtime::ModelPreference> {
-    let binding = config.agents.binding_for("worker", Some("quick")).ok()?;
+    let chosen = (config.agents.worker.categories.get("lesson"))
+        .is_some_and(|lesson| !lesson.binding.models.is_empty());
+    let category = if chosen { "lesson" } else { "quick" };
+    let binding = config.agents.binding_for("worker", Some(category)).ok()?;
     let head = binding.models.into_iter().next()?;
     let route = config.routing.routes.get(&head.route)?.first()?;
     Some(runtime::ModelPreference {

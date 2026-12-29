@@ -119,7 +119,10 @@ pub(super) fn roles_body(
     egui::ScrollArea::vertical()
         .id_salt("roles-list")
         .auto_shrink([false, false])
-        .show(&mut list_ui, |ui| role_table(ui, model, &context));
+        .show(&mut list_ui, |ui| {
+            role_table(ui, model, &context);
+            ui.add_enabled_ui(editable, |ui| self_improvement(ui, model, &context));
+        });
     let mut detail_ui = ui.new_child(UiBuilder::new().max_rect(detail_rect));
     detail_ui.set_clip_rect(detail_rect.intersect(ui.clip_rect()));
     egui::ScrollArea::vertical()
@@ -158,7 +161,11 @@ fn role_table(ui: &mut egui::Ui, model: &mut RoleSettingsModel, context: &Contex
                 |ui| {
                     ui.label(egui::RichText::new(icons::CARET_RIGHT).color(palette().TEXT_MUTED));
                     if let (_, Some(categories)) = parts(&model.agents, role.address) {
-                        let ids = model.categories_of(role.address);
+                        let ids: Vec<&String> = model
+                            .categories_of(role.address)
+                            .iter()
+                            .filter(|id| !is_learning_category(id))
+                            .collect();
                         let total = ids.len();
                         let set = ids
                             .iter()
@@ -195,6 +202,94 @@ fn role_table(ui: &mut egui::Ui, model: &mut RoleSettingsModel, context: &Contex
     ui.add_space(SP_2);
     ui.label(muted(
         "Boxes are route names; the grey text is what they resolve to (provider · model · effort). \"Inherits\" means the role uses the route named after it.",
+    ));
+}
+
+/// A model of automatic learning: the category that holds it, set in the self-improvement
+/// section instead of among its role's category overrides.
+struct LearningModel {
+    role: &'static str,
+    category: &'static str,
+    name: &'static str,
+    inherit_label: &'static str,
+    /// Extraction uses only the head of its chain.
+    fallbacks: bool,
+}
+
+const LEARNING_MODELS: [LearningModel; 2] = [
+    LearningModel {
+        role: "worker",
+        category: "lesson",
+        name: "Lesson extraction",
+        inherit_label: "Default (Worker quick)",
+        fallbacks: false,
+    },
+    LearningModel {
+        role: "reviewer",
+        category: "lesson_review",
+        name: "Lesson review",
+        inherit_label: "Default (Reviewer)",
+        fallbacks: true,
+    },
+];
+
+fn is_learning_category(id: &str) -> bool {
+    LEARNING_MODELS.iter().any(|model| model.category == id)
+}
+
+/// The models of automatic learning. A core that does not offer the categories shows none.
+fn self_improvement(ui: &mut egui::Ui, model: &mut RoleSettingsModel, context: &Context) {
+    let offered: Vec<&LearningModel> = LEARNING_MODELS
+        .iter()
+        .filter(|learning| {
+            model
+                .categories_of(learning.role)
+                .iter()
+                .any(|id| id == learning.category)
+        })
+        .collect();
+    if offered.is_empty() {
+        return;
+    }
+    ui.add_space(SP_2);
+    block_title(ui, "Self-improvement");
+    for learning in offered {
+        let (_, Some(categories)) = parts_mut(&mut model.agents, learning.role) else {
+            continue;
+        };
+        let mut draft = categories
+            .get(learning.category)
+            .cloned()
+            .unwrap_or_default();
+        let before = draft.clone();
+        ui.label(medium(learning.name).color(palette().TEXT));
+        chain_editor(
+            ui,
+            &mut draft.models,
+            &Chain {
+                name: &format!("{} route", learning.name),
+                routes: &context.conversation,
+                requirement: CHAT_ROUTES,
+                inherit_label: learning.inherit_label,
+                focus_head: false,
+                stages: learning.fallbacks,
+                fallbacks: learning.fallbacks,
+            },
+            context,
+        );
+        let changed = draft != before;
+        if draft == CategoryBindingConfig::default() {
+            categories.remove(learning.category);
+        } else {
+            categories.insert(learning.category.to_owned(), draft);
+        }
+        // "Save role" saves the selected role only, so the edited one is selected.
+        if changed {
+            model.selected = Some(learning.role);
+        }
+    }
+    ui.label(muted(
+        "Models for extracting and reviewing lessons, saved with their role. Restart the core after changing the extraction model.",
     ));
 }
 
@@ -338,6 +433,7 @@ fn detail(
                 inherit_label,
                 focus_head,
                 stages: !role.is_compactor() && !role.is_image_generator(),
+                fallbacks: true,
             },
             context,
         );
@@ -417,6 +513,8 @@ struct Chain<'a> {
     /// Whether each stage says what it does when none of its candidates can take a new run.
     /// The compactor and image generator chains have no such choice.
     stages: bool,
+    /// Whether a fallback entry can be added.
+    fallbacks: bool,
 }
 
 /// One chain: each entry on a row with its route, its effort and the arrows and trash that
@@ -436,6 +534,7 @@ fn chain_editor(
         inherit_label,
         focus_head,
         stages,
+        fallbacks,
     } = *chain;
     let count = models.len();
     let mut head = models.first().map(|entry| entry.route.clone());
@@ -525,6 +624,9 @@ fn chain_editor(
                 entry.route
             ),
         );
+    }
+    if !fallbacks {
+        return;
     }
     let next = routes
         .existing
@@ -660,7 +762,10 @@ fn category_overrides(
         .category_ids
         .get(role.address)
         .cloned()
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| !is_learning_category(id))
+        .collect();
     let set = ids
         .iter()
         .filter(|id| {
@@ -777,6 +882,7 @@ fn review_chain_editor(
             },
             focus_head: false,
             stages: true,
+            fallbacks: true,
         },
         context,
     );
@@ -828,6 +934,7 @@ fn category_editor(
                         inherit_label: &format!("Inherit {}", role.label),
                         focus_head: false,
                         stages: true,
+                        fallbacks: true,
                     },
                     context,
                 );
