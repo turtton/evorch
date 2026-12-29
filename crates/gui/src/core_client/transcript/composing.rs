@@ -176,7 +176,8 @@ fn thinking(ui: &mut Ui, run: &RunId, reasoning: &ReasoningPreview) {
 /// The call's name, and the end of its arguments so far. It stays expanded: the arguments
 /// are the only sign of progress while they arrive.
 fn preparing(ui: &mut Ui, tool: &PreparingTool) {
-    let title = icons::with_icon(icons::WRENCH, format!("Preparing {}…", tool.name));
+    // This row spans streaming and the wait for the accepted call's execution card.
+    let title = icons::with_icon(icons::WRENCH, format!("Tool call: {}", tool.name));
     ui.add(Label::new(muted(title)).selectable(false));
     if !tool.arguments_tail.is_empty() {
         let omitted = tool.received_bytes.get() > tool.arguments_tail.len() as u64;
@@ -470,7 +471,7 @@ mod tests {
             change(&thread, &root, prepare(0, "")),
         );
         harness.run_steps(3);
-        harness.get_by_label_contains("Preparing edit_file…");
+        harness.get_by_label_contains("Tool call: edit_file");
         harness.get_by_label("Editing the file");
 
         apply(
@@ -505,7 +506,10 @@ mod tests {
         };
         apply(&mut harness.state_mut().0, 4, started);
         harness.run_steps(3);
-        assert_eq!(harness.query_all_by_label_contains("Preparing ").count(), 0);
+        assert_eq!(
+            harness.query_all_by_label_contains("Tool call: ").count(),
+            0
+        );
         harness.get_by_label("Editing the file");
     }
 
@@ -524,7 +528,10 @@ mod tests {
                 text: "Weighing the options".into(),
                 truncated: false,
             }),
-            tools: vec![tool(10, "{\"a\"")],
+            tools: vec![PreparingTool {
+                name: "delegate".into(),
+                ..tool(2, "{}")
+            }],
         };
         apply(
             &mut harness.state_mut().0,
@@ -534,14 +541,14 @@ mod tests {
         harness.run_steps(3);
         harness.get_by_label_contains("Thinking…");
         harness.get_by_label("Working");
-        harness.get_by_label_contains("Preparing edit_file…");
+        harness.get_by_label_contains("Tool call: delegate");
         // Reasoning first, then the call, so the rows' order shows in the drawing too.
         let order = |harness: &Harness<'_, (Cache, Option<RunId>)>| -> Vec<f32> {
             [
                 harness.get_by_label_contains("Thinking…").rect().min.y,
                 harness.get_by_label("Working").rect().min.y,
                 harness
-                    .get_by_label_contains("Preparing edit_file…")
+                    .get_by_label_contains("Tool call: delegate")
                     .rect()
                     .min
                     .y,
@@ -569,7 +576,7 @@ mod tests {
         assert_eq!(harness.query_all_by_label_contains("Thinking…").count(), 0);
         assert_eq!(harness.query_all_by_label_contains("Reasoning").count(), 1);
         harness.get_by_label("Working");
-        harness.get_by_label_contains("Preparing edit_file…");
+        harness.get_by_label_contains("Tool call: delegate");
 
         apply(
             &mut harness.state_mut().0,
@@ -578,7 +585,15 @@ mod tests {
         );
         harness.run_steps(3);
         assert_eq!(harness.query_all_by_label("Composing…").count(), 0);
-        harness.get_by_label_contains("Preparing edit_file…");
+        // The accepted call can wait for ToolStarted behind the model refresh or
+        // an earlier call in the batch. Keep it visible without claiming it is pending.
+        harness.get_by_label_contains("Tool call: delegate");
+        assert_eq!(
+            harness
+                .query_all_by_label_contains("Preparing delegate")
+                .count(),
+            0
+        );
         assert_eq!(
             harness.query_all_by_label("Working").count(),
             1,
@@ -640,7 +655,7 @@ mod tests {
         harness.run_steps(3);
         assert_eq!(
             harness
-                .query_all_by_label_contains("Preparing edit_file…")
+                .query_all_by_label_contains("Tool call: edit_file")
                 .count(),
             2
         );
@@ -659,7 +674,7 @@ mod tests {
         harness.run_steps(3);
         assert_eq!(
             harness
-                .query_all_by_label_contains("Preparing edit_file…")
+                .query_all_by_label_contains("Tool call: edit_file")
                 .count(),
             1
         );
