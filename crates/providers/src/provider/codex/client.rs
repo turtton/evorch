@@ -755,7 +755,29 @@ impl ProviderClient for CodexClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{CODEX_API_BASE_URL, resolve_endpoint};
+    use super::{CODEX_API_BASE_URL, kimi_refusal, resolve_endpoint};
+
+    // Frozen copy of the refusal as it was before the capability table (#1992).
+    fn legacy_kimi_refusal(model: &str) -> Option<&'static str> {
+        let model_name = model.rsplit('/').next().unwrap_or_default();
+        ["kimi", "moonshot"]
+            .iter()
+            .any(|prefix| {
+                model_name
+                    .get(..prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            })
+            .then_some(
+                "Kimi full thinking requires an openai-compatible or kimi-subscription provider using openai-completions, not Codex reasoning summaries",
+            )
+    }
+
+    #[test]
+    fn codex_refuses_the_models_the_frozen_rule_refused() {
+        for model in crate::model_id_corpus::model_ids() {
+            assert_eq!(kimi_refusal(model), legacy_kimi_refusal(model), "{model:?}");
+        }
+    }
 
     // Given: the fixed base / When: the endpoint is resolved / Then: it is the OpenAI API responses URL
     #[test]

@@ -1770,6 +1770,12 @@ pub(in crate::areas) fn credential_ref(credential: &CredentialRefConfig) -> Cred
 }
 
 #[cfg(test)]
+use config::types::provider as corpus_defaults;
+#[cfg(test)]
+#[path = "../../../../config/shared-test-support/model_id_corpus.rs"]
+mod model_id_corpus;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1781,15 +1787,7 @@ mod tests {
 
     #[test]
     fn the_wire_inference_of_a_model_kind_is_the_one_of_the_configuration() {
-        for id in [
-            "gpt-image-2",
-            "GPT-IMAGE-1",
-            " dall-e-3",
-            "chatgpt-image-latest",
-            "gpt-5",
-            "image-gpt",
-            "",
-        ] {
+        for id in super::model_id_corpus::model_ids() {
             let wire = match config::ModelKind::infer(id) {
                 config::ModelKind::Chat => ModelKind::Chat,
                 config::ModelKind::ImageGeneration => ModelKind::ImageGeneration,

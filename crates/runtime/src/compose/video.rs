@@ -135,4 +135,28 @@ mod tests {
             Some(history)
         );
     }
+
+    // Frozen copy of the member rule as it was before the capability table (#1992).
+    fn legacy_member_reads_video(protocol: model::ApiProtocol, wire_model: &str) -> bool {
+        protocol == model::ApiProtocol::OpenAiResponses && ["gpt-6.3-astra"].contains(&wire_model)
+    }
+
+    #[test]
+    fn video_reading_members_are_those_of_the_frozen_rule() {
+        for protocol in [
+            model::ApiProtocol::AnthropicMessages,
+            model::ApiProtocol::OpenAiResponses,
+            model::ApiProtocol::OpenAiCompletions,
+            model::ApiProtocol::OpenAiCodexResponses,
+            model::ApiProtocol::CursorAgent,
+        ] {
+            for wire_model in crate::model_id_corpus::model_ids() {
+                assert_eq!(
+                    member_reads_video(protocol, wire_model),
+                    legacy_member_reads_video(protocol, wire_model),
+                    "{protocol:?} {wire_model:?}"
+                );
+            }
+        }
+    }
 }

@@ -215,3 +215,50 @@ fn malformed_markers_are_rejected_through_content_block() {
         );
     }
 }
+
+// Frozen copy of the replay rules as they were before the capability table (#1992). It names
+// its own literals on purpose.
+fn legacy_row(model: &str) -> Option<bool> {
+    let name = model.rsplit('/').next().unwrap_or_default();
+    [("kimi", true), ("moonshot", true), ("deepseek", false)]
+        .into_iter()
+        .find(|(prefix, _)| {
+            name.get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        })
+        .map(|(_, legacy)| legacy)
+}
+
+fn legacy_built_in(model: &str) -> config::ReasoningReplay {
+    if legacy_row(model).is_some() {
+        Preserve
+    } else {
+        Omit
+    }
+}
+
+fn legacy_legacy(model: &str) -> bool {
+    legacy_row(model).is_some_and(|legacy| legacy)
+}
+
+fn legacy_decide(
+    configured: Option<config::ReasoningReplay>,
+    model: &str,
+) -> config::ReasoningReplay {
+    configured.unwrap_or_else(|| legacy_built_in(model))
+}
+
+#[test]
+fn replay_decisions_are_those_of_the_frozen_rules() {
+    for model in crate::model_id_corpus::model_ids() {
+        assert_eq!(built_in(model), legacy_built_in(model), "{model:?}");
+        assert_eq!(legacy(model), legacy_legacy(model), "{model:?}");
+        for configured in [None, Some(Preserve), Some(Omit)] {
+            assert_eq!(
+                decide(configured, model),
+                legacy_decide(configured, model),
+                "{model:?} {configured:?}"
+            );
+        }
+    }
+}
