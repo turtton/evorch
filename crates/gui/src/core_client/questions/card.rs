@@ -209,7 +209,20 @@ fn card_body(
     let gid = group.id.as_str();
     let size = group.members.len();
     let current = group.members[active];
-    let context = view.cache.question_contexts.get(gid);
+    // Every group's context is read (the core knows which have reports). A thread known not to
+    // be a lane has none, so its card says neither that they are awaited nor that the read
+    // failed, and keeps its layout.
+    let plain = view
+        .cache
+        .threads
+        .get(group.thread().as_str())
+        .is_some_and(|thread| !thread.lane);
+    let context = view
+        .cache
+        .question_contexts
+        .get(gid)
+        .filter(|context| !(plain && matches!(context, QuestionContext::Failed(_))));
+    let awaited = !plain && state.context_requested(group.id);
     let sent = group.state() == GroupState::Answered;
     ui.add(egui::Label::new(RichText::new(group.title()).strong()).wrap());
     if let Some(note) = &group.members[0].lead_note {
@@ -224,13 +237,6 @@ fn card_body(
             },
         );
     }
-    // Every group's context is read, but only a lane's is expected to have reports to wait for.
-    let awaited = state.context_requested(group.id)
-        && view
-            .cache
-            .threads
-            .get(group.thread().as_str())
-            .is_some_and(|thread| thread.lane);
     context_lines(ui, gid, view, context, awaited, false, effects);
     heading_tabs(ui, state, group, active);
     // The reports above can appear or disappear while this label is selected. Its egui

@@ -1776,3 +1776,28 @@ fn the_question_cards_page_gets_its_picture_through_the_snapshot_path() {
         screen.harness.run_steps(2);
     }
 }
+
+// Given: a question card whose context read failed
+// When: its thread is known not to be a lane, and when it is one
+// Then: only the lane's card says so: an ordinary question card keeps its layout
+#[test]
+fn a_failed_context_read_is_said_only_on_a_lanes_card() {
+    const WARNING: &str = "Could not read the lane's reports: refused";
+    let mut screen = screen_asking(egui::vec2(1440.0, 900.0), trio(1));
+    for lane in [false, true] {
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            shared.cache.threads.get_mut("thr-1").unwrap().lane = lane;
+            shared.cache.question_contexts.insert(
+                "qgroup-trio".into(),
+                QuestionContext::Failed("refused".into()),
+            );
+        }
+        screen.harness.run_steps(3);
+        assert_eq!(
+            screen.harness.query_by_label(WARNING).is_some(),
+            lane,
+            "lane: {lane}"
+        );
+    }
+}
