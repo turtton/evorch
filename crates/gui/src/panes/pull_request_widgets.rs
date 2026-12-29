@@ -12,7 +12,9 @@
 use std::time::Duration;
 
 use egui::{Align, Color32, Layout, RichText, Sense, Ui};
-use workbench_protocol::namespaces::pull_requests::{PullRequestState, ReviewDecision};
+use workbench_protocol::namespaces::pull_requests::{
+    DiffTotalsView, PullRequestState, ReviewDecision,
+};
 
 mod body;
 
@@ -855,6 +857,8 @@ pub struct BarView<'a> {
     pub title: Option<&'a str>,
     /// The cleaned description (Markdown), drawn passively in the Overview tab.
     pub body: Option<&'a str>,
+    /// The size of the change; nothing is drawn without one.
+    pub diff_totals: Option<DiffTotalsView>,
     /// The selected tab of the expanded details.
     pub tab: PrTab,
     /// The linked pull requests the row switches between, newest first. Drawn as chips from
@@ -1430,6 +1434,9 @@ fn summary_facts(ui: &mut Ui, view: &BarView<'_>) {
             }
         }
     }
+    if let Some(totals) = &view.diff_totals {
+        diff_totals_label(ui, totals);
+    }
     // Last, so the title takes the room that is left and is cut at the end. It is
     // plain text from a third party. egui shows the whole text of a label it had to
     // cut when the pointer rests on it (a second hover text would stack on that one).
@@ -1440,6 +1447,43 @@ fn summary_facts(ui: &mut Ui, view: &BarView<'_>) {
         ui.add(egui::Label::new(muted(facts.head_branch)).truncate())
             .on_hover_text("Title not fetched");
     }
+}
+
+/// The words of the diff totals with their colours.
+fn diff_totals_parts(totals: &DiffTotalsView) -> Vec<(String, Color32)> {
+    match *totals {
+        DiffTotalsView::Counts {
+            changed_files,
+            additions,
+            deletions,
+        } => {
+            let noun = if changed_files == 1 { "file" } else { "files" };
+            vec![
+                (format!("{changed_files} {noun}"), palette().TEXT_MUTED),
+                (format!(" +{additions}"), palette().SUCCESS),
+                (format!(" \u{2212}{deletions}"), palette().ERROR_FG),
+            ]
+        }
+        DiffTotalsView::Unreadable {} => vec![(
+            "Diff totals could not be read".to_owned(),
+            palette().WARNING_FG,
+        )],
+    }
+}
+
+/// The size of a pull request's change as one label: `N files +A −D`, or that it cannot be
+/// read. A caller without totals draws nothing.
+pub fn diff_totals_label(ui: &mut Ui, totals: &DiffTotalsView) -> egui::Response {
+    let mut job = egui::text::LayoutJob::default();
+    for (text, color) in diff_totals_parts(totals) {
+        RichText::new(text).size(FONT_SMALL).color(color).append_to(
+            &mut job,
+            ui.style(),
+            egui::FontSelection::Default,
+            Align::Center,
+        );
+    }
+    ui.label(job)
 }
 
 /// A button whose hover says why it cannot act while it cannot.

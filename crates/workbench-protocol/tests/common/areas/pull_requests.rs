@@ -107,6 +107,11 @@ pub fn thread_view() -> ThreadPullRequest {
                 }),
                 title: Some("Add the thing".into()),
                 body: Some("## Summary\n\n- Adds the thing".into()),
+                diff_totals: Some(DiffTotalsView::Counts {
+                    changed_files: 12,
+                    additions: 340,
+                    deletions: 56,
+                }),
                 fetched_at: Some(UnixMillis(1_700_000_001_000)),
                 last_failure: Some(FetchFailureView {
                     kind: "rate_limited".into(),

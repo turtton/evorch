@@ -11,9 +11,10 @@
 //! The host is written into `--repo`, and `GH_HOST`/`GH_REPO` are removed from the
 //! environment, so no variable can send the request to another host. The fields are
 //! [`GH_JSON_FIELDS`]: identity, the title and the description body (kept for display only,
-//! cleaned like any third-party text and never part of the facts), state, base and head, and
-//! `statusCheckRollup` and `reviewDecision`. Comments, reviews, commits, files and every count
-//! are not requested; a test pins the list.
+//! cleaned like any third-party text and never part of the facts), the three diff totals
+//! (`changedFiles`, `additions`, `deletions`; display only as well), state, base and head, and
+//! `statusCheckRollup` and `reviewDecision`. Comments, reviews, commits, files and every other
+//! count are not requested; a test pins the list.
 //!
 //! # Checks and their pagination
 //!
@@ -41,7 +42,7 @@ use sandbox::ledger::ChildKind;
 use sandbox::owned::{OwnedChild, OwnedCommand};
 use serde::Deserialize;
 use storage::pull_requests::{
-    CheckConclusion, CheckKind, CheckStatus, DisplayBody, DisplayTitle,
+    CheckConclusion, CheckKind, CheckStatus, DiffTotals, DisplayBody, DisplayTitle,
     PULL_REQUEST_BRANCH_MAX_CHARS, PULL_REQUEST_CHECK_ID_MAX_CHARS,
     PULL_REQUEST_CHECK_NAME_MAX_CHARS, PULL_REQUEST_CHECKS_MAX, PullRequestCheck,
     PullRequestDisplay, PullRequestFacts, PullRequestKey, PullRequestState, ReviewDecision,
@@ -66,6 +67,10 @@ pub const GH_JSON_FIELDS: &[&str] = &[
     "headRepositoryOwner",
     "reviewDecision",
     "statusCheckRollup",
+    // Display only, never part of the facts.
+    "changedFiles",
+    "additions",
+    "deletions",
 ];
 
 /// The most stdout read from `gh`. Over it, the fetch fails.
@@ -553,6 +558,11 @@ struct RawPullRequest {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Vec<RawCheck>>,
+    /// Display only, like the title: any JSON value is tolerated, also for the two below.
+    #[serde(rename = "changedFiles")]
+    changed_files: Option<serde_json::Value>,
+    additions: Option<serde_json::Value>,
+    deletions: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -578,6 +588,10 @@ struct RawCheck {
     details_url: Option<String>,
     context: Option<String>,
     state: Option<String>,
+}
+
+fn integer(value: Option<serde_json::Value>) -> Option<i64> {
+    value?.as_i64()
 }
 
 fn invalid(detail: &str) -> FetchError {
@@ -643,6 +657,11 @@ pub fn parse_output(
             Some(serde_json::Value::String(body)) => DisplayBody::from_untrusted(&body),
             _ => None,
         },
+        diff_totals: DiffTotals::from_parts(
+            integer(raw.changed_files),
+            integer(raw.additions),
+            integer(raw.deletions),
+        ),
     };
     Ok((
         canonical,

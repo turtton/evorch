@@ -3,7 +3,7 @@
 use event_bus::{
     PullRequestChangedField, PullRequestEvent, PullRequestFetchStatus, PullRequestLinkEnd,
 };
-use storage::pull_requests::{NotificationKey, PullRequestState};
+use storage::pull_requests::{DiffTotals, NotificationKey, PullRequestState};
 
 use super::*;
 use crate::pull_requests::FetchError;
@@ -612,6 +612,106 @@ async fn a_body_edit_alone_is_published_for_the_display_without_a_notification()
         process.quiet_events().await.is_empty(),
         "the same description again publishes nothing"
     );
+}
+
+fn stored_totals(process: &Process) -> Option<DiffTotals> {
+    process
+        .storage_handle
+        .pull_request_snapshot(&key(1))
+        .unwrap()
+        .unwrap()
+        .display
+        .diff_totals
+}
+
+// Given: a link whose diff totals change on GitHub while everything else stays the same / When:
+// the next fetch finds it / Then: a display-only change is published, without a notification,
+// and the same totals again publish nothing
+#[tokio::test(start_paused = true)]
+async fn a_change_of_the_diff_totals_alone_is_published_for_the_display() {
+    let world = World::new();
+    let mut process = world.process(enabled());
+    process.source.push_ok(&key(1), sized(open_passing(1), 10));
+    process.source.push_ok(&key(1), sized(open_passing(1), 20));
+    process.source.repeat_last();
+    process.link("t1", 1).await;
+    process.next().await;
+    process.next().await;
+
+    pass(300).await;
+    let edited = process.next().await;
+
+    let (fields, notifications, _) = changed(&edited);
+    assert_eq!(fields, [PullRequestChangedField::Display]);
+    assert!(notifications.is_empty());
+    assert_eq!(
+        stored_totals(&process),
+        sized(open_passing(1), 20).display.diff_totals
+    );
+    pass(300).await;
+    assert!(
+        process.quiet_events().await.is_empty(),
+        "the same totals again publish nothing"
+    );
+}
+
+// Given: a push that changes the head commit and the size of the change / When: the next fetch
+// finds it / Then: the new totals are stored with the new head by that one fetch
+#[tokio::test(start_paused = true)]
+async fn a_push_brings_its_diff_totals_with_the_first_fetch() {
+    let world = World::new();
+    let mut process = world.process(enabled());
+    let mut pushed = sized(open_running(1), 20);
+    pushed.facts.head_sha = "b".repeat(40);
+    pushed.facts.checks[0].head_sha = "b".repeat(40);
+    process.source.push_ok(&key(1), sized(open_running(1), 10));
+    process.source.push_ok(&key(1), pushed.clone());
+    process.source.repeat_last();
+    process.link("t1", 1).await;
+    process.next().await;
+    process.next().await;
+
+    pass(30).await;
+    let after_push = process.next().await;
+
+    let (fields, _, _) = changed(&after_push);
+    assert!(fields.contains(&PullRequestChangedField::HeadSha));
+    assert!(fields.contains(&PullRequestChangedField::Display));
+    assert_eq!(stored_totals(&process), pushed.display.diff_totals);
+    assert_eq!(process.source.calls().len(), 2);
+}
+
+// Given: stored totals that a foreign writer damaged / When: the next fetch replaces them, with
+// or without totals / Then: the repair is published as a display-only change, and only once
+#[tokio::test(start_paused = true)]
+async fn repairing_unreadable_diff_totals_is_published_for_the_display() {
+    for repaired in [open_passing(1), sized(open_passing(1), 10)] {
+        let world = World::new();
+        let mut process = world.process(enabled());
+        process.source.push_ok(&key(1), sized(open_passing(1), 10));
+        process.source.push_ok(&key(1), repaired.clone());
+        process.source.repeat_last();
+        process.link("t1", 1).await;
+        process.next().await;
+        process.next().await;
+        let sql = rusqlite::Connection::open(world.dir.path().join("evorch.db")).unwrap();
+        sql.execute("UPDATE pull_request_snapshots SET diff_additions = 'x'", [])
+            .unwrap();
+        assert_eq!(stored_totals(&process), Some(DiffTotals::Unreadable));
+
+        pass(300).await;
+        let fixed = process.next().await;
+
+        let (fields, notifications, _) = changed(&fixed);
+        assert_eq!(fields, [PullRequestChangedField::Display]);
+        assert!(notifications.is_empty());
+        assert_eq!(stored_totals(&process), repaired.display.diff_totals);
+        pass(300).await;
+        assert!(
+            process.quiet_events().await.is_empty(),
+            "the same answer again publishes nothing"
+        );
+    }
 }
 
 // Given: a title edit together with a merge / When: fetched / Then: the merge keeps its own

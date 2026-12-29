@@ -1,4 +1,6 @@
 use super::apply_up_to;
+use crate::pull_requests::PullRequestKey;
+use crate::repo::pull_requests::snapshots;
 use rusqlite::Connection;
 use rusqlite::types::Value;
 
@@ -54,7 +56,8 @@ fn snapshot_row(db: &Connection) -> Vec<(String, Value)> {
 // Given: a v127 database with a fetched pull request
 // When: v128 is applied, undone and applied again
 // Then: only three empty columns are added to the snapshot; everything that was stored stays as
-// it was, and applying it again after the undo gives the same schema and rows
+// it was and reads with no totals, and applying it again after the undo gives the same schema
+// and rows
 #[test]
 fn the_diff_totals_columns_are_additive_and_removable() {
     let db = Connection::open_in_memory().unwrap();
@@ -80,6 +83,10 @@ fn the_diff_totals_columns_are_additive_and_removable() {
         upgraded_row[row.len()..],
         ADDED.map(|name| (name.to_owned(), Value::Null))
     );
+    let key = PullRequestKey::github("turtton/evorch", 7).unwrap();
+    let old = snapshots::get(&db, &key).unwrap().unwrap();
+    assert!(old.facts.is_some());
+    assert_eq!(old.display.diff_totals, None, "an old row is not damaged");
 
     db.execute_batch(include_str!("../../undo/undo_v128.sql"))
         .unwrap();

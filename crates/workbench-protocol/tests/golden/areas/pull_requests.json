@@ -251,6 +251,12 @@
           "snapshot": {
             "body": "## Summary\n\n- Adds the thing",
             "consecutive_failures": 1,
+            "diff_totals": {
+              "additions": 340,
+              "changed_files": 12,
+              "deletions": 56,
+              "state": "counts"
+            },
             "facts": {
               "base_branch": "main",
               "checks": [

@@ -83,8 +83,9 @@ pub enum PullRequestChangedField {
     Refs,
     /// The commit the thread's local checkout is at.
     LocalHead,
-    /// What is kept for display only (the title). A reader shows it again; it is never a
-    /// reason for a notification, and no review or agent input is built from it.
+    /// What is kept for display only (the title, the description and the diff totals,
+    /// including the repair of totals that could not be read). A reader shows it again; it
+    /// is never a reason for a notification, and no review or agent input is built from it.
     Display,
 }
 

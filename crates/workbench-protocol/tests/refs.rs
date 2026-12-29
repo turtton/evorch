@@ -41,7 +41,8 @@ fn card() -> Value {
             "repository": "owner/repo", "number": "7"},
         "link_revision": "3", "title": "a change", "head_branch": "feature",
         "base_branch": "main", "state": "open", "review": "approved", "checks": "passing",
-        "fetch_failed": true
+        "fetch_failed": true,
+        "diff_totals": {"state": "counts", "changed_files": 12, "additions": 340, "deletions": 56}
     }})
 }
 
@@ -148,6 +149,37 @@ fn a_resolution_that_does_not_fit_its_claim_is_refused() {
 }
 
 #[test]
+fn card_diff_totals_round_trip_and_refuse_unknown_fields_in_either_state() {
+    let with = |totals: Value| {
+        let mut reference = resolved(pull_request_claim(), card());
+        reference["resolution"]["card"]["diff_totals"] = totals;
+        reference
+    };
+    let counts = json!({"state": "counts", "changed_files": 12, "additions": 340, "deletions": 56});
+    for totals in [counts.clone(), json!({"state": "unreadable"})] {
+        let wire = with(totals);
+        let parsed: ReportRefView = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+    }
+
+    let mut extra = counts;
+    extra["files"] = json!(["a.rs"]);
+    let mut unknown_card_field = resolved(pull_request_claim(), card());
+    unknown_card_field["resolution"]["card"]["files"] = json!(1);
+    for refused in [
+        with(json!({"state": "unreadable", "additions": 123})),
+        with(extra),
+        with(json!({"state": "unknown"})),
+        unknown_card_field,
+    ] {
+        assert!(
+            serde_json::from_value::<ReportRefView>(refused.clone()).is_err(),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
 fn the_largest_question_context_fits_one_frame() {
     // Quotes and backslashes double in JSON; they are what a label may hold at its worst.
     let worst = |bytes: usize| "\"\\".repeat(bytes / 2);
@@ -171,7 +203,9 @@ fn the_largest_question_context_fits_one_frame() {
             "link_revision": u64::MAX.to_string(),
             "title": worst(MAX_REF_LABEL_BYTES), "head_branch": worst(MAX_REF_LABEL_BYTES),
             "base_branch": worst(MAX_REF_LABEL_BYTES), "state": "merged",
-            "review": "changes_requested", "checks": "unsettled", "fetch_failed": true
+            "review": "changes_requested", "checks": "unsettled", "fetch_failed": true,
+            "diff_totals": {"state": "counts", "changed_files": u32::MAX,
+                "additions": u32::MAX, "deletions": u32::MAX}
         }}
     });
     assert!(repository.len() <= MAX_NAME_BYTES);

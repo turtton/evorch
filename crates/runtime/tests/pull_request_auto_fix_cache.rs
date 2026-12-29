@@ -373,6 +373,7 @@ threshold=0.95
             display: PullRequestDisplay {
                 title: DisplayTitle::from_untrusted("display only"),
                 body: DisplayBody::from_untrusted(BODY_MARKER),
+                diff_totals: None,
             },
             facts: PullRequestFacts {
                 state: PullRequestState::Open,

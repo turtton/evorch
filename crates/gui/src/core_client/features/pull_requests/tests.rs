@@ -15,9 +15,9 @@ use workbench_protocol::{
     commands::CommandReply,
     errors::RetryAdvice,
     namespaces::pull_requests::{
-        AutoFixView, CheckView, FactsView, FetchFailureView, HeadAttribution, LinkDetail,
-        LinkOrigin, LinkSource, LinkSummary, LinkView, PullRequestChange, PullRequestState,
-        ReviewDecision, SnapshotView,
+        AutoFixView, CheckView, DiffTotalsView, FactsView, FetchFailureView, HeadAttribution,
+        LinkDetail, LinkOrigin, LinkSource, LinkSummary, LinkView, PullRequestChange,
+        PullRequestState, ReviewDecision, SnapshotView,
     },
     wire::{Sequence, UnixMillis},
 };
@@ -86,6 +86,7 @@ fn open_snapshot(failing: bool) -> SnapshotView {
         }),
         title: Some("Fix the redirect".into()),
         body: Some(OVERVIEW_BODY.into()),
+        diff_totals: None,
         fetched_at: Some(UnixMillis(u64::try_from(now_ns() / 1_000_000).unwrap())),
         last_failure: None,
         consecutive_failures: 0,
@@ -1446,6 +1447,42 @@ fn tabbed_bar(
             }
         });
     (harness, tab)
+}
+
+// Given: a pull request with diff totals, with totals that could not be read, and without any
+// When: its summary on the Pull requests tab is drawn
+// Then: the totals, or that they could not be read, or neither is shown; the title is drawn each
+// time, and one file is said in the singular
+#[test]
+fn the_pull_requests_tab_shows_the_diff_totals() {
+    let counts = |changed_files, additions, deletions| DiffTotalsView::Counts {
+        changed_files,
+        additions,
+        deletions,
+    };
+    let cases = [
+        (Some(counts(12, 340, 56)), Some("12 files +340 \u{2212}56")),
+        (
+            Some(DiffTotalsView::Unreadable {}),
+            Some("Diff totals could not be read"),
+        ),
+        (Some(counts(1, 1, 0)), Some("1 file +1 \u{2212}0")),
+        (Some(counts(0, 0, 0)), Some("0 files +0 \u{2212}0")),
+        (None, None),
+    ];
+    for (totals, expected) in cases {
+        let shown = changed_snapshot(|snapshot| snapshot.diff_totals = totals);
+        let (mut harness, _) = tabbed_bar(shown, 900.0, true);
+        harness.run_steps(4);
+        assert!(has_label(&harness, "Fix the redirect"));
+        match expected {
+            Some(text) => assert!(has_label(&harness, text), "{text}"),
+            None => {
+                assert!(!has_label_containing(&harness, " files +"));
+                assert!(!has_label_containing(&harness, "Diff totals"));
+            }
+        }
+    }
 }
 
 /// Presses the tab named `name` and lets the bar settle.

@@ -102,6 +102,7 @@ pub(super) fn titled(mut fetched: FetchedPullRequest, title: &str) -> FetchedPul
     fetched.display = storage::pull_requests::PullRequestDisplay {
         body: None,
         title: storage::pull_requests::DisplayTitle::from_untrusted(title),
+        diff_totals: None,
     };
     fetched
 }
@@ -109,6 +110,16 @@ pub(super) fn titled(mut fetched: FetchedPullRequest, title: &str) -> FetchedPul
 /// `fetched` with a description for display.
 pub(super) fn described(mut fetched: FetchedPullRequest, body: &str) -> FetchedPullRequest {
     fetched.display.body = storage::pull_requests::DisplayBody::from_untrusted(body);
+    fetched
+}
+
+/// `fetched` with the size of the change for display.
+pub(super) fn sized(mut fetched: FetchedPullRequest, lines: u32) -> FetchedPullRequest {
+    fetched.display.diff_totals = Some(storage::pull_requests::DiffTotals::Counts {
+        changed_files: 1,
+        additions: lines,
+        deletions: 0,
+    });
     fetched
 }
 

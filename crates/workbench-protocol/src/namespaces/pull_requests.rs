@@ -235,6 +235,22 @@ pub struct FetchFailureView {
     pub message: String,
 }
 
+/// The size of the pull request's change as GitHub counted it at the last successful fetch,
+/// for display only; absent when no fetch gave totals. `Unreadable` is an empty struct
+/// variant so that `deny_unknown_fields` also refuses extra keys on it (serde ignores them
+/// on a unit variant of an internally tagged enum).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DiffTotalsView {
+    Counts {
+        changed_files: u32,
+        additions: u32,
+        deletions: u32,
+    },
+    /// The stored values cannot be read.
+    Unreadable {},
+}
+
 /// What the core knows of the pull request itself, shared by every thread that
 /// links it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +266,8 @@ pub struct SnapshotView {
     /// (redacted, bounded, no control characters) and a client draws it passively.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_totals: Option<DiffTotalsView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<UnixMillis>,
     /// The failure of the last attempt, when it failed. The facts above are
