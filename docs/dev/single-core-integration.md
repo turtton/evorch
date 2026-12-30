@@ -781,6 +781,8 @@ implementation:
 
 ### 1. planned restart（target 設定・待ち診断・`--interrupt-on-timeout`）
 
+> todo 43 Unit A（#2277）で planned restart の GUI と CLI の入口は削除した。core 内部の経路は Unit B まで残り、この節の restart に関する説明はその経路についてのもの（Update の target は引き続き使う）。
+
 - **target の設定（`config.toml`）**:
   - コアのユーザー設定ファイルに追記する。`evorch-core --config-dir DIR` で起動した場合は `DIR/config.toml`、指定がなければ `$XDG_CONFIG_HOME/evorch/config.toml`（未設定時は `~/.config/evorch/config.toml`）。既存の内容は置き換えず、次のような target 定義を追加する。`nix` は選択時に表示・指定する ID。
     ```toml
@@ -810,9 +812,8 @@ implementation:
   - The core replaces `{out_link}` with a per-Prepare path `<config dir>/update/links/<target>-<uuid>`, runs the resolver, canonicalizes its output, and requires the GUI and core entries to pass the `CoreBinary::explicit` rules below that root. It probes the new core with `--describe-handoff` (the core's ELF may live outside the root) and refuses an output whose platform differs or whose schema range does not contain the running schema. A newer schema maximum is reported as `schema_upgrade`; a different protocol version is not a reason to refuse.
   - One slot per core: a build belongs to the core and is cancelled (resolver killed and reaped) when its request is dropped or the core shuts down, and the slot stays `Busy` until that is confirmed. A prepared output belongs to its connection and is released with it. The core removes the link of a failed or cancelled build, never one it already handed to a client; a link whose reply was lost stays under `update/links/` and may be deleted by hand.
 - **実行と待ち診断・対処**:
-  - CLI: `evorch core restart targets` / `status` / `request [--target ID] [--yes] [--no-wait] [--interrupt-on-timeout] [--user-config DIR]` / `cancel` / `interrupt (--blocker N | --run ID) [--yes]`。
-  - GUI: ⚙ →「Core」→「Restart · Stop · Update…」の「Restart」タブで登録済み target ID を選び、「Restart core…」→「Restart now」で確認する（`--interrupt-on-timeout` は GUI では有効化しない）。
-  - 待ちが終わらないとき・取消時は、`RestartDiagnostic`（stage・reason・最大 16 件の blocker 一覧）と事前拒否理由（`InvocationsRunning`、`ApprovalsPending`、`ArchivedChildWithoutAuthority`、`ChildReapUnconfirmed` 等）が表示される。実行中の shell で止まっている場合は、通常の操作で対象 run の shell job を終了させてから再要求する（待機中なら完了次第そのまま進む）。`evorch core restart interrupt`（GUI「Interrupt this shell…」）で listed な shell を個別中断でき、capture 前なら `evorch core restart cancel`（GUI「Cancel restart」）で取り消せる。なお、再起動準備中（`RestartBusy`）に個別の Stop を行うと `StopUnconfirmed` となり、既に入っていた Stop は有効のまま残るため対象 run と `restart status` を確認する。
+  - CLI: `evorch core restart status [--user-config DIR]`（読み取り専用）。`targets`、`request`、`cancel`、`interrupt` は todo 43 Unit A で削除した。
+  - 内部の経路の planned restart が待ちのまま、または取り消されたときは、`evorch core restart status` で `RestartDiagnostic`（stage・reason・最大 16 件の blocker 一覧）と事前拒否理由（`InvocationsRunning`、`ApprovalsPending`、`ArchivedChildWithoutAuthority`、`ChildReapUnconfirmed` 等）を確認する。CLI と GUI に restart の interrupt / cancel の操作はない。なお、再起動準備中（`RestartBusy`）に個別の Stop を行うと `StopUnconfirmed` となり、既に入っていた Stop は有効のまま残るため対象 run と `restart status` を確認する。
   - **`HANDOFF_FORMAT_VERSION`、`RESTART_FORMAT_VERSION`、`SNAPSHOT_FORMAT_VERSION`、または Workbench の `ProtocolVersion::CURRENT` を上げる PR は、PR 本文に「cold 再起動が必要（稼働中の core を clean stop し、完全終了後に対象ビルドを cold 起動する）」と明記する。**
 - **`StorageDrained` で未保存の stream event を扱う方針（#1321 対応ビルド）**:
   - 非 escalation audit の event が append 時に **1 件の `EventSize` 上限を超過**、または **event の secret guard で拒否**された場合、その event は未保存のまま、他の必須処理が成功すれば planned restart を続行する。非監査の secret 拒否も許容し、clean stop と判定を統一するのは lead の明示決定（`question-8f4a37442f6dfb2391a5cb60a4481239`）による。
@@ -834,7 +835,7 @@ implementation:
   - **operator による clean stop**（Linux）は `CleanStop` 所有者が新規受付を閉じ、実行中作業を安全点で捕捉・barrier・seal してコアプロセス自体を終了する（次回 cold 起動で対象 run を自動再開できる）。
 - **停止操作**:
   - **CLI**: `evorch core stop [--yes] [--user-config DIR]`（connect-only。v5 未対応コアでは `SIGTERM` / `SIGINT` での手動停止を案内する）。
-  - **GUI**: ⚙ →「Core」→「Restart · Stop · Update…」の「Stop」タブで「Confirm core stop」。**停止を要求した GUI（および `CoreShuttingDown` を受信した GUI）は、明示的に `Reconnect` するまで自動で接続・起動しない。**
+  - **GUI**: ウィンドウを閉じるときの確認ダイアログで「Stop core and close」を選ぶ（Core ダイアログの「Stop」タブは、進行中の停止の表示と「End natural wait…」だけ）。**停止を要求した GUI（および `CoreShuttingDown` を受信した GUI）は、明示的に `Reconnect` するまで自動で接続・起動しない。**
   - **`SIGTERM` / `SIGINT`・service-manager**: 同じ `CleanStop` 経路に入る。service-manager で停止・更新する場合は自動再起動を止めてから停止し、PID の完全終了を待つ。
 - **45s / 75s の内訳と早期終了**:
   - 自然待ち上限 `NATURAL_WAIT` は **45 秒**、封緘予算 `SEAL_BUDGET` は受付から通算 **75 秒**（45 秒に加算ではない）。
@@ -854,7 +855,7 @@ implementation:
   1. **処分できる graph**: quarantine された graph / component。`evorch core quarantine list` や `evorch core graphs list` に **ID が出る**。この ID だけが管理 CLI の処分対象になる。
   2. **ID のない run（`NoCommittedManifest`）**: 復旧記録（recovery manifest）がなく、再開意図だけが残った run。**graph ID がなく、管理 CLI の一覧にも出ない**ため、`quarantine` / `graphs` では処分できない。たとえば停止時に shell が実行中だったため seal から除外された component（「shell active at end of natural wait」）は復旧 manifest を作らないので、これに当たりうる。診断（`core-<pid>.log` と通知の「N run(s) without committed capture evidence」）と該当する会話の状態を確認し、必要なら会話から作業を指示し直す。
 - **「要確認」になる条件**: unsealed 終了、重複または破損した seal、seal 後の永続状態変化（全体が要確認）、現在の権限・設定・tool カタログ不一致（該当 component のみ要確認）、および CLI invocation は自動再開せず quarantine / `NeedsAttention` となる（承認権限も引き継がれず再承認が必要）。
-- **要確認になったときの明示操作**: `core-<pid>.log`（`evorch_core::restart_diagnostic`）を確認する。**一覧に ID が出たものだけ**、`evorch core quarantine list|show|discard ID [--yes]` または `evorch core graphs list|show|release|resume ID [--yes]` で明示的に処分する（未処分 graph が残る間は次の `restart request` が `Conflict` で拒否される）。ID のない run は、上の 2. のとおり診断と会話で確認する。
+- **要確認になったときの明示操作**: `core-<pid>.log`（`evorch_core::restart_diagnostic`）を確認する。**一覧に ID が出たものだけ**、`evorch core quarantine list|show|discard ID [--yes]` または `evorch core graphs list|show|release|resume ID [--yes]` で明示的に処分する（未処分 graph が残る間、core は次の planned restart の要求を `Conflict` で拒否する）。ID のない run は、上の 2. のとおり診断と会話で確認する。
 
 ### 4. protocol v3/v4 から v5 への初回切り替え手順
 
