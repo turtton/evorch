@@ -127,6 +127,7 @@ struct Setup {
     held: Option<HeldView>,
     /// Each run gets a sandbox and a scratch of its own, as a confined Planner needs.
     sandboxed: bool,
+    compaction: Option<config::CompactionConfig>,
 }
 
 /// The boundary is not enforced: these tests look at routing only.
@@ -152,6 +153,7 @@ impl Default for Setup {
             extra: None,
             held: None,
             sandboxed: false,
+            compaction: None,
         }
     }
 }
@@ -243,6 +245,9 @@ impl Harness {
             AgentRuntime::new(bus, executor, model.clone())
         };
         let mut runtime = runtime.with_project_rules(rules);
+        if let Some(compaction) = setup.compaction {
+            runtime = runtime.with_compaction(compaction);
+        }
         if setup.store {
             runtime =
                 runtime.with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());

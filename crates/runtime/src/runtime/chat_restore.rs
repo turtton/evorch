@@ -3,6 +3,7 @@ use crate::restore::{RestoredState, RunRestoreDescriptor};
 use crate::{CorruptContextError, RunRestoreFailure};
 pub(crate) use reservation::SnapshotReservation;
 
+mod cloud_recovery;
 mod deferred_resume;
 mod finished;
 mod lane_wait;
@@ -836,6 +837,26 @@ impl AgentRuntime {
                 crate::sdk_rejection::CONTINUATION_REFUSED.into(),
             )));
         }
+        // ADR 0056 §10: what a run with a cloud ledger is refused for is refused here, before
+        // anything is written, and its recovery notices follow what was already sent. The saved
+        // `record` is left as it was read until the write below.
+        let mut cloud = self
+            .recover_cloud_calls(
+                store,
+                run_id,
+                &descriptor,
+                thread.as_deref(),
+                prompt_id.as_deref(),
+                archived,
+                &mut restored,
+            )
+            .map_err(|refusal| {
+                fail(RunRestoreFailure::UnsupportedConfig(
+                    refusal.reason().into(),
+                ))
+            })?;
+        // Whether a branch below saves the restored history itself.
+        let mut history_written = false;
         if let Some(recovery) = &recovery_continue
             && let Some(wake) = &recovery.fence.archived_waiting
         {
@@ -876,6 +897,7 @@ impl AgentRuntime {
             descriptor.recovery_boundary = None;
             record.messages_json =
                 serde_json::to_string(&restored.messages).expect("validated history serializes");
+            history_written = true;
         }
         // Cold continuation adopts the persisted human input in the snapshot transaction.
         authority.model_preference = descriptor.model_preference.clone();
@@ -961,6 +983,7 @@ impl AgentRuntime {
                     })?;
                 // The notices of unknown outcomes are saved with it.
                 descriptor.outcome_notices_persisted = true;
+                history_written = true;
             }
             restored.sdk_finished = Some(plan);
         }
@@ -980,6 +1003,7 @@ impl AgentRuntime {
                         CorruptContextError::messages_encode(error),
                     ))
                 })?;
+                history_written = true;
             }
             if let Some(prompt_id) = &prompt_id {
                 if !after_wait {
@@ -1047,6 +1071,19 @@ impl AgentRuntime {
         restored.sdk_wake = wake;
         restored.sdk_safe_stop =
             settlement.and_then(|settlement| crate::sdk_entry::check_entry(wake, settlement).ok());
+        cloud
+            .keep_notices(
+                &mut record,
+                &mut descriptor,
+                &restored,
+                &mut host_input,
+                history_written,
+            )
+            .map_err(|error| {
+                fail(RunRestoreFailure::CorruptContext(
+                    CorruptContextError::messages_encode(error),
+                ))
+            })?;
         let reservation = if pending_handoff.is_none() {
             let reservation = SnapshotReservation::new(store, run_id, &record, &descriptor)?;
             descriptor.admission_reservation_id = Some(reservation.id().into());
@@ -1091,12 +1128,16 @@ impl AgentRuntime {
                 ))
             })?;
         }
-        // The receipt names the evidence it stands for (its final key).
+        // The receipt names the evidence it stands for (its final key); only human input has any.
         if let Some(row) = evidence.first() {
             for receipt in &mut host_input.inserts {
-                receipt.evidence_id = Some(row.id.clone());
+                if receipt.provenance == storage::HostInputProvenance::User {
+                    receipt.evidence_id = Some(row.id.clone());
+                }
             }
         }
+        cloud.fix_report_lane(self, store, run_id, thread.as_deref());
+        let consumed_revision = restored.snapshot_revision.get();
         {
             let mut shared = review
                 .user_requests
@@ -1184,6 +1225,7 @@ impl AgentRuntime {
             let inserted: Vec<_> = host_input
                 .inserts
                 .iter()
+                .filter(|receipt| receipt.provenance == storage::HostInputProvenance::User)
                 .map(|receipt| {
                     storage::HostInputTransition::new(
                         receipt.prompt_id.clone(),
@@ -1196,6 +1238,13 @@ impl AgentRuntime {
         }
         restored.admission_reservation =
             reservation.map(|reservation| reservation.arm(&descriptor));
+        #[cfg(test)]
+        crate::cloud_exec::recovery::test_hooks::after_restore_commit(
+            restored.admission_reservation.as_mut(),
+        )?;
+        if let Some(revision) = consumed_revision {
+            cloud.report(self, run_id, revision);
+        }
         let review_seed = Some(ReviewSeed {
             provenance: HostProvenance::PersistedHostSubmission { run_id },
             context: review,

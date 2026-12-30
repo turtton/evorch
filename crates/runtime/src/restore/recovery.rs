@@ -1,6 +1,7 @@
 //! Conversation recovery is not tool replay. Keep the saved provider prefix intact
 //! and append an outcome-unknown error for calls whose results could not be saved.
 use super::{InterruptedToolCall, RestoredState, RunRestoreDescriptor};
+use crate::cloud_exec::recovery::CloudNotice;
 use providers::{ContentBlock, Message, Role};
 use storage::RunContextRecord;
 use storage::thread_index::SnapshotBundle;
@@ -120,6 +121,28 @@ impl RestoredState {
             }
         }
         Ok(restored)
+    }
+
+    /// Appends the recovery notices of interrupted cloud tool calls after everything already
+    /// sent, each with its own provenance. The model is told before anything else happens.
+    pub(crate) fn adopt_cloud_notices(&mut self, notices: &[CloudNotice]) {
+        if notices.is_empty() {
+            return;
+        }
+        let mut adopted = Vec::with_capacity(notices.len());
+        for notice in notices {
+            adopted.push((self.messages.len(), notice.notice_id.clone()));
+            self.messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: notice.text.clone(),
+                }],
+            });
+        }
+        self.provenance
+            .cloud_recovery_notices(&self.messages, &adopted);
+        self.turn_completed = false;
+        self.saved_turn_completed = false;
     }
 }
 

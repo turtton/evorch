@@ -331,3 +331,6 @@ fn a_restored_cloud_run_is_never_run_locally() {
         });
     }
 }
+
+#[path = "cloud_restart_notice_tests.rs"]
+mod notices;

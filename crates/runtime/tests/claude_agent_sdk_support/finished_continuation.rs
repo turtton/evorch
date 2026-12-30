@@ -20,6 +20,8 @@ pub struct WireCall {
     name: String,
     /// The first line of the result the host stored for the call.
     result: Option<String>,
+    /// Whether that result is an error one.
+    failed: bool,
     position: Option<usize>,
 }
 
@@ -77,7 +79,7 @@ impl Start {
 pub fn wire_calls(raw: &[Value]) -> Vec<WireCall> {
     let mut calls: Vec<WireCall> = Vec::new();
     let mut offset = 0;
-    let mut results: Vec<(String, String, usize)> = Vec::new();
+    let mut results: Vec<(String, String, bool, usize)> = Vec::new();
     for message in raw.iter().filter(|message| message["role"] != "system") {
         for block in message["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {
@@ -85,6 +87,7 @@ pub fn wire_calls(raw: &[Value]) -> Vec<WireCall> {
                     id: block["id"].as_str().unwrap().to_owned(),
                     name: block["name"].as_str().unwrap().to_owned(),
                     result: None,
+                    failed: false,
                     position: None,
                 }),
                 Some("tool_result") => {
@@ -101,6 +104,7 @@ pub fn wire_calls(raw: &[Value]) -> Vec<WireCall> {
                     results.push((
                         block["tool_call_id"].as_str().unwrap().to_owned(),
                         first,
+                        block["is_error"] == true,
                         offset,
                     ));
                 }
@@ -113,8 +117,9 @@ pub fn wire_calls(raw: &[Value]) -> Vec<WireCall> {
         }
     }
     for call in &mut calls {
-        if let Some((_, text, at)) = results.iter().find(|(id, ..)| *id == call.id) {
+        if let Some((_, text, failed, at)) = results.iter().find(|(id, ..)| *id == call.id) {
             call.result = Some(text.clone());
+            call.failed = *failed;
             call.position = Some(*at);
         }
     }
@@ -136,7 +141,12 @@ pub fn assert_calls_recorded(text: &str, calls: &[WireCall]) {
         let row = text.lines().find(|line| line.contains(&key)).unwrap();
         assert!(row.contains(&format!("名前=\"{}\"", call.name)), "{row}");
         if let (Some(result), Some(position)) = (&call.result, call.position) {
-            assert!(row.contains("結果=completed"), "{row}");
+            let class = if call.failed {
+                "結果=error"
+            } else {
+                "結果=completed"
+            };
+            assert!(row.contains(class), "{row}");
             assert!(
                 row.contains(&format!(
                     "原本=history_read(source=self, offset={position})"

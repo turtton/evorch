@@ -234,13 +234,6 @@ impl ConversationProvenance {
     /// Recovery notices of cloud tool calls the host appended: each keeps its own identity
     /// through restore, forks and summaries, and is never the user's text. `notices` pairs a
     /// raw message index with its notice ID; the history is mapped once for all of them.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "chat restore adopts the notices in the next change"
-        )
-    )]
     pub(crate) fn cloud_recovery_notices(
         &mut self,
         messages: &[Message],

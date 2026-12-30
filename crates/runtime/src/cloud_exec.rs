@@ -4,6 +4,8 @@
 mod interruptions;
 #[cfg(unix)]
 mod journal;
+pub(crate) mod recovery;
+mod refusal;
 #[cfg(unix)]
 mod route;
 #[cfg(all(unix, any(test, feature = "recovery-test-support")))]
@@ -15,6 +17,9 @@ pub use interruptions::CloudInterruptionLedger;
 pub(crate) use interruptions::{CLOUD_REUSED_TOOL_ID, CloudInterruptions, ENVIRONMENT_INTERRUPTED};
 #[cfg(unix)]
 pub use journal::StoreJournal;
+#[cfg(unix)]
+pub use recovery::RecoveryEnvironmentSource;
+pub(crate) use refusal::{Refusal, refusal_before_write};
 #[cfg(unix)]
 pub use route::CloudExecution;
 #[cfg(unix)]
