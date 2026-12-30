@@ -7,6 +7,8 @@
 //! `state` this login started with, and the outcome is claimed once.
 //!
 //! Nothing here logs, publishes or stores a callback, a code or a pasted text.
+use super::{codex_draft::DraftLoginGuard, draft_sign_ins::DraftSignIns};
+use crate::areas::AreaTasks;
 use sandbox::Secret;
 use std::{
     fmt,
@@ -177,6 +179,18 @@ pub trait LoginFlow: Send + Sync {
         Box::pin(async { false })
     }
 
+    /// Whether a person cancelled this login while it was being finished: a failure then ends it
+    /// as cancelled. Only a flow that accepts such a cancel says so.
+    fn cancel_requested(&self) -> bool {
+        false
+    }
+
+    /// Runs `rearm`, which puts the login back to waiting after [`Self::retry`], unless a cancel
+    /// this flow accepted forbids it. `false` when the login does not wait again.
+    fn rearm_with(&self, rearm: &mut dyn FnMut() -> bool) -> bool {
+        rearm()
+    }
+
     /// Give back what the login holds while it waits (the loopback port). Called
     /// once the wait is over, after the stop flag was set and before the outcome
     /// is written, so a settled login never keeps a port. Resolves when the
@@ -246,6 +260,21 @@ pub trait LoginStarter: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Prepare the Codex sign-in of a provider that is not saved (an Add form): the credential is
+    /// held in memory and kept in `target` for a save. Synchronous and blocking like
+    /// [`Self::begin`].
+    ///
+    /// # Errors
+    /// As [`Self::begin`]; `Unavailable` when this starter has no such sign-in.
+    fn begin_codex_draft(
+        &self,
+        login_id: OperationId,
+        target: CodexDraftTarget,
+    ) -> Result<Arc<dyn LoginFlow>, LoginFailure> {
+        let _ = (login_id, target);
+        Err(LoginFailure::Unavailable)
+    }
+
     /// Prepare the Claude Agent SDK sign-in of `target` (ADR 0048): the pinned Claude Code's own
     /// login in its sandbox, which waits for the code the page shows. Never reads or writes a
     /// keychain. `login_id` names the sign-in a draft is kept under.
@@ -260,6 +289,13 @@ pub trait LoginStarter: Send + Sync {
         let _ = (login_id, target);
         Box::pin(async { Err(LoginFailure::Unavailable) })
     }
+}
+
+/// Where a Codex sign-in of an Add form is kept, and what orders it with a person's cancel.
+pub struct CodexDraftTarget {
+    pub(super) drafts: Arc<DraftSignIns>,
+    pub(super) tasks: AreaTasks,
+    pub(super) guard: Arc<DraftLoginGuard>,
 }
 
 /// What a Claude Agent SDK sign-in is for.

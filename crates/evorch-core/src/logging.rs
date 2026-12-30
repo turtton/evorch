@@ -59,6 +59,11 @@ pub fn saved_targets() -> Targets {
         .with_target("workbench_host::subscriptions", Level::WARN)
         .with_target("event_bus::bus", Level::WARN)
         .with_target("evorch_core::backend::endpoint", Level::WARN)
+        // Why a draft Codex sign-in was not revoked or saved: fixed codes only.
+        .with_target(
+            workbench_host::areas::auth::CODEX_DRAFT_LOG_TARGET,
+            Level::WARN,
+        )
         .with_target("sandbox::cpu_budget", Level::DEBUG)
         .with_target(RESTART_DIAGNOSTIC_TARGET, Level::WARN)
         // Why a delivery wake of a lane root failed: ids and fixed kinds only.
@@ -265,6 +270,27 @@ mod tests {
             "{saved}"
         );
         assert!(!saved.contains("text"), "{saved}");
+    }
+
+    #[test]
+    fn the_saved_log_keeps_the_codex_draft_codes_and_not_other_auth_output() {
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(super::file_layer(move || writer.clone())),
+        );
+        tracing::warn!(
+            target: workbench_host::areas::auth::CODEX_DRAFT_LOG_TARGET,
+            code = "revocation_unconfirmed"
+        );
+        tracing::warn!(target: "workbench_host::areas::auth", "free text of another line");
+        let saved = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            saved.contains("workbench_host::codex_draft")
+                && saved.contains("code=\"revocation_unconfirmed\""),
+            "{saved}"
+        );
+        assert!(!saved.contains("free text of another line"), "{saved}");
     }
 
     #[test]

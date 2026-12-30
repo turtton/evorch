@@ -15,8 +15,8 @@ mod record;
 mod token;
 
 pub use account::{
-    CredentialState, LoginOutcome, QuotaTokenUnavailable, RevokeStatus, SignOutOutcome, SiwcAccess,
-    SiwcAccount, SiwcConfig,
+    CredentialState, LoginOutcome, MoveError, QuotaTokenUnavailable, RevokeStatus, SignOutOutcome,
+    SiwcAccess, SiwcAccount, SiwcConfig,
 };
 pub use error::{ReauthReason, SiwcError};
 pub use host_id::{CODEX_AGENT_HOST_ID_FILE, CodexAgentHostId};

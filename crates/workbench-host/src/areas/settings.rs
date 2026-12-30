@@ -34,13 +34,14 @@ use super::{AreaHandles, ProjectionSource, ReloadModels};
 use crate::bootstrap::BootstrapError;
 use crate::bootstrap::restart::HostCommandPermit;
 use operations::{Lookup, Operations, Tracked, digest_of};
-use provider_models::{FetchFailure, ModelFetch};
+use provider_models::{FetchFailure, FetchedModels, ModelFetch};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use store::{ConfigStore, SaveError, revision_of};
 use workbench_protocol::{
     errors::{ErrorCode, RetryAdvice, WorkbenchError},
     events::UiEvent,
     ids::OperationId,
+    namespaces::auth::LoginMethod,
     namespaces::settings::{
         MAX_MESSAGE_BYTES, MAX_OPERATIONS, ProviderModelCandidates, RouteAppendReport,
         RouteAppendSummary, SettingsCommand, SettingsEvent, SettingsOperationView,
@@ -158,6 +159,9 @@ struct Inner {
     after_feature_write: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     before_snapshot_publish: Mutex<Option<tests::PublishHook>>,
+    /// Runs once right after a save judged its sign-in.
+    #[cfg(test)]
+    after_check_sign_in: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct State {
@@ -255,6 +259,45 @@ fn with_empty_account_named(
         name.clone_into(account);
     }
     provider
+}
+
+/// `provider` with `account` as the keychain account a Codex sign-in is saved under.
+fn with_codex_account(
+    mut provider: workbench_protocol::namespaces::settings::ProviderInput,
+    account: &str,
+) -> workbench_protocol::namespaces::settings::ProviderInput {
+    use workbench_protocol::namespaces::settings::ProviderInput;
+    if let ProviderInput::Codex { account: named, .. } = &mut provider {
+        account.clone_into(named);
+    }
+    provider
+}
+
+/// The sign-in a save judged: its kind and, for a kind whose account the core picks, that account.
+struct CheckedSignIn {
+    method: LoginMethod,
+    account: Option<String>,
+}
+
+/// The models a provider answered with, or why the fetch failed.
+fn answered_models(
+    answer: Result<Result<FetchedModels, FetchFailure>, tokio::time::error::Elapsed>,
+) -> Result<FetchedModels, Failure> {
+    let failed = |code, message: String| Failure { code, message };
+    match answer {
+        Ok(Ok(models)) => Ok(models),
+        Ok(Err(FetchFailure::Unsupported)) => Err(failed(
+            ErrorCode::UnsupportedCapability,
+            "this kind of provider cannot list its models".into(),
+        )),
+        Ok(Err(FetchFailure::Failed(message))) => {
+            Err(failed(ErrorCode::Internal, sanitize(&message)))
+        }
+        Err(_) => Err(failed(
+            ErrorCode::Internal,
+            "the provider did not answer in time".into(),
+        )),
+    }
 }
 
 /// `provider` with `account` as the keychain account of its credential.
@@ -489,6 +532,8 @@ impl SettingsArea {
                 after_feature_write: Mutex::default(),
                 #[cfg(test)]
                 before_snapshot_publish: Mutex::default(),
+                #[cfg(test)]
+                after_check_sign_in: Mutex::default(),
             })),
         }
     }
@@ -1201,7 +1246,8 @@ impl Inner {
             return Ok(());
         };
         let name = save.provider.name().to_owned();
-        if original == name || !save.provider.is_draft_sign_in_kind() {
+        let claude = save.provider.draft_sign_in_method() == Some(LoginMethod::ClaudeAgentSdk);
+        if original == name || !claude {
             return Ok(());
         }
         let dir = self.store.dir().to_path_buf();
@@ -1225,12 +1271,13 @@ impl Inner {
 
     /// A sign-in kept for a provider that is not saved yet, before the save writes anything: it
     /// must be kept still, be of the kind of this provider, and be able to become the sign-in of
-    /// the name it is saved under. The save's own checks (revision, name) come first.
+    /// the name it is saved under. The save's own checks (revision, name) come first. What was
+    /// judged is returned: the save writes and takes exactly that.
     async fn check_sign_in(
         &self,
         save: &workbench_protocol::namespaces::settings::SaveProvider,
         login_id: &OperationId,
-    ) -> Result<(), Failure> {
+    ) -> Result<CheckedSignIn, Failure> {
         let store = self.store.clone();
         let (expected, original, provider) = (
             save.expected_revision.clone(),
@@ -1248,22 +1295,24 @@ impl Inner {
             return Err(gone());
         };
         let (login_id, name) = (login_id.clone(), save.provider.name().to_owned());
-        let kind_fits = save.provider.is_draft_sign_in_kind();
+        let expected_method = save.provider.draft_sign_in_method();
         let verdict = Self::blocking(move || {
             drafts.with_held(&login_id, |held| {
-                if !kind_fits
-                    || held.method()
-                        != workbench_protocol::namespaces::auth::LoginMethod::ClaudeAgentSdk
+                let method = held.method();
+                let account = held.target_account().map(str::to_owned);
+                if Some(method) != expected_method
+                    || (method == LoginMethod::Codex && account.is_none())
                 {
                     return Err(None);
                 }
-                held.precheck(&name).map_err(Some)
+                held.precheck(&name).map_err(Some)?;
+                Ok(CheckedSignIn { method, account })
             })
         })
         .await?;
         match verdict {
             None => Err(gone()),
-            Some(Ok(())) => Ok(()),
+            Some(Ok(checked)) => Ok(checked),
             Some(Err(None)) => Err(Failure {
                 code: ErrorCode::InvalidRequest,
                 message: "the sign-in is not one of this kind of provider".into(),
@@ -1280,9 +1329,17 @@ impl Inner {
     }
 
     /// Makes the sign-in kept for `login_id` the sign-in of the provider `name` that was just
-    /// saved, and drops it whatever happens. The words of what went wrong, if anything did.
-    async fn keep_sign_in(&self, login_id: &OperationId, name: &str) -> Option<String> {
-        let held = self.drafts.get()?.take(login_id);
+    /// saved, and drops it whatever happens. Only what `checked` judged is taken. The words of
+    /// what went wrong, if anything did.
+    async fn keep_sign_in(
+        &self,
+        login_id: &OperationId,
+        name: &str,
+        checked: CheckedSignIn,
+    ) -> Option<String> {
+        let held = self.drafts.get()?.take_if(login_id, |held| {
+            held.method() == checked.method && held.target_account() == checked.account.as_deref()
+        });
         let lost = || Some(SIGN_IN_NOT_SAVED.to_owned());
         let Some(held) = held else {
             return lost();
@@ -1311,16 +1368,57 @@ impl Inner {
                 message: SIGN_IN_NOT_KEPT.into(),
             })?;
         let candidates = provider_models::candidates(operation_id, provider, models.into());
+        Ok(self.keep_candidates(candidates))
+    }
+
+    /// Keeps what a fetch found for as long as its operation is retained.
+    fn keep_candidates(&self, candidates: ProviderModelCandidates) -> Done {
         let mut state = lock(&self.state);
         let State {
             operations, found, ..
         } = &mut *state;
         found.retain(|kept| operations.get(&kept.operation_id).is_some());
         found.push(candidates);
-        Ok(Done {
+        Done {
             revision: None,
             message: None,
-        })
+        }
+    }
+
+    /// Ask the provider of a draft that holds its own sign-in for its models. The wait ends,
+    /// without an answer, once the host starts to stop.
+    async fn held_sign_in_models(
+        &self,
+        operation_id: OperationId,
+        provider: String,
+        key: &str,
+        store: Arc<dyn sandbox::CredentialStore>,
+    ) -> Result<Done, Failure> {
+        let stopping = || Failure {
+            code: ErrorCode::Draining,
+            message: "the core is stopping".into(),
+        };
+        let gate = self.tasks.producer_gate();
+        if gate.is_closed() {
+            return Err(stopping());
+        }
+        let profile = draft::held_codex_profile(key).ok_or_else(|| Failure {
+            code: ErrorCode::Internal,
+            message: "the provider could not be set up".into(),
+        })?;
+        let asked = (self.model_fetch.fetcher)(
+            provider.clone(),
+            profile,
+            draft::FetchCredential::Held(store),
+        );
+        let answer = tokio::select! {
+            biased;
+            () = auth::producers_closed(gate) => return Err(stopping()),
+            answer = tokio::time::timeout(self.model_fetch.timeout, asked) => answer,
+        };
+        let candidates =
+            provider_models::candidates(operation_id, provider, answered_models(answer)?);
+        Ok(self.keep_candidates(candidates))
     }
 
     /// Ask the provider for its models. The file is read once to take the
@@ -1331,11 +1429,19 @@ impl Inner {
         fetch: workbench_protocol::namespaces::settings::FetchProviderModels,
     ) -> Result<Done, Failure> {
         if let Some(login_id) = &fetch.sign_in {
-            return self.sign_in_models(
-                fetch.operation_id.clone(),
-                fetch.provider.clone(),
-                login_id,
-            );
+            let held = self.drafts.get().and_then(|drafts| {
+                drafts
+                    .with_held(login_id, |held| held.draft_credential())
+                    .flatten()
+            });
+            let (operation_id, provider) = (fetch.operation_id.clone(), fetch.provider.clone());
+            return match held {
+                Some((key, store)) => {
+                    self.held_sign_in_models(operation_id, provider, &key, store)
+                        .await
+                }
+                None => self.sign_in_models(operation_id, provider, login_id),
+            };
         }
         let store = self.store.clone();
         let (profile, credential, key) = match &fetch.draft {
@@ -1362,41 +1468,12 @@ impl Inner {
             }
         };
         let asked = (self.model_fetch.fetcher)(fetch.provider.clone(), profile, credential);
-        let found = match tokio::time::timeout(self.model_fetch.timeout, asked).await {
-            Ok(Ok(models)) => models,
-            Ok(Err(FetchFailure::Unsupported)) => {
-                return Err(Failure {
-                    code: ErrorCode::UnsupportedCapability,
-                    message: "this kind of provider cannot list its models".into(),
-                });
-            }
-            Ok(Err(FetchFailure::Failed(message))) => {
-                return Err(Failure {
-                    code: ErrorCode::Internal,
-                    message: sanitize(&message),
-                });
-            }
-            Err(_) => {
-                return Err(Failure {
-                    code: ErrorCode::Internal,
-                    message: "the provider did not answer in time".into(),
-                });
-            }
-        };
+        let found = answered_models(tokio::time::timeout(self.model_fetch.timeout, asked).await)?;
         let mut candidates = provider_models::candidates(fetch.operation_id, fetch.provider, found);
         if let Some(key) = &key {
             draft::without_key(&mut candidates, key);
         }
-        let mut state = lock(&self.state);
-        let State {
-            operations, found, ..
-        } = &mut *state;
-        found.retain(|kept| operations.get(&kept.operation_id).is_some());
-        found.push(candidates);
-        Ok(Done {
-            revision: None,
-            message: None,
-        })
+        Ok(self.keep_candidates(candidates))
     }
 
     /// Keeps what the provider save `id` did to the routes until its operation leaves the table.
@@ -1449,6 +1526,8 @@ impl Inner {
 
 #[cfg(test)]
 mod auto_apply_tests;
+#[cfg(test)]
+mod codex_sign_in_tests;
 #[cfg(test)]
 mod discord_tests;
 #[cfg(test)]

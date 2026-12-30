@@ -104,6 +104,8 @@ pub struct IssuerState {
     pub refresh_scope: Mutex<Option<String>>,
     pub omit_refresh_token: std::sync::atomic::AtomicBool,
     pub refresh_requests: Mutex<Vec<HashMap<String, String>>>,
+    /// Notified as each refresh request arrives.
+    pub refresh_arrived: tokio::sync::Notify,
     pub revoke_script: Mutex<VecDeque<u16>>,
     pub revoke_delay: Mutex<Duration>,
     pub revoke_requests: Mutex<Vec<HashMap<String, String>>>,
@@ -161,6 +163,7 @@ impl Issuer {
                     Some("refresh_token") => {
                         let presented = body.get("refresh_token").cloned().unwrap_or_default();
                         lock(&st.refresh_requests).push(body);
+                        st.refresh_arrived.notify_one();
                         if let Some((status, json)) = lock(&st.refresh_failure).clone() {
                             return ResponseTemplate::new(status).set_body_json(json);
                         }

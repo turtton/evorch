@@ -41,3 +41,12 @@ slow-timeout = { period = "2400s", terminate-after = 1, grace-period = "30s" }
 [profile.measure]
 inherits = "default"
 slow-timeout = { period = "1800s", terminate-after = 3, grace-period = "60s" }
+
+# The Codex callback listeners bind the two fixed loopback ports (1455, 1457), so the tests that
+# start a real Codex login run one at a time.
+[test-groups]
+codex-callback-ports = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(workbench-host) & (test(/^codex_draft_sign_in::/) | test(/provider_logins::tests::/))'
+test-group = 'codex-callback-ports'
