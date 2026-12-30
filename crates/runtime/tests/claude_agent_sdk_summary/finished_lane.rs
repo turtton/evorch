@@ -510,7 +510,9 @@ async fn a_lead_supplement_continues_a_finished_sdk_lane_root_once() {
 // When: the lead sends further inputs, and the user then presses Continue
 // Then: each lead input is refused with the fixed reason before it is reserved or received and
 //       nothing is sent; Continue continues the root from a summary and leaves the allowance
-//       used; its completed turn gives it back
+//       used; its completed turn gives it back. The new session got the accepted input and the
+//       Continue input but no refused one, under the current catalog, and the next turn reuses
+//       its input
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lead_input_does_not_continue_a_lane_root_twice_without_a_completed_turn() {
     const SPENT: &str = "Lane root not continued: a host summary already continued it once without its user's input and no turn has completed since, so a lead input does not start another; the user's message or Continue on the root continues it. Nothing was recorded or sent";
@@ -550,6 +552,7 @@ async fn a_lead_input_does_not_continue_a_lane_root_twice_without_a_completed_tu
     assert_eq!(report.status, event_bus::LaneStatus::Failed);
     assert!(report.summary.contains(SPENT), "{}", report.summary);
 
+    let start = lane.start();
     lane.rig.mock.hold_response(requests + 1);
     let mut events = lane.rig.bus.subscribe();
     assert_eq!(press_continue_on(&lane.rig.runtime, lane.root), None);
@@ -565,6 +568,16 @@ async fn a_lead_input_does_not_continue_a_lane_root_twice_without_a_completed_tu
     lane.rig.mock.release();
     until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
     assert!(!allowance_used(&lane.rig, lane.root), "its turn completed");
+
+    let texts = lane.assert_continued(&start, true).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(
+        occurrences(&texts, "SUPPLEMENT-TWO"),
+        0,
+        "a refused input was never received: {texts:?}"
+    );
+    assert_eq!(occurrences(&texts, CONTINUE_TEXT), 1, "{texts:?}");
+    assert!(texts.last().unwrap().ends_with(CONTINUE_TEXT), "{texts:?}");
 }
 
 // Given: the same, with a saved record that ends a turn the host proved complete

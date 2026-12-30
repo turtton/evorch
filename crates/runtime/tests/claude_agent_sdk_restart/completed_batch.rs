@@ -1915,11 +1915,14 @@ async fn after_a_core_restart_a_refused_completed_batch_has_no_grant_and_no_rest
 // Given: a run stopped after a finished tool batch, restarted cold and continued by one summary
 //        whose new turn makes a call
 // When: the core stops after that call's batch too, before its turn completed, and restarts again
-// Then: the second restart's summary is not refused either: it replaces the history once more,
-//       the allowance stays used until the turn completes, and the next request reuses its input
+// Then: the second restart's summary is not refused either: it replaces the history once more
+//       (the goal and the second checkpoint as its host input, the current catalog listed to its
+//       new session, its own call paired with its result), the allowance stays used until the
+//       turn completes, and the next request reuses its input
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_cold_restart_before_any_completed_turn_is_summarized_again() {
     let held = held().await;
+    let (first_call, original) = (held.call.clone(), held.original.clone());
     let hold = held.rig.executed.hold_at(2);
     let first = restart(held, How::Cold, Catalog::Same, Changes::default()).await;
     assert!(first.refusal.is_none(), "refused: {:?}", first.refusal);
@@ -1927,13 +1930,22 @@ async fn a_second_cold_restart_before_any_completed_turn_is_summarized_again() {
     hold.reached().await;
     let run = first.run;
     assert!(allowance_used(&first.rig, run));
-    let first_session = binding_of(&first.rig.copy_of(run).unwrap())["session_id"].clone();
+    let first_binding = binding_of(&first.rig.copy_of(run).unwrap());
+    let first_session = first_binding["session_id"].clone();
+    // The call of the first summary's session, which the second stop cuts before its answer.
+    let [second_call]: [String; 1] =
+        serde_json::from_value(first_binding["pending"].clone()).expect("one open call");
+    assert_ne!(second_call, first_call);
     let Restarted {
         rig,
         process,
         _keep,
+        old_tools,
+        old_input,
         ..
     } = first;
+    // What the run's first process last built: the instructions, settings and tools to keep.
+    let host_old = old_input.expect("the stopped process's last input was captured");
     drop(_keep);
     let last = rig.mock.requests().last().unwrap().clone();
     let sent_before = rig.mock.requests().len();
@@ -1966,6 +1978,8 @@ async fn a_second_cold_restart_before_any_completed_turn_is_summarized_again() {
         transition["reasons"],
         json!([How::Cold.reason(), "completed_batch", "compaction"])
     );
+    // B's call is held: what the host holds for B is read before the request after it.
+    let host_b = host_input(&again.process, run);
     after.release();
     until_phase(&mut again.events, run, AgentRunPhase::Waiting).await;
     assert!(!allowance_used(&again.rig, run), "the turn completed");
@@ -1973,6 +1987,122 @@ async fn a_second_cold_restart_before_any_completed_turn_is_summarized_again() {
     assert_eq!(requests.len(), sent_before + 2, "B and the step after it");
     let (b, continued) = (&requests[sent_before], &requests[sent_before + 1]);
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+
+    // B, written out from the fixture's own records: the goal, then the second checkpoint, whose
+    // result row is the call of the first summary's session and whose record of earlier calls is
+    // the call before the first restart.
+    let goal = r#"go [call-tool:read:{"path":"a.txt"}]"#;
+    let position = stored_result_position(&again, &second_call);
+    let earlier = earlier_calls_record(&stored_messages(again.rig.dir.path(), run), &second_call);
+    assert_eq!(
+        earlier.matches(&format!("呼出し=\"{first_call}\"")).count(),
+        1
+    );
+    let checkpoint_message = format!(
+        "[COMPACTION CHECKPOINT ckpt-{run}-1]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+         ### 1/1 呼出し=\"{second_call}\" 名前=\"read\" 結果=completed 対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={position})\n\
+         > contents of a.txt\n{earlier}"
+    );
+    assert_eq!(
+        host_first_input_texts(b),
+        [format!("{goal}\n\n{checkpoint_message}")]
+    );
+    assert!(pairing(b).is_empty(), "B holds no call of an old session");
+
+    // The host's own input of B, apart from the wire.
+    let split = |input: &runtime::quiesce::ProviderInput| {
+        input
+            .request
+            .messages
+            .iter()
+            .cloned()
+            .partition::<Vec<providers::Message>, _>(|message| {
+                message.role == providers::Role::System
+            })
+    };
+    let settings = |input: &runtime::quiesce::ProviderInput| {
+        let mut kept = input.clone();
+        kept.request.messages.clear();
+        kept.request.tools.clear();
+        kept
+    };
+    let user = |text: &str| providers::Message {
+        role: providers::Role::User,
+        content: vec![providers::ContentBlock::Text { text: text.into() }],
+    };
+    let (b_system, b_conversation) = split(&host_b);
+    assert_eq!(b_system, split(&host_old).0);
+    assert_eq!(b_conversation, [user(goal), user(&checkpoint_message)]);
+    assert_eq!(host_b.affinity_key, run.to_string());
+    assert_eq!(settings(&host_b), settings(&host_old));
+    assert_eq!(host_b.request.tools, old_tools, "the unchanged catalog");
+
+    // The catalog the new session's MCP server really listed, and the one on the wire.
+    let copy = again.rig.copy_of(run).expect("the run has a copy");
+    let new_dir = copy
+        .join("stage")
+        .join(binding["session_id"].as_str().unwrap());
+    let new_lists = mcp_lists(&new_dir);
+    assert!(
+        !new_lists.is_empty(),
+        "the new session's CLI listed the tools"
+    );
+    for list in &new_lists {
+        assert_eq!(list, &mcp_tools(&old_tools));
+    }
+    assert_eq!(wire_tools(b), wire_tools(&original));
+    assert_eq!(wire_tools(continued), wire_tools(&original));
+
+    // B's call is the new session's own, paired with its result on the wire, in the new
+    // session's MCP exchange and in the host's input of the request after B.
+    let [(made, wire_result)]: [(String, String); 1] = pairing(continued)
+        .try_into()
+        .expect("the wire holds B's one call and its result");
+    assert_eq!(wire_result, "contents of a.txt");
+    assert_eq!(original_calls(continued), std::slice::from_ref(&made));
+    assert!(made != first_call && made != second_call, "a new call");
+    let new_calls = observed(&new_dir, "mcp-calls.jsonl");
+    assert_eq!(
+        new_calls
+            .iter()
+            .map(|call| call["tool_use_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [made.as_str()]
+    );
+    assert_eq!(
+        answered_calls(&new_calls, &observed(&new_dir, "mcp-responses.jsonl")).len(),
+        1
+    );
+    let host_n = host_input(&again.process, run);
+    assert_eq!(host_n.affinity_key, host_b.affinity_key);
+    assert_eq!(settings(&host_n), settings(&host_b));
+    assert_eq!(host_n.request.tools, host_b.request.tools);
+    let kept = host_b.request.messages.len();
+    assert_eq!(host_n.request.messages[..kept], host_b.request.messages[..]);
+    assert_eq!(
+        host_n.request.messages[kept..],
+        [
+            providers::Message {
+                role: providers::Role::Assistant,
+                content: vec![providers::ContentBlock::ToolUse {
+                    id: made.clone(),
+                    name: "read".into(),
+                    input: json!({"path": "a.txt"}),
+                }],
+            },
+            providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::ToolResult {
+                    tool_call_id: made,
+                    content: vec![providers::ToolResultContent::Text {
+                        text: "contents of a.txt".into()
+                    }],
+                    is_error: false,
+                }],
+            },
+        ]
+    );
+
     assert_eq!(host_continuity_broken(b, continued), None);
     assert!(
         reuses_previous_input(b, continued),

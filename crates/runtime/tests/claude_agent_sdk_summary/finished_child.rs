@@ -342,9 +342,21 @@ async fn a_parents_second_send_is_refused_when_the_first_continuation_completed_
 
     // The parent waits and the child is inside its call: the next request is the child's.
     rig.mock.rate_limit_response(rig.mock.requests().len() + 1);
+    let mut audit = rig.bus.subscribe();
     hold.release();
     until_phase(&mut later, child, AgentRunPhase::Error).await;
     sdk::wait_retired().await;
+    let failures: Vec<_> = audit
+        .drain_pending_snapshot()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(event_bus::ProviderEvent::RequestFailed { failure, .. }) => {
+                Some(*failure)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures, [event_bus::ProviderFailureKind::RateLimited]);
     let requests = requests_of(&rig, CHILD);
     assert_eq!(requests.len(), start.requests + 2, "B and the refused step");
     let n = &requests[start.requests + 1];
