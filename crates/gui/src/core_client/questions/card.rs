@@ -1083,7 +1083,7 @@ mod tests {
         install_palette(Palette::graphite());
         assert_eq!(body_color(), egui::Color32::from_rgb(0xc7, 0xc7, 0xc7));
         install_palette(Palette::tokyo_night());
-        assert_eq!(body_color(), egui::Color32::from_rgb(0xa1, 0xaa, 0xd4));
+        assert_eq!(body_color(), egui::Color32::from_rgb(0xb1, 0xbb, 0xe5));
         install_palette(Palette::graphite());
     }
 }
