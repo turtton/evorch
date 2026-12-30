@@ -847,9 +847,25 @@ async fn conversation(seam: Option<(bool, usize)>) -> (String, usize) {
             },
         )
         .unwrap();
+    // The lead ends its turn here, so the lane's question reaches it one way only, by waking it.
+    // A running lead gets it from a delivery task, in a request that differs from run to run.
+    h.idle(turn).await;
     let lane_turn = h.turn(lane.root_run_id).await;
-    let (lane_turn, inner) = message_from_child(&mut h, lane_turn).await;
+    // The child stays in its turn: its completion would reach the lane root at a time that
+    // differs from run to run, and this test compares everything the models are sent.
+    lane_turn.tool("delegate-lane", "delegate", delegate(true));
+    let inner_turn = h.child_turn(lane.root_run_id).await;
+    let inner = inner_turn.run;
+    let lane_turn = h.turn(lane.root_run_id).await;
+    inner_turn.tool(
+        "send-lane",
+        "send",
+        note(lane.root_run_id, "a note from the lane's child"),
+    );
+    let inner_turn = h.turn(inner).await;
+    let (lane_turn, _) = h.ok(lane_turn, "inbox", json!({})).await;
     let (lane_turn, _) = h.ask(lane_turn).await;
+    let turn = h.turn(lead).await;
     let (turn, _) = h.ok(turn, "lane_questions", json!({})).await;
     let shown = result_of(&turn.messages, &format!("call-{}", h.calls()));
     let page: Value = serde_json::from_str(&shown.1).unwrap();
@@ -869,7 +885,7 @@ async fn conversation(seam: Option<(bool, usize)>) -> (String, usize) {
             }),
         )
         .await;
-    drop((child, lane_turn, turn));
+    drop((child, inner_turn, lane_turn, turn));
 
     let wake_rows = h
         .column("SELECT first_question_id FROM user_question_wake")
