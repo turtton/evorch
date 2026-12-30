@@ -256,7 +256,7 @@ fn per_run_metadata_and_utf8_byte_limits_are_enforced() {
         ))
     ));
     let mut q = question(99);
-    q.group_title = "界".repeat(683);
+    q.group_title = "界".repeat(1366);
     assert!(storage.handle().create_user_question(&q).is_err());
     q.group_title = "scope".into();
     q.root_name = "x".repeat(1025);

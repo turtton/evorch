@@ -62,9 +62,9 @@ pub(super) struct GroupAnswerArg {
     answer: String,
 }
 pub(super) const MAX_QUESTIONS: usize = 5;
-pub(super) const MAX_TITLE_BYTES: usize = 2048;
+pub(super) const MAX_TITLE_BYTES: usize = 4096;
 pub(super) const MAX_HEADING_BYTES: usize = 128;
-pub(super) const MAX_BODY_BYTES: usize = 2048;
+pub(super) const MAX_BODY_BYTES: usize = 4096;
 pub(super) const MAX_OPTIONS: usize = 3;
 pub(super) const MAX_OPTION_BYTES: usize = 256;
 
@@ -389,9 +389,9 @@ mod batch_tests {
 
     #[test]
     fn accepts_five_questions_at_the_byte_limits_and_defaults_to_blocking() {
-        let title = "界".repeat(682) + "ab";
+        let title = "界".repeat(1365) + "a";
         let heading = "界".repeat(42) + "ab";
-        let body = "界".repeat(682) + "ab";
+        let body = "界".repeat(1365) + "a";
         let option = "界".repeat(85) + "a";
         let args = parse_batch(json!({"title": title, "questions": [
             {"heading": heading, "body": body, "options": [option, "B", "C"]},
@@ -401,13 +401,34 @@ mod batch_tests {
             question(json!({}))
         ]}))
         .unwrap();
-        assert_eq!(args.0.title.len(), 2048);
+        assert_eq!(args.0.title.len(), 4096);
         assert_eq!(args.0.questions.len(), 5);
         assert_eq!(args.0.questions[0].heading.len(), 128);
-        assert_eq!(args.0.questions[0].body.len(), 2048);
+        assert_eq!(args.0.questions[0].body.len(), 4096);
         assert_eq!(args.0.questions[0].options[0].len(), 256);
         assert!(args.0.questions[0].blocking);
         assert!(!args.0.questions[2].blocking);
+    }
+
+    #[test]
+    fn title_and_body_accept_exactly_4096_bytes_and_refuse_one_more() {
+        for exact in ["x".repeat(4096), "界".repeat(1365) + "a"] {
+            assert_eq!(exact.len(), 4096);
+            let over = format!("{exact}a");
+            let ask = |title: &str, body: &str| {
+                parse_batch(json!({"title":title,"questions":[question(json!({"body":body}))]}))
+                    .map(drop)
+            };
+            assert_eq!(ask(&exact, &exact), Ok(()));
+            assert_eq!(
+                ask(&over, "b"),
+                Err("title must be nonblank and at most 4096 UTF-8 bytes".into())
+            );
+            assert_eq!(
+                ask("t", &over),
+                Err("question 1: body must be nonblank and at most 4096 UTF-8 bytes".into())
+            );
+        }
     }
 
     #[test]
@@ -423,7 +444,7 @@ mod batch_tests {
         ] {
             assert!(parse_batch(input.clone()).is_err(), "accepted {input}");
         }
-        for bad_title in [json!(" \u{3000}"), json!("界".repeat(683))] {
+        for bad_title in [json!(" \u{3000}"), json!("界".repeat(1366))] {
             assert!(
                 parse_batch(json!({"title":bad_title,"questions":[question(json!({}))]})).is_err()
             );
@@ -432,7 +453,7 @@ mod batch_tests {
             json!({"heading":" \u{3000}"}),
             json!({"heading":"界".repeat(43)}),
             json!({"body":" "}),
-            json!({"body":"界".repeat(683)}),
+            json!({"body":"界".repeat(1366)}),
             json!({"options":["界".repeat(86)]}),
             json!({"options":["A", "B", "C", "D"]}),
             json!({"options":[" \t"]}),

@@ -200,10 +200,10 @@ pub(super) fn validate_group(questions: &[UserQuestion]) -> Result<(), StorageEr
     if questions.len() > 5
         || first.group_size as usize != questions.len()
         || first.group_title.trim().is_empty()
-        || first.group_title.len() > 2048
+        || first.group_title.len() > 4096
     {
         return Err(invalid(
-            "a question group has 1..5 questions and a title of 1..2048 bytes",
+            "a question group has 1..5 questions and a title of 1..4096 bytes",
         ));
     }
     for (slot, question) in questions.iter().enumerate() {
@@ -231,7 +231,7 @@ pub(super) fn prepare(question: &UserQuestion) -> Result<String, StorageError> {
         || question.heading.trim().is_empty()
         || question.heading.len() > 128
         || question.body.trim().is_empty()
-        || question.body.len() > 2048
+        || question.body.len() > 4096
         || question.options.len() > 3
         || question
             .options
@@ -242,7 +242,7 @@ pub(super) fn prepare(question: &UserQuestion) -> Result<String, StorageError> {
         || question.cancelled
     {
         return Err(invalid(
-            "invalid question: heading 1..128 and body 1..2048 bytes, at most 3 options of 1..256 bytes",
+            "invalid question: heading 1..128 and body 1..4096 bytes, at most 3 options of 1..256 bytes",
         ));
     }
     let payload = serde_json::to_string(question).map_err(|e| invalid(&e.to_string()))?;

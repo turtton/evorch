@@ -1,7 +1,8 @@
 //! Every effective catalog that carries `ask_user`, read from real requests: each role as a
 //! conversation root and as a delegated child, and the Orchestrator as a lane root. Each is
 //! compared with what the build before the typed refs sent (`predecessor-ask-user-catalogs.json`):
-//! the same names in the same order, only `ask_user` changed.
+//! the same names in the same order; only `ask_user` changed, plus the page size that
+//! `lane_questions` states.
 use super::*;
 use providers::ToolSpec;
 use providers::provider::claude_agent_sdk::effective_catalog_digest;
@@ -142,10 +143,22 @@ async fn every_ask_user_catalog_differs_only_in_ask_user() {
         let new_digest = effective_catalog_digest(tools);
         println!("{key}: {old_digest} -> {new_digest}");
         assert_ne!(new_digest, old_digest, "{key}");
+        // The question page grew since that build, so `lane_questions` now states its new size.
+        let mut before_page = tools.clone();
+        for tool in before_page
+            .iter_mut()
+            .filter(|t| t.name == "lane_questions")
+        {
+            let old = tool
+                .description
+                .replacen("20 entries/24 KiB", "20 entries/16 KiB", 1);
+            assert_ne!(old, tool.description, "{key}");
+            tool.description = old;
+        }
         assert_eq!(
-            effective_catalog_digest(&ask_user_refs::old_tools(tools)),
+            effective_catalog_digest(&ask_user_refs::old_tools(&before_page)),
             old_digest,
-            "{key}: only ask_user differs"
+            "{key}: nothing else differs"
         );
     }
 }

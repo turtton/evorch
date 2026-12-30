@@ -29,7 +29,7 @@ pub const LANE_REF_MAX_BYTES: usize = 256;
 /// Largest reason code, in UTF-8 bytes.
 pub const LANE_REASON_CODE_MAX_BYTES: usize = 64;
 /// Largest objective of a brief, in UTF-8 bytes.
-pub const LANE_OBJECTIVE_MAX_BYTES: usize = 2048;
+pub const LANE_OBJECTIVE_MAX_BYTES: usize = 4096;
 /// Inputs can carry longer evidence context than the brief's authored output lists.
 /// This separate budget is measured in UTF-8 bytes.
 pub const LANE_BRIEF_INPUT_MAX_BYTES: usize = 4096;
@@ -1134,6 +1134,27 @@ mod tests {
             too_many.validate().unwrap_err().kind,
             LaneValidationKind::TooMany { .. }
         ));
+    }
+
+    #[test]
+    fn brief_objective_accepts_4096_bytes_and_refuses_4097() {
+        for exact in ["x".repeat(4096), "あ".repeat(1365) + "a"] {
+            assert_eq!(exact.len(), LANE_OBJECTIVE_MAX_BYTES);
+            let mut brief = brief();
+            brief.objective = exact;
+            assert_eq!(brief.validate(), Ok(()));
+
+            brief.objective.push('a');
+            let error = brief.validate().unwrap_err();
+            assert_eq!(error.field, "objective");
+            assert_eq!(
+                error.kind,
+                LaneValidationKind::TooLarge {
+                    max: LANE_OBJECTIVE_MAX_BYTES,
+                    actual: LANE_OBJECTIVE_MAX_BYTES + 1,
+                }
+            );
+        }
     }
 
     #[test]

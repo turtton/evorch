@@ -618,7 +618,7 @@ fn escaped_question_at_page_bytes(mut question: UserQuestion, bytes: usize) -> U
     });
     question.management_revision = Some(1);
     question.routing_revision = 1;
-    question.body = format!("Q{}", "x".repeat(2047));
+    question.body = format!("Q{}", "x".repeat(4095));
     question.options = vec![format!("A{}", "x".repeat(255)); 3];
     let base = serde_json::to_vec(&(Vec::<UserQuestion>::new(), &question))
         .unwrap()
@@ -626,16 +626,16 @@ fn escaped_question_at_page_bytes(mut question: UserQuestion, bytes: usize) -> U
     let extra = bytes.checked_sub(base).unwrap();
     let controls = extra / 5;
     let quotes = extra % 5;
-    let mut fields = vec!['x'; 2047 + 3 * 255];
+    let mut fields = vec!['x'; 4095 + 3 * 255];
     assert!(controls + quotes <= fields.len());
     fields[..controls].fill('\0');
     fields[controls..controls + quotes].fill('"');
-    question.body = format!("Q{}", fields[..2047].iter().collect::<String>());
-    question.options = fields[2047..]
+    question.body = format!("Q{}", fields[..4095].iter().collect::<String>());
+    question.options = fields[4095..]
         .chunks(255)
         .map(|chars| format!("A{}", chars.iter().collect::<String>()))
         .collect();
-    assert_eq!(question.body.len(), 2048);
+    assert_eq!(question.body.len(), 4096);
     assert!(question.options.iter().all(|s| s.len() == 256));
     assert_eq!(
         serde_json::to_vec(&(Vec::<UserQuestion>::new(), &question))
@@ -655,7 +655,7 @@ async fn escaped_questions_stay_listable_through_inheritance_and_reject_oversize
         .runtime
         .request_user_question(lane.root_run_id, "template?".into(), vec![], false)
         .unwrap();
-    let page_budget = storage::lane_delivery::LANE_DELIVERY_PAGE_BYTES - 1024;
+    let page_budget = storage::lane_delivery::LANE_QUESTIONS_PAGE_BYTES - 1024;
     let boundary = escaped_question_at_page_bytes(template.clone(), page_budget);
     let accepted = created_group(ask_boundary(&f, lane.root_run_id, boundary, false).unwrap());
     assert_eq!(
@@ -667,7 +667,10 @@ async fn escaped_questions_stay_listable_through_inheritance_and_reject_oversize
     let page = f.runtime.list_lane_questions(lead, None).unwrap();
     assert_eq!(page.questions.len(), 1);
     assert_eq!(page.questions[0].id, accepted.id);
-    assert!(serde_json::to_vec(&page).unwrap().len() <= 16384);
+    assert!(
+        serde_json::to_vec(&page).unwrap().len()
+            <= storage::lane_delivery::LANE_QUESTIONS_PAGE_BYTES
+    );
     f.db.handle()
         .bind_user_questions(
             &lane.root_run_id.to_string(),
@@ -702,7 +705,7 @@ async fn escaped_questions_stay_listable_through_inheritance_and_reject_oversize
     let error = ask_boundary(&f, lane.root_run_id, excess, false).unwrap_err();
     assert!(error.contains("question_exceeds_page_bytes"));
     let mut worst = template.clone();
-    worst.body = format!("Q{}", "\0".repeat(2047));
+    worst.body = format!("Q{}", "\0".repeat(4095));
     worst.options = vec![format!("A{}", "\0".repeat(255)); 3];
     let error = ask_boundary(&f, lane.root_run_id, worst, true).unwrap_err();
     assert!(error.contains("question_exceeds_page_bytes"));

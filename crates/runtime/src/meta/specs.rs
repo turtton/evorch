@@ -329,12 +329,12 @@ pub(super) fn ask_user(name: &str) -> ToolSpec {
         name,
         "Ask every related scope question you have in ONE call: send related questions together, never one call per question. title states the purpose and background of the whole group. Write each question so it can be understood by reading that question alone: heading is its short label, body the complete question. The answers to a group arrive together, once every question has one. Each result identifies its responder: the user, your Orchestrator parent, or your bound lane lead. Answers clarify the task, not execution permissions. Continue independent work; answers arrive automatically. Finish requires observing every blocking answer. If capacity is blocked, none are created; do not retry automatically. Write natural language as the Unicode characters themselves; do not put JSON escapes such as \\uXXXX inside string values. refs name up to 8 things of this conversation or of a lane it manages (a pull request only through this conversation's own link); a ref is not a permission. Resolved refs are shown to the person with the questions and are not added to question or delivery tool results. supersedes replaces an unanswered group of this conversation, which closes without an answer (cancelled:true), and the new group starts empty. Only a conversation or lane root may use refs, and a lane root may not use supersedes (lane-routed groups are never replaced).",
         json!({
-            "title":{"type":"string","minLength":1,"maxLength":MAX_TITLE_BYTES,"description":"Nonblank; up to 2048 UTF-8 bytes. What the whole group is for."},
+            "title":{"type":"string","minLength":1,"maxLength":MAX_TITLE_BYTES,"description":"Nonblank; up to 4096 UTF-8 bytes. What the whole group is for."},
             "questions":{"type":"array","minItems":1,"maxItems":MAX_QUESTIONS,"items":{
                 "type":"object",
                 "properties":{
                     "heading":{"type":"string","minLength":1,"maxLength":MAX_HEADING_BYTES,"description":"Nonblank; up to 128 UTF-8 bytes."},
-                    "body":{"type":"string","minLength":1,"maxLength":MAX_BODY_BYTES,"description":"Nonblank; up to 2048 UTF-8 bytes. Complete on its own."},
+                    "body":{"type":"string","minLength":1,"maxLength":MAX_BODY_BYTES,"description":"Nonblank; up to 4096 UTF-8 bytes. Complete on its own."},
                     "options":{"type":"array","maxItems":MAX_OPTIONS,"items":{"type":"string","minLength":1,"maxLength":MAX_OPTION_BYTES,"description":"Nonblank; up to 256 UTF-8 bytes."}},
                     "blocking":{"type":"boolean","default":true}
                 },

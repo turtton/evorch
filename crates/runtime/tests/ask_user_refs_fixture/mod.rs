@@ -1,6 +1,6 @@
-//! `ask_user` as the typed refs change defines it, written out here and never read from the
-//! build under test, and the recorded definition of the build before it. The native and the
-//! Claude Agent SDK harnesses share it.
+//! `ask_user` as the typed refs change defines it, with the title and body limits raised since to
+//! 4,096 bytes, written out here and never read from the build under test, and the recorded
+//! definition of the build before it. The native and the Claude Agent SDK harnesses share it.
 use providers::ToolSpec;
 use serde_json::{Value, json};
 
@@ -10,12 +10,12 @@ pub fn new_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "title": {"type": "string", "minLength": 1, "maxLength": 2048, "description": "Nonblank; up to 2048 UTF-8 bytes. What the whole group is for."},
+            "title": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "Nonblank; up to 4096 UTF-8 bytes. What the whole group is for."},
             "questions": {"type": "array", "minItems": 1, "maxItems": 5, "items": {
                 "type": "object",
                 "properties": {
                     "heading": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Nonblank; up to 128 UTF-8 bytes."},
-                    "body": {"type": "string", "minLength": 1, "maxLength": 2048, "description": "Nonblank; up to 2048 UTF-8 bytes. Complete on its own."},
+                    "body": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "Nonblank; up to 4096 UTF-8 bytes. Complete on its own."},
                     "options": {"type": "array", "maxItems": 3, "items": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Nonblank; up to 256 UTF-8 bytes."}},
                     "blocking": {"type": "boolean", "default": true}
                 },

@@ -816,3 +816,132 @@ async fn user_answer_reference() {
     f.runtime.cancel(lane.root_run_id).unwrap();
     f.runtime.wait(lane.root_run_id).await.unwrap();
 }
+
+// Given: a lane asking five questions at every `ask_user` limit, each byte of their texts
+//        escaping to two bytes in JSON
+// When: its lead receives the notice and pages through `lane_questions`
+// Then: the notice is the summary of the group, and the pages return every question whole
+#[tokio::test]
+async fn a_group_at_the_limits_is_summarized_and_read_whole_through_lane_questions() {
+    let mut f = Fixture::new();
+    let (lead, _host) = f.lead().await;
+    let lane = f.lane(lead, "max-group").await;
+    let title = "\"".repeat(4096);
+    let heading = "\"".repeat(128);
+    let body = "\"".repeat(4096);
+    let option = "\"".repeat(256);
+    let prompt =
+        serde_json::json!({"heading":heading,"body":body,"options":[option,option,option]});
+    f.model.next_tools.lock().unwrap().insert(
+        lane.root_run_id.to_string(),
+        ContentBlock::ToolUse {
+            id: "ask-max".into(),
+            name: "ask_user".into(),
+            input: serde_json::json!({"title":title,"questions":vec![prompt; 5]}),
+        },
+    );
+    f.runtime
+        .send_message(lane.root_run_id, "ask the managing lead".into())
+        .unwrap();
+    f.phase(lane.root_run_id, AgentRunPhase::Waiting).await;
+    f.runtime.drive_pending_lane_deliveries().await.unwrap();
+
+    // The notice reaches the lead by a delivery of its own; each of its turns ends in Waiting.
+    let group_line = |f: &Fixture| {
+        f.model
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } if text.starts_with(LANE_NOTICE_HEADER) => Some(text),
+                _ => None,
+            })
+            .flat_map(|text| text.lines())
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|line| line.get("question_group").is_some())
+    };
+    let summary = loop {
+        if let Some(line) = group_line(&f) {
+            break line["question_group"].clone();
+        }
+        f.phase(lead, AgentRunPhase::Waiting).await;
+    };
+    assert_eq!(
+        summary["truncated"],
+        "bodies and options omitted; read lane_questions"
+    );
+    assert_eq!(summary["questions"].as_array().unwrap().len(), 5);
+    assert!(summary["questions"][0].get("body").is_none());
+
+    let result_of = |f: &Fixture, call: &str| -> Option<serde_json::Value> {
+        f.model
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .flat_map(|m| &m.content)
+            .find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } if tool_call_id == call => content.iter().find_map(|part| match part {
+                    providers::ToolResultContent::Text { text } => Some(text.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .map(|text| serde_json::from_str(&text).unwrap())
+    };
+    let mut read = Vec::new();
+    let mut cursor: Option<String> = None;
+    for page in 0.. {
+        assert!(page < 5, "five questions take at most five pages");
+        let call = format!("page-{page}");
+        f.model.next_tools.lock().unwrap().insert(
+            lead.to_string(),
+            ContentBlock::ToolUse {
+                id: call.clone(),
+                name: "lane_questions".into(),
+                input: cursor.as_ref().map_or_else(
+                    || serde_json::json!({}),
+                    |cursor| serde_json::json!({"cursor":cursor}),
+                ),
+            },
+        );
+        f.runtime
+            .send_message(lead, "read the questions".into())
+            .unwrap();
+        let result = loop {
+            f.phase(lead, AgentRunPhase::Waiting).await;
+            if let Some(result) = result_of(&f, &call) {
+                break result;
+            }
+        };
+        read.extend(result["questions"].as_array().unwrap().clone());
+        cursor = result["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    read.sort_by_key(|q| q["group_index"].as_u64());
+    assert_eq!(read.len(), 5);
+    for (index, question) in read.iter().enumerate() {
+        assert_eq!(question["group_index"], index);
+        assert_eq!(question["group_title"], title);
+        assert_eq!(question["heading"], heading);
+        assert_eq!(question["body"], body);
+        assert_eq!(
+            question["options"],
+            serde_json::json!([option, option, option])
+        );
+    }
+    for root in [lead, lane.root_run_id] {
+        f.runtime.cancel(root).unwrap();
+        f.runtime.wait(root).await.unwrap();
+    }
+}

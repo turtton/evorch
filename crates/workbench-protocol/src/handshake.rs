@@ -192,7 +192,9 @@ impl ProtocolVersion {
     /// Version 79 adds `QuestionGroupContextView::refs`/`unreadable_refs` (`QuestionRefView`, `QuestionRefClaim`,
     /// `QuestionRefOrigin`), the `RefResolution` variants `lane_report`, `plan_task`, `run`, and
     /// `QuestionGroupInfo::superseded_by`/`replaces`; an earlier peer cannot decode them (it denies unknown fields).
-    pub const CURRENT: Self = Self(79);
+    /// Version 80 raises the bounds of a question view's group title and body to 4,096 bytes, which
+    /// an earlier peer refuses (its bound is 2,048 bytes).
+    pub const CURRENT: Self = Self(80);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

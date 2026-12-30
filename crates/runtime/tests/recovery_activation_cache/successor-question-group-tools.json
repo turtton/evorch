@@ -110,7 +110,7 @@
   },
   {
     "name": "lane_questions",
-    "description": "List unanswered lead-addressed questions from currently managed lanes, at most 20 entries/16 KiB. Each entry carries group_id, group_title, group_index and group_size of its ask_user call: decide a group as a whole with lane_answer, though a large group may continue on the next page. unreadable_pending (first page only) lists lanes whose pending questions were stored before groups and can no longer be read or answered; ask those lanes to ask again. Independent of this run's user_answers and finish gate. Continue with next_cursor; stale_cursor requires a fresh listing. Each page rechecks management. Do not poll.",
+    "description": "List unanswered lead-addressed questions from currently managed lanes, at most 20 entries/24 KiB. Each entry carries group_id, group_title, group_index and group_size of its ask_user call: decide a group as a whole with lane_answer, though a large group may continue on the next page. unreadable_pending (first page only) lists lanes whose pending questions were stored before groups and can no longer be read or answered; ask those lanes to ask again. Independent of this run's user_answers and finish gate. Continue with next_cursor; stale_cursor requires a fresh listing. Each page rechecks management. Do not poll.",
     "codex_nullable_closed_v1": true,
     "input_schema": {
       "additionalProperties": false,

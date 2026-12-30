@@ -428,14 +428,14 @@ fn move_at_the_page_limit(extras: Option<AskExtras>) -> String {
             [],
         )
         .unwrap();
-    let limit = LANE_DELIVERY_PAGE_BYTES - 1024;
+    let limit = LANE_QUESTIONS_PAGE_BYTES - 1024;
     let prompt = |body: &str| QuestionPrompt {
         heading: "h".into(),
         body: body.into(),
         options: vec!["\u{1}".repeat(256); 3],
         blocking: true,
     };
-    let body = "\u{1}".repeat(1600);
+    let body = "\u{1}".repeat(2965);
     let size = |root_name: &str| {
         let mut q =
             UserQuestion::new_group("big", "run", "run", root_name, "t", 0, vec![prompt(&body)])

@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
 
 pub const LANE_DELIVERY_PAGE_MAX: usize = 20;
 pub const LANE_DELIVERY_PAGE_BYTES: usize = 16 * 1024;
+/// Most bytes of one `lane_questions` page. It is larger than a delivery page so that one
+/// question at the `ask_user` limits still fits a page of its own when every byte of its
+/// texts takes two bytes in JSON (quotes, backslashes, newlines): about 20 KiB. A page keeps
+/// 1 KiB of headroom. A group too large for its notice is summarized there and read here.
+pub const LANE_QUESTIONS_PAGE_BYTES: usize = 24 * 1024;
 /// Reserve the batch header, conditional headers and separators independently of
 /// the JSON references. This retains the original reference budget for PR notices. The
 /// reserve also holds the decode flag ([`LANE_REPORT_DECODE_MARK`]) every reference of a page

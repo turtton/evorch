@@ -399,13 +399,13 @@ fn japanese_title(head: &str, len: usize, end: &str) -> String {
 }
 
 // Given: questions whose titles are mostly Japanese and 1,025 bytes (one past the old cut) and
-//        2,048 bytes (the maximum) long, with the identifying words last, as the core's view
+//        4,096 bytes (the maximum) long, with the identifying words last, as the core's view
 //        carries them (decoded, validated, taken in as a snapshot)
 // When: the card is read to its end
 // Then: the title shown is the whole title and its last word comes into view above the composer
 #[test]
 fn a_japanese_title_of_the_maximum_length_reaches_the_screen_to_its_end() {
-    for len in [1025, 2048] {
+    for len in [1025, 4096] {
         let end = format!("END-{len}");
         let title = japanese_title("見出し", len, &end);
         let sent = question("q-max", &title, &[], 1);
@@ -1607,6 +1607,60 @@ fn unreadable_lane_reports_are_warned_once_and_the_question_stays_answerable() {
     }
     screen.answer_slot(0, "Production");
     screen.harness.get_by_label_contains("1/3 answers ready");
+}
+
+// Given: a group of five questions whose title and bodies are Japanese and at the 4,096-byte
+//        maximum, as the core's views carry them
+// When: each question's tab is opened and its card read to the end
+// Then: the title and that body are shown whole, and the end of the body comes into view above
+//       the composer
+#[test]
+fn a_group_at_the_maximum_length_is_shown_whole() {
+    let title = japanese_title("見出し", 4096, "TITLE");
+    let bodies: Vec<_> = (0..5)
+        .map(|i| japanese_title("本文", 4096, &format!("BODY-{i}")))
+        .collect();
+    let mut screen = screen_asking(egui::vec2(900.0, 700.0), vec![]);
+    for (index, body) in bodies.iter().enumerate() {
+        let mut sent = question(&format!("q-{index}"), body, &[], index as u64 + 1);
+        sent.group.id = QuestionGroupId::new("qgroup-max").unwrap();
+        sent.group.title = title.clone();
+        sent.group.index = index as u32;
+        sent.group.size = 5;
+        sent.heading = format!("Part {index}");
+        sent.validate().unwrap();
+        screen
+            .shared
+            .lock()
+            .unwrap()
+            .cache
+            .snapshot(SnapshotItem::Question(sent));
+    }
+    screen.harness.run_steps(3);
+    for (index, body) in bodies.iter().enumerate() {
+        // The tabs scroll with the card, so the next one is out of sight: activate it directly.
+        screen.dock_node(&format!("Part {index}")).click_accesskit();
+        screen.harness.run_steps(3);
+        let composer = screen.composer_top();
+        let dock_top = screen.harness.get_by_label("Question for you").rect().min.y;
+        for (end, whole) in [("TITLE", &title), (&format!("BODY-{index}"), body)] {
+            let shown = screen.dock_node(end);
+            let text = shown.accesskit_node().label().or_else(|| shown.value());
+            assert_eq!(text.as_deref(), Some(whole.as_str()), "{end} is cut");
+        }
+        let end = format!("BODY-{index}");
+        let mut reached = false;
+        for _ in 0..60 {
+            let rect = screen.dock_node(&end).rect();
+            if rect.max.y > dock_top + 4.0 && rect.max.y <= composer {
+                reached = true;
+                break;
+            }
+            screen.dock_node("Send answers").scroll_down();
+            screen.harness.run_steps(3);
+        }
+        assert!(reached, "the end of body {index} never came into view");
+    }
 }
 
 // Given: a card that asked for its context, and a client queue of one action
