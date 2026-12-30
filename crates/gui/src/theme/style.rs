@@ -214,8 +214,27 @@ impl egui::theme::StyleProvider<egui::widget_style::TextEditStyle> for TextField
     }
 }
 
+/// egui's checkbox with a border that shows against the ground and the box's own fill. `BORDER`,
+/// which every other widget keeps, is a decorative line and nearly the colour of both. A pressed or
+/// focused checkbox keeps its accent border.
+struct CheckboxBorderStyle;
+
+impl egui::theme::StyleProvider<egui::widget_style::CheckboxStyle> for CheckboxBorderStyle {
+    fn style(
+        &mut self,
+        args: &egui::widget_style::StyleArgs<'_>,
+    ) -> egui::widget_style::CheckboxStyle {
+        let mut style: egui::widget_style::CheckboxStyle = egui::theme::DefaultStyle.style(args);
+        if args.state != egui::widget_style::WidgetState::Active {
+            style.checkbox_frame.stroke.color = args.style.visuals.weak_text_color();
+        }
+        style
+    }
+}
+
 pub fn install_preset(ctx: &egui::Context, preset: ThemePreset) {
     ctx.replace_widget_theme::<egui::widget_style::TextEditStyle>(TextFieldStyle);
+    ctx.replace_widget_theme::<egui::widget_style::CheckboxStyle>(CheckboxBorderStyle);
     install_palette(preset.palette());
     ctx.set_theme(ThemePreference::Dark);
     ctx.set_style_of(Theme::Dark, style_for(preset));
@@ -401,6 +420,57 @@ mod tests {
         let chip = p.SURFACE.blend(p.TEXT_MUTED.gamma_multiply(0.18));
         let ratio = contrast_ratio(p.TEXT_MUTED, chip);
         assert!(ratio >= 4.5, "TEXT_MUTED on its own tint: {ratio}");
+    }
+
+    // Given: every preset, and an unchecked checkbox at rest, hovered and focused
+    // Then: the border egui paints reaches 3:1 (WCAG non-text contrast) on the box's own fill and
+    // on every ground a checkbox can stand on
+    #[test]
+    fn an_unchecked_checkbox_border_reaches_three_to_one_in_every_preset() {
+        use egui_kittest::kittest::Queryable as _;
+        for preset in ThemePreset::ALL {
+            let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
+                .build_ui(move |ui| {
+                    install_preset(ui.ctx(), preset);
+                    ui.checkbox(&mut false, "Unchecked");
+                });
+            let p = preset.palette();
+            for state in ["at rest", "hovered", "focused"] {
+                match state {
+                    "hovered" => harness.get_by_label("Unchecked").hover(),
+                    "focused" => harness.get_by_label("Unchecked").focus(),
+                    _ => {}
+                }
+                harness.run_steps(3);
+                let boxes: Vec<_> = harness
+                    .output()
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect) if !rect.stroke.is_empty() => Some(rect),
+                        _ => None,
+                    })
+                    .collect();
+                let [checkbox] = boxes[..] else {
+                    panic!("{preset:?} {state}: one bordered box, not {boxes:?}");
+                };
+                for (ground, fill) in [
+                    ("its fill", checkbox.fill),
+                    ("CANVAS", p.CANVAS),
+                    ("SURFACE", p.SURFACE),
+                    ("SURFACE_RAISED", p.SURFACE_RAISED),
+                    ("OVERLAY", p.OVERLAY),
+                    ("INPUT", p.INPUT),
+                    ("HOVER_ROW", p.HOVER_ROW),
+                    ("ACTIVE_ROW", p.ACTIVE_ROW),
+                    ("SELECTED_ROW", p.SELECTED_ROW),
+                ] {
+                    let ratio = contrast_ratio(checkbox.stroke.color, fill);
+                    assert!(ratio >= 3.0, "{preset:?} {state} on {ground}: {ratio}");
+                }
+            }
+        }
     }
 
     fn contrast_ratio(foreground: Color32, background: Color32) -> f32 {
