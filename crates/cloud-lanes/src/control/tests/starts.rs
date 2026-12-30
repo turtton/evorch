@@ -1,6 +1,6 @@
 //! What an open and a wake send, and what they refuse (S17 to S19, S21, S22 and S31).
 
-use cloud::{Capability, CloudError, Op};
+use cloud::{Capability, CloudError, EnvironmentName, Op};
 use config::CloudAtCap;
 use storage::cloud_ledger::{EndCause, ProviderTag};
 
@@ -470,6 +470,9 @@ fn random_names_keep_their_prefix() {
         assert_eq!(drawn.as_str().len(), "ev-install-".len() + 16);
     }
     assert_ne!(first, second);
+    assert!(names.is_ours(&first));
+    let other = EnvironmentName::new("ev-other-env").unwrap();
+    assert!(!names.is_ours(&other));
     assert!(RandomNames::new("Ev-").is_err());
     assert!(RandomNames::new("").is_err());
     assert!(RandomNames::new("a".repeat(48)).is_err());
