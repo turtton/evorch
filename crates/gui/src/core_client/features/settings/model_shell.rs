@@ -87,28 +87,34 @@ impl SettingsFeature {
             ModalPart::NavFooter => {
                 reload = nav_footer(ui, snapshot.as_ref(), busy);
             }
-            ModalPart::Body { height } => match tab {
-                SettingsTab::Providers => {
-                    if self.showing_initial_review() {
-                        self.initial_review_body(ui, height, ctx.connected());
-                    } else {
-                        let top = ui.cursor().min.y;
-                        if !self.setup.open {
-                            initial_action = self.initial_offer_ui(ui, !busy && ctx.connected());
+            ModalPart::Body { height } => {
+                let above = ui.cursor().min.y;
+                self.snapshot_failure(ui);
+                let height = (height - (ui.cursor().min.y - above)).max(0.0);
+                match tab {
+                    SettingsTab::Providers => {
+                        if self.showing_initial_review() {
+                            self.initial_review_body(ui, height, ctx.connected());
+                        } else {
+                            let top = ui.cursor().min.y;
+                            if !self.setup.open {
+                                initial_action =
+                                    self.initial_offer_ui(ui, !busy && ctx.connected());
+                            }
+                            self.setup_panel(ui, ctx);
+                            let remaining = (height - (ui.cursor().min.y - top)).max(0.0);
+                            provider_action =
+                                self.providers_body(ui, ctx, snapshot.as_ref(), remaining);
                         }
-                        self.setup_panel(ui, ctx);
-                        let remaining = (height - (ui.cursor().min.y - top)).max(0.0);
-                        provider_action =
-                            self.providers_body(ui, ctx, snapshot.as_ref(), remaining);
+                    }
+                    SettingsTab::Compaction => self.compaction_body(ui, busy),
+                    _ => {
+                        if let Some(modal) = &mut self.modal {
+                            save = modal.body(ui, busy, height, &details).or(save.take());
+                        }
                     }
                 }
-                SettingsTab::Compaction => self.compaction_body(ui, busy),
-                _ => {
-                    if let Some(modal) = &mut self.modal {
-                        save = modal.body(ui, busy, height, &details).or(save.take());
-                    }
-                }
-            },
+            }
             ModalPart::Footer => {
                 if tab == SettingsTab::Providers && self.showing_initial_review() {
                     initial_action = self.initial_review_footer(ui, ctx, busy);
@@ -181,7 +187,7 @@ impl SettingsFeature {
     /// in Routing and Agent Roles also Discard and Save for every unsaved route or the selected role, and in
     /// Providers those of the selected provider.
     fn footer(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         busy: bool,
     ) -> (
@@ -236,6 +242,7 @@ impl SettingsFeature {
         } else {
             0.0
         };
+        self.route_notices.footer_link(ui);
         let reserved = buttons + if state.is_some() { 190.0 } else { 0.0 };
         let mut chosen = None;
         ui.scope(|ui| {

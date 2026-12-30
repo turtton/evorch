@@ -14,7 +14,6 @@ use tokio::{
     sync::{Notify, mpsc},
     task::JoinHandle,
 };
-use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     ErrorCode, RetryAdvice, WorkbenchError,
     commands::{Command, CommandDisposition, CommandReply, CommandResult},
@@ -28,15 +27,15 @@ use workbench_protocol::{
         ActivityCounts, BuildInfo, Capability, ClientHello, CoreState, CoreStatus, HandshakeReply,
         ProtocolVersion, ServerHello, StartupStep, WireLimits,
     },
-    ids::{CoreIdentity, RestartId, SnapshotId, SubscriptionId},
+    ids::{CoreIdentity, SnapshotId, SubscriptionId},
     namespaces::lifecycle::{
-        AdminId, AdminOperationState, AdminOutcome, AdminReceipt, LifecycleCommand, LifecycleEvent,
-        LifecycleQuery, LifecycleReply, LifecycleResult, RestartPhase,
+        AdminId, AdminOperationState, AdminOutcome, AdminReceipt, LifecycleCommand, LifecycleQuery,
+        LifecycleReply, LifecycleResult, RestartPhase,
         owned_graphs::{OwnedGraphView, OwnedGraphsQuery, OwnedGraphsReply, UndisposedGraphs},
         quarantine::{QuarantineDetail, QuarantineQuery, QuarantineReply},
         restart::{
             AdminAuditDiagnostics, RestartCommand, RestartManagementStatus, RestartQuery,
-            RestartReply, RestartStatus, RestartTarget, RestartTargets, ShellBlockers,
+            RestartReply, RestartStatus, RestartTarget, RestartTargets,
         },
     },
     queries::{Query, QueryReply},
@@ -141,8 +140,6 @@ pub enum SubscribeMode {
 pub struct State {
     pub phase: RestartPhase,
     pub revision: u64,
-    pub restart_id: Option<RestartId>,
-    pub audit_warning: bool,
     pub on_request: OnRequest,
     pub subscribe_mode: SubscribeMode,
     /// Read subscribe requests but never answer them.
@@ -191,9 +188,6 @@ pub struct State {
     pub hellos: usize,
     /// Connections told that the core is starting, which wait for the final reply.
     pub starting: Vec<usize>,
-    /// Read operation queries but never answer them.
-    pub hold_operation_status: bool,
-    pub blockers: Option<ShellBlockers>,
     pub quarantine: Option<QuarantineDetail>,
     pub graph: Option<OwnedGraphView>,
     pub undisposed: Option<UndisposedGraphs>,
@@ -213,7 +207,6 @@ pub struct State {
     pub settings_problem: Option<workbench_protocol::namespaces::settings::SettingsProblem>,
     pub save: SaveMode,
     pub seen: Vec<Seen>,
-    pub served_status: Vec<RestartPhase>,
     pub subscribes: Vec<(usize, Option<EventCursor>, bool)>,
 }
 
@@ -279,8 +272,6 @@ impl FakeCore {
             state: Mutex::new(State {
                 phase: RestartPhase::Running,
                 revision: 1,
-                restart_id: None,
-                audit_warning: false,
                 on_request: OnRequest::Accept,
                 subscribe_mode: SubscribeMode::Honest,
                 hold_subscribe: false,
@@ -305,8 +296,6 @@ impl FakeCore {
                 startup: Startup::Ready,
                 hellos: 0,
                 starting: Vec::new(),
-                hold_operation_status: false,
-                blockers: None,
                 quarantine: None,
                 graph: None,
                 undisposed: None,
@@ -319,7 +308,6 @@ impl FakeCore {
                 settings_problem: None,
                 save: SaveMode::Ready,
                 seen: Vec::new(),
-                served_status: Vec::new(),
                 subscribes: Vec::new(),
             }),
             changed: Notify::new(),
@@ -388,29 +376,15 @@ impl FakeCore {
             .collect()
     }
 
-    /// Change the phase and tell every subscriber the management state changed.
-    pub fn set_phase(&self, phase: RestartPhase) {
-        {
-            let mut state = self.state();
-            state.phase = phase;
-            state.revision += 1;
-        }
-        self.push(UiEvent::Lifecycle(LifecycleEvent::AdminChanged {
-            revision: Revision(self.state().revision),
-            restarting: phase != RestartPhase::Running,
-        }));
-    }
-
     pub fn complete_operation(&self, op: &str, outcome: AdminOutcome) {
         let mut state = self.state();
-        let audit_warning = state.audit_warning;
         state.operations.insert(
             op.into(),
             AdminReceipt {
                 operation_id: id(op),
                 state: AdminOperationState::Completed,
                 outcome,
-                audit_warning,
+                audit_warning: false,
             },
         );
     }
@@ -575,7 +549,7 @@ fn management_status(shared: &Shared, state: &State) -> RestartManagementStatus 
         audit: AdminAuditDiagnostics::default(),
         core_epoch: InstanceEpoch(shared.epoch),
         status: RestartStatus {
-            restart_id: state.restart_id.clone(),
+            restart_id: None,
             phase: state.phase,
             revision: state.revision,
             blockers: vec![],
@@ -599,6 +573,7 @@ fn save_view(
     state: workbench_protocol::operation::OperationState,
 ) -> workbench_protocol::namespaces::settings::SettingsOperationView {
     workbench_protocol::namespaces::settings::SettingsOperationView {
+        route_append: None,
         operation: workbench_protocol::operation::OperationView {
             operation_id: operation_id.clone(),
             state,
@@ -784,11 +759,6 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
             count_served(&mut state, &reply);
             Reaction::Reply(reply)
         }
-        RequestBody::Query(Query::Lifecycle(LifecycleQuery::OperationStatus { .. }))
-            if state.hold_operation_status =>
-        {
-            Reaction::Silent
-        }
         RequestBody::Control(Control::Subscribe(subscribe)) => {
             let replay = match state.subscribe_mode {
                 SubscribeMode::AlwaysReplay => true,
@@ -922,21 +892,8 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
         }
         RequestBody::Query(Query::Lifecycle(LifecycleQuery::Restart(
             RestartQuery::Status | RestartQuery::StatusFor { .. },
-        ))) => {
-            let phase = state.phase;
-            state.served_status.push(phase);
-            Reaction::Reply(lifecycle_reply(LifecycleReply::Restart(
-                RestartReply::Status(Box::new(management_status(shared, &state))),
-            )))
-        }
-        RequestBody::Query(Query::Lifecycle(LifecycleQuery::Restart(
-            RestartQuery::ShellBlockers,
         ))) => Reaction::Reply(lifecycle_reply(LifecycleReply::Restart(
-            RestartReply::ShellBlockers(state.blockers.clone().unwrap_or(ShellBlockers {
-                blockers: vec![],
-                total: Revision(0),
-                omitted: Revision(0),
-            })),
+            RestartReply::Status(Box::new(management_status(shared, &state))),
         ))),
         RequestBody::Query(Query::Lifecycle(LifecycleQuery::Quarantine(query))) => {
             match (query, state.quarantine.clone()) {
@@ -1098,17 +1055,11 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
                 OnRequest::Silent => Reaction::Silent,
                 OnRequest::Reject(error) => Reaction::Reply(ReplyResult::Error(error)),
                 OnRequest::Accept => {
-                    if let LifecycleCommand::Restart(RestartCommand::Request(
-                        RestartRequest::Planned(_),
-                    )) = command
-                    {
-                        state.restart_id = Some(RestartId::new("restart-1").unwrap());
-                    }
                     let receipt = AdminReceipt {
                         operation_id: operation_id.clone(),
                         state: AdminOperationState::Pending,
                         outcome: AdminOutcome::Pending,
-                        audit_warning: state.audit_warning,
+                        audit_warning: false,
                     };
                     state
                         .operations

@@ -5,7 +5,7 @@ use super::{
     flow::{AdminEnv, run},
 };
 use crate::cli::core_client::{client_config, exit};
-use core_launcher::handoff::diagnostics::{connect::ConnectTarget, reconnect::ReconnectPolicy};
+use core_launcher::handoff::diagnostics::connect::ConnectTarget;
 use std::io::{BufRead, IsTerminal, Write};
 use workbench_protocol::handshake::LocalSurface;
 
@@ -62,7 +62,6 @@ pub async fn run_process(parsed: Parsed) -> u8 {
         AdminEnv {
             target,
             client,
-            policy: ReconnectPolicy::default(),
             terminal,
             out: &mut out,
             err: &mut err,

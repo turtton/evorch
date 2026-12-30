@@ -102,6 +102,10 @@ pub enum BlockOrigin {
     DiscordOutcome {
         candidate_ids: Vec<String>,
     },
+    /// The host's recovery notice of an interrupted cloud tool call: never native human text.
+    CloudRecoveryNotice {
+        notice_id: String,
+    },
     ContinuityCopy {
         source: CopySource,
     },

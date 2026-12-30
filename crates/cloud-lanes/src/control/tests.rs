@@ -4,6 +4,7 @@
 mod absent;
 mod classify;
 mod destroy;
+mod dispose;
 mod ends;
 mod gate;
 mod observe;

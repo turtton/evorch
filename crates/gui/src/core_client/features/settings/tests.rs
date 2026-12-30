@@ -157,6 +157,7 @@ pub(super) fn view(
     state: OperationState,
 ) -> SettingsOperationView {
     SettingsOperationView {
+        route_append: None,
         operation: OperationView {
             operation_id: id.clone(),
             state,
@@ -1133,6 +1134,8 @@ fn a_failed_read_after_the_save_does_not_let_a_reopened_modal_open_the_old_snaps
         read[0].tag,
         FeatureReply::Query(Err(FeatureError::new("the core is not reachable"))),
     );
+    screen.get_by_label("Retry reading settings").click();
+    screen.run_steps(2);
     let retry = settings_asked(&mut screen);
     assert_eq!(retry.len(), 1, "the failed read is asked for again");
     screen.get_by_label("Close").click();
@@ -4561,6 +4564,27 @@ mod account {
         );
         screen.run_steps(4);
         assert!(fetches(&mut screen).is_empty());
+
+        // A held snapshot whose re-read failed is not known to be the applied one either.
+        screen.state_mut().feature.event(&UiEvent::Settings(
+            SettingsEvent::SettingsSnapshotChanged {
+                revision: revision('c'),
+                applied_revision: Some(revision('b')),
+            },
+        ));
+        screen.run_steps(2);
+        let read = settings_asked(&mut screen);
+        assert_eq!(read.len(), 1);
+        answer(
+            &mut screen,
+            read[0].tag,
+            FeatureReply::Query(Err(FeatureError::new("the core is not reachable"))),
+        );
+        assert!(
+            settings(&mut screen)
+                .applied_model_capabilities()
+                .is_empty()
+        );
     }
 }
 
@@ -4571,6 +4595,7 @@ mod initial_routing_review;
 mod onboarding;
 mod openrouter;
 mod resident_limit;
+mod snapshot_error;
 // ---- the Max concurrent requests field of a provider the form cannot write back ----
 
 const LIMIT_LABEL: &str = "Max concurrent requests";

@@ -57,8 +57,11 @@ impl SettingsFeature {
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
+        self.snapshot_failure(ui);
         let Some(snapshot) = self.snapshot.clone() else {
-            ui.label("Loading settings…");
+            if self.snapshot_error.is_none() {
+                ui.label("Loading settings…");
+            }
             return;
         };
         if let Some(problem) = snapshot.problem {

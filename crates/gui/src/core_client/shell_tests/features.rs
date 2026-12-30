@@ -186,6 +186,7 @@ impl Screen {
                         let reply = FeatureReply::Command(Ok(CommandReply::with_result(
                             CommandResult::Settings(SettingsResult::Operation(
                                 SettingsOperationView {
+                                    route_append: None,
                                     operation: OperationView {
                                         operation_id: save.operation_id.clone(),
                                         state: OperationState::Ready,
@@ -281,7 +282,7 @@ fn the_features_modal_shows_nine_cards_and_the_restart_band() {
             >= 2
     );
     harness.get_by_label("Agent browser: restart to apply");
-    harness.get_by_label("Restart core");
+    assert!(harness.query_by_label("Restart core").is_none());
     assert!(
         harness.query_by_label("Session only").is_none(),
         "no session-only switch"
@@ -289,26 +290,7 @@ fn the_features_modal_shows_nine_cards_and_the_restart_band() {
     assert!(!screen.enabled("Save"), "nothing to save yet");
     screen.capture("features");
     assert!(screen.serve_features(&core).is_empty());
-
-    screen.harness.get_by_label("Restart core").click();
-    screen.harness.run_steps(3);
-    assert!(
-        !std::iter::from_fn(|| screen.actions.try_recv().ok())
-            .any(|action| super::footer::is_lifecycle_action(&action))
-    );
-    assert!(screen.harness.query_by_label("Agent browser").is_none());
-    screen.harness.get_by_label("Core");
-    screen.core_tab("Stop tab");
-    screen.harness.get_by_label("Confirm core stop");
     assert_eq!(screen.dock_fronts(), fronts);
-    assert!(
-        screen
-            .harness
-            .state()
-            .dock
-            .find_tab(&CoreTab::Feature(FeatureId::Restart))
-            .is_none()
-    );
 }
 
 // Given: the Features modal on a view whose web tools are saved on

@@ -1198,7 +1198,7 @@ impl SettingsFeature {
             self.login_after_save = None;
             return;
         }
-        if self.stale || self.snapshot_in_flight {
+        if !self.snapshot_current() {
             return;
         }
         // The file the sign-in is for is the one this save wrote: a snapshot of another revision
@@ -1212,7 +1212,7 @@ impl SettingsFeature {
             && self
                 .provider_decision(&state, Operation::Account, self.form.as_ref())
                 .allowed();
-        if !known || self.stale || self.snapshot_in_flight || !self.auth.can_start_login() {
+        if !known || !self.auth.can_start_login() {
             return;
         }
         if let Some(login) = self.login_after_save.take() {

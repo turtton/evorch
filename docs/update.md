@@ -59,17 +59,12 @@ new core and window start. Intel Macs have no Update.
   ([ADR 0054](adr/0054-core-restart-stop-and-update-on-macos.md)), the same level as
   [the macOS sandbox](config/evorch-core.md#the-macos-sandbox-seatbelt).
 
-## Restarting the core in place
+## Restarting the core
 
-The **Restart** tab restarts the core in place (a *hot* restart) with the build it is running
-(the `current` target): the window stays open and the core takes over what was running. It has no
-target choice; choosing which build to run is done on the **Update** tab. A restart into another
-build of the core only is still available from the command line, with a restart target saved by
-hand: `evorch core restart request --target <id>`.
-
-**A hot restart works only when the new core speaks the same protocol version as the running
-one.** A core of another version cannot take over the running one; use **Update** for that, which
-stops the core cleanly and starts the new build cold.
+The GUI has no **Restart** tab, and the CLI no longer has `evorch core restart request` (nor
+`targets`, `cancel` or `interrupt`). To restart the core, close the window, choose
+**Stop core and close** in the dialog that asks, and open evorch again; or use the **Update** tab,
+which also replaces the build. `evorch core restart status` is still there, read-only.
 
 ## It is a one-time swap
 

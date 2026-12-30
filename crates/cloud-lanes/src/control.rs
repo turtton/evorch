@@ -63,6 +63,24 @@ impl OpResult {
     }
 }
 
+/// What an environment a list shows is, by the ledger and its name. The first that applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvClass {
+    /// The environment of this incarnation of a lane.
+    Lane { thread: ThreadKey, incarnation: u32 },
+    /// A person asked to destroy it while no lane had it.
+    Disposed,
+    /// No row names it and it has the name of this install.
+    Orphan {
+        /// An incarnation row cannot be read, so a lane may still have it.
+        ambiguous: bool,
+    },
+    /// A row names it and no readable incarnation or destroy of an orphan does.
+    RowOnly,
+    /// Not named by this install.
+    Foreign,
+}
+
 /// Which lanes an unreadable destroy record may be about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoDestroyScope {
@@ -126,4 +144,11 @@ pub enum Condition {
     DestroyOutcomePending { op_id: u64, env: EnvKey },
     /// The ledger refused the record of what a destroy did for good.
     DestroyOutcomeRefused { op_id: u64, env: EnvKey },
+    /// The sessions of an environment the lane still has were closed for a dispose that could
+    /// not be recorded: this process starts nothing on it.
+    SessionsClosed {
+        thread: ThreadKey,
+        incarnation: u32,
+        env: EnvKey,
+    },
 }

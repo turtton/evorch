@@ -42,11 +42,13 @@ mod discord;
 mod discord_settings;
 mod feature_options;
 mod project_profile;
+mod route_append;
 pub use bindings::*;
 pub use discord::*;
 pub use discord_settings::*;
 pub use feature_options::*;
 pub use project_profile::*;
+pub use route_append::*;
 
 use crate::{
     handshake::{Capability, WireLimits},
@@ -86,6 +88,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_settings_operation",
     "list_settings_operations",
     "get_provider_models",
+    "get_route_append_report",
     "get_initial_routing_preview",
     "get_binding_settings",
     "get_project_role_profile",
@@ -498,6 +501,10 @@ pub struct SettingsOperationView {
     pub revision: Option<SettingsRevision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// For a `save_provider` that newly enabled a model: what became of the routes. The rows
+    /// are read with `get_route_append_report`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_append: Option<RouteAppendSummary>,
 }
 
 impl SettingsOperationView {
@@ -1303,6 +1310,11 @@ pub enum SettingsQuery {
     GetProviderModels {
         operation_id: OperationId,
     },
+    /// What a finished `save_provider` did to the routes. It lives as long as the operation
+    /// does.
+    GetRouteAppendReport {
+        operation_id: OperationId,
+    },
     GetInitialRoutingPreview {
         operation_id: OperationId,
     },
@@ -1361,6 +1373,7 @@ pub enum SettingsReply {
         operations: Vec<SettingsOperationView>,
     },
     ProviderModels(ProviderModelCandidates),
+    RouteAppendReport(Box<RouteAppendReport>),
     InitialRoutingPreview(InitialRoutingPreview),
     BindingSettings(Box<BindingSettingsView>),
     ProjectRoleProfile(ProjectRoleProfileReply),
@@ -1585,6 +1598,7 @@ impl SettingsReply {
                 view.validate_run_js()
             }
             Self::ProviderModels(found) => found.validate(),
+            Self::RouteAppendReport(report) => report.validate(),
             Self::InitialRoutingPreview(preview) => preview.validate(),
             Self::BindingSettings(view) => view.validate(),
             Self::ProjectRoleProfile(reply) => reply.validate(),

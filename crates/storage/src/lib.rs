@@ -139,10 +139,10 @@ pub use diagnostic::{
 pub use entity::CatalogUpdateRecord;
 pub use error::{FailureClass, ReplaySecretFinding, StorageError};
 pub use host_input::{
-    HOST_INPUT_EDIT_TEXT_BYTES, HOST_INPUT_PREVIEW_BYTES, HostChatSubmission,
-    HostChatSubmissionEdit, HostChatSubmissionState, HostInputDraft, HostInputOrigin,
-    HostInputPreview, HostInputProvenance, HostInputReceipt, HostInputStatus, HostInputTransition,
-    HostInputWrite, INTAKE_UNVERIFIED,
+    CLOUD_RECOVERY_PREFIX, HOST_INPUT_EDIT_TEXT_BYTES, HOST_INPUT_PREVIEW_BYTES,
+    HostChatSubmission, HostChatSubmissionEdit, HostChatSubmissionState, HostInputDraft,
+    HostInputOrigin, HostInputPreview, HostInputProvenance, HostInputReceipt, HostInputStatus,
+    HostInputTransition, HostInputWrite, INTAKE_UNVERIFIED, NoticeReceiptRow,
 };
 pub use maintenance::offline::{
     ExclusiveLeases, RecoveryStartupComplete, SharedLeases, improvement_lease, reclaim_lease,

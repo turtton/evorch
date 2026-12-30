@@ -1,11 +1,11 @@
 //! Automatic grouping of the same model across providers by models.dev's canonical id
 //! (ADR 0030).
 //!
-//! A route is a pool of paths to one model. When a provider is saved, each of its
-//! enabled models whose (canonical id, tier, kind) matches a pool that some role uses
-//! is appended to that pool with `auto = true`. The result is written to the
-//! configuration once; loading never recomputes it, so a later change of the
-//! canonical id only produces a [`StaleAutoCandidate`] warning.
+//! A route is a pool of paths to one model. When a provider save newly enables a model
+//! whose (canonical id, tier, kind) matches a pool that some role uses, the model is
+//! appended to that pool with `auto = true`. The result is written to the configuration
+//! once; loading never recomputes it, so a later change of the canonical id only produces
+//! a [`StaleAutoCandidate`] warning.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -276,6 +276,22 @@ pub fn plan_for_profile(
             }),
         }
     }
+    plan
+}
+
+/// What `plan` says about the newly enabled models. The plan is made from every enabled model,
+/// so a model enabled earlier that matches the same pool as a new one still makes a conflict
+/// (#1989); conflicts among earlier models only are not news.
+pub fn restrict_to_new(mut plan: AutoGroupPlan, new: &BTreeSet<String>) -> AutoGroupPlan {
+    plan.additions.retain(|addition| {
+        addition
+            .candidate
+            .model
+            .as_ref()
+            .is_some_and(|model| new.contains(model))
+    });
+    plan.conflicts
+        .retain(|conflict| conflict.models.iter().any(|model| new.contains(model)));
     plan
 }
 

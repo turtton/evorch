@@ -1,27 +1,11 @@
-use workbench_client::restart::intent::{BlockerSelector, TargetSelector};
 use workbench_protocol::namespaces::lifecycle::AdminId;
 
 /// One management command, already checked: a target is an opaque ID, never
 /// a path or an argument vector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminCommand {
-    Targets,
     Status,
-    Stop {
-        yes: bool,
-    },
-    Request {
-        target: TargetSelector,
-        yes: bool,
-        no_wait: bool,
-        /// After the natural wait, wait at most 30 seconds more and interrupt.
-        interrupt_on_timeout: bool,
-    },
-    Cancel,
-    Interrupt {
-        blocker: BlockerSelector,
-        yes: bool,
-    },
+    Stop { yes: bool },
     Quarantine(QuarantineOp),
     Graphs(GraphsOp),
 }
@@ -53,12 +37,7 @@ pub struct Parsed {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
     #[error(
-        "usage: evorch core restart <targets | status | request [--target ID] [--yes] [--no-wait] [--interrupt-on-timeout] | cancel | interrupt (--blocker N | --run ID) [--yes]> | evorch core quarantine <list | show ID | discard ID [--yes]> | evorch core graphs <list | show ID | release ID [--yes] | resume ID [--yes]>  [--user-config DIR]\n\
-         \n\
-         --interrupt-on-timeout (default: off): at the safe-point deadline, allow up to 30 more seconds. \
-         Only calls proven undispatched are settled, once with their original call ID. Dispatched tools are not stopped. \
-         On expiry the old core cancels and reopens before capture, or fails closed after capture starts. \
-         --yes only skips confirmation.\n\
+        "usage: evorch core restart status | evorch core quarantine <list | show ID | discard ID [--yes]> | evorch core graphs <list | show ID | release ID [--yes] | resume ID [--yes]>  [--user-config DIR]\n\
          evorch core stop [--yes] [--user-config DIR]: connect only and request a clean stop. \
          A new connection cannot end the natural wait. When restart management is unavailable, \
          send SIGTERM or SIGINT to the core yourself."
@@ -111,93 +90,25 @@ pub fn parse(argv: &[String]) -> Result<Parsed, ParseError> {
         Some(group @ ("quarantine" | "graphs")) => return parse_recovery(group, words),
         _ => return Err(ParseError::Usage),
     }
-    let sub = words.next().ok_or(ParseError::Usage)?;
+    if words.next() != Some("status") {
+        return Err(ParseError::Usage);
+    }
     let mut user_config = None;
-    let mut target = None;
-    let mut yes = false;
-    let mut no_wait = false;
-    let mut interrupt_on_timeout = false;
-    let mut blocker = None;
     while let Some(word) = words.next() {
-        let mut value = |name: &str| {
-            words
-                .next()
-                .map(str::to_owned)
-                .ok_or_else(|| ParseError::Invalid(format!("{name} needs a value")))
-        };
         match word {
-            "--help" => return Err(ParseError::Usage),
-            "--user-config" => user_config = Some(value("--user-config")?.into()),
-            "--target" => target = Some(value("--target")?),
-            "--yes" => yes = true,
-            "--no-wait" => no_wait = true,
-            "--interrupt-on-timeout" => interrupt_on_timeout = true,
-            "--blocker" => {
-                let text = value("--blocker")?;
-                let index: usize = text.parse().map_err(|_| {
-                    ParseError::Invalid(format!(
-                        "--blocker takes the number shown in the list, not `{text}`"
-                    ))
-                })?;
-                blocker = Some(BlockerSelector::Index(index));
+            "--user-config" => {
+                user_config = Some(
+                    words
+                        .next()
+                        .ok_or_else(|| ParseError::Invalid("--user-config needs a value".into()))?
+                        .into(),
+                );
             }
-            "--run" => blocker = Some(BlockerSelector::Run(value("--run")?)),
-            other => {
-                return Err(ParseError::Invalid(format!("unknown argument `{other}`")));
-            }
+            _ => return Err(ParseError::Usage),
         }
     }
-    let only = |allowed: bool, what: &str| {
-        if allowed {
-            Ok(())
-        } else {
-            Err(ParseError::Invalid(format!(
-                "{what} is not an option of `{sub}`"
-            )))
-        }
-    };
-    let command = match sub {
-        "targets" | "status" | "cancel" => {
-            only(target.is_none(), "--target")?;
-            only(!yes, "--yes")?;
-            only(!no_wait, "--no-wait")?;
-            only(!interrupt_on_timeout, "--interrupt-on-timeout")?;
-            only(blocker.is_none(), "--blocker/--run")?;
-            match sub {
-                "targets" => AdminCommand::Targets,
-                "status" => AdminCommand::Status,
-                _ => AdminCommand::Cancel,
-            }
-        }
-        "request" => {
-            only(blocker.is_none(), "--blocker/--run")?;
-            let target = match target {
-                None => TargetSelector::Current,
-                Some(text) => TargetSelector::parse(&text)
-                    .map_err(|e| ParseError::Invalid(format!("--target: {e}")))?,
-            };
-            AdminCommand::Request {
-                target,
-                yes,
-                no_wait,
-                interrupt_on_timeout,
-            }
-        }
-        "interrupt" => {
-            only(target.is_none(), "--target")?;
-            only(!no_wait, "--no-wait")?;
-            only(!interrupt_on_timeout, "--interrupt-on-timeout")?;
-            AdminCommand::Interrupt {
-                blocker: blocker.ok_or_else(|| {
-                    ParseError::Invalid("interrupt needs --blocker N or --run ID".into())
-                })?,
-                yes,
-            }
-        }
-        _ => return Err(ParseError::Usage),
-    };
     Ok(Parsed {
-        command,
+        command: AdminCommand::Status,
         user_config,
     })
 }
@@ -286,81 +197,52 @@ mod tests {
     }
 
     #[test]
-    fn the_target_defaults_to_current_and_nothing_is_confirmed_by_default() {
-        let parsed = p(&["core", "restart", "request"]).unwrap();
-        assert_eq!(
-            parsed.command,
-            AdminCommand::Request {
-                target: TargetSelector::Current,
-                yes: false,
-                no_wait: false,
-                interrupt_on_timeout: false
-            }
-        );
-        assert_eq!(p(&["restart", "request"]).unwrap(), parsed);
-    }
-
-    #[test]
-    fn interrupting_on_timeout_is_an_explicit_choice_of_a_request_only() {
-        let interrupting = |words: &[&str]| match p(words).unwrap().command {
-            AdminCommand::Request {
-                interrupt_on_timeout,
-                yes,
-                ..
-            } => (interrupt_on_timeout, yes),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(
-            interrupting(&["restart", "request", "--yes"]),
-            (false, true)
-        );
-        assert_eq!(
-            interrupting(&["restart", "request", "--interrupt-on-timeout"]),
-            (true, false)
-        );
-        for sub in ["targets", "status", "cancel"] {
-            assert!(
-                p(&["restart", sub, "--interrupt-on-timeout"]).is_err(),
-                "{sub}"
-            );
+    fn the_planned_restart_commands_are_not_accepted() {
+        for words in [
+            &["core", "restart", "targets"][..],
+            &["restart", "request"],
+            &["restart", "request", "--yes"],
+            &["restart", "cancel"],
+            &["restart", "interrupt", "--blocker", "0"],
+            &["restart", "status", "--yes"],
+            &["restart", "status", "--help"],
+            &["restart", "reboot"],
+            &["restart"],
+            &["maintenance"],
+        ] {
+            assert_eq!(p(words), Err(ParseError::Usage), "{words:?}");
         }
-        assert!(
-            p(&[
-                "restart",
-                "interrupt",
-                "--blocker",
-                "0",
-                "--interrupt-on-timeout"
-            ])
-            .is_err()
-        );
     }
 
     #[test]
-    fn a_target_is_an_id_and_never_a_path() {
-        assert!(p(&["restart", "request", "--target", "/bin/sh"]).is_err());
-        assert!(p(&["restart", "request", "--target", "a b"]).is_err());
-        assert!(p(&["restart", "request", "--target", "next-build"]).is_ok());
-    }
-
-    #[test]
-    fn options_belong_to_their_commands() {
-        assert!(p(&["restart", "status", "--yes"]).is_err());
-        assert!(p(&["restart", "cancel", "--target", "x"]).is_err());
-        assert!(p(&["restart", "interrupt"]).is_err());
-        assert!(p(&["restart", "interrupt", "--blocker", "x"]).is_err());
+    fn status_stop_and_the_recovery_lists_are_still_parsed() {
+        let command = |words: &[&str]| p(words).unwrap().command;
         assert_eq!(
-            p(&["restart", "interrupt", "--blocker", "1", "--yes"])
-                .unwrap()
-                .command,
-            AdminCommand::Interrupt {
-                blocker: BlockerSelector::Index(1),
-                yes: true
-            }
+            command(&["core", "restart", "status"]),
+            AdminCommand::Status
         );
-        assert!(p(&["restart"]).is_err());
-        assert!(p(&["maintenance"]).is_err());
-        assert!(p(&["restart", "reboot"]).is_err());
+        assert_eq!(
+            command(&["core", "stop"]),
+            AdminCommand::Stop { yes: false }
+        );
+        assert_eq!(
+            command(&["core", "stop", "--yes"]),
+            AdminCommand::Stop { yes: true }
+        );
+        assert_eq!(
+            command(&["core", "quarantine", "list"]),
+            AdminCommand::Quarantine(QuarantineOp::List)
+        );
+        assert_eq!(
+            command(&["core", "graphs", "list"]),
+            AdminCommand::Graphs(GraphsOp::List)
+        );
+        assert_eq!(
+            p(&["restart", "status", "--user-config", "dir"])
+                .unwrap()
+                .user_config,
+            Some("dir".into())
+        );
     }
 
     #[test]

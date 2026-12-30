@@ -155,6 +155,7 @@ pub(crate) fn report_progress(
                     | crate::lane_delivery::CHAT_RESUME_REQUIRED
                     | crate::lane_delivery::ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME
                     | crate::lane_delivery::SETUP_REQUIRED
+                    | crate::lane_delivery::CLOUD_RECOVERY_ATTENTION
             )
         );
     // A run that ended in error is a terminal diagnostic: it still counts as work

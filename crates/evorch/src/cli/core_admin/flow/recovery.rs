@@ -242,17 +242,4 @@ impl Flow<'_> {
             _ => exit::FAILURE,
         }
     }
-
-    /// After a refused restart request: say which undisposed graphs held it back.
-    pub(super) async fn hint_undisposed(&mut self, admin: &RestartAdmin<'_>) {
-        if let Ok(OwnedGraphsReply::Undisposed(graphs)) =
-            admin.owned_graphs(OwnedGraphsQuery::Undisposed).await
-            && graphs.count.get() > 0
-        {
-            self.warn(format!(
-                "{} undisposed graph(s) are left from an earlier restart; see `evorch core graphs list`, then release or resume each, or discard a quarantined one with `evorch core quarantine list`",
-                graphs.count.get()
-            ));
-        }
-    }
 }

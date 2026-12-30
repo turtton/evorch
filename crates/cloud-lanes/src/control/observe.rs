@@ -10,6 +10,7 @@ use cloud::{EnvState, EnvironmentInfo, EnvironmentName};
 use config::CloudProviderKind;
 use storage::cloud_ledger::{LedgerNames, ProviderTag};
 
+use super::EnvClass;
 use super::ownership::{Ownership, OwnershipTable};
 use crate::cap::{Attribution, EnvKey, Event, EvidenceToken, RunKey, ThreadKey};
 
@@ -47,6 +48,8 @@ pub struct ListPlan {
     pub events: Vec<Event>,
     /// The listed environments the ledger does not name.
     pub unattributed: Vec<RunKey>,
+    /// The listed environments of this provider that the list applies to, with their state.
+    pub observed: Vec<(EnvKey, EnvState)>,
 }
 
 /// Reads a complete list of the provider.
@@ -85,6 +88,9 @@ pub fn plan_list(context: &ListContext<'_>, listed: &[EnvironmentInfo]) -> ListP
         present.insert(key.clone());
         if !applies(&key) {
             continue;
+        }
+        if let RunKey::Env(env) = &key {
+            plan.observed.push((env.clone(), info.state));
         }
         plan.events.push(match info.state {
             EnvState::Asleep => Event::NotRunning { key },
@@ -131,6 +137,39 @@ pub fn plan_list(context: &ListContext<'_>, listed: &[EnvironmentInfo]) -> ListP
             .map(|key| Event::NotRunning { key }),
     );
     plan
+}
+
+/// What the ledger tells about the environments of one list.
+#[derive(Debug, Clone, Copy)]
+pub struct Classes<'a> {
+    /// The environments of the readable incarnations.
+    pub lanes: &'a BTreeMap<&'a EnvKey, (&'a ThreadKey, u32)>,
+    /// The environments a person asked to destroy while no lane had them.
+    pub disposed: &'a BTreeSet<EnvKey>,
+    pub names: &'a LedgerNames,
+    /// An incarnation row cannot be read.
+    pub ambiguous: bool,
+}
+
+/// The class of a listed environment. `ours` says whether its name is one of this install.
+#[must_use]
+pub fn class_of(classes: &Classes<'_>, env: &EnvKey, ours: bool) -> EnvClass {
+    if let Some(&(thread, incarnation)) = classes.lanes.get(env) {
+        EnvClass::Lane {
+            thread: thread.clone(),
+            incarnation,
+        }
+    } else if classes.disposed.contains(env) {
+        EnvClass::Disposed
+    } else if is_named(classes.names, env) {
+        EnvClass::RowOnly
+    } else if ours {
+        EnvClass::Orphan {
+            ambiguous: classes.ambiguous,
+        }
+    } else {
+        EnvClass::Foreign
+    }
 }
 
 /// An ID that is no environment name is a key of its own.

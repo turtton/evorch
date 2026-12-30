@@ -37,7 +37,6 @@ pub(super) enum Action {
     Approve,
     Decline,
     Dismiss,
-    Restart,
     TryOrdinary,
     ReviewRoles,
 }
@@ -61,8 +60,7 @@ impl SettingsFeature {
         revision: &SettingsRevision,
         provider: Option<&str>,
     ) -> bool {
-        !self.stale
-            && !self.snapshot_in_flight
+        self.snapshot_current()
             && self.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.revision == *revision
                     && snapshot.applied_revision.as_ref() == Some(revision)
@@ -239,12 +237,6 @@ impl SettingsFeature {
             }
             Action::ReviewRoles => self.open_modal(SettingsTab::AgentRoles),
             Action::Dismiss => self.initial_routing = InitialRouting::Idle,
-            Action::Restart
-                if ctx.has(Capability::SafeRestart) && self.initial_restart_available() =>
-            {
-                self.close_modal();
-                ctx.settings(SettingsIntent::RestartCore);
-            }
             _ => {}
         }
     }
@@ -386,8 +378,7 @@ impl SettingsFeature {
                 .filter(|snapshot| &snapshot.revision == revision)
                 .and_then(|snapshot| snapshot.apply_failure.as_deref());
             ui.colored_label(palette().WARNING_FG, latest.unwrap_or(reason));
-        } else if !self.stale
-            && !self.snapshot_in_flight
+        } else if self.snapshot_current()
             && self
                 .snapshot
                 .as_ref()
@@ -412,16 +403,7 @@ impl SettingsFeature {
             match &self.initial_routing {
                 InitialRouting::Review(preview) => {
                     if self.initial_restart_available() {
-                        if ctx.has(Capability::SafeRestart) {
-                            if ui
-                                .add_enabled(enabled, egui::Button::new("Restart now"))
-                                .clicked()
-                            {
-                                return Some(Action::Restart);
-                            }
-                        } else {
-                            ui.label("Restart the core manually to use the normal roles.");
-                        }
+                        ui.label("Restart the core manually to use the normal roles.");
                     }
                     if ui
                         .add_enabled(
@@ -443,15 +425,6 @@ impl SettingsFeature {
                     if matches!(&self.initial_routing, InitialRouting::Written { revision, restart:false, failure: None } if self.current_routing_snapshot(revision, None)) {
                         if ui.add_enabled(enabled, egui::Button::new("Try a normal conversation")).clicked() { return Some(Action::TryOrdinary); }
                         if ui.add_enabled(enabled, egui::Button::new("Review agent roles")).clicked() { return Some(Action::ReviewRoles); }
-                    }
-                    if self.initial_restart_available()
-                        && ctx.has(Capability::SafeRestart)
-                        && ctx.connected()
-                        && ui
-                            .add_enabled(enabled, egui::Button::new("Restart now"))
-                            .clicked()
-                    {
-                        return Some(Action::Restart);
                     }
                     if ui.add_enabled(!busy, egui::Button::new("Later")).clicked() {
                         return Some(Action::Dismiss);

@@ -19,8 +19,8 @@ use cloud::{
 use config::{CloudAtCap, CloudProviderKind};
 use rusqlite::Connection;
 use storage::cloud_ledger::{
-    CloudIncarnationState, Epoch, NewCloudStart, ProviderTag, StartKey, StartKindTag,
-    StartOutcomeTag, StartRecord,
+    CloudIncarnationState, DestroyOutcomeTag, Epoch, NewCloudStart, ProviderTag, StartKey,
+    StartKindTag, StartOutcomeTag, StartRecord,
 };
 use storage::{Storage, StorageConfig, StorageHandle};
 use tokio::sync::oneshot;
@@ -32,10 +32,11 @@ use crate::cap::{
 };
 use crate::control::OpResult;
 use crate::control::actor::{
-    CloudControl, ControlDeps, ControlRefusal, ControlSnapshot, NameSource, OpenOutcome,
-    SessionRetire, WakeStep,
+    CloudControl, ControlDeps, ControlRefusal, ControlSnapshot, Disposal, NameSource, Observation,
+    OpenOutcome, SessionRetire, WakeStep,
 };
 use crate::control::ownership::Ownership;
+use crate::ledger::{HumanSurface, HumanWaiver};
 
 pub const PROJECT: &str = "/work/project";
 
@@ -252,6 +253,14 @@ impl NameSource for Names {
         let fresh = format!("fresh-{}", planned.taken);
         EnvironmentName::new(planned.next.pop_front().unwrap_or(fresh)).unwrap()
     }
+
+    /// The names of the fixture's install; any other is foreign.
+    fn is_ours(&self, name: &EnvironmentName) -> bool {
+        let prefixes = ["env-", "fresh-", "orphan-"];
+        prefixes
+            .iter()
+            .any(|prefix| name.as_str().starts_with(prefix))
+    }
 }
 
 #[derive(Default)]
@@ -267,6 +276,13 @@ impl SessionRetire for Retired {
     fn close(&self, env: &EnvironmentId, incarnation: u32) {
         let call = (env.as_str().to_owned(), incarnation);
         self.0.lock().unwrap().push(call);
+    }
+
+    fn closed(&self, env: &EnvironmentId, incarnation: u32) -> bool {
+        let calls = self.0.lock().unwrap();
+        calls
+            .iter()
+            .any(|(closed, through)| closed == env.as_str() && *through >= incarnation)
     }
 }
 
@@ -552,6 +568,12 @@ impl Fixture {
         self.storage.take().unwrap().close();
     }
 
+    /// The actors spawned from now on are those of a new process: no session was closed in
+    /// it.
+    pub fn new_process(&mut self) {
+        self.retired = Arc::default();
+    }
+
     pub fn bind(&self, lane: u32, provider: ProviderTag) {
         self.store
             .bind_cloud_for_test(
@@ -798,4 +820,36 @@ impl Fixture {
             )
             .unwrap();
     }
+}
+
+pub fn human() -> HumanWaiver {
+    HumanWaiver::new(HumanSurface::Cli, "client".into()).unwrap()
+}
+
+/// What the list of one more reconcile shows.
+pub async fn observe(control: &CloudControl) -> Observation {
+    control.reconcile().await.unwrap();
+    current(control).await
+}
+
+/// What the last applied list shows.
+pub async fn current(control: &CloudControl) -> Observation {
+    control.snapshot().await.unwrap().observation.unwrap()
+}
+
+/// What a person picks, as the observation shows it.
+pub fn picked(observation: &Observation, env: EnvKey) -> Disposal {
+    Disposal {
+        observation: observation.id,
+        class: observation.environments[&env].class.clone(),
+        env,
+    }
+}
+
+pub async fn dispose(
+    control: &CloudControl,
+    disposal: Disposal,
+) -> Result<DestroyOutcomeTag, ControlRefusal> {
+    let outcome = control.dispose(human(), disposal).await;
+    outcome.map(|outcome| outcome.result)
 }

@@ -231,6 +231,39 @@ impl ConversationProvenance {
         self.messages = mapped.messages;
     }
 
+    /// Recovery notices of cloud tool calls the host appended: each keeps its own identity
+    /// through restore, forks and summaries, and is never the user's text. `notices` pairs a
+    /// raw message index with its notice ID; the history is mapped once for all of them.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "chat restore adopts the notices in the next change"
+        )
+    )]
+    pub(crate) fn cloud_recovery_notices(
+        &mut self,
+        messages: &[Message],
+        notices: &[(usize, String)],
+    ) {
+        let notices: std::collections::HashMap<usize, &str> = notices
+            .iter()
+            .map(|(raw_index, id)| (*raw_index, id.as_str()))
+            .collect();
+        let mut mapped = self.map(messages, 0);
+        for message in &mut mapped.messages {
+            if let Some(notice_id) = notices.get(&message.raw_index) {
+                for block in &mut message.blocks {
+                    block.origin = BlockOrigin::CloudRecoveryNotice {
+                        notice_id: (*notice_id).to_owned(),
+                    };
+                    block.excluded_reason = Some(ExcludedReason::GeneratedBoundary);
+                }
+            }
+        }
+        self.messages = mapped.messages;
+    }
+
     pub(crate) fn generated_since(&mut self, messages: &[Message], raw_start: usize) {
         let mut mapped = self.map(messages, 0);
         for message in mapped

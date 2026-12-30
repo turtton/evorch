@@ -27,34 +27,33 @@ pub(super) struct Panel {
     update_tab_shown: bool,
 }
 
-/// What the Core dialog is drawn from besides the Stop state: the connection and a restart in flight.
+/// What the Core dialog is drawn from besides the Stop state: the connection and an update.
 #[derive(Clone, Copy)]
 pub(super) struct ModalState {
     pub connected: bool,
     pub syncing: bool,
-    pub restart_busy: bool,
     pub update_busy: bool,
 }
 
 /// The tabs of the Core dialog.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) enum Tab {
-    #[default]
-    Restart,
+    /// Shows a stop under way; a stop is not started from here.
+    #[cfg_attr(target_arch = "wasm32", default)]
     Stop,
     #[cfg(not(target_arch = "wasm32"))]
+    #[default]
     Update,
 }
 
 impl Tab {
     #[cfg(not(target_arch = "wasm32"))]
-    const ALL: [Self; 3] = [Self::Restart, Self::Stop, Self::Update];
+    const ALL: [Self; 2] = [Self::Stop, Self::Update];
     #[cfg(target_arch = "wasm32")]
-    const ALL: [Self; 2] = [Self::Restart, Self::Stop];
+    const ALL: [Self; 1] = [Self::Stop];
 
     fn label(self) -> &'static str {
         match self {
-            Self::Restart => "Restart",
             Self::Stop => "Stop",
             #[cfg(not(target_arch = "wasm32"))]
             Self::Update => "Update",
@@ -149,7 +148,7 @@ impl Panel {
         }
     }
 
-    /// Asks the core for a clean stop, as Confirm core stop does.
+    /// Asks the core for a clean stop, as "Stop core and close" does.
     pub fn ask_for_close(
         &mut self,
         tx: &tokio::sync::mpsc::Sender<Action>,
@@ -231,18 +230,29 @@ impl Panel {
         projection: u64,
         tx: &tokio::sync::mpsc::Sender<Action>,
         #[cfg(not(target_arch = "wasm32"))] update: &mut super::update::UpdateState,
-        render_restart: impl FnOnce(&mut egui::Ui, f32) -> bool,
     ) {
         if !self.open {
             return;
         }
         let ModalState {
-            connected,
             syncing,
-            restart_busy,
             update_busy,
+            ..
         } = state;
         self.syncing = syncing;
+        // No stop to show (a new connection replaced it, or it was refused): nothing is left
+        // for the Stop tab.
+        if self.tab == Tab::Stop && !self.stop_started() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.tab = Tab::Update;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.open = false;
+                return;
+            }
+        }
         use crate::theme::{tokens::palette, widgets::surface_frame};
 
         let viewport = ctx.content_rect();
@@ -260,23 +270,14 @@ impl Panel {
             .show(ctx, |ui| {
                 ui.set_width((viewport.width() - 48.0).clamp(0.0, 560.0));
                 ui.heading("Core");
-                self.tab_row(ui, restart_busy, update_busy);
+                self.tab_row(ui, update_busy);
                 ui.separator();
                 match self.tab {
-                    Tab::Restart => {
-                        if !render_restart(ui, (viewport.height() * 0.48).min(320.0)) {
-                            ui.label(if connected {
-                                "The connected core does not offer safe restart or clean stop."
-                            } else {
-                                "Connect to the core to use Restart or Stop."
-                            });
-                        }
-                    }
                     Tab::Stop => self.show(ui, available, projection, tx),
                     #[cfg(not(target_arch = "wasm32"))]
                     Tab::Update => {
                         let env = super::update::panel::Env {
-                            connected,
+                            connected: state.connected,
                             syncing,
                             stop_started: self.stop_started(),
                             available,
@@ -301,11 +302,13 @@ impl Panel {
 
     /// The tabs; a tab whose operation is under way carries a spinner.
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-    fn tab_row(&mut self, ui: &mut egui::Ui, restart_busy: bool, update_busy: bool) {
+    fn tab_row(&mut self, ui: &mut egui::Ui, update_busy: bool) {
         ui.horizontal(|ui| {
             for tab in Tab::ALL {
+                if tab == Tab::Stop && !self.stop_started() {
+                    continue;
+                }
                 let busy = match tab {
-                    Tab::Restart => restart_busy,
                     Tab::Stop => self.stop_busy(),
                     #[cfg(not(target_arch = "wasm32"))]
                     Tab::Update => update_busy,
@@ -337,13 +340,6 @@ impl Panel {
             Phase::Ready | Phase::Refused(_) => {
                 if let Phase::Refused(reason) = &self.phase {
                     ui.label(format!("Clean stop refused: {reason}"));
-                }
-                ui.label("Request a clean stop of the core, not a Stop of an individual run.");
-                if ui
-                    .add_enabled(available, egui::Button::new("Confirm core stop"))
-                    .clicked()
-                {
-                    self.submit(tx, projection, None);
                 }
             }
             Phase::Queued | Phase::Waiting => {
@@ -630,6 +626,12 @@ mod tests {
             assert!(!panel.confirm_cut);
             assert!(panel.followup_error.is_none());
         }
+        let mut panel = Panel {
+            phase: Phase::Refused("busy".into()),
+            ..Panel::default()
+        };
+        panel.reset();
+        assert_eq!(panel.status(), StopStatus::Ready);
     }
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -706,7 +708,7 @@ mod tests {
         }
         let projection = {
             let mut s = shared.lock().unwrap();
-            s.clean_stop.open(Tab::Restart);
+            s.clean_stop.open(Tab::Update);
             s.clean_stop.phase = Phase::Queued;
             s.projection
         };
@@ -832,6 +834,7 @@ mod tests {
     #[test]
     fn stop_panel_requires_a_distinct_confirmation_for_natural_wait_and_shows_outcomes() {
         let (tx, mut actions) = tokio::sync::mpsc::channel(8);
+        let close = tx.clone();
         let panel = Panel::default();
         let mut window = Harness::builder()
             .allow_missing_glyphs()
@@ -854,8 +857,7 @@ mod tests {
                     .unwrap();
             }
         };
-        capture(&mut window, "confirm");
-        window.get_by_label("Confirm core stop").click();
+        window.state_mut().ask_for_close(&close, 3, false);
         capture(&mut window, "waiting-owner");
         assert!(matches!(
             actions.try_recv(),
@@ -864,7 +866,6 @@ mod tests {
                 observation: None
             })
         ));
-        assert!(window.query_by_label("Confirm core stop").is_none());
         assert!(actions.try_recv().is_err());
 
         let observation = StopObservation {
@@ -930,8 +931,11 @@ mod tests {
 
     fn lifecycle_modal(size: egui::Vec2) -> Harness<'static, Panel> {
         let (tx, _actions) = tokio::sync::mpsc::channel(8);
-        let mut panel = Panel::default();
-        panel.open(Tab::Restart);
+        let mut panel = Panel {
+            phase: Phase::Stopping(None),
+            ..Panel::default()
+        };
+        panel.open(Tab::Update);
         let mut window = Harness::builder()
             .allow_missing_glyphs()
             .with_size(size)
@@ -942,17 +946,12 @@ mod tests {
                         ModalState {
                             connected: true,
                             syncing: false,
-                            restart_busy: false,
                             update_busy: false,
                         },
                         true,
                         3,
                         &tx,
                         &mut crate::core_client::update::UpdateState::default(),
-                        |ui, _| {
-                            ui.label("Restart is available.");
-                            true
-                        },
                     );
                 },
                 panel,
@@ -965,7 +964,7 @@ mod tests {
         window
     }
 
-    // Given: the Restart / Stop modal in a normal and in a narrow window
+    // Given: the Core dialog in a normal and in a narrow window
     // When: it is open
     // Then: it draws the standard backdrop and frame, and Close stays inside the window
     #[test]
@@ -1000,23 +999,18 @@ mod tests {
             .allow_missing_glyphs()
             .with_size(egui::vec2(900.0, 700.0))
             .build_ui_state(
-                move |ui, (panel, restart_busy): &mut (Panel, bool)| {
+                move |ui, (panel, update_busy): &mut (Panel, bool)| {
                     panel.show_modal(
                         &ui.ctx().clone(),
                         ModalState {
                             connected: true,
                             syncing: false,
-                            restart_busy: *restart_busy,
-                            update_busy: false,
+                            update_busy: *update_busy,
                         },
                         true,
                         3,
                         &tx,
                         &mut crate::core_client::update::UpdateState::default(),
-                        |ui, _| {
-                            ui.label("Restart is available.");
-                            true
-                        },
                     );
                 },
                 (panel, false),
@@ -1034,45 +1028,86 @@ mod tests {
             .into_iter()
             .filter(|tab| {
                 window
-                    .get_by_label(&format!("{} tab", tab.label()))
-                    .accesskit_node()
-                    .toggled()
-                    == Some(egui::accesskit::Toggled::True)
+                    .query_by_label(&format!("{} tab", tab.label()))
+                    .is_some_and(|row| {
+                        row.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+                    })
             })
             .map(Tab::label)
             .collect()
     }
 
     // Given: the Core dialog
-    // When: a tab is chosen
-    // Then: only that tab's content is drawn, and Update offers nothing to build while no
-    // target is known
+    // When: no stop is under way, then one is
+    // Then: the Stop tab is offered only for the stop under way, each tab draws only its own
+    // content, and Update offers nothing to build while no target is known
     #[test]
     fn each_tab_shows_only_its_own_content() {
+        const STOPPING: &str = "Core is stopping; waiting for the final seal status.";
         let mut panel = Panel::default();
-        panel.open(Tab::Restart);
+        panel.open(Tab::Update);
         let mut window = core_dialog(panel);
         window.get_by_label("Core");
-        window.get_by_label("Restart is available.");
-        assert_eq!(selected_tab(&window), ["Restart"]);
-        assert!(window.query_by_label("Confirm core stop").is_none());
+        assert_eq!(selected_tab(&window), ["Update"]);
+        assert!(window.query_by_label("Stop tab").is_none());
+        assert!(window.get_by_label("Build").accesskit_node().is_disabled());
 
+        window.state_mut().0.phase = Phase::Stopping(None);
+        window.run_steps(2);
         window.get_by_label("Stop tab").click();
-        window.run();
+        window.run_steps(2);
         assert_eq!(selected_tab(&window), ["Stop"]);
-        window.get_by_label("Confirm core stop");
-        assert!(window.query_by_label("Restart is available.").is_none());
+        window.get_by_label(STOPPING);
+        assert!(window.query_by_label("Build").is_none());
 
         window.get_by_label("Update tab").click();
-        window.run();
+        window.run_steps(2);
         assert_eq!(selected_tab(&window), ["Update"]);
-        assert!(window.get_by_label("Build").accesskit_node().is_disabled());
-        assert!(window.query_by_label("Restart is available.").is_none());
-        assert!(window.query_by_label("Confirm core stop").is_none());
+        window.get_by_label("Build");
+    }
+
+    // Given: the Stop state with no stop under way
+    // When: it is drawn / Then: it offers nothing that starts a stop, and tells a refusal
+    #[test]
+    fn the_stop_state_offers_nothing_that_starts_a_stop() {
+        for (phase, refusal) in [(Phase::Ready, false), (Phase::Refused("busy".into()), true)] {
+            let (tx, _actions) = tokio::sync::mpsc::channel(8);
+            let mut window = Harness::builder().allow_missing_glyphs().build_ui_state(
+                move |ui, panel: &mut Panel| panel.show(ui, true, 3, &tx),
+                Panel {
+                    phase,
+                    ..Panel::default()
+                },
+            );
+            window.run();
+            assert!(window.query_by_label("Confirm core stop").is_none());
+            assert_eq!(
+                window.query_by_label("Clean stop refused: busy").is_some(),
+                refusal
+            );
+        }
+    }
+
+    // Given: the Stop tab of a stop under way
+    // When: a new connection replaces the Stop state
+    // Then: the dialog is back on Update, and there is no Stop tab
+    #[test]
+    fn a_new_connection_takes_the_dialog_off_the_stop_tab() {
+        let mut window = core_dialog(Panel {
+            open: true,
+            tab: Tab::Stop,
+            phase: Phase::Stopping(None),
+            ..Panel::default()
+        });
+        assert_eq!(selected_tab(&window), ["Stop"]);
+        window.state_mut().0.reset();
+        window.run_steps(2);
+        assert_eq!(selected_tab(&window), ["Update"]);
+        assert!(window.query_by_label("Stop tab").is_none());
     }
 
     // Given: the Core dialog
-    // When: a restart or a stop is under way
+    // When: an update or a stop is under way
     // Then: the tab of that operation carries a spinner and the other tabs do not
     #[test]
     fn the_tab_of_a_running_operation_shows_a_spinner() {
@@ -1098,7 +1133,7 @@ mod tests {
     }
 
     // Given: the Update tab, which has read the update targets once
-    // When: another tab is shown and the Update tab is opened again
+    // When: the dialog is closed and the Update tab is opened again
     // Then: the targets are read again, so one saved meanwhile is offered
     #[test]
     #[cfg_attr(
@@ -1120,14 +1155,12 @@ mod tests {
                         ModalState {
                             connected: true,
                             syncing: false,
-                            restart_busy: false,
                             update_busy: false,
                         },
                         true,
                         3,
                         &tx,
                         update,
-                        |_, _| true,
                     );
                 },
                 (panel, UpdateState::default()),
@@ -1145,26 +1178,24 @@ mod tests {
         assert_eq!(reads(), 1, "read once when the tab is first shown");
         window.run_steps(3);
         assert_eq!(reads(), 0, "not again while it stays");
-        window.get_by_label("Restart tab").click();
+        window.get_by_label("Close").click_accesskit();
         window.run_steps(3);
         assert_eq!(reads(), 0);
-        window.get_by_label("Update tab").click();
+        window.state_mut().0.open(Tab::Update);
         window.run_steps(3);
         assert_eq!(reads(), 1, "read again when the tab is opened again");
     }
 
     // Given: a stop that is already under way
-    // When: the dialog is opened from the Restart entry, or the connection is lost mid-stop
+    // When: the dialog is opened from the Update entry, or the connection is lost mid-stop
     // Then: the Stop tab is in front; without a stop the requested tab is
     #[test]
     fn the_dialog_opens_on_the_requested_tab_unless_a_stop_is_under_way() {
         let mut panel = Panel::default();
-        panel.open(Tab::Restart);
-        assert_eq!(panel.tab, Tab::Restart);
         panel.open(Tab::Update);
         assert_eq!(panel.tab, Tab::Update);
         panel.phase = Phase::Stopping(None);
-        panel.open(Tab::Restart);
+        panel.open(Tab::Update);
         assert_eq!(panel.tab, Tab::Stop);
 
         let mut panel = Panel {

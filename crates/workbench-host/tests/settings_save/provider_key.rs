@@ -775,3 +775,49 @@ async fn a_provider_saved_with_its_key_composes_with_that_key_and_passes_the_cat
         .unwrap();
     assert_eq!(listed, ["gpt-test"]);
 }
+
+// Given: a route a role uses, and a new provider typed with its key that serves the same model
+// When: the provider is saved together with the key
+// Then: its model is added last to the route, as for a save without a key
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_saved_with_its_key_is_added_to_the_routes_too() {
+    let spy = Spy::new();
+    let mut f = fixture(
+        &format!(
+            "version = 3\n{PROVIDER}\n[agents.roles.planner]\nmodels = [{{ route = 'pool' }}]\n\
+             [routing.routes]\npool = [{{ profile = 'local' }}]\n"
+        ),
+        &spy,
+        Some(FIXED_ACCOUNT),
+    );
+    let catalog = f.dir.path().join("catalog");
+    std::fs::create_dir(&catalog).unwrap();
+    std::fs::write(
+        catalog.join("models-dev.json"),
+        r#"{"fetched_at":1800000000,"api":{"vendor":{"models":{"m":{"id":"m","canonical_model_id":"maker/m"}}}}}"#,
+    )
+    .unwrap();
+    let mut input = custom("added", "https://x.example.invalid/v1");
+    let ProviderInput::OpenaiCompatible {
+        models,
+        default_model,
+        ..
+    } = &mut input
+    else {
+        unreachable!()
+    };
+    *models = vec![model("m", true)];
+    *default_model = "m".into();
+
+    let command = save_with_key(&f, "keyed", input, Some(KEY));
+    assert_eq!(f.finish("keyed", command).await, OperationState::Ready);
+
+    let done = f.settings.operation(&op("keyed")).unwrap();
+    assert_eq!(done.route_append.map(|routes| routes.added), Some(1));
+    let report = f.settings.route_append_report(&op("keyed")).unwrap();
+    assert_eq!(report.added[0].provider.as_deref(), Some("added"));
+    assert!(
+        f.file()
+            .contains(r#"{ profile = "added", model = "m", auto = true }"#)
+    );
+}

@@ -60,6 +60,7 @@ mod reorder;
 mod request_limit;
 mod resident_limit;
 mod roles;
+mod route_notice;
 mod routing;
 mod rows;
 mod setup;
@@ -85,8 +86,6 @@ pub enum SettingsIntent {
     ConfigFile,
     /// Open the Features modal.
     Features,
-    /// Bring the Restart tab forward (from the Features modal's band).
-    RestartCore,
     SetupAssistant,
     /// Open the Settings assistant on a failure chosen in Usage.
     ChooseSetupFailure(workbench_protocol::namespaces::diagnostics::SetupFailureScope),
@@ -105,6 +104,8 @@ enum Pending {
     FeatureView,
     /// The read of what a finished fetch of provider models found.
     ProviderModels(OperationId),
+    /// The read of what a finished provider save did to the routes.
+    RouteAppendReport(OperationId),
     InitialRoutingPreview(OperationId),
     SetupStart,
     SetupDiagnostics,
@@ -174,6 +175,10 @@ pub struct SettingsFeature {
     status: String,
     stale: bool,
     snapshot_in_flight: bool,
+    /// Why the last read of the snapshot failed. It is not asked for again until the person
+    /// retries or something else makes the snapshot stale, and meanwhile the snapshot held is
+    /// not current (see [`SettingsFeature::snapshot_current`]).
+    snapshot_error: Option<String>,
     /// The provider form while one is open, and the save it is waiting on.
     form: Option<ProviderForm>,
     provider_saving: Option<PendingProviderSave>,
@@ -228,6 +233,8 @@ pub struct SettingsFeature {
     /// The provider quotas the footer holds, for the stop state under each provider of the list.
     /// Set before each draw from the diagnostics feature; it is not asked for here.
     quota_profiles: Vec<workbench_protocol::namespaces::diagnostics::ProviderQuota>,
+    /// What provider saves did to the routes; it outlives the modal and a reconnect.
+    route_notices: route_notice::RouteNotices,
 }
 
 #[cfg(test)]
@@ -259,6 +266,7 @@ impl Default for SettingsFeature {
             status: String::new(),
             stale: true,
             snapshot_in_flight: false,
+            snapshot_error: None,
             form: None,
             provider_saving: None,
             limit_edit: None,
@@ -290,6 +298,7 @@ impl Default for SettingsFeature {
             read_initial_routing: None,
             onboarding: Default::default(),
             quota_profiles: Vec::new(),
+            route_notices: Default::default(),
         }
     }
 }
@@ -618,6 +627,7 @@ impl SettingsFeature {
         {
             return;
         }
+        let first_end = view.operation.state.is_final() && !known.operation.state.is_final();
         let state = view.operation.state;
         let kind = view.kind;
         let message = view.message.clone();
@@ -629,6 +639,9 @@ impl SettingsFeature {
             && wrote.is_some()
             && kind != SettingsOperationKind::SaveResidentSessionLimit;
         let saved = state == OperationState::Ready || unapplied;
+        if first_end && kind == SettingsOperationKind::SaveProvider {
+            self.route_notices.ended(&id, view.route_append);
+        }
         self.operations.insert(id.clone(), view);
         self.lost.remove(&id);
         if kind == SettingsOperationKind::SaveFeatureSettings {
@@ -815,6 +828,12 @@ impl SettingsFeature {
         self.saved_write.is_some()
     }
 
+    /// Whether the snapshot held is the latest one asked for: no read is due or running, and the
+    /// last one did not fail. `stale` alone only says that a read is due.
+    fn snapshot_current(&self) -> bool {
+        !self.stale && !self.snapshot_in_flight && self.snapshot_error.is_none()
+    }
+
     fn snapshot_arrived(&mut self, snapshot: SettingsSnapshot, after_save: bool) {
         // Only a snapshot asked after the save holds the write; one asked before it may arrive
         // late and still be the one from before.
@@ -878,6 +897,7 @@ impl SettingsFeature {
             SettingsCommand::SaveProvider(save) => {
                 self.provider_quoted
                     .insert(id.clone(), save.expected_revision.clone());
+                self.route_notices.sent(id.clone(), save.provider.name());
             }
             SettingsCommand::DeleteProvider(delete) => {
                 self.provider_quoted
@@ -905,6 +925,7 @@ impl SettingsFeature {
                 kind,
                 revision: None,
                 message: None,
+                route_append: None,
             },
         );
         let tag = self.tag(Pending::Command(id));
@@ -947,6 +968,18 @@ impl SettingsFeature {
             }),
         );
         operation_id
+    }
+
+    /// The failed read of the snapshot, with the button that asks for it again.
+    fn snapshot_failure(&mut self, ui: &mut egui::Ui) {
+        let Some(error) = &self.snapshot_error else {
+            return;
+        };
+        ui.colored_label(palette().WARNING_FG, error);
+        if ui.button("Retry reading settings").clicked() {
+            self.stale = true;
+            ui.ctx().request_repaint();
+        }
     }
 
     fn reload_models(&mut self, ctx: &mut FeatureContext<'_>) {
@@ -992,8 +1025,10 @@ impl Feature for SettingsFeature {
         }
         self.snapshot = None;
         self.snapshot_in_flight = false;
+        self.snapshot_error = None;
         self.stale = true;
         self.read_models.clear();
+        self.route_notices.reconnected();
         self.account_reset();
         if let Some(fetch) = &mut self.fetch {
             fetch.phase = model_fetch::FetchPhase::Failed(
@@ -1078,10 +1113,7 @@ impl Feature for SettingsFeature {
                         self.snapshot_arrived(*snapshot, after_save);
                     }
                     Ok(_) => {}
-                    Err(error) => {
-                        self.status = error.message;
-                        self.stale = true;
-                    }
+                    Err(error) => self.snapshot_error = Some(error.message),
                 }
             }
             (Pending::FeatureView, FeatureReply::Query(result)) => self.features_reply(result),
@@ -1127,6 +1159,15 @@ impl Feature for SettingsFeature {
                 };
                 self.fetch_read(&id, found);
             }
+            (Pending::RouteAppendReport(id), FeatureReply::Query(result)) => {
+                let report = match result {
+                    Ok(QueryReply::Settings(SettingsReply::RouteAppendReport(report))) => {
+                        Some(*report)
+                    }
+                    _ => None,
+                };
+                self.route_notices.report_arrived(&id, report);
+            }
             (Pending::InitialRoutingPreview(id), FeatureReply::Query(result)) => {
                 let found = match result {
                     Ok(QueryReply::Settings(SettingsReply::InitialRoutingPreview(found))) => {
@@ -1160,6 +1201,7 @@ impl Feature for SettingsFeature {
                         self.close_initial_operation(&id, error.message.clone());
                         self.feature_save_dropped(&id, Some(error.message.clone()));
                         self.operations.remove(&id);
+                        self.route_notices.forget(&id);
                         self.saving.remove(&id);
                         self.refresh_forgotten(&id);
                         self.provider_quoted.remove(&id);
@@ -1228,6 +1270,13 @@ impl Feature for SettingsFeature {
                 Query::Settings(SettingsQuery::GetProviderModels { operation_id: id }),
             );
         }
+        if let Some(operation_id) = self.route_notices.take_read() {
+            let tag = self.tag(Pending::RouteAppendReport(operation_id.clone()));
+            ctx.query(
+                tag,
+                Query::Settings(SettingsQuery::GetRouteAppendReport { operation_id }),
+            );
+        }
         if let Some(operation_id) = self.read_initial_routing.take() {
             let tag = self.tag(Pending::InitialRoutingPreview(operation_id.clone()));
             ctx.query(
@@ -1244,6 +1293,7 @@ impl Feature for SettingsFeature {
         if shown && self.stale && !self.snapshot_in_flight {
             self.stale = false;
             self.snapshot_in_flight = true;
+            self.snapshot_error = None;
             let after_save = self.waiting_for_saved_write();
             let tag = self.tag(Pending::Snapshot { after_save });
             ctx.query(tag, Query::Settings(SettingsQuery::GetSettingsSnapshot {}));
@@ -1284,6 +1334,7 @@ impl Feature for SettingsFeature {
         self.render_model_settings(egui_ctx, ctx);
         self.render_features(egui_ctx, ctx);
         self.render_setup_diagnostics(egui_ctx, ctx);
+        self.route_notices.show(egui_ctx);
     }
 
     fn as_settings_mut(&mut self) -> Option<&mut SettingsFeature> {

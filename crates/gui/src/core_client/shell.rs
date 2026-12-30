@@ -1267,12 +1267,7 @@ fn settings_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>
         {
             effects.push(Effect::Settings(SettingsIntent::ConfigFile));
         }
-        if menu_item(
-            ui,
-            feature_icon(FeatureId::Restart),
-            "Restart · Stop · Update…",
-            None,
-        ) {
+        if menu_item(ui, feature_icon(FeatureId::Restart), "Update…", None) {
             effects.push(Effect::CoreLifecycle);
         }
         if shown(FeatureId::Maintenance)
@@ -1367,7 +1362,7 @@ fn panels_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) 
             }
         }
         for (feature, name) in state.titles {
-            // Config file and Restart · Stop · Update have their own entries above.
+            // Config file and Update have their own entries above.
             if matches!(
                 feature,
                 FeatureId::Workspace | FeatureId::Settings | FeatureId::Restart

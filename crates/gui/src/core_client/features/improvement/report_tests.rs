@@ -642,6 +642,7 @@ pub(super) fn save_of(
 pub(super) fn saved(id: &OperationId) -> UiEvent {
     UiEvent::Settings(SettingsEvent::SettingsOperationCompleted {
         operation: SettingsOperationView {
+            route_append: None,
             operation: OperationView {
                 operation_id: id.clone(),
                 state: OperationState::Ready,
@@ -761,17 +762,8 @@ fn the_problems_tab_leads_with_the_report_button_and_the_state_of_collection() {
         features(true, false, false),
     );
     rig.get_by_label_contains("Restart the core to apply");
-    rig.get_by_label("Restart core…").click();
-    rig.run_steps(2);
-    assert!(rig.state().frame.settings.iter().any(|intent| matches!(
-        intent,
-        crate::core_client::features::settings::SettingsIntent::RestartCore
-    )));
-    assert_eq!(
-        rig.state().frame.report_problem.len(),
-        0,
-        "the tab itself opens the form"
-    );
+    assert!(rig.query_by_label("Restart core…").is_none());
+    assert!(rig.state().frame.settings.is_empty());
 }
 
 #[test]

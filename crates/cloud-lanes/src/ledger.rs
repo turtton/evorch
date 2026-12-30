@@ -314,6 +314,18 @@ impl HumanWaiver {
         }
         Ok(Self { surface, client_id })
     }
+
+    /// Who is recorded with what this person asked for.
+    pub(crate) fn provenance(&self) -> WaiverProvenance {
+        WaiverProvenance {
+            surface: match self.surface {
+                HumanSurface::Desktop => WaiverSurface::Desktop,
+                HumanSurface::Web => WaiverSurface::Web,
+                HumanSurface::Cli => WaiverSurface::Cli,
+            },
+            client_id: self.client_id.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,16 +354,8 @@ pub fn record_waiver(
     let Some(target) = waiver_target(id) else {
         return Ok(Err(WaiveError::NotFound));
     };
-    let provenance = WaiverProvenance {
-        surface: match by.surface {
-            HumanSurface::Desktop => WaiverSurface::Desktop,
-            HumanSurface::Web => WaiverSurface::Web,
-            HumanSurface::Cli => WaiverSurface::Cli,
-        },
-        client_id: by.client_id.clone(),
-    };
     Ok(
-        match store.record_cloud_waiver(target, provenance, at_ns)? {
+        match store.record_cloud_waiver(target, by.provenance(), at_ns)? {
             Ok(record) => Ok(waiver_of(&record)),
             Err(WaiverRefusal::NotFound) => Err(WaiveError::NotFound),
             Err(WaiverRefusal::NotWaivable) => Err(WaiveError::NotWaivable),

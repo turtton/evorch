@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use super::fake_core::*;
-use core_launcher::handoff::diagnostics::{connect::ConnectTarget, reconnect::ReconnectPolicy};
+use core_launcher::handoff::diagnostics::connect::ConnectTarget;
 use evorch::cli::core_admin::{AdminCommand, AdminEnv, run};
 use std::{
     future::Future,
@@ -11,20 +11,17 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
-use tokio::sync::Notify;
 use workbench_client::ClientConfig;
 use workbench_protocol::{
     handshake::{BuildInfo, Capability, LocalSurface},
     ids::ClientId,
 };
 
-/// What the command printed. Tests wait for a line, never for time.
+/// What the command printed.
 #[derive(Default)]
 pub struct Capture {
     text: Mutex<String>,
-    changed: Notify,
 }
 impl Capture {
     pub fn new() -> Arc<Self> {
@@ -32,17 +29,6 @@ impl Capture {
     }
     pub fn text(&self) -> String {
         self.text.lock().unwrap().clone()
-    }
-    pub async fn wait_contains(&self, needle: &str) {
-        loop {
-            let notified = self.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.text().contains(needle) {
-                return;
-            }
-            notified.await;
-        }
     }
 }
 pub struct Writer(pub Arc<Capture>);
@@ -53,7 +39,6 @@ impl Write for Writer {
             .lock()
             .unwrap()
             .push_str(&String::from_utf8_lossy(bytes));
-        self.0.changed.notify_waiters();
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -123,15 +108,6 @@ impl Terminal {
     }
 }
 
-pub fn request(yes: bool, no_wait: bool) -> AdminCommand {
-    AdminCommand::Request {
-        target: workbench_client::restart::intent::TargetSelector::Current,
-        yes,
-        no_wait,
-        interrupt_on_timeout: false,
-    }
-}
-
 pub struct Run {
     pub out: Arc<Capture>,
     pub err: Arc<Capture>,
@@ -175,10 +151,6 @@ impl Run {
                 stop_confirmation: None,
                 target: env.target.clone(),
                 client,
-                policy: ReconnectPolicy {
-                    poll: Duration::from_millis(5),
-                    attempt_limit: Duration::from_secs(5),
-                },
                 terminal: terminal.is_terminal,
                 out: &mut out,
                 err: &mut err,

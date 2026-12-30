@@ -29,7 +29,7 @@ fn started(patch: impl FnOnce(&mut Shared)) -> Screen {
     screen
 }
 
-fn close_requested(screen: &mut Screen) -> Vec<ViewportCommand> {
+pub(super) fn close_requested(screen: &mut Screen) -> Vec<ViewportCommand> {
     screen
         .harness
         .input_mut()
@@ -368,6 +368,25 @@ fn without_a_connection_the_core_cannot_be_stopped_from_the_question() {
         .get_by_label_contains("Close window only")
         .click();
     assert!(closes(&mut screen));
+}
+
+// Given: a connected core that offers no safe restart
+// Then: "Stop core and close" is disabled, and pressing it sends nothing
+#[test]
+fn a_core_without_safe_restart_cannot_be_stopped_from_the_question() {
+    let mut screen = started(|shared| {
+        shared
+            .capabilities
+            .retain(|cap| *cap != Capability::SafeRestart);
+    });
+    close_requested(&mut screen);
+
+    let stop = screen.harness.get_by_label_contains("Stop core and close");
+    assert!(stop.accesskit_node().is_disabled());
+    stop.click();
+    screen.harness.run_steps(2);
+    assert_eq!(clean_stops(&mut screen), 0);
+    assert!(shown(&screen, HEADING));
 }
 
 // Given: a connected core with nothing running and nothing waiting

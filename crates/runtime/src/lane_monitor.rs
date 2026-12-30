@@ -13,9 +13,10 @@ use storage::{
     lane_delivery::{LaneDeliveryClaim, LaneDeliveryNack, LaneDestinationAction},
 };
 
-/// The lane's latest report that is not the runtime's own "only the chat's Resume continues
-/// the saved wait" diagnostic. That report is a hand-off to a human, not the lane's work
-/// state: reading through it keeps a stalled or unrestorable lane observable.
+/// The lane's latest report that is not one of the runtime's own recovery diagnostics (only
+/// the chat's Resume continues the saved wait, setup is needed, the cloud recovery state needs
+/// attention). Those reports are not the lane's work state: reading through them keeps a
+/// stalled or unrestorable lane observable.
 fn lane_work_report(
     store: &storage::StorageHandle,
     lane_id: &str,
@@ -33,6 +34,7 @@ fn lane_work_report(
                     storage::lane_delivery::CHAT_RESUME_REQUIRED
                         | storage::lane_delivery::ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME
                         | storage::lane_delivery::SETUP_REQUIRED
+                        | storage::lane_delivery::CLOUD_RECOVERY_ATTENTION
                 )
             )
         {
@@ -726,5 +728,79 @@ impl AgentRuntime {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod work_report_tests {
+    use super::lane_work_report;
+    use event_bus::{LanePolicy, LaneReportProducer, LaneStatus};
+
+    fn report(status: LaneStatus, summary: &str) -> storage::lanes::LaneReportInput {
+        storage::lanes::LaneReportInput {
+            status,
+            summary: summary.into(),
+            artifact_refs: Vec::new(),
+            needs_human: false,
+            question_refs: Vec::new(),
+            reason_code: None,
+            producer: LaneReportProducer::LaneAgent,
+            artifact_revision: None,
+            failure_episode: None,
+        }
+    }
+
+    // The attention diagnostic of a restore must not read as the lane having failed.
+    #[test]
+    fn a_cloud_recovery_attention_report_is_read_through_to_the_lanes_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = storage::Storage::open(storage::StorageConfig {
+            db_path: dir.path().join("lane.db"),
+            ..Default::default()
+        })
+        .unwrap();
+        let handle = storage.handle();
+        handle
+            .create_lane(storage::lanes::NewLane {
+                lane_id: "lane-1".into(),
+                thread_id: "thread-1".into(),
+                origin_thread_id: "lead".into(),
+                origin_run_id: "lead-root".into(),
+                creation_key: "open-1".into(),
+                brief: event_bus::LaneBrief {
+                    verification_requirements: Default::default(),
+                    objective: "implement".into(),
+                    inputs: Vec::new(),
+                    deliverables: Vec::new(),
+                    acceptance_criteria: vec!["verified".into()],
+                    constraints: Vec::new(),
+                    workspace: Default::default(),
+                    report_policy: LanePolicy::Attached,
+                },
+                start_seed: "seed".into(),
+                project_id: None,
+                project_root: None,
+                title: None,
+                at_ns: 1,
+            })
+            .unwrap();
+        handle
+            .append_lane_report("lane-1", 1, report(LaneStatus::Working, "working"), 2)
+            .unwrap();
+        let attention = storage::lanes::LaneReportInput {
+            producer: LaneReportProducer::Harness,
+            reason_code: Some(storage::lane_delivery::CLOUD_RECOVERY_ATTENTION.into()),
+            failure_episode: Some("harness:cloud-recovery:run-1:1".into()),
+            ..report(LaneStatus::Failed, "attention")
+        };
+        let appended = handle
+            .append_lane_report("lane-1", 1, attention, 3)
+            .unwrap();
+
+        let work = lane_work_report(&handle, "lane-1", appended.report.report_seq)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(work.summary, "working");
     }
 }
