@@ -178,7 +178,7 @@ pub const LEAD_WIDE: LeadPoints = LeadPoints {
     lane_label: "Fix the login redirect",
     lead_row: (1117.0, 171.0),
     option: (1013.0, 447.0),
-    send: (1044.0, 553.0),
+    send: (1044.0, 572.0),
 };
 
 /// The first cut of the lead `thr-lead`, its lane `thr-1` and what waits for the person: each
