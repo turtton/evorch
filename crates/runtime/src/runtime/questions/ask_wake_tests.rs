@@ -919,7 +919,7 @@ fn page_slot_bytes(h: &Harness, group: &str) -> usize {
 /// A lane root woken by its child asks questions at and just over the page limit, and its lead
 /// reads and answers them. Returns what both see, by size where it carries IDs.
 async fn at_the_page_limit(seam: Option<(bool, usize)>) -> (Vec<usize>, String, bool) {
-    let limit = storage::lane_delivery::LANE_DELIVERY_PAGE_BYTES - 1024;
+    let limit = storage::lane_delivery::LANE_QUESTIONS_PAGE_BYTES - 1024;
     let mut h = Harness::with_seam(seam);
     let (lead, turn) = h.lead().await;
     let lane = h
