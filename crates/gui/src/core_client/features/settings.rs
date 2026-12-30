@@ -175,7 +175,8 @@ pub struct SettingsFeature {
     stale: bool,
     snapshot_in_flight: bool,
     /// Why the last read of the snapshot failed. It is not asked for again until the person
-    /// retries or something else makes the snapshot stale.
+    /// retries or something else makes the snapshot stale, and meanwhile the snapshot held is
+    /// not current (see [`SettingsFeature::snapshot_current`]).
     snapshot_error: Option<String>,
     /// The provider form while one is open, and the save it is waiting on.
     form: Option<ProviderForm>,
@@ -817,6 +818,12 @@ impl SettingsFeature {
     /// Whether the saved provider waits for the snapshot that holds the write.
     fn waiting_for_saved_write(&self) -> bool {
         self.saved_write.is_some()
+    }
+
+    /// Whether the snapshot held is the latest one asked for: no read is due or running, and the
+    /// last one did not fail. `stale` alone only says that a read is due.
+    fn snapshot_current(&self) -> bool {
+        !self.stale && !self.snapshot_in_flight && self.snapshot_error.is_none()
     }
 
     fn snapshot_arrived(&mut self, snapshot: SettingsSnapshot, after_save: bool) {
