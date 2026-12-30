@@ -188,8 +188,7 @@ pub(crate) fn notice_rows(
     conn: &Connection,
     ids: &[String],
 ) -> Result<Vec<crate::NoticeReceiptRow>, StorageError> {
-    let ids = serde_json::to_string(ids)
-        .map_err(|error| StorageError::Serialization(error.to_string()))?;
+    let ids = serde_json::Value::from(ids).to_string();
     let mut statement = conn.prepare(
         "SELECT requested.value, receipt.run_id, receipt.status, receipt.provenance_json,
              typeof(receipt.text) = 'text' AND octet_length(receipt.text) = 0,
