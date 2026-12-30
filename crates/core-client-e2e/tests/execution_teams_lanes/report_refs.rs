@@ -11,8 +11,8 @@ use gui::core_client::web_shell::WebShell;
 use runtime::pull_requests::{FakePullRequestLogSource, FakePullRequestSource, FetchedPullRequest};
 use serde_json::{Value, json};
 use storage::pull_requests::{
-    CheckConclusion, CheckKind, CheckStatus, DisplayTitle, PullRequestCheck, PullRequestDisplay,
-    PullRequestFacts, PullRequestKey, PullRequestState, ReviewDecision,
+    CheckConclusion, CheckKind, CheckStatus, DiffTotals, DisplayTitle, PullRequestCheck,
+    PullRequestDisplay, PullRequestFacts, PullRequestKey, PullRequestState, ReviewDecision,
 };
 use workbench_host::bootstrap::lane_pr::PullRequestAdapters;
 use workbench_protocol::events::{Subscribe, SubscriptionScope, UiEvent};
@@ -892,16 +892,24 @@ async fn the_web_reads_the_same_references_and_asks_for_no_picture() {
     assert_eq!(desktop.data_reads, 0);
 }
 
-// G4. Given: a report naming a fetched pull request, one with a long branch and one that was
-//     never fetched
-// When: the lane card draws them
-// Then: the cards hold the stored fields, cut what is long, and count no file or line
+// G4. Given: a report naming a fetched pull request without diff totals, one with them and a
+//     long branch, and one that was never fetched
+// When: the lane card draws them, on the desktop and on the Web
+// Then: the cards hold the stored fields and cut what is long; only the one with stored totals
+//       says them, and no other card counts a file or line, not even zero
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pull_request_card_shows_the_stored_fields_and_no_diff_numbers() {
+async fn a_pull_request_card_shows_the_stored_fields_and_only_stored_diff_totals() {
+    const TOTALS: &str = "12 files +340 \u{2212}56";
     let mut refs = Refs::start().await;
     let thread = refs.l1.thread_id.clone();
     let long = "é".repeat(200);
-    refs.link(&thread, 9, Some(fetched(9, &long))).await;
+    let mut counted = fetched(9, &long);
+    counted.display.diff_totals = Some(DiffTotals::Counts {
+        changed_files: 12,
+        additions: 340,
+        deletions: 56,
+    });
+    refs.link(&thread, 9, Some(counted)).await;
     refs.link(&thread, 10, None).await;
     refs.report(json!([
         {"kind": "pull_request", "repo": "owner/repo", "number": 7},
@@ -932,6 +940,23 @@ async fn a_pull_request_card_shows_the_stored_fields_and_no_diff_numbers() {
             .any(|(sign, digit)| matches!(sign, '+' | '−' | '-') && digit.is_ascii_digit());
         assert!(!counted, "{line}");
     }
+    assert_eq!(desktop.count(TOTALS), 1);
+    // Only a totals line writes the minus sign, so no second card has one, of zeros or not.
+    assert_eq!(desktop.count("\u{2212}"), 1);
+
+    let mut web = Desktop::page_with(
+        refs.world.shared.clone(),
+        refs.world.actions.clone(),
+        refs.world.project.clone(),
+        &thread,
+        PageOptions {
+            web: Some(WebShell::default()),
+            ..Default::default()
+        },
+    );
+    web.drawn(|d| d.shows_part("owner/repo#10 · untitled") && d.count(TOTALS) == 1)
+        .await;
+    assert_eq!(web.count("\u{2212}"), 1);
 }
 
 // G5. Given: the lane card and the question card of L1 showing its references

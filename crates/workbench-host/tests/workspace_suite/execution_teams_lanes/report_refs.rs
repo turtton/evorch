@@ -3,11 +3,12 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use storage::pull_requests::{
-    DisplayTitle, LinkPullRequest, PullRequestDisplay, PullRequestFacts, PullRequestKey,
-    PullRequestState, ReviewDecision,
+    DiffTotals, DisplayTitle, LinkPullRequest, PullRequestDisplay, PullRequestFacts,
+    PullRequestKey, PullRequestState, ReviewDecision,
 };
 use workbench_host::RefHookPoint;
 use workbench_protocol::ids::QuestionGroupId;
+use workbench_protocol::namespaces::pull_requests::{DiffTotalsView, MAX_LINKS};
 use workbench_protocol::namespaces::{QuestionGroupContextQuery, QuestionsQuery, QuestionsReply};
 use workbench_protocol::{PullRequestCardView, RefResolution, RefUnavailableReason};
 
@@ -28,11 +29,15 @@ fn revision_of(f: &Fixture, thread: &str) -> u64 {
 }
 
 fn link(f: &Fixture, thread: &str) {
+    link_to(f, thread, key());
+}
+
+fn link_to(f: &Fixture, thread: &str, key: PullRequestKey) {
     f.storage
         .handle()
         .link_pull_request(LinkPullRequest {
             thread_id: thread.into(),
-            key: key(),
+            key,
             expected_revision: revision_of(f, thread),
             at_ns: 1,
         })
@@ -47,13 +52,22 @@ fn unlink(f: &Fixture, thread: &str) {
 }
 
 fn fetch(storage: &storage::StorageHandle, title: &str) {
+    fetch_as(storage, title, PullRequestState::Open, None);
+}
+
+fn fetch_as(
+    storage: &storage::StorageHandle,
+    title: &str,
+    state: PullRequestState,
+    diff_totals: Option<DiffTotals>,
+) {
     let sequence = storage.begin_pull_request_fetch(&key()).unwrap();
     storage
         .commit_pull_request_fetch_with_display(
             &key(),
             sequence,
             PullRequestFacts {
-                state: PullRequestState::Open,
+                state,
                 base_branch: "main".into(),
                 head_repository: None,
                 head_branch: "feature".into(),
@@ -65,7 +79,7 @@ fn fetch(storage: &storage::StorageHandle, title: &str) {
             PullRequestDisplay {
                 title: DisplayTitle::from_untrusted(title),
                 body: None,
-                diff_totals: None,
+                diff_totals,
             },
             3,
         )
@@ -290,5 +304,125 @@ async fn a_read_shows_one_commit_although_the_link_and_pull_request_change_under
         f.host.set_ref_hook_for_test(None);
         assert_eq!(detail(&f), UNLINKED);
     }
+    f.stop().await;
+}
+
+const TOTALS: DiffTotals = DiffTotals::Counts {
+    changed_files: 12,
+    additions: 340,
+    deletions: 56,
+};
+const SENT_TOTALS: DiffTotalsView = DiffTotalsView::Counts {
+    changed_files: 12,
+    additions: 340,
+    deletions: 56,
+};
+
+/// Stores a value that is not a count in the reported pull request's totals, while the single
+/// writer is paused so that no run waits for the lock.
+fn break_stored_totals(f: &Fixture) {
+    let (entered, paused) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    f.storage
+        .handle()
+        .pause_writer_for_test(entered, held)
+        .unwrap();
+    paused.recv().unwrap();
+    let broken = rusqlite::Connection::open(f.dir.path().join("host.db"))
+        .unwrap()
+        .execute(
+            "UPDATE pull_request_snapshots SET diff_additions = 'x' WHERE number = 5",
+            [],
+        )
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(broken, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_carries_the_stored_diff_totals_or_says_they_cannot_be_read() {
+    let mut f = Fixture::new(1).await;
+    let group = asked_group(&mut f);
+    detach(&mut f);
+    let lane = f.lanes[0].thread_id.clone();
+    assert_eq!(detail(&f), UNLINKED);
+    link(&f, &lane);
+    assert_eq!(card(&detail(&f)).diff_totals, None, "never fetched");
+
+    let writer = f.storage.handle();
+    fetch_as(&writer, "title", PullRequestState::Open, Some(TOTALS));
+    let intact = card(&detail(&f)).clone();
+    assert_eq!(intact.diff_totals, Some(SENT_TOTALS));
+    // The snapshot the thread's own pull request card is projected from.
+    let stored = f
+        .runtime
+        .with_storage_reader(|db| db.pull_request_snapshot(&key()))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.display.diff_totals, Some(TOTALS));
+    for resolution in context(&f, &group) {
+        assert_eq!(card(&resolution).diff_totals, Some(SENT_TOTALS));
+    }
+
+    break_stored_totals(&f);
+    assert_eq!(
+        card(&detail(&f)),
+        &PullRequestCardView {
+            diff_totals: Some(DiffTotalsView::Unreadable {}),
+            ..intact.clone()
+        }
+    );
+
+    fetch_as(&writer, "title", PullRequestState::Open, Some(TOTALS));
+    assert_eq!(card(&detail(&f)), &intact, "the next read shows the repair");
+    fetch(&writer, "title");
+    assert_eq!(
+        card(&detail(&f)),
+        &PullRequestCardView {
+            diff_totals: None,
+            ..intact
+        }
+    );
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_the_thread_list_leaves_out_still_says_its_totals_cannot_be_read() {
+    let mut f = Fixture::new(1).await;
+    asked_group(&mut f);
+    detach(&mut f);
+    let lane = f.lanes[0].thread_id.clone();
+    link(&f, &lane);
+    // Merged, so that the list cannot bring it back as an older open pull request.
+    fetch_as(
+        &f.storage.handle(),
+        "oldest",
+        PullRequestState::Merged,
+        Some(TOTALS),
+    );
+    break_stored_totals(&f);
+    for number in 0..MAX_LINKS as u64 {
+        link_to(
+            &f,
+            &lane,
+            PullRequestKey::github("owner/repo", 100 + number).unwrap(),
+        );
+    }
+
+    // The list `ThreadPullRequest::links` is projected from.
+    let listed = f
+        .runtime
+        .with_storage_reader(|db| db.pull_request_links_view(&lane, None, MAX_LINKS, 256))
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed.total, MAX_LINKS as u64 + 1);
+    assert_eq!(listed.links.len(), MAX_LINKS);
+    assert!(listed.links.iter().all(|row| row.link.key != key()));
+
+    let resolution = detail(&f);
+    let found = card(&resolution);
+    assert_eq!(found.diff_totals, Some(DiffTotalsView::Unreadable {}));
+    assert_eq!(found.title.as_deref(), Some("oldest"));
     f.stop().await;
 }

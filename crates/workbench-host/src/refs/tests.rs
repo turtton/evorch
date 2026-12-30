@@ -2,14 +2,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use runtime::artifacts::ArtifactRecord;
 use storage::pull_requests::{
-    DisplayTitle, FetchAttempt, FetchErrorKind, FetchFailure, LinkOrigin, LinkPullRequest,
-    PullRequestDisplay, PullRequestFacts, ReviewDecision,
+    DiffTotals, DisplayTitle, FetchAttempt, FetchErrorKind, FetchFailure, LinkOrigin,
+    LinkPullRequest, PullRequestDisplay, PullRequestFacts, ReviewDecision,
 };
 use storage::{Storage, StorageConfig};
 use workbench_protocol::handshake::WireLimits;
 use workbench_protocol::limits::{DEFAULT_FRAME_BYTES, MAX_QUESTION_CONTEXT_REPORTS};
 use workbench_protocol::namespaces::QuestionsReply;
-use workbench_protocol::namespaces::pull_requests::DiffTotalsView;
 use workbench_protocol::views::{
     QuestionContextPlacement, QuestionContextReport, QuestionGroupContextView,
 };
@@ -272,7 +271,11 @@ fn worst_resolutions() -> [RefResolution; 2] {
         display: PullRequestDisplay {
             title: DisplayTitle::from_untrusted(&worst),
             body: None,
-            diff_totals: None,
+            diff_totals: Some(DiffTotals::Counts {
+                changed_files: u32::MAX,
+                additions: u32::MAX,
+                deletions: u32::MAX,
+            }),
         },
         fetched_at_ns: Some(1),
         success_seq: 1,
@@ -308,13 +311,7 @@ fn worst_resolutions() -> [RefResolution; 2] {
         thread_id: Some(long),
         inlined_assets: Vec::new(),
     };
-    let mut card = card(&link, Some(&snapshot));
-    // The largest card also carries diff totals, which the mapper does not fill yet.
-    card.diff_totals = Some(DiffTotalsView::Counts {
-        changed_files: u32::MAX,
-        additions: u32::MAX,
-        deletions: u32::MAX,
-    });
+    let card = card(&link, Some(&snapshot));
     [
         RefResolution::PullRequest { card },
         RefResolution::Artifact {
