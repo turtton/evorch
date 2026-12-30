@@ -934,11 +934,23 @@ pub fn query_replies() -> Vec<QueryReply> {
                 {"claim": {"kind": "plan_task", "task_id": "task-2"}, "origin": "lead",
                     "resolution": {"state": "plan_task", "title": "Announce it"}},
                 {"claim": {"kind": "run", "run": "run-7"}, "origin": "lead",
-                    "resolution": {"state": "run", "thread": "thread-2"}}
+                    "resolution": {"state": "run", "thread": "thread-2"}},
+                {"claim": {"kind": "run", "run": "run-9"}, "origin": "lead_and_wake",
+                    "resolution": {"state": "run", "thread": "thread-2"}},
+                {"claim": {"kind": "lane_report", "lane_id": "lane-2", "seq": "1"}, "origin": "wake",
+                    "resolution": {"state": "unavailable", "reason": "not_found"}},
+                {"claim": {"kind": "reminder", "id": "reminder-1"}, "origin": "wake",
+                    "resolution": {"state": "reminder", "due_at": "1700000000000",
+                        "summary": "Check the deployment"}}
             ]))
             .unwrap(),
             unreadable_refs: 1,
-            wake: None,
+            wake: Some(workbench_protocol::QuestionWakeView {
+                omitted: 3,
+                total: 6,
+                overflow: true,
+                incomplete: true,
+            }),
         })),
         QueryReply::Questions(QuestionsReply::LegacyPending(page(vec![
             LegacyPendingQuestionsEntry {
