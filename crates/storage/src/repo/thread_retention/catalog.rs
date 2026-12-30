@@ -216,6 +216,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         ReclaimRun,
         "follows its question through ON DELETE CASCADE",
     ),
+    (
+        "user_question_wake",
+        ReclaimRun,
+        "follows its question through ON DELETE CASCADE",
+    ),
     ("conversation_blocks", ReclaimRun, "search index text"),
     ("thread_index_runs", ReclaimRun, "ends as a deleted row"),
     (
