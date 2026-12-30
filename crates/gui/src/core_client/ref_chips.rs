@@ -99,7 +99,8 @@ pub(super) fn report_refs(
             Some(
                 RefResolution::LaneReport { .. }
                 | RefResolution::PlanTask { .. }
-                | RefResolution::Run { .. },
+                | RefResolution::Run { .. }
+                | RefResolution::Reminder { .. },
             ) => {
                 ui.add(Label::new(muted(claim_text(&item.claim))).wrap());
             }
