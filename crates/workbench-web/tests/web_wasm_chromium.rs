@@ -2698,7 +2698,6 @@ async fn check_a_leads_decisions(points: &decisions::LeadPoints) {
         body.contains("answer_user_question_group") && body.contains("g-lead"),
         "{body}"
     );
-    assert_eq!(fixture.backend.count("query:get_lane"), 1);
     assert_eq!(problems(&page).await, json!([]));
     fixture.shutdown().await;
 }
@@ -2706,7 +2705,7 @@ async fn check_a_leads_decisions(points: &decisions::LeadPoints) {
 // Given: a lead with its own question, a lane ready to close and an approval, on a phone
 // When: the person goes from the lead's conversation to Decisions, opens the lane's item and
 //       answers the lead's question
-// Then: the screen draws them, the lane's report is read once on opening, and the answer names
+// Then: the screen draws them, the lane's report is read on opening, and the answer names
 //       the lead's group
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]

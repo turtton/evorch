@@ -206,7 +206,7 @@ fn the_points_of_a_question_on_a_phone() {
 
 // Given: the pages of the browser test of a lead, its lane and what waits, on a phone and wide
 // When: they are tapped as the browser test taps them
-// Then: each point is in the widget it names; the lane's item reads its report once and draws
+// Then: each point is in the widget it names; the lane's item reads its report and draws
 //       it, and the lead's question is answered
 #[test]
 fn the_points_of_a_leads_decisions() {
@@ -246,7 +246,8 @@ fn the_points_of_a_leads_decisions() {
         }
         assert_eq!(asked(&backend, "get_lane"), 0, "{size:?}");
         backend.tap(&mut screen, points.lane_item, points.lane_label);
-        assert_eq!(asked(&backend, "get_lane"), 1, "{size:?}");
+        // A later tick may read it again, so how often is left to the tests with a clock.
+        assert!(asked(&backend, "get_lane") >= 1, "{size:?}");
         let evidence = screen
             .harness
             .query_all_by(|node| node.value().is_some_and(|value| value.starts_with("#3 · ")))
