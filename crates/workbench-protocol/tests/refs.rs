@@ -220,6 +220,7 @@ fn the_largest_question_context_fits_one_frame() {
             unreadable_reports: u32::MAX,
             refs: Vec::new(),
             unreadable_refs: 0,
+            wake: None,
         });
         reply.validate(&WireLimits::default()).unwrap();
         let size = serde_json::to_vec(&reply).unwrap().len();

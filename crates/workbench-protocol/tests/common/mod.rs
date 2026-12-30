@@ -938,6 +938,7 @@ pub fn query_replies() -> Vec<QueryReply> {
             ]))
             .unwrap(),
             unreadable_refs: 1,
+            wake: None,
         })),
         QueryReply::Questions(QuestionsReply::LegacyPending(page(vec![
             LegacyPendingQuestionsEntry {

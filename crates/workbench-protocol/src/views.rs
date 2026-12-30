@@ -456,13 +456,16 @@ pub struct QuestionGroupContextView {
     /// Reports of the lane that the context read found but cannot read, each counted once.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unreadable_reports: u32,
-    /// What the group itself refers to, in the order it was asked; with `unreadable_refs` at
-    /// most [`crate::MAX_QUESTION_REFS`].
+    /// What the group itself refers to: what the asker named, in its order, then the wake
+    /// sources. At most [`crate::MAX_QUESTION_REFS`] named and [`crate::MAX_WAKE_REFS`] wake.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<QuestionRefView>,
     /// Stored references of the group that cannot be shown, so they are left out of `refs`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unreadable_refs: u32,
+    /// Absent when no wake source was recorded and none is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<crate::refs::QuestionWakeView>,
 }
 
 pub(crate) fn is_zero(value: &u32) -> bool {
@@ -472,7 +475,7 @@ pub(crate) fn is_zero(value: &u32) -> bool {
 impl QuestionGroupContextView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         check_count("reports", self.reports.len(), MAX_QUESTION_CONTEXT_REPORTS)?;
-        check_question_refs(&self.refs, self.unreadable_refs)?;
+        check_question_refs(&self.refs, self.unreadable_refs, self.wake.as_ref())?;
         self.reports.iter().try_for_each(|r| {
             check_bytes("summary", &r.summary, MAX_TITLE_BYTES, true)?;
             check_report_refs(&r.refs, r.unreadable_refs)

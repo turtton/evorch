@@ -121,6 +121,7 @@ impl RefQueryJob {
                     report.refs = resolved(refs, &resolutions);
                 }
                 view.unreadable_refs = group.unreadable;
+                view.wake = group.wake;
                 view.refs = group.resolved(&resolutions);
                 let checked = view.validate();
                 (

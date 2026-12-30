@@ -19,8 +19,13 @@ use serde::{Deserialize, Serialize};
 /// Longest title or branch name of a [`PullRequestCardView`], and longest plan task title, in
 /// bytes.
 pub const MAX_REF_LABEL_BYTES: usize = 256;
-/// The most references one question group may name, shown and unreadable together.
+/// The most references the asker of one question group may name.
 pub const MAX_QUESTION_REFS: usize = 8;
+/// The most wake sources one question group lists beside them.
+pub const MAX_WAKE_REFS: usize = 8;
+/// The most references of one group one read reports, shown and unreadable together: both
+/// lists and one count for unreadable wake counts.
+const MAX_GROUP_REFS: usize = MAX_QUESTION_REFS + MAX_WAKE_REFS + 1;
 /// Longest lane or plan task id a question reference may name, in bytes.
 const MAX_LANE_ID_BYTES: usize = 128;
 const MAX_TASK_ID_BYTES: usize = 256;
@@ -69,6 +74,12 @@ pub enum RefResolution {
     /// The conversation thread of a run. Only a question reference names one.
     Run {
         thread: ThreadId,
+    },
+    /// A delivered reminder of the asking conversation. Only a wake reference names one.
+    Reminder {
+        due_at: UnixMillis,
+        /// The first line of its text.
+        summary: String,
     },
     Unavailable {
         reason: RefUnavailableReason,
@@ -168,6 +179,7 @@ impl ReportRefView {
             Some(
                 RefResolution::LaneReport { .. }
                 | RefResolution::PlanTask { .. }
+                | RefResolution::Reminder { .. }
                 | RefResolution::Run { .. },
             ) => Err(inconsistent("not a resolution of a report reference")),
         }
@@ -205,6 +217,10 @@ pub enum QuestionRefClaim {
     },
     Run {
         run: RunId,
+    },
+    /// A delivered reminder; only ever a wake source.
+    Reminder {
+        id: String,
     },
 }
 
@@ -246,6 +262,7 @@ impl QuestionRefClaim {
                 Ok(())
             }
             Self::Run { .. } => Ok(()),
+            Self::Reminder { id } => check_line("claim.id", id, MAX_REF_LABEL_BYTES, false),
         }
     }
 }
@@ -276,6 +293,10 @@ fn is_repository(repo: &str) -> bool {
 pub enum QuestionRefOrigin {
     /// Named by the agent that asked.
     Lead,
+    /// Added by the core: it woke the asker since its last turn end.
+    Wake,
+    /// Named by the agent that asked, and it also woke it.
+    LeadAndWake,
 }
 
 /// One reference of a question group: what was claimed, and what it resolved to.
@@ -290,6 +311,7 @@ pub struct QuestionRefView {
 impl QuestionRefView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.claim.check()?;
+        self.check_origin()?;
         let inconsistent = |reason| ValidationError::Inconsistent {
             field: "resolution",
             reason,
@@ -318,7 +340,33 @@ impl QuestionRefView {
                 check_line("title", title, MAX_REF_LABEL_BYTES, true)
             }
             (QuestionRefClaim::Run { .. }, RefResolution::Run { .. }) => Ok(()),
+            (QuestionRefClaim::Reminder { .. }, RefResolution::Reminder { summary, .. }) => {
+                check_line("summary", summary, MAX_REF_LABEL_BYTES, true)
+            }
             _ => Err(inconsistent("a resolution of another kind than the claim")),
+        }
+    }
+
+    /// Which kinds of claim each origin can carry.
+    fn check_origin(&self) -> Result<(), ValidationError> {
+        use QuestionRefClaim as Claim;
+        let carried = match self.origin {
+            QuestionRefOrigin::Lead => !matches!(self.claim, Claim::Reminder { .. }),
+            QuestionRefOrigin::Wake => matches!(
+                self.claim,
+                Claim::LaneReport { .. } | Claim::Run { .. } | Claim::Reminder { .. }
+            ),
+            QuestionRefOrigin::LeadAndWake => {
+                matches!(self.claim, Claim::LaneReport { .. } | Claim::Run { .. })
+            }
+        };
+        if carried {
+            Ok(())
+        } else {
+            Err(ValidationError::Inconsistent {
+                field: "origin",
+                reason: "a claim of a kind the origin cannot carry",
+            })
         }
     }
 }
@@ -337,16 +385,66 @@ pub(crate) fn check_report_refs(
     refs.iter().try_for_each(ReportRefView::validate)
 }
 
-/// The references of one question group: those shown and those counted as unreadable stay within
-/// what a group may name.
+/// What woke the asker of a question group since its last turn end, beyond the references that
+/// list it: the sources counted but not listed, and how complete the record is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionWakeView {
+    /// Recorded sources that no reference lists.
+    pub omitted: u32,
+    /// Distinct sources: the listed, the named and the omitted ones together. A lower bound
+    /// when `overflow` or `incomplete` is set.
+    pub total: u32,
+    /// Some sources could not be recorded or read: there are at least `total`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub overflow: bool,
+    /// The core restarted in this period: sources from before are missing, and `total` counts
+    /// those since.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub incomplete: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// The references of one question group: the named and the wake ones each stay within their
+/// limit, and all of them with those counted as unreadable within what one read reports.
+/// References to sources that woke the asker come with wake counts that account for them.
 pub(crate) fn check_question_refs(
     refs: &[QuestionRefView],
     unreadable: u32,
+    wake: Option<&QuestionWakeView>,
 ) -> Result<(), ValidationError> {
+    let count = |wanted| refs.iter().filter(|r| r.origin == wanted).count();
+    let listed = count(QuestionRefOrigin::Wake);
+    let both = count(QuestionRefOrigin::LeadAndWake);
+    check_count(
+        "refs",
+        count(QuestionRefOrigin::Lead) + both,
+        MAX_QUESTION_REFS,
+    )?;
+    check_count("refs", listed, MAX_WAKE_REFS)?;
     check_count(
         "refs",
         refs.len().saturating_add(unreadable as usize),
-        MAX_QUESTION_REFS,
+        MAX_GROUP_REFS,
     )?;
+    let inconsistent = |reason| ValidationError::Inconsistent {
+        field: "wake",
+        reason,
+    };
+    match wake {
+        None if listed + both > 0 => return Err(inconsistent("wake references without counts")),
+        None => {}
+        Some(wake) => {
+            let accounted = u32::try_from(listed + both)
+                .ok()
+                .and_then(|shown| shown.checked_add(wake.omitted));
+            if accounted.is_none_or(|accounted| accounted > wake.total) {
+                return Err(inconsistent("fewer sources in all than are accounted for"));
+            }
+        }
+    }
     refs.iter().try_for_each(QuestionRefView::validate)
 }

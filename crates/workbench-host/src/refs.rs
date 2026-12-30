@@ -75,6 +75,9 @@ pub(crate) enum RefTarget {
     PlanTask {
         task_id: String,
     },
+    Reminder {
+        id: String,
+    },
     Run {
         run_id: String,
     },
@@ -185,6 +188,9 @@ fn look_up(
                 task_id: task_id.clone(),
             },
         )?,
+        RefTarget::Reminder { id } => {
+            question::named_target(db, scope.owner, &RefTargetKey::Reminder { id: id.clone() })?
+        }
         RefTarget::Run { run_id } => question::named_target(
             db,
             scope.owner,

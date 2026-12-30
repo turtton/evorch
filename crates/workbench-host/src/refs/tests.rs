@@ -363,6 +363,7 @@ fn the_largest_question_context_the_mappers_can_build_fits_one_frame() {
             unreadable_reports: u32::MAX,
             refs: Vec::new(),
             unreadable_refs: 0,
+            wake: None,
         };
         let reply = QuestionsReply::GroupContext(view);
         reply.validate(&WireLimits::default()).unwrap();
