@@ -98,8 +98,23 @@ async fn write_answer(d: &mut Desktop, text: &str) {
     assert_eq!(answer_text(d), text);
 }
 
+/// Presses the button `label` of the Decisions column by its identity: the cards above it take
+/// their reports and pictures from the core at any time, and a press by position made while one
+/// arrives can miss.
 async fn press(d: &mut Desktop, label: &str) {
-    d.press(|d| in_decisions(d, Role::Button, label)).await;
+    let left = column(d);
+    d.harness
+        .query_all_by_role_and_label(Role::Button, label)
+        .find(|node| node.rect().left() >= left)
+        .unwrap_or_else(|| panic!("no button {label:?} in Decisions"))
+        .click_accesskit();
+    d.harness.run_steps(2);
+    d.flush().await;
+}
+
+/// How many answers the window has sent.
+fn answers_sent(d: &Desktop) -> usize {
+    d.commands.iter().filter(|sent| **sent == "answer").count()
 }
 
 /// The core's own view of a group of `thread`.
@@ -473,7 +488,9 @@ async fn decisions_answers_and_follows_the_real_core_on_the_desktop_and_the_web(
         .await;
     desktop.drawn(|d| d.thumbnails().len() >= 2).await;
     write_answer_of(&mut desktop, "yes, from the desktop").await;
+    let sent = answers_sent(&desktop);
     press(&mut desktop, "Send answer").await;
+    assert_eq!(answers_sent(&desktop), sent + 1, "the answer was sent");
     desktop.drawn(|d| d.shows("Answered · 1")).await;
     assert_eq!(
         answers(&refs, &x_thread, &routed_d.group_id),
