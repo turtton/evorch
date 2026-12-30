@@ -107,6 +107,36 @@ fn production_composition_builds_config_driven_catalog() {
     );
 }
 
+// Given: a preset on the orchestrator's intake category
+// When: the catalog is built and asked for that category and for the bare role
+// Then: only the category's prompt carries the preset, under the intake overlay
+#[test]
+fn production_composition_scopes_the_intake_category_preset() {
+    let user_dir = empty_user_dir();
+    let mut config = Config::default();
+    config.agents.orchestrator.categories.insert(
+        "intake".to_owned(),
+        CategoryBindingConfig {
+            preset: Some(CATEGORY_APPENDIX_PRESET.to_owned()),
+            ..CategoryBindingConfig::default()
+        },
+    );
+    let sources = resolve_prompt_sources(&config, Some(user_dir.path())).expect("bundled presets");
+    let catalog =
+        build_catalog(&build_input(&config, &user_dir, &[], &[])).expect("complete catalog");
+    let appendix = sources.appendices[CATEGORY_APPENDIX_PRESET].trim_end();
+
+    let intake = catalog
+        .system_prompt_for(Role::Orchestrator, Some("intake"), "claude-opus-4-1")
+        .expect("registered category");
+    assert!(intake.ends_with(appendix));
+    assert!(intake.contains(sources.category_overlays["intake"].trim_end()));
+    let bare = catalog
+        .system_prompt_for(Role::Orchestrator, None, "claude-opus-4-1")
+        .expect("registered role");
+    assert!(!bare.contains(appendix));
+}
+
 // Given: 同梱・ユーザーのどちらにも存在しないプリセット名を参照する設定
 // When: build_catalog する
 // Then: PresetResolution 経由の PresetNotFound の型付きエラーになり、カタログは

@@ -127,6 +127,16 @@ pub(crate) fn build_catalog_with_review_entries(
             builder = builder.appendix_preset(role, preset, appendix_body(&sources, preset));
         }
     }
+    for (category, category_binding) in &input.config.agents.orchestrator.categories {
+        if let Some(preset) = &category_binding.preset {
+            builder = builder.category_appendix_preset(
+                Role::Orchestrator,
+                category.as_str(),
+                preset,
+                appendix_body(&sources, preset),
+            );
+        }
+    }
     for (category, category_binding) in &input.config.agents.worker.categories {
         if let Some(preset) = &category_binding.preset {
             builder = builder.category_appendix_preset(

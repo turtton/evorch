@@ -580,7 +580,8 @@ fn assert_uncategorized_role(role_path: &str, category: &str) {
     let display = error.to_string();
     assert!(display.contains(&expected_path), "{display}");
     assert!(
-        display.contains("categories are only allowed on worker, reviewer and advisor"),
+        display
+            .contains("categories are only allowed on worker, reviewer, advisor and orchestrator"),
         "{display}"
     );
     assert!(matches!(error, ConfigError::InvalidField { path, .. } if path == expected_path));
@@ -592,8 +593,18 @@ fn explorer_categories_are_rejected_with_uncategorized_role_path() {
 }
 
 #[test]
-fn orchestrator_categories_are_rejected_with_uncategorized_role_path() {
-    assert_uncategorized_role("agents.orchestrator", "wide");
+fn orchestrator_rejects_categories_not_belonging_to_it() {
+    let tmp = tempfile::tempdir().expect("temporary directory");
+    let error = load_project(
+        &tmp,
+        "[agents.orchestrator.categories.wide]\npreset = 'p'\n",
+    )
+    .expect_err("a worker category is not the orchestrator's");
+    let ConfigError::InvalidField { path, message } = error else {
+        panic!("expected InvalidField: {error:?}");
+    };
+    assert_eq!(path, "agents.orchestrator.categories.wide");
+    assert_eq!(message, "unknown category, expected one of: intake");
 }
 
 #[test]

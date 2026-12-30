@@ -224,7 +224,7 @@ pub fn judge_config(base: &Config) -> (Config, BindingSummary) {
     let mut config = base.clone();
     let summary = match &base.eval.judge {
         Some(binding) => {
-            config.agents.orchestrator = binding.clone();
+            config.agents.orchestrator.base = binding.clone();
             BindingSummary {
                 source: "eval.judge".into(),
                 binding: binding.clone(),
@@ -232,7 +232,7 @@ pub fn judge_config(base: &Config) -> (Config, BindingSummary) {
         }
         None => BindingSummary {
             source: "agents.orchestrator (eval.judge is unset)".into(),
-            binding: base.agents.orchestrator.clone(),
+            binding: base.agents.orchestrator.base.clone(),
         },
     };
     (config, summary)
