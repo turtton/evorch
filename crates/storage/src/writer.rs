@@ -1357,6 +1357,21 @@ impl StorageHandle {
         self.request(|reply| Command::HostInputReceipts(prompt_ids.to_vec(), reply))
     }
 
+    /// What is stored under the given cloud recovery notice IDs, after all earlier writer
+    /// requests. A damaged row is returned as unreadable columns and never fails the others.
+    /// Missing IDs are skipped.
+    ///
+    /// # Errors
+    /// Returns an error for SQLite failure or a closed writer.
+    pub fn cloud_recovery_notice_receipts(
+        &self,
+        prompt_ids: Vec<String>,
+    ) -> Result<Vec<crate::NoticeReceiptRow>, StorageError> {
+        self.lane_job(false, move |conn| {
+            crate::repo::host_input_receipt::notice_rows(conn, &prompt_ids)
+        })
+    }
+
     /// Keep a fingerprint of an accepted chat message, with the `edit` data that lets a
     /// client edit or restore it. The first record for an id stays; returns whether this
     /// call stored it.

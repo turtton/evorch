@@ -319,3 +319,57 @@ fn a_block_is_the_users_own_only_when_it_is_native_and_not_excluded() {
         None
     );
 }
+
+#[test]
+fn a_cloud_recovery_notice_stays_host_text_through_a_save_and_a_fork() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("provenance.db"),
+        ..Default::default()
+    };
+    let store = storage::Storage::open(config.clone()).unwrap();
+    // Two identical texts: only the position the host names is its notice.
+    let mut messages = vec![
+        message(Role::System, "instructions"),
+        message(Role::User, "same words"),
+        message(Role::User, "same words"),
+    ];
+    let mut provenance = ConversationProvenance::default();
+    provenance.cloud_recovery_notices(&messages, &[(2, "cloud-recovery-1".into())]);
+    store
+        .handle()
+        .save_snapshot_bundle(
+            &provenance
+                .write(record("run-1", &messages, "[]"), 0)
+                .unwrap(),
+        )
+        .unwrap();
+    let source = storage::Database::open(&config)
+        .unwrap()
+        .snapshot_bundle("run-1")
+        .unwrap()
+        .unwrap();
+    let restored = ConversationProvenance::from_bundle(&source);
+    assert_eq!(restored.is_native_input(&messages, 1, 0), Some(true));
+    assert_eq!(restored.is_native_input(&messages, 2, 0), Some(false));
+
+    let mut forked = ConversationProvenance::from_bundle(&source);
+    forked.fork(&source, 2);
+    messages.push(message(Role::User, "same words"));
+    let write = forked.write(record("run-2", &messages, "[]"), 0).unwrap();
+    let block = &write.map.messages[1].blocks[0];
+    let BlockOrigin::ForkCopy {
+        original_origin, ..
+    } = &block.origin
+    else {
+        panic!("not a fork copy: {block:?}");
+    };
+    assert_eq!(
+        **original_origin,
+        BlockOrigin::CloudRecoveryNotice {
+            notice_id: "cloud-recovery-1".into()
+        }
+    );
+    assert_eq!(forked.is_native_input(&messages, 1, 0), Some(true));
+    assert_eq!(forked.is_native_input(&messages, 2, 0), Some(false));
+}

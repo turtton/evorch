@@ -577,6 +577,11 @@ pub mod diagnostic_codes {
     /// changed. The detail names the run and the kind of damage, never a value.
     pub const REASONING_PIN_UNREADABLE: &str = "ReasoningPinUnreadable";
 
+    /// A restore of a run with interrupted cloud tool calls found recovery state it cannot
+    /// vouch for (ADR 0056 §10): a person should check it. The restore goes on. The detail is
+    /// fixed vocabulary naming the findings, never model text.
+    pub const CLOUD_RECOVERY_ATTENTION: &str = "CloudRecoveryAttention";
+
     /// A committed lane stall observation changed; re-query the ledger.
     pub const LANE_STALL_CHANGED: &str = "lane_stall_changed";
     /// A nudge input receipt committed; re-query the lane state.
@@ -690,6 +695,7 @@ pub mod diagnostic_codes {
         CONVERSATION_PLAN_LINK_FAILED,
         RESTART_COLD_NEEDS_ATTENTION,
         REASONING_PIN_UNREADABLE,
+        CLOUD_RECOVERY_ATTENTION,
     ];
 }
 

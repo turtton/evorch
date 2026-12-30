@@ -302,6 +302,9 @@ pub const CHAT_RESUME_REQUIRED: &str = "chat_resume_required";
 pub const ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME: &str = "activated_claim_requires_chat_resume";
 /// Failure class and report `reason_code` of a wake whose provider is not set up.
 pub const SETUP_REQUIRED: &str = "setup_required";
+/// `reason_code` of the Failed Harness report of a restore whose cloud recovery state needs a
+/// person's attention (ADR 0056 §10). A recovery diagnostic, never work progress.
+pub const CLOUD_RECOVERY_ATTENTION: &str = "cloud_recovery_attention";
 /// `reason_code` of the Failed Harness report a run that ended in error leaves on its lane.
 pub const RUNTIME_FAILED: &str = "runtime_failed";
 /// Summary of the Failed report of a restore failure whose cause the runtime did not name.

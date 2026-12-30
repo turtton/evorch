@@ -87,6 +87,8 @@ pub(crate) fn transition(
 
 /// Mark the receipts a restored run's earlier incarnations left behind as
 /// `Unknown`: `Accepted` ones, and `Delivered` ones its snapshot does not hold.
+/// A provenance that is not JSON is left as it is: it would otherwise fail the
+/// statement, and with it the snapshot saved in the same transaction.
 fn reconcile(
     conn: &Connection,
     run_id: &str,
@@ -98,7 +100,10 @@ fn reconcile(
         .map_err(|error| StorageError::Serialization(error.to_string()))?;
     let mut statement = conn.prepare(
         "UPDATE host_input_receipts SET status = 'unknown', reason = ?3, status_at_ns = ?4 \
-         WHERE run_id = ?1 AND json_extract(provenance_json,'$.kind')='user' AND (status = 'accepted' OR (status = 'delivered' AND prompt_id NOT IN \
+         WHERE run_id = ?1 \
+         AND CASE WHEN json_valid(provenance_json) \
+                  THEN json_extract(provenance_json,'$.kind')='user' ELSE 0 END \
+         AND (status = 'accepted' OR (status = 'delivered' AND prompt_id NOT IN \
          (SELECT value FROM json_each(?2)))) RETURNING prompt_id",
     )?;
     let rows = statement.query_map(params![run_id, held, reason, now_ns], |row| row.get(0))?;
@@ -174,6 +179,38 @@ pub(crate) fn for_ids(
             .join(", ")
     ))?;
     let rows = statement.query_map([ids], from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The rows stored under cloud recovery notice IDs, in request order. Tombstoned rows are
+/// returned too: they still hold their ID, so an insert of it would fail.
+pub(crate) fn notice_rows(
+    conn: &Connection,
+    ids: &[String],
+) -> Result<Vec<crate::NoticeReceiptRow>, StorageError> {
+    let ids = serde_json::Value::from(ids).to_string();
+    let mut statement = conn.prepare(
+        "SELECT requested.value, receipt.run_id, receipt.status, receipt.provenance_json,
+             typeof(receipt.text) = 'text' AND octet_length(receipt.text) = 0,
+             receipt.evidence_id IS NULL
+         FROM json_each(?1) AS requested
+         JOIN host_input_receipts AS receipt ON receipt.prompt_id = requested.value
+         ORDER BY requested.key",
+    )?;
+    let rows = statement.query_map([ids], |row| {
+        // A value of another type, or text that is not UTF-8, is unreadable on its own.
+        let text = |index| -> rusqlite::Result<Option<String>> {
+            Ok(row.get_ref(index)?.as_str().ok().map(str::to_owned))
+        };
+        Ok(crate::NoticeReceiptRow {
+            prompt_id: row.get(0)?,
+            run_id: text(1)?,
+            status: text(2)?,
+            provenance_text: text(3)?,
+            text_empty: row.get(4)?,
+            evidence_null: row.get(5)?,
+        })
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 

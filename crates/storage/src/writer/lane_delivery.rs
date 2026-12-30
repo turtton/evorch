@@ -107,6 +107,30 @@ impl StorageHandle {
             )
         })
     }
+    /// [`Self::append_lane_report_with_delivery`] only while the lane still runs `root_run_id`
+    /// at `expected_generation`, checked in the same transaction; `None`, with no report or
+    /// notice, when either changed.
+    pub fn append_lane_report_for_root(
+        &self,
+        lane_id: String,
+        expected_management_revision: u64,
+        expected_generation: u64,
+        root_run_id: String,
+        report: crate::lanes::LaneReportInput,
+        at_ns: i64,
+    ) -> Result<Option<crate::lanes::LaneReportAppended>, StorageError> {
+        self.close_archive_job(move |conn| {
+            crate::repo::lane_delivery::append_report_for_root(
+                conn,
+                &lane_id,
+                expected_management_revision,
+                expected_generation,
+                &root_run_id,
+                report,
+                at_ns,
+            )
+        })
+    }
     /// Atomically records actual user input acceptance and a reference-only intervention notice.
     pub fn accept_lane_user_input(
         &self,
