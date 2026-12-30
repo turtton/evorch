@@ -564,3 +564,150 @@ async fn anthropic_profiles_group_bare_and_prefixed_names_alike() {
         Some("anthropic/claude-opus-5-5")
     );
 }
+
+fn manual(mut profile: ProviderProfileConfig) -> ProviderProfileConfig {
+    for entry in &mut profile.models {
+        entry.metadata_source = Some(MetadataSource::Manual);
+    }
+    profile
+}
+
+#[tokio::test]
+async fn proposals_pool_one_identity_and_tier_across_profiles_in_a_fixed_order() {
+    let catalog = kimi_catalog().await;
+    let providers = providers([
+        (
+            "neural",
+            provider(ProviderTypeConfig::Neuralwatt, &["kimi-k3-flex", "kimi-k3"]),
+        ),
+        (
+            "gateway",
+            provider(ProviderTypeConfig::OpenAiCompatible, &["kimi-k3-flex"]),
+        ),
+        (
+            "vivgrid",
+            provider(ProviderTypeConfig::OpenAiCompatible, &["kimi-k3"]),
+        ),
+        // Described by hand: never matched.
+        (
+            "hand",
+            manual(provider(ProviderTypeConfig::OpenAiCompatible, &["kimi-k3"])),
+        ),
+    ]);
+
+    let proposals = propose_routes(&providers, &RoutingConfig::default(), &catalog);
+
+    let shown: Vec<_> = proposals
+        .routes
+        .iter()
+        .map(|route| {
+            let members: Vec<_> = route
+                .candidates
+                .iter()
+                .map(|c| (c.profile.as_str(), c.model.as_deref().unwrap(), c.auto))
+                .collect();
+            (route.name.as_str(), members)
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "moonshotai/kimi-k3:flex",
+                vec![
+                    ("gateway", "kimi-k3-flex", false),
+                    ("neural", "kimi-k3-flex", false)
+                ]
+            ),
+            (
+                "moonshotai/kimi-k3:standard",
+                vec![("neural", "kimi-k3", false), ("vivgrid", "kimi-k3", false)]
+            ),
+        ]
+    );
+    assert_eq!(
+        (
+            proposals.already_grouped,
+            proposals.name_conflict,
+            proposals.several_models_match
+        ),
+        (0, 0, 0)
+    );
+}
+
+#[tokio::test]
+async fn a_grouped_identity_a_used_name_and_several_models_of_a_profile_are_not_proposed() {
+    let catalog = kimi_catalog().await;
+    let providers = providers([
+        (
+            "a",
+            provider(ProviderTypeConfig::Neuralwatt, &["kimi-k3", "kimi-k3-flex"]),
+        ),
+        (
+            "b",
+            provider(ProviderTypeConfig::Neuralwatt, &["kimi-k3", "kimi-k3-flex"]),
+        ),
+        (
+            "plan",
+            provider(ProviderTypeConfig::KimiSubscription, &["k3", "k3-256k"]),
+        ),
+        // One profile alone pools nothing and is not counted.
+        (
+            "solo",
+            provider(ProviderTypeConfig::KimiSubscription, &["kimi-for-coding"]),
+        ),
+    ]);
+
+    let several = propose_routes(&providers, &RoutingConfig::default(), &catalog);
+    assert_eq!(
+        several.several_models_match, 1,
+        "standard has two of `plan`"
+    );
+    assert_eq!(
+        several
+            .routes
+            .iter()
+            .map(|route| route.name.as_str())
+            .collect::<Vec<_>>(),
+        ["moonshotai/kimi-k3:flex"]
+    );
+
+    let mut without_plan = providers.clone();
+    without_plan.remove("plan");
+    let routing = routing([
+        ("pooled", vec![candidate("a", "kimi-k3", false)]),
+        (
+            "moonshotai/kimi-k3:flex",
+            vec![candidate("solo", "kimi-for-coding", false)],
+        ),
+    ]);
+    let taken = propose_routes(&without_plan, &routing, &catalog);
+    assert_eq!(taken.routes, []);
+    assert_eq!((taken.already_grouped, taken.name_conflict), (1, 1));
+}
+
+#[tokio::test]
+async fn two_proposals_of_one_name_are_both_left_out() {
+    let catalog = catalog(serde_json::json!({
+        "openai": models([
+            canonical("gpt-image-1", "same"),
+            canonical("chat-model", "same"),
+        ]),
+    }))
+    .await;
+    let providers = providers([
+        (
+            "a",
+            provider(ProviderTypeConfig::OpenAi, &["gpt-image-1", "chat-model"]),
+        ),
+        (
+            "b",
+            provider(ProviderTypeConfig::OpenAi, &["gpt-image-1", "chat-model"]),
+        ),
+    ]);
+
+    let proposals = propose_routes(&providers, &RoutingConfig::default(), &catalog);
+
+    assert_eq!(proposals.routes, []);
+    assert_eq!(proposals.name_conflict, 2);
+}

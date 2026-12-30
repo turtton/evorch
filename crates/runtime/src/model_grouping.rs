@@ -25,6 +25,19 @@ pub enum Tier {
     Free,
 }
 
+impl Tier {
+    /// As a proposed route name writes it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Fast => "fast",
+            Self::Flex => "flex",
+            Self::Eco => "eco",
+            Self::Free => "free",
+        }
+    }
+}
+
 /// The identity a pool groups by. A pool never mixes model kinds (ADR 0038), so a chat
 /// model and an image model never join the same pool even when the catalog relates them.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,6 +67,25 @@ pub struct AutoConflict {
 pub struct AutoGroupPlan {
     pub additions: Vec<AutoAddition>,
     pub conflicts: Vec<AutoConflict>,
+}
+
+/// A new route the catalog grouping offers: the enabled models of one identity across profiles.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProposedRoute {
+    /// `{canonical}:{tier}`.
+    pub name: String,
+    /// In (profile, model) order. None is `auto`: the person adds the route.
+    pub candidates: Vec<RouteCandidateConfig>,
+}
+
+/// What one routing scope can take from the grouping, and how many groups it cannot.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RouteProposals {
+    /// In name order.
+    pub routes: Vec<ProposedRoute>,
+    pub already_grouped: u32,
+    pub name_conflict: u32,
+    pub several_models_match: u32,
 }
 
 /// An `auto` candidate whose catalog identity no longer matches its pool.
@@ -194,6 +226,69 @@ pub fn route_key(
     let first = keys.next()??;
     keys.all(|key| key.as_ref() == Some(&first))
         .then_some(first)
+}
+
+/// Proposes a route for each identity that two or more profiles serve (ADR 0030).
+///
+/// A group is left out, and counted, when one profile has several of its models, when a route
+/// of `routing` already pools it, or when its name is used by a route or by another proposal
+/// (none of those sharing a name is offered). A group of a single profile pools nothing and is
+/// not counted.
+pub fn propose_routes(
+    providers: &BTreeMap<String, ProviderProfileConfig>,
+    routing: &RoutingConfig,
+    catalog: &ModelCatalog,
+) -> RouteProposals {
+    let mut groups: BTreeMap<GroupKey, BTreeSet<(&str, String)>> = BTreeMap::new();
+    for (name, profile) in providers {
+        for model in profile.enabled_model_ids() {
+            if let Some(key) = group_key(name, profile, &model, catalog) {
+                groups.entry(key).or_default().insert((name, model));
+            }
+        }
+    }
+    let grouped: BTreeSet<GroupKey> = routing
+        .routes
+        .values()
+        .filter_map(|candidates| route_key(candidates, providers, catalog))
+        .collect();
+    let mut proposals = RouteProposals::default();
+    let mut named: BTreeMap<String, Vec<ProposedRoute>> = BTreeMap::new();
+    for (key, members) in groups {
+        let profiles: BTreeSet<&str> = members.iter().map(|(profile, _)| *profile).collect();
+        if profiles.len() < 2 {
+            continue;
+        }
+        if profiles.len() < members.len() {
+            proposals.several_models_match += 1;
+            continue;
+        }
+        if grouped.contains(&key) {
+            proposals.already_grouped += 1;
+            continue;
+        }
+        let name = format!("{}:{}", key.canonical, key.tier.name());
+        let candidates = members
+            .into_iter()
+            .map(|(profile, model)| RouteCandidateConfig {
+                profile: profile.to_owned(),
+                model: Some(model),
+                ..Default::default()
+            })
+            .collect();
+        named
+            .entry(name.clone())
+            .or_default()
+            .push(ProposedRoute { name, candidates });
+    }
+    for (name, mut same) in named {
+        if same.len() > 1 || routing.routes.contains_key(&name) {
+            proposals.name_conflict += u32::try_from(same.len()).unwrap_or(u32::MAX);
+        } else {
+            proposals.routes.append(&mut same);
+        }
+    }
+    proposals
 }
 
 /// Plans the automatic additions for the saved `profile` in one routing scope.

@@ -1,4 +1,18 @@
 {
+  "command/settings/add_generated_routes": {
+    "payload": {
+      "payload": {
+        "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "names": [
+          "vendor/model-a:standard"
+        ],
+        "operation_id": "op-add-generated",
+        "prepare_id": "op-generate"
+      },
+      "type": "add_generated_routes"
+    },
+    "type": "settings"
+  },
   "command/settings/create_role_profile": {
     "payload": {
       "payload": {
@@ -69,6 +83,17 @@
         "provider": "work"
       },
       "type": "fetch_provider_models"
+    },
+    "type": "settings"
+  },
+  "command/settings/prepare_generated_routes": {
+    "payload": {
+      "payload": {
+        "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "operation_id": "op-generate",
+        "profile": "cheap"
+      },
+      "type": "prepare_generated_routes"
     },
     "type": "settings"
   },
@@ -424,6 +449,15 @@
     "payload": {
       "payload": {},
       "type": "get_feature_settings"
+    },
+    "type": "settings"
+  },
+  "query/settings/get_generated_route_preview": {
+    "payload": {
+      "payload": {
+        "operation_id": "op-generate"
+      },
+      "type": "get_generated_route_preview"
     },
     "type": "settings"
   },
@@ -787,6 +821,40 @@
         }
       },
       "type": "feature_settings"
+    },
+    "type": "settings"
+  },
+  "query_reply/settings/generated_route_preview": {
+    "payload": {
+      "payload": {
+        "catalog_fetched_at": 1800000000,
+        "not_proposed": {
+          "already_grouped": 1,
+          "name_conflict": 2,
+          "over_limit": 5,
+          "several_models_match": 3,
+          "undisplayable": 4
+        },
+        "prepare_id": "op-generate",
+        "profile": "cheap",
+        "proposals": [
+          {
+            "candidates": [
+              {
+                "model": "model-a",
+                "provider_profile": "personal"
+              },
+              {
+                "model": "model-a",
+                "provider_profile": "work"
+              }
+            ],
+            "name": "vendor/model-a:standard"
+          }
+        ],
+        "revision": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "type": "generated_route_preview"
     },
     "type": "settings"
   },

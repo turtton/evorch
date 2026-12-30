@@ -120,7 +120,9 @@ pub(super) fn provider_templates() -> Vec<ProviderTemplate> {
     ]
 }
 
+mod generated_routes;
 mod route_append;
+pub(super) use generated_routes::PreparedRoutes;
 pub(super) use route_append::RouteAppendPlan;
 
 pub(super) const CONFIG_FILE: &str = "config.toml";
@@ -667,6 +669,19 @@ impl ConfigStore {
         edit: impl FnOnce(&str, &Config) -> Result<String, SaveError>,
         verify: impl FnOnce(&Config) -> Result<(), SaveError>,
     ) -> Result<SettingsRevision, SaveError> {
+        self.save_edited_guarded(expected, verified, edit, verify, &|_| Ok(()))
+    }
+
+    /// [`Self::save_edited`] with one more check of the text to write, after the revision's and
+    /// just before the rename.
+    fn save_edited_guarded(
+        &self,
+        expected: &SettingsRevision,
+        verified: Option<&crate::issue_submission::VerifiedLocal>,
+        edit: impl FnOnce(&str, &Config) -> Result<String, SaveError>,
+        verify: impl FnOnce(&Config) -> Result<(), SaveError>,
+        unchanged: &dyn Fn(&str) -> Result<(), SaveError>,
+    ) -> Result<SettingsRevision, SaveError> {
         let current = self.read()?;
         if &self.revision_for(&current) != expected {
             return Err(SaveError::Stale);
@@ -685,7 +700,13 @@ impl ConfigStore {
             self.guard_discord(&current_text, &text, &effective, verified)?;
             let discord_before = crate::discord::host::effective_before(&self.dir);
             let discord = Self::discord_proof(&current_text, &text, verified);
-            self.write(&text, expected, restart, discord)?;
+            self.write_guarded(
+                &text,
+                expected,
+                restart,
+                discord,
+                Some(&|| unchanged(&text)),
+            )?;
             crate::discord::host::owner_saved(&self.dir, discord_before.as_ref(), verified);
         }
         Ok(self.revision_for(text.as_bytes()))

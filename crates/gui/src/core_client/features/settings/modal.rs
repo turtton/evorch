@@ -9,6 +9,7 @@
 //! drafts, neither saved nor discarded. While a save is pending, no view is adopted. Only the
 //! first read asked after Ready can confirm the save, and only by matching its revision.
 //! Otherwise the user must read the current settings to review what was saved before saving again.
+use super::generated_routes::{Generation, GenerationAction};
 use super::roles::{RolesAction, RolesUi, roles_body};
 use super::routing::{RouteAction, RoutingUi, routing_body};
 use crate::model::bindings::Bindings;
@@ -22,9 +23,9 @@ use workbench_protocol::{
     errors::ErrorCode,
     ids::OperationId,
     namespaces::settings::{
-        BindingSettingsView, BindingValue, CategoryBinding, CreateRoleProfile, DeleteRoleProfile,
-        DeleteRoute, RouteEdit, SaveRoleBinding, SaveRouting, SettingsCommand, SettingsProblem,
-        SettingsRevision, SettingsSnapshot,
+        AddGeneratedRoutes, BindingSettingsView, BindingValue, CategoryBinding, CreateRoleProfile,
+        DeleteRoleProfile, DeleteRoute, GeneratedRoutePreview, RouteEdit, SaveRoleBinding,
+        SaveRouting, SettingsCommand, SettingsProblem, SettingsRevision, SettingsSnapshot,
     },
 };
 
@@ -58,6 +59,8 @@ pub(super) enum ModalJob {
     Role(&'static str),
     Created(String),
     Deleted(String),
+    /// Routes added from the models.dev proposals; how many.
+    Generated(usize),
 }
 
 impl ModalJob {
@@ -86,6 +89,12 @@ impl ModalJob {
             Self::Deleted(name) => {
                 format!("Role profile '{name}' deleted. Applied to the running core.")
             }
+            Self::Generated(1) => {
+                "1 route added from models.dev. Applied to the running core.".into()
+            }
+            Self::Generated(count) => {
+                format!("{count} routes added from models.dev. Applied to the running core.")
+            }
         }
     }
 }
@@ -113,6 +122,10 @@ pub(super) enum ModalCommand {
     },
     DeleteProfile {
         name: String,
+    },
+    AddGenerated {
+        prepare_id: OperationId,
+        names: Vec<String>,
     },
 }
 
@@ -169,6 +182,14 @@ impl ModalSave {
                     operation_id,
                     expected_revision,
                     name,
+                })
+            }
+            ModalCommand::AddGenerated { prepare_id, names } => {
+                SettingsCommand::AddGeneratedRoutes(AddGeneratedRoutes {
+                    operation_id,
+                    prepare_id,
+                    expected_revision,
+                    names,
                 })
             }
         }
@@ -234,6 +255,8 @@ pub(super) struct Modal {
     roles_stale: Option<String>,
     routing_ui: RoutingUi,
     roles_ui: RolesUi,
+    /// The models.dev proposals, shown in place of the route cards.
+    generation: Option<Generation>,
     origin: Option<Origin>,
     unavailable: Option<Unavailable>,
     /// The revision of the last snapshot seen.
@@ -281,6 +304,7 @@ impl Modal {
             roles_stale: None,
             routing_ui: RoutingUi::default(),
             roles_ui: RolesUi::default(),
+            generation: None,
             origin: None,
             unavailable: None,
             known: None,
@@ -367,6 +391,9 @@ impl Modal {
     /// A reconnect drops what was asked. It ends a confirmation attempt; an
     /// ordinary read can be reissued.
     pub(super) fn view_lost(&mut self) {
+        if let Some(generation) = &mut self.generation {
+            generation.reconnected();
+        }
         let lost = self.in_flight.take();
         if let Some(awaiting) = self.awaiting.take() {
             self.unconfirm(awaiting.job, None);
@@ -449,6 +476,7 @@ impl Modal {
         self.reseed_to = None;
         self.wanted = None;
         self.retain_unconfirmed(&job);
+        self.generation = None;
         if let Some(bindings) = bindings
             && self.session_profile().as_deref() == Some(bindings.profile())
         {
@@ -478,7 +506,7 @@ impl Modal {
                     roles.model.retain_unconfirmed(address);
                 }
             }
-            ModalJob::Created(_) | ModalJob::Deleted(_) => {}
+            ModalJob::Created(_) | ModalJob::Deleted(_) | ModalJob::Generated(_) => {}
         }
     }
 
@@ -654,6 +682,7 @@ impl Modal {
         self.routing_ui.reset_edits();
         self.roles_stale = None;
         self.origin = None;
+        self.generation = None;
     }
 
     /// A snapshot: another revision than the views the screens hold asks for a new view.
@@ -695,7 +724,7 @@ impl Modal {
                     self.roles_stale = Some(STALE_DRAFT.to_owned());
                 }
             }
-            ModalJob::Created(_) | ModalJob::Deleted(_) => {}
+            ModalJob::Created(_) | ModalJob::Deleted(_) | ModalJob::Generated(_) => {}
         }
     }
 
@@ -710,6 +739,7 @@ impl Modal {
         match job {
             ModalJob::Created(name) => self.reseed_to = Some(query_profile(name)),
             ModalJob::Deleted(_) => self.reseed_to = Some(None),
+            ModalJob::Generated(_) => self.generation = None,
             ModalJob::Routes(_) | ModalJob::RouteDeleted(_) | ModalJob::Role(_) => {}
         }
         self.awaiting = Some(Awaiting {
@@ -791,6 +821,33 @@ impl Modal {
         let editable = !self.needs_review();
         match self.tab {
             SettingsTab::Providers | SettingsTab::Compaction => None,
+            SettingsTab::Routing if self.generation.is_some() => {
+                // Agent roles can add a route to the draft while the proposals are open.
+                let editable = editable && self.unsaved_routes().is_empty();
+                let action = ui
+                    .add_enabled_ui(!busy, |ui| {
+                        let revision = self.routing.as_ref()?.bindings.revision();
+                        self.generation
+                            .as_mut()?
+                            .show(ui, revision, editable, height)
+                    })
+                    .inner?;
+                match action {
+                    GenerationAction::Close => {
+                        self.generation = None;
+                        None
+                    }
+                    GenerationAction::Again => {
+                        self.generate();
+                        None
+                    }
+                    GenerationAction::Add {
+                        prepare_id,
+                        revision,
+                        names,
+                    } => self.add_generated(prepare_id, revision, names),
+                }
+            }
             SettingsTab::Routing => {
                 let routing = self.routing.as_mut()?;
                 let action = ui
@@ -807,6 +864,10 @@ impl Modal {
                     .inner?;
                 match action {
                     RouteAction::Delete(key) => self.delete_route(&key),
+                    RouteAction::Generate => {
+                        self.generate();
+                        None
+                    }
                 }
             }
             SettingsTab::AgentRoles => {
@@ -830,6 +891,60 @@ impl Modal {
                     }
                 }
             }
+        }
+    }
+
+    /// Opens the models.dev proposals for the profile the Routing section shows.
+    fn generate(&mut self) {
+        self.generation = self.routing.as_ref().map(|routing| {
+            Generation::new(
+                query_profile(routing.bindings.profile()),
+                routing.bindings.revision().clone(),
+            )
+        });
+    }
+
+    fn add_generated(
+        &mut self,
+        prepare_id: OperationId,
+        expected_revision: SettingsRevision,
+        names: Vec<String>,
+    ) -> Option<ModalSave> {
+        if self.syncing() || self.needs_review() || !self.unsaved_routes().is_empty() {
+            return None;
+        }
+        Some(ModalSave {
+            job: ModalJob::Generated(names.len()),
+            command: ModalCommand::AddGenerated { prepare_id, names },
+            expected_revision,
+        })
+    }
+
+    /// The command that prepares the proposals just asked for.
+    pub(super) fn generation_command(
+        &mut self,
+        operation_id: OperationId,
+    ) -> Option<SettingsCommand> {
+        self.generation.as_mut()?.command(operation_id)
+    }
+
+    pub(super) fn generation_ended(&mut self, id: &OperationId, failure: Option<String>) {
+        if let Some(generation) = &mut self.generation {
+            generation.ended(id, failure);
+        }
+    }
+
+    pub(super) fn take_generation_read(&mut self) -> Option<OperationId> {
+        self.generation.as_mut()?.take_read()
+    }
+
+    pub(super) fn generation_arrived(
+        &mut self,
+        id: &OperationId,
+        result: Result<GeneratedRoutePreview, String>,
+    ) {
+        if let Some(generation) = &mut self.generation {
+            generation.arrived(id, result);
         }
     }
 

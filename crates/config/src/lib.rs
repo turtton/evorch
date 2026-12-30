@@ -71,7 +71,7 @@ pub use load::{
 pub use main_file_identity::MainFileIdentity;
 pub use presets::{PresetOrigin, PresetStore};
 pub use prompt_sources::{AgentPromptSources, resolve_prompt_sources};
-pub use route_append_edit::{append_route_candidate, is_single_insertion};
+pub use route_append_edit::{append_new_routes, append_route_candidate, is_single_insertion};
 pub use save::{
     MaxConcurrentEdit, OpenAiCompatibleProviderInput, ProfileKeyEdits, ProviderCredentialInput,
     ShowQuotaEdit, StopRuleEdit, UnchangedKeys, provider_models_in_text,

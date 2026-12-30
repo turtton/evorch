@@ -91,6 +91,16 @@ impl Inner {
                     .await?;
                 Ok((expected, changed(revision), None))
             }
+            SettingsCommand::AddGeneratedRoutes(add) => {
+                let prepared = self.prepared_routes(&add.prepare_id)?;
+                let expected = add.expected_revision.clone();
+                let revision = Self::blocking(move || {
+                    store.add_generated_routes(&prepared, &add, verified.as_ref())
+                })
+                .await?
+                .map_err(Failure::from)?;
+                Ok((expected, changed(revision), None))
+            }
             SettingsCommand::SaveRoleBinding(save) => {
                 let expected = save.expected_revision.clone();
                 let revision = self
