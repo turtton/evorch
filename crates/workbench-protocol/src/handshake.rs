@@ -187,7 +187,10 @@ impl ProtocolVersion {
     /// before its final answer and an earlier client cannot decode.
     /// Version 77 adds `ReportRefView` (`LaneReportView::artifact_refs`, `QuestionContextReport::refs`) with
     /// `RefResolution`, and `unreadable_refs`; an earlier peer cannot decode them (it denies unknown fields).
-    pub const CURRENT: Self = Self(77);
+    /// Version 80 adds `QuestionGroupContextView::refs`/`unreadable_refs` (`QuestionRefView`, `QuestionRefClaim`,
+    /// `QuestionRefOrigin`), the `RefResolution` variants `lane_report`, `plan_task`, `run`, and
+    /// `QuestionGroupInfo::superseded_by`/`replaces`; an earlier peer cannot decode them (it denies unknown fields).
+    pub const CURRENT: Self = Self(80);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
