@@ -393,8 +393,10 @@ async fn a_broken_reference_is_unavailable_alone() {
     let head = found.head_branch.as_deref().unwrap();
     assert!(head.len() <= 256 && head.ends_with('…'), "{head}");
     assert_eq!(found.base_branch, Some("b".repeat(255)));
+    assert_eq!(found.diff_totals, None);
 
-    // A pull request never fetched has a card without facts, and no card counts changes.
+    // A pull request never fetched has a card without facts, and a card without stored diff
+    // totals carries none, not even zeros.
     let gate = world.source.push_gate(&key(9));
     world.core.send_link(&world.l1.thread_id, 9);
     world
@@ -415,7 +417,13 @@ async fn a_broken_reference_is_unavailable_alone() {
         (&None, &None, &None, &None)
     );
     let sent = serde_json::to_string(&detail).unwrap();
-    for field in ["additions", "deletions", "changed_files", "\"files\""] {
+    for field in [
+        "diff_totals",
+        "additions",
+        "deletions",
+        "changed_files",
+        "\"files\"",
+    ] {
         assert!(!sent.contains(field), "{field}");
     }
     drop(gate);

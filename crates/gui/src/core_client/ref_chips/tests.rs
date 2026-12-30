@@ -2,7 +2,7 @@
 //! (`h1_refs.json`: the `artifact_refs` of a lane's report as `GetLane` returned them).
 
 use egui_kittest::{Harness, kittest::Queryable};
-use workbench_protocol::namespaces::artifacts::ArtifactRef;
+use workbench_protocol::namespaces::{artifacts::ArtifactRef, pull_requests::DiffTotalsView};
 
 use super::*;
 
@@ -123,4 +123,54 @@ fn every_reason_and_the_unreadable_count_are_said() {
         assert!(harness.state().is_empty());
     }
     assert_eq!(media_icon("text/plain"), icons::FILE_TEXT);
+}
+
+// Given: a resolved pull request card with totals, with totals that cannot be read and with none,
+//        and an unavailable pull request and a text reference
+// When: they are drawn
+// Then: the totals or that they cannot be read are said beside the card's facts, and nothing
+//       stands for totals that were never stored
+#[test]
+fn a_pull_request_chip_says_its_diff_totals_only_when_they_are_stored() {
+    const UNREADABLE: &str = "Diff totals could not be read";
+    let counts = |changed_files, additions, deletions| DiffTotalsView::Counts {
+        changed_files,
+        additions,
+        deletions,
+    };
+    let chip = |totals| {
+        let mut item = replies().swap_remove(4);
+        let Some(RefResolution::PullRequest { card }) = &mut item.resolution else {
+            panic!("a pull request was expected");
+        };
+        card.diff_totals = totals;
+        item
+    };
+    let title = icons::with_icon(icons::GIT_PULL_REQUEST, "owner/repo#7 · Add refs");
+    for (totals, said) in [
+        (Some(counts(12, 340, 56)), Some("12 files +340 \u{2212}56")),
+        (Some(counts(1, 1, 0)), Some("1 file +1 \u{2212}0")),
+        (Some(DiffTotalsView::Unreadable {}), Some(UNREADABLE)),
+        (None, None),
+    ] {
+        let harness = chips(vec![chip(totals)], 0, None);
+        assert_eq!(count(&harness, &title), 1, "{totals:?}");
+        if let Some(said) = said {
+            assert_eq!(count(&harness, said), 1, "{totals:?}");
+        }
+        let lines = harness.query_all_by_label_contains(" file").count()
+            + harness.query_all_by_label(UNREADABLE).count();
+        assert_eq!(lines, usize::from(said.is_some()), "{totals:?}");
+    }
+
+    let unavailable = replies().swap_remove(5);
+    let mut text = replies().swap_remove(6);
+    text.claim = LaneReportRefView::Text {
+        text: "see the pull request".into(),
+    };
+    let harness = chips(vec![unavailable, text], 0, None);
+    assert_eq!(count(&harness, "Pull request unavailable (unlinked)"), 1);
+    assert_eq!(count(&harness, "see the pull request"), 1);
+    assert_eq!(harness.query_all_by_label_contains(" file").count(), 0);
+    assert_eq!(count(&harness, UNREADABLE), 0);
 }

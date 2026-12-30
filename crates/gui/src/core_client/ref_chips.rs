@@ -19,7 +19,7 @@ use super::cache::Cache;
 use super::card_snapshots::CardView;
 use super::shell::Effect;
 use super::transcript::artifacts::{OpenArtifact, paint_contained};
-use crate::panes::pull_request_widgets::{review_word, state_word};
+use crate::panes::pull_request_widgets::{diff_totals_label, review_word, state_word};
 use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::*;
@@ -91,6 +91,9 @@ pub(super) fn report_refs(
                     facts.push("last fetch failed".to_owned());
                 }
                 ui.add(Label::new(muted(facts.join(" · "))).wrap());
+                if let Some(totals) = &card.diff_totals {
+                    diff_totals_label(ui, totals);
+                }
             }
             // A report reference never resolves to these; the wire refuses it.
             Some(

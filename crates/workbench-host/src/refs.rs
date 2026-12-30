@@ -24,7 +24,9 @@ use workbench_protocol::{
 
 use crate::areas::artifacts::{check_record, metadata, storage_error, thread_matches};
 use crate::areas::lanes::report_ref_view;
-use crate::areas::pull_requests::{reference, review_view, state_view, verdict_view};
+use crate::areas::pull_requests::{
+    diff_totals_view, reference, review_view, state_view, verdict_view,
+};
 use crate::queries::text;
 
 mod question;
@@ -278,8 +280,11 @@ fn card(link: &PullRequestLink, snapshot: Option<&PullRequestSnapshot>) -> PullR
         fetch_failed: snapshot
             .and_then(|snapshot| snapshot.last_attempt.as_ref())
             .is_some_and(|attempt| attempt.failure.is_some()),
-        // Not filled yet: the lane chips show the totals in a later change.
-        diff_totals: None,
+        // From the same snapshot as the rest of the card, so a stored value that cannot be
+        // read is said on the chip itself.
+        diff_totals: snapshot
+            .and_then(|snapshot| snapshot.display.diff_totals.as_ref())
+            .map(diff_totals_view),
     }
 }
 
