@@ -66,6 +66,7 @@ pub fn display(title: &str) -> storage::pull_requests::PullRequestDisplay {
         body: storage::pull_requests::DisplayBody::from_untrusted(&format!(
             "{BODY_MARKER} {title}\n\n- a list item"
         )),
+        diff_totals: None,
     }
 }
 

@@ -4,7 +4,7 @@
 use super::{begin_fetch, clear_unshared, commit_failure, commit_success, get};
 use crate::Database;
 use crate::pull_requests::{
-    DisplayBody, DisplayTitle, FetchErrorKind, FetchFailure, LinkPullRequest,
+    DiffTotals, DisplayBody, DisplayTitle, FetchErrorKind, FetchFailure, LinkPullRequest,
     NewPullRequestCandidate, PullRequestDisplay, PullRequestFacts, PullRequestKey,
     PullRequestState, ReviewDecision,
 };
@@ -27,6 +27,11 @@ fn display(title: &str) -> PullRequestDisplay {
     PullRequestDisplay {
         title: DisplayTitle::from_untrusted(title),
         body: DisplayBody::from_untrusted(&format!("Body of {title}\n\n- item")),
+        diff_totals: Some(DiffTotals::Counts {
+            changed_files: 1,
+            additions: 2,
+            deletions: 3,
+        }),
     }
 }
 
@@ -103,6 +108,11 @@ fn a_fetch_started_before_the_facts_were_cleared_cannot_write_them_back() {
         "Body of Add the title\n\n- item"
     );
 
+    assert_eq!(
+        get(conn, &with_facts).unwrap().unwrap().display.diff_totals,
+        display("Add the title").diff_totals
+    );
+
     // When: retention clears what only the deleted thread referenced.
     assert_eq!(clear_unshared(conn, "gone", 100).unwrap(), 2);
     assert_eq!(clear_unshared(conn, "gone", 100).unwrap(), 0, "idempotent");
@@ -141,6 +151,7 @@ fn a_fetch_started_before_the_facts_were_cleared_cannot_write_them_back() {
         assert!(snapshot.facts.is_none(), "{key:?}");
         assert!(snapshot.display.title.is_none(), "{key:?}");
         assert!(snapshot.display.body.is_none(), "{key:?}");
+        assert!(snapshot.display.diff_totals.is_none(), "{key:?}");
         assert!(snapshot.last_attempt.is_none(), "{key:?}");
     }
 

@@ -6,15 +6,16 @@ use std::sync::Arc;
 use std::sync::Barrier;
 
 use rusqlite::Connection;
+use rusqlite::types::Value;
 use storage::pull_requests::{
     AutoLinkOutcome, AutoLinkPullRequest, CandidateState, CheckConclusion, CheckKind, CheckStatus,
-    DisplayBody, DisplayTitle, FetchErrorKind, FetchFailure, InheritancePending, InheritanceReason,
-    InheritanceResolution, InheritanceSkipReason, InheritanceState, LinkEndReason, LinkOrigin,
-    LinkPullRequest, LinkSource, NewPullRequestCandidate, NewPullRequestInheritance,
-    NotificationKey, PULL_REQUEST_BODY_MAX_BYTES, PULL_REQUEST_CANDIDATES_MAX,
-    PULL_REQUEST_CHECKS_MAX, PULL_REQUEST_NOTIFIED_MAX, PULL_REQUEST_TITLE_MAX_CHARS,
-    PullRequestCheck, PullRequestDisplay, PullRequestFacts, PullRequestKey, PullRequestRejection,
-    PullRequestState, ReviewDecision, sanitize_single_line,
+    DiffTotals, DisplayBody, DisplayTitle, FetchErrorKind, FetchFailure, InheritancePending,
+    InheritanceReason, InheritanceResolution, InheritanceSkipReason, InheritanceState,
+    LinkEndReason, LinkOrigin, LinkPullRequest, LinkSource, NewPullRequestCandidate,
+    NewPullRequestInheritance, NotificationKey, PULL_REQUEST_BODY_MAX_BYTES,
+    PULL_REQUEST_CANDIDATES_MAX, PULL_REQUEST_CHECKS_MAX, PULL_REQUEST_NOTIFIED_MAX,
+    PULL_REQUEST_TITLE_MAX_CHARS, PullRequestCheck, PullRequestDisplay, PullRequestFacts,
+    PullRequestKey, PullRequestRejection, PullRequestState, ReviewDecision, sanitize_single_line,
 };
 use storage::{Storage, StorageConfig, StorageError, StorageHandle};
 
@@ -1863,6 +1864,7 @@ fn titled(text: &str) -> PullRequestDisplay {
     PullRequestDisplay {
         title: DisplayTitle::from_untrusted(text),
         body: None,
+        diff_totals: None,
     }
 }
 
@@ -1935,6 +1937,7 @@ fn a_title_reaching_storage_is_kept_as_one_bounded_line() {
     let unclean = PullRequestDisplay {
         title: DisplayTitle::from_untrusted(&raw),
         body: None,
+        diff_totals: None,
     };
     h.commit_pull_request_fetch_with_display(&k, seq, facts(PullRequestState::Open), unclean, 5)
         .unwrap();
@@ -2007,6 +2010,7 @@ fn with_body(text: &str) -> PullRequestDisplay {
     PullRequestDisplay {
         title: None,
         body: DisplayBody::from_untrusted(text),
+        diff_totals: None,
     }
 }
 
@@ -2218,6 +2222,7 @@ fn a_body_whose_masking_exposes_a_neighbouring_credential_is_masked_until_it_is_
         PullRequestDisplay {
             title: None,
             body: Some(body.clone()),
+            diff_totals: None,
         },
         5,
     )
@@ -2245,10 +2250,203 @@ fn fetch_titled(h: &StorageHandle, number: u64, state: PullRequestState, title: 
         PullRequestDisplay {
             title: title.and_then(DisplayTitle::from_untrusted),
             body: None,
+            diff_totals: None,
         },
         500,
     )
     .unwrap();
+}
+
+fn counts(changed_files: u32, additions: u32, deletions: u32) -> Option<DiffTotals> {
+    Some(DiffTotals::Counts {
+        changed_files,
+        additions,
+        deletions,
+    })
+}
+
+fn with_totals(diff_totals: Option<DiffTotals>) -> PullRequestDisplay {
+    PullRequestDisplay {
+        title: DisplayTitle::from_untrusted("A title"),
+        body: DisplayBody::from_untrusted("A body"),
+        diff_totals,
+    }
+}
+
+fn read_totals(h: &StorageHandle, k: &PullRequestKey) -> Option<DiffTotals> {
+    h.pull_request_snapshot(k)
+        .unwrap()
+        .unwrap()
+        .display
+        .diff_totals
+}
+
+fn column_totals(f: &Fixture, k: &PullRequestKey) -> [Value; 3] {
+    f.sql()
+        .query_row(
+            "SELECT diff_changed_files, diff_additions, diff_deletions \
+             FROM pull_request_snapshots WHERE number = ?1",
+            [k.number],
+            |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]),
+        )
+        .unwrap()
+}
+
+fn commit_totals(h: &StorageHandle, k: &PullRequestKey, totals: Option<DiffTotals>) {
+    let seq = h.begin_pull_request_fetch(k).unwrap();
+    h.commit_pull_request_fetch_with_display(
+        k,
+        seq,
+        facts(PullRequestState::Open),
+        with_totals(totals),
+        5,
+    )
+    .unwrap();
+}
+
+#[test]
+fn diff_totals_are_adopted_with_the_facts_of_their_fetch_and_only_a_newer_success_changes_them() {
+    let f = Fixture::new();
+    let h = f.handle();
+    let k = key(1);
+    // Given: three fetches started in order 1, 2, 3.
+    let s1 = h.begin_pull_request_fetch(&k).unwrap();
+    let s2 = h.begin_pull_request_fetch(&k).unwrap();
+    let s3 = h.begin_pull_request_fetch(&k).unwrap();
+    let commit = |seq: u64, totals: Option<DiffTotals>| {
+        h.commit_pull_request_fetch_with_display(
+            &k,
+            seq,
+            facts(PullRequestState::Open),
+            with_totals(totals),
+            20,
+        )
+        .unwrap()
+    };
+
+    // When: 2 finishes first, then the older 1 arrives with other totals.
+    commit(s2, counts(12, 340, 56));
+    let older = commit(s1, counts(1, 1, 1));
+
+    // Then: the older result stored nothing.
+    assert!(!older.facts_stored);
+    assert_eq!(read_totals(&h, &k), counts(12, 340, 56));
+
+    // And: a failure keeps them, and a read-only display reads the same values.
+    let failing = h.begin_pull_request_fetch(&k).unwrap();
+    h.fail_pull_request_fetch(
+        &k,
+        failing,
+        FetchFailure {
+            kind: FetchErrorKind::Network,
+            message: "offline".into(),
+        },
+        25,
+    )
+    .unwrap();
+    assert_eq!(read_totals(&h, &k), counts(12, 340, 56));
+    let reader = storage::Database::open_read_only(&f.config.db_path).unwrap();
+    assert_eq!(
+        reader
+            .pull_request_snapshot(&k)
+            .unwrap()
+            .unwrap()
+            .display
+            .diff_totals,
+        counts(12, 340, 56)
+    );
+
+    // And: the newest success that gave no totals clears all three columns.
+    commit(s3, None);
+    assert_eq!(read_totals(&h, &k), None);
+    assert_eq!(
+        column_totals(&f, &k),
+        [Value::Null, Value::Null, Value::Null]
+    );
+
+    // And: the largest totals are stored and read back.
+    commit_totals(&h, &k, counts(u32::MAX, u32::MAX, u32::MAX));
+    assert_eq!(read_totals(&h, &k), counts(u32::MAX, u32::MAX, u32::MAX));
+}
+
+// Given: a thread with two links whose pull requests have totals, and a foreign writer that
+//        damages the stored totals of the first
+// Then: only its totals are unreadable and only its link is marked; everything else loads
+#[test]
+fn damaged_diff_totals_fail_only_themselves_and_mark_only_their_link() {
+    let f = Fixture::new();
+    let h = f.handle();
+    link(&h, "v", 1, 0);
+    link(&h, "v", 2, 1);
+    let (a, b) = (key(1), key(2));
+    commit_totals(&h, &a, counts(1, 2, 3));
+    commit_totals(&h, &b, counts(4, 5, 6));
+    let reader = storage::Database::open_read_only(&f.config.db_path).unwrap();
+
+    let damaged = [
+        "diff_changed_files = 'x'",
+        "diff_additions = 1.5",
+        "diff_deletions = -1",
+        "diff_additions = 1099511627776",
+        "diff_changed_files = NULL",
+        "diff_deletions = x'00'",
+    ];
+    for assignment in damaged {
+        commit_totals(&h, &a, counts(1, 2, 3));
+        f.sql()
+            .execute(
+                &format!("UPDATE pull_request_snapshots SET {assignment} WHERE number = 1"),
+                [],
+            )
+            .unwrap();
+
+        let snapshot = h.pull_request_snapshot(&a).unwrap().unwrap();
+        assert!(snapshot.facts.is_some(), "{assignment}");
+        assert_eq!(
+            snapshot.display.title,
+            DisplayTitle::from_untrusted("A title")
+        );
+        assert_eq!(snapshot.display.body, DisplayBody::from_untrusted("A body"));
+        assert_eq!(
+            snapshot.display.diff_totals,
+            Some(DiffTotals::Unreadable),
+            "{assignment}"
+        );
+        let view = reader
+            .pull_request_links_view("v", Some(1), 256, 256)
+            .unwrap();
+        assert_eq!(view_numbers(&view), vec![2, 1]);
+        assert!(view.links[1].unreadable, "{assignment}");
+        assert!(!view.links[0].unreadable, "{assignment}");
+        assert_eq!(read_totals(&h, &b), counts(4, 5, 6), "{assignment}");
+    }
+
+    // Never fetched totals are not a damage.
+    f.sql()
+        .execute(
+            "UPDATE pull_request_snapshots SET diff_changed_files = NULL, diff_additions = NULL, \
+             diff_deletions = NULL WHERE number = 1",
+            [],
+        )
+        .unwrap();
+    assert_eq!(read_totals(&h, &a), None);
+    let view = reader
+        .pull_request_links_view("v", Some(1), 256, 256)
+        .unwrap();
+    assert!(!view.links[1].unreadable);
+
+    // `Unreadable` is never stored.
+    commit_totals(&h, &a, Some(DiffTotals::Unreadable));
+    assert_eq!(
+        column_totals(&f, &a),
+        [Value::Null, Value::Null, Value::Null]
+    );
+
+    // A new success replaces them, with or without totals.
+    commit_totals(&h, &a, counts(7, 8, 9));
+    assert_eq!(read_totals(&h, &a), counts(7, 8, 9));
+    commit_totals(&h, &a, None);
+    assert_eq!(read_totals(&h, &a), None);
 }
 
 fn view_numbers(view: &storage::pull_requests::ThreadLinksView) -> Vec<u64> {

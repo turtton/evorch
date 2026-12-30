@@ -65,6 +65,7 @@ fn fetch(storage: &storage::StorageHandle, title: &str) {
             PullRequestDisplay {
                 title: DisplayTitle::from_untrusted(title),
                 body: None,
+                diff_totals: None,
             },
             3,
         )

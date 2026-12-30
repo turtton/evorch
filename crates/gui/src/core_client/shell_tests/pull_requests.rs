@@ -55,6 +55,7 @@ fn read_of(thread: &ThreadId, linked: bool) -> ThreadPullRequest {
         }),
         title: Some("Honour next on login".into()),
         body: Some("## Summary\n\nHonour the redirect target.\n\n- one\n- two".into()),
+        diff_totals: None,
         fetched_at: Some(UnixMillis(u64::try_from(now).unwrap())),
         last_failure: None,
         consecutive_failures: 0,

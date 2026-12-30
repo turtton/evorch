@@ -284,6 +284,7 @@ pub(crate) fn bar_view(view: &ThreadPullRequest, shape: BarShape) -> Option<BarV
         label: Some(label(&link.pull_request)),
         title: snapshot.and_then(|snapshot| snapshot.title.as_deref()),
         body: snapshot.and_then(|snapshot| snapshot.body.as_deref()),
+        diff_totals: snapshot.and_then(|snapshot| snapshot.diff_totals),
         tab: shape.tab,
         links: if shape.switch {
             chips(view)

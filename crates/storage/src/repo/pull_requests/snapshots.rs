@@ -1,12 +1,12 @@
 //! Snapshots: the shared facts about a pull request, ordered by the sequence handed out
 //! when a fetch starts.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
 
 use super::{enum_at, immediate, key_at, valid_commit_id};
 use crate::StorageError;
 use crate::pull_requests::{
-    CheckStatus, DisplayBody, DisplayTitle, FetchAttempt, FetchCommit, FetchErrorKind,
+    CheckStatus, DiffTotals, DisplayBody, DisplayTitle, FetchAttempt, FetchCommit, FetchErrorKind,
     FetchFailure, PULL_REQUEST_BRANCH_MAX_CHARS, PULL_REQUEST_CHECK_ID_MAX_CHARS,
     PULL_REQUEST_CHECK_NAME_MAX_CHARS, PULL_REQUEST_CHECKS_MAX, PULL_REQUEST_ERROR_MAX_CHARS,
     PullRequestCheck, PullRequestDisplay, PullRequestFacts, PullRequestKey, PullRequestSnapshot,
@@ -16,7 +16,8 @@ use crate::pull_requests::{
 const COLUMNS: &str = "provider, host, repository, number, state, base_branch, head_repository, \
     head_branch, head_sha, checks_json, checks_complete, review_decision, fetched_at_ns, \
     success_seq, fetch_seq, last_attempt_seq, last_attempt_at_ns, last_error_kind, \
-    last_error_message, consecutive_failures, title, display_body";
+    last_error_message, consecutive_failures, title, display_body, diff_changed_files, \
+    diff_additions, diff_deletions";
 
 const KEY_WHERE: &str = "provider = ?1 AND host = ?2 AND repository = ?3 AND number = ?4";
 
@@ -166,6 +167,15 @@ pub(crate) fn commit_success(
         .body
         .as_ref()
         .and_then(|body| DisplayBody::from_untrusted(body.as_str()));
+    // Only fetched counts are stored; an unreadable value only ever comes from reading.
+    let (changed_files, additions, deletions) = match display.diff_totals {
+        Some(DiffTotals::Counts {
+            changed_files,
+            additions,
+            deletions,
+        }) => (Some(changed_files), Some(additions), Some(deletions)),
+        Some(DiffTotals::Unreadable) | None => (None, None, None),
+    };
     let checks_json = serde_json::to_string(&facts.checks)
         .map_err(|error| StorageError::Serialization(error.to_string()))?;
     let tx = immediate(conn)?;
@@ -181,7 +191,8 @@ pub(crate) fn commit_success(
                 "UPDATE pull_request_snapshots SET state = ?5, base_branch = ?6, \
                     head_repository = ?7, head_branch = ?8, head_sha = ?9, checks_json = ?10, \
                     checks_complete = ?11, review_decision = ?12, fetched_at_ns = ?13, \
-                    success_seq = ?14, title = ?15, display_body = ?16 \
+                    success_seq = ?14, title = ?15, display_body = ?16, diff_changed_files = ?17, \
+                    diff_additions = ?18, diff_deletions = ?19 \
                  WHERE {KEY_WHERE} AND success_seq < ?14"
             ),
             params![
@@ -201,6 +212,9 @@ pub(crate) fn commit_success(
                 seq,
                 title.as_ref().map(DisplayTitle::as_str),
                 body.as_ref().map(DisplayBody::as_str),
+                changed_files,
+                additions,
+                deletions,
             ],
         )?;
     }
@@ -277,6 +291,23 @@ fn bad_column(index: usize, name: &str) -> rusqlite::Error {
     rusqlite::Error::InvalidColumnType(index, name.into(), rusqlite::types::Type::Text)
 }
 
+/// The stored totals. They are display only, so a value that cannot be read fails only itself
+/// and never the row.
+fn stored_totals(row: &Row<'_>) -> rusqlite::Result<Option<DiffTotals>> {
+    let values = [row.get_ref(22)?, row.get_ref(23)?, row.get_ref(24)?];
+    if values.iter().all(|value| *value == ValueRef::Null) {
+        return Ok(None);
+    }
+    let [changed_files, additions, deletions] = values.map(|value| match value {
+        ValueRef::Integer(value) => Some(value),
+        _ => None,
+    });
+    Ok(Some(
+        DiffTotals::from_parts(changed_files, additions, deletions)
+            .unwrap_or(DiffTotals::Unreadable),
+    ))
+}
+
 pub(crate) fn get(
     conn: &Connection,
     key: &PullRequestKey,
@@ -345,6 +376,7 @@ pub(crate) fn get(
                     display: PullRequestDisplay {
                         title: title.as_deref().and_then(DisplayTitle::from_untrusted),
                         body: body.as_deref().and_then(DisplayBody::from_untrusted),
+                        diff_totals: stored_totals(row)?,
                     },
                     fetched_at_ns: row.get(12)?,
                     success_seq: row.get(13)?,
@@ -372,6 +404,7 @@ pub(crate) fn clear_unshared(
         "UPDATE pull_request_snapshots SET state = NULL, base_branch = NULL, \
             head_repository = NULL, head_branch = NULL, head_sha = NULL, checks_json = '[]', \
             checks_complete = 0, review_decision = NULL, title = NULL, display_body = NULL, \
+            diff_changed_files = NULL, diff_additions = NULL, diff_deletions = NULL, \
             fetched_at_ns = NULL, \
             last_attempt_at_ns = NULL, last_error_kind = NULL, last_error_message = NULL, \
             consecutive_failures = 0, min_valid_seq = fetch_seq + 1 \
