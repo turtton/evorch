@@ -261,6 +261,22 @@ fn an_open_row_is_read_on_opening_and_on_the_tick_while_drawn() {
     answered(&mut screen, sent);
 }
 
+// Given: an open card whose read has no answer yet
+// When: the tick passes
+// Then: nothing is read again, and the window comes to rest instead of asking for frame after
+//       frame until the answer arrives
+#[test]
+fn a_read_still_out_after_the_tick_asks_for_no_more_frames() {
+    let mut screen = decisions(vec![asked("a", "thr-1", 1)]);
+    let clock = by_hand(&mut screen);
+    screen.harness.run_steps(3);
+    open_row(&screen, "About a");
+    assert_eq!(reads(&mut screen).len(), 1);
+    *clock.lock().unwrap() = crate::core_client::features::lanes::BOARD_TICK * 2;
+    assert!(reads(&mut screen).is_empty());
+    screen.harness.run();
+}
+
 // Given: a second read of a group answered
 // When: the answer of the first arrives afterwards, and then one asked in a replaced projection
 // Then: neither is taken
@@ -365,6 +381,146 @@ fn a_replaced_projection_drops_the_contexts_and_reads_the_groups_in_view_again()
         },
     );
     assert!(!shared.cache.question_contexts.contains_key("qgroup-a"));
+}
+
+// ---- What woke the asker -----------------------------------------------------------------
+
+/// A source of `claim` drawn as `resolution`.
+fn source(
+    claim: serde_json::Value,
+    origin: &str,
+    resolution: serde_json::Value,
+) -> serde_json::Value {
+    json!({"claim": claim, "origin": origin, "resolution": resolution})
+}
+
+fn report_source(seq: u64, origin: &str) -> serde_json::Value {
+    source(
+        json!({"kind": "lane_report", "lane_id": "lane-4", "seq": seq.to_string()}),
+        origin,
+        json!({"state": "lane_report", "lane_thread": "thr-4", "status": "ready",
+            "summary": format!("report {seq}"), "created_at": "1"}),
+    )
+}
+
+/// The open card of a question of `thread`, whose context says `refs` and `wake`.
+fn woken(thread: &str, refs: serde_json::Value, wake: serde_json::Value) -> Screen {
+    let mut screen = decisions(vec![asked("a", thread, 1)]);
+    if thread == "thr-4" {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.cache.threads.get_mut("thr-4").expect("thr-4").lane = true;
+    }
+    screen.harness.run_steps(3);
+    open_row(&screen, "About a");
+    answer_all(&mut screen, &json!([]));
+    let mut context = json!({"group": "qgroup-a", "reports": [], "unreadable_reports": 0,
+        "refs": refs, "unreadable_refs": 0});
+    if !wake.is_null() {
+        context["wake"] = wake;
+    }
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .question_contexts
+        .insert(
+            "qgroup-a".into(),
+            QuestionContext::Loaded {
+                request: u64::MAX,
+                context: Box::new(view(context)),
+            },
+        );
+    screen.harness.run_steps(3);
+    screen
+}
+
+impl Screen {
+    fn mentions(&self, part: &str) -> bool {
+        self.harness
+            .query_all_by_label_contains(part)
+            .next()
+            .is_some()
+    }
+}
+
+fn wake(omitted: u32, total: u32, overflow: bool, incomplete: bool) -> serde_json::Value {
+    json!({"omitted": omitted, "total": total, "overflow": overflow, "incomplete": incomplete})
+}
+
+// Given: wake records that overflowed, that only cover the time since a restart, or both, all of
+//        whose named sources the asker attached itself
+// When: its card is opened
+// Then: the count is told as far as it is known, and never that all of them are shown above
+#[test]
+fn an_incomplete_wake_record_never_claims_that_all_is_shown() {
+    for (overflow, incomplete, heading, flags) in [
+        (
+            true,
+            false,
+            "Woke the lead on at least 1 source",
+            "some not recorded",
+        ),
+        (
+            false,
+            true,
+            "Woke the lead on 1 since a restart source",
+            "earlier sources missing",
+        ),
+        (
+            true,
+            true,
+            "Woke the lead on at least 1 since a restart source",
+            "some not recorded",
+        ),
+    ] {
+        let screen = woken(
+            "thr-1",
+            json!([report_source(3, "lead_and_wake")]),
+            wake(0, 1, overflow, incomplete),
+        );
+        assert!(screen.mentions(heading), "{heading}");
+        assert!(screen.mentions(flags), "{flags}");
+        assert!(screen.mentions("1 shown above"), "{heading}");
+        assert!(!screen.mentions("it is shown above"), "{heading}");
+        assert!(!screen.mentions("all shown above"), "{heading}");
+    }
+    // The one line that stands for records that could not be read back.
+    let screen = woken("thr-1", json!([]), wake(0, 2, true, false));
+    assert!(screen.mentions("Woke the lead on at least 2 sources"));
+    assert!(!screen.mentions("shown above"));
+}
+
+// Given: a lane that attached the run which also woke it, and nothing else woke it
+// When: its card is opened
+// Then: the reference is marked in the lane's words and the line has nothing to unfold
+#[test]
+fn a_complete_record_of_attached_sources_says_they_are_shown_above() {
+    let run = source(
+        json!({"kind": "run", "run": "run-4"}),
+        "lead_and_wake",
+        json!({"state": "run", "thread": "thr-4"}),
+    );
+    let screen = woken("thr-4", json!([run]), wake(0, 1, false, false));
+    assert!(screen.mentions("also woke this lane"));
+    assert!(screen.mentions("Woke this lane on 1 source · it is shown above"));
+    assert!(screen.mentions("Attached by the lane · 1"));
+    assert!(!screen.mentions("the lead"));
+}
+
+// Given: a group from before wake sources were recorded
+// When: its card is opened
+// Then: what was attached is drawn with no mark and no line about waking
+#[test]
+fn a_context_with_no_wake_record_says_nothing_about_waking() {
+    let screen = woken(
+        "thr-1",
+        json!([report_source(3, "lead")]),
+        serde_json::Value::Null,
+    );
+    assert!(screen.mentions("Attached by the lead · 1"));
+    assert!(!screen.mentions("Woke"));
+    assert!(!screen.mentions("also woke"));
 }
 
 // ---- Lanes waiting on the person ---------------------------------------------------------

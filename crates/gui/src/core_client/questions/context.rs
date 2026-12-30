@@ -140,9 +140,13 @@ impl QuestionsState {
                 projection: self.projection,
             }));
         }
+        // A read still out is followed by the frame its answer causes, and none is sent while
+        // reads are held: a tick already past would ask for frame after frame meanwhile.
         if expanded
             && connected
+            && !crate::core_client::reads_held(ctx)
             && let Some(slot) = self.contexts.get(gid)
+            && slot.in_flight.is_none()
         {
             ctx.request_repaint_after(BOARD_TICK.saturating_sub(now.duration_since(slot.read_at)));
         }
