@@ -978,12 +978,17 @@ fn an_older_session_file_opens_the_default_tabs_and_a_tab_closed_there_stays_clo
     .unwrap();
     std::fs::write(store.path(), &old).unwrap();
     let execution = CoreTab::Feature(FeatureId::Execution);
-    let default_tabs = [execution, CoreTab::ShellJobs, CoreTab::WorkingNote];
+    let default_tabs = [
+        CoreTab::Decisions,
+        execution,
+        CoreTab::ShellJobs,
+        CoreTab::WorkingNote,
+    ];
 
     let mut screen = restored(store.clone(), true);
     screen.settle();
     assert_eq!(right_top_leaf(&screen), default_tabs);
-    assert_eq!(screen.front_of_leaf(execution), execution);
+    assert_eq!(screen.front_of_leaf(execution), CoreTab::Decisions);
     assert_eq!(screen.harness.state().selected, None);
     assert_eq!(std::fs::read(store.path()).unwrap(), old);
 
@@ -1000,7 +1005,10 @@ fn an_older_session_file_opens_the_default_tabs_and_a_tab_closed_there_stays_clo
 
     let mut screen = restored(store.clone(), true);
     screen.settle();
-    assert_eq!(right_top_leaf(&screen), [execution, CoreTab::WorkingNote,]);
+    assert_eq!(
+        right_top_leaf(&screen),
+        [CoreTab::Decisions, execution, CoreTab::WorkingNote]
+    );
     assert!(screen.harness.query_by_label("Shell jobs tab").is_none());
 
     screen.harness.get_by_label("⚙").click();

@@ -253,15 +253,16 @@ pub enum SavedTab {
     Projects,
     Conversation,
     Notifications,
-    Questions,
+    /// The `questions` and `inbox` kinds of an earlier build do not decode and are dropped
+    /// alone, which leaves the rest of the layout; `shell::place_decisions` puts this tab back.
+    /// [`VERSION`] therefore stays.
+    Decisions,
     Plan,
     Diff,
     Terminal,
     ShellJobs,
     WorkingNote,
     Discord,
-    /// The Web's Inbox; the desktop never writes it.
-    Inbox,
     Feature {
         feature: FeatureId,
     },
@@ -289,14 +290,13 @@ impl SavedTab {
             CoreTab::Projects => Self::Projects,
             CoreTab::Conversation => Self::Conversation,
             CoreTab::Notifications => Self::Notifications,
-            CoreTab::Questions => Self::Questions,
+            CoreTab::Decisions => Self::Decisions,
             CoreTab::Plan => Self::Plan,
             CoreTab::Diff => Self::Diff,
             CoreTab::Terminal => Self::Terminal,
             CoreTab::ShellJobs => Self::ShellJobs,
             CoreTab::WorkingNote => Self::WorkingNote,
             CoreTab::Discord => Self::Discord,
-            CoreTab::Inbox => Self::Inbox,
             CoreTab::Feature(FeatureId::Restart) => return None,
             CoreTab::Feature(feature) => Self::Feature { feature },
             CoreTab::File(id) => Self::File {
@@ -312,14 +312,13 @@ impl SavedTab {
             Self::Projects => CoreTab::Projects,
             Self::Conversation => CoreTab::Conversation,
             Self::Notifications => CoreTab::Notifications,
-            Self::Questions => CoreTab::Questions,
+            Self::Decisions => CoreTab::Decisions,
             Self::Plan => CoreTab::Plan,
             Self::Diff => CoreTab::Diff,
             Self::Terminal => CoreTab::Terminal,
             Self::ShellJobs => CoreTab::ShellJobs,
             Self::WorkingNote => CoreTab::WorkingNote,
             Self::Discord => CoreTab::Discord,
-            Self::Inbox => CoreTab::Inbox,
             Self::Feature { feature } => CoreTab::Feature(*feature),
             Self::File { path } => CoreTab::File(files.open(path.clone())),
         }
@@ -1371,6 +1370,30 @@ mod tests {
                 .find_tab(&CoreTab::Feature(FeatureId::Lanes))
                 .is_none()
         );
+    }
+
+    // Given: a layout that holds the Questions tab and the Inbox, which Decisions replaced,
+    //        each beside another tab and one of them in front
+    // When: the file is loaded
+    // Then: they are dropped alone and the rest of the layout is kept
+    #[test]
+    fn the_replaced_questions_and_inbox_tabs_are_dropped_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let second = json!({"type": "tabs", "active": 0, "tabs": [
+            tab("inbox"), tab("conversation"), tab("questions"), tab("notifications"),
+        ]});
+        let main = split("horizontal", 0.3, tabs(vec![tab("projects")]), second);
+        let store = store_with(dir.path(), &file(main));
+
+        let layout = load_layout(&store).unwrap();
+
+        let SavedNode::Split { second, .. } = layout.main else {
+            panic!("a split")
+        };
+        let SavedNode::Tabs { tabs, .. } = *second else {
+            panic!("a leaf")
+        };
+        assert_eq!(tabs, [SavedTab::Conversation, SavedTab::Notifications]);
     }
 
     // Given: a leaf with an unknown kind, an unknown feature, the workspace feature, a

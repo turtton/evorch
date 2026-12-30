@@ -401,7 +401,7 @@ fn web_window(size: egui::Vec2, kids: &[(&str, &str)]) -> Screen {
             .insert((*id).into(), super::band::summary(id, phase));
     }
     let shared = Arc::new(Mutex::new(populated));
-    let screen = CoreClientScreen::new(
+    let mut screen = CoreClientScreen::new(
         shared.clone(),
         tx,
         Some(ProjectId::new("proj-1").unwrap()),
@@ -412,6 +412,8 @@ fn web_window(size: egui::Vec2, kids: &[(&str, &str)]) -> Screen {
         None,
     ))
     .with_web_shell(crate::core_client::web_shell::WebShell::default());
+    // As [`bare_window`], with the Agents tab in front.
+    crate::core_client::shell::focus(&mut screen.dock, CoreTab::Feature(FeatureId::Execution));
     let harness = Harness::builder()
         .with_accessibility_check(false)
         .allow_missing_glyphs()

@@ -94,7 +94,20 @@ pub enum Action {
     Body(BodyId),
     ApprovalInput(workbench_protocol::views::ApprovalView),
     /// The lane reports around a question group the person is shown (read-only).
-    QuestionContext(ThreadId, workbench_protocol::ids::QuestionGroupId),
+    /// Read what a question group refers to and the reports around it. `request` numbers the
+    /// read and `projection` is the one it was asked in: an answer for another is dropped.
+    QuestionContext {
+        thread: ThreadId,
+        group: workbench_protocol::ids::QuestionGroupId,
+        request: u64,
+        projection: u64,
+    },
+    /// Read the questions of a replaced group, answered and cancelled ones included.
+    OldQuestions {
+        thread: ThreadId,
+        group: workbench_protocol::ids::QuestionGroupId,
+        projection: u64,
+    },
     /// The one read of the run of an accepted press that no event settled.
     ReadClickTarget(super::click_ops::Reread),
     Upload {
@@ -1152,7 +1165,7 @@ pub async fn serve(
                                 html_artifact::HtmlAction::Cancel(scope) => html.cancel(scope),
                             },
                             Action::Data(action) => data.handle(action, &endpoint, &client, &shared, &ctx).await,
-                            action @ (Action::History(..) | Action::Receipts(_) | Action::ShellOutput { .. } | Action::Body(_) | Action::ApprovalInput(_) | Action::QuestionContext(..) | Action::ReadClickTarget(_)) => read_forwarded(&client, &shared, &ctx, action).await,
+                            action @ (Action::History(..) | Action::Receipts(_) | Action::ShellOutput { .. } | Action::Body(_) | Action::ApprovalInput(_) | Action::QuestionContext { .. } | Action::OldQuestions { .. } | Action::ReadClickTarget(_)) => read_forwarded(&client, &shared, &ctx, action).await,
                             Action::Upload { project, thread, file } => {
                                 update(&shared, &ctx, |s| {
                                     let draft = s.attachment_draft(project, thread.as_str(), file);
@@ -2853,7 +2866,12 @@ async fn read_forwarded(
                 }
             }
         }
-        Action::QuestionContext(thread, group) => {
+        Action::QuestionContext {
+            thread,
+            group,
+            request,
+            projection,
+        } => {
             let query = workbench_protocol::namespaces::QuestionsQuery::GetQuestionGroupContext(
                 workbench_protocol::namespaces::QuestionGroupContextQuery {
                     thread,
@@ -2863,17 +2881,81 @@ async fn read_forwarded(
             let found = match client.query(Query::Questions(query)).await {
                 Ok(QueryReply::Questions(
                     workbench_protocol::namespaces::QuestionsReply::GroupContext(context),
-                )) if context.group == group => {
-                    super::cache::QuestionContext::Loaded(Box::new(context))
-                }
-                other => super::cache::QuestionContext::Failed(failure_reason(&other)),
+                )) if context.group == group => super::cache::QuestionContext::Loaded {
+                    request,
+                    context: Box::new(context),
+                },
+                other => super::cache::QuestionContext::Failed {
+                    request,
+                    reason: failure_reason(&other),
+                },
             };
             update(shared, ctx, |s| {
-                s.cache.question_contexts.insert(group.to_string(), found);
+                s.question_context_answered(projection, &group, found)
+            });
+        }
+        Action::OldQuestions {
+            thread,
+            group,
+            projection,
+        } => {
+            let found = read_old_questions(client, thread, &group).await;
+            update(shared, ctx, |s| {
+                if s.projection == projection {
+                    s.cache.old_questions.insert(group.to_string(), found);
+                }
             });
         }
         _ => unreachable!("only reads are forwarded here"),
     }
+}
+
+/// The most pages of a thread's questions read to find those of one replaced group.
+const OLD_QUESTION_PAGES: usize = 4;
+
+/// The questions of `group`, read from the thread's whole list (answered and cancelled ones
+/// included), in slot order. A group not found within the bound is a failed read.
+async fn read_old_questions(
+    client: &impl CoreLink,
+    thread: ThreadId,
+    group: &workbench_protocol::ids::QuestionGroupId,
+) -> super::cache::OldQuestions {
+    use workbench_protocol::namespaces::{QuestionsQuery, QuestionsReply};
+    use workbench_protocol::queries::{PageRequest, PendingQuery};
+    let mut found = Vec::new();
+    let mut cursor = None;
+    for _ in 0..OLD_QUESTION_PAGES {
+        let query = QuestionsQuery::ListQuestions(PendingQuery {
+            thread: Some(thread.clone()),
+            pending_only: false,
+            page: PageRequest {
+                cursor: cursor.take(),
+                limit: workbench_protocol::limits::MAX_PAGE_SIZE,
+            },
+        });
+        match client.query(Query::Questions(query)).await {
+            Ok(QueryReply::Questions(QuestionsReply::Questions(page))) => {
+                found.extend(
+                    page.items
+                        .into_iter()
+                        .filter(|question| &question.group.id == group),
+                );
+                cursor = page.next_cursor;
+            }
+            other => return super::cache::OldQuestions::Failed(failure_reason(&other)),
+        }
+        let complete = found
+            .first()
+            .is_some_and(|first| found.len() == first.group.size as usize);
+        if complete || cursor.is_none() {
+            break;
+        }
+    }
+    if found.is_empty() {
+        return super::cache::OldQuestions::Failed("the group is not listed".to_owned());
+    }
+    found.sort_by_key(|question| question.group.index);
+    super::cache::OldQuestions::Loaded(found)
 }
 
 async fn body(client: &impl CoreLink, id: BodyId) -> Result<String, String> {

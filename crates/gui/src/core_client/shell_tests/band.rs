@@ -87,7 +87,7 @@ pub(super) const KIDS: [(&str, &str); 4] = [
     ("run-1-d", "done"),
 ];
 
-// Given: the default dock at 1024×768 and at 1440×900, with three subagents running and one
+// Given: the default dock at 1152×768 and at 1440×900, with three subagents running and one
 //        done
 // When: the Subagents tab is drawn
 // Then: the first card of the list, the band and the first stacked pane's text follow from
@@ -95,7 +95,9 @@ pub(super) const KIDS: [(&str, &str); 4] = [
 //       text shows at least four lines of the body font inside the tab
 #[test]
 fn the_list_the_band_and_the_first_pane_keep_their_least_in_the_default_dock() {
-    for size in [vec2(1024.0, 768.0), vec2(1440.0, 900.0)] {
+    // Narrower than about 1040 the top right's tab bar scrolls and takes a row of its height;
+    // that width has its own test below.
+    for size in [vec2(1152.0, 768.0), vec2(1440.0, 900.0)] {
         let screen = window(size, &KIDS);
         let tab = screen.rect(TAB);
         let band = screen.rect(&band_label(1, 1));
@@ -134,6 +136,38 @@ fn the_list_the_band_and_the_first_pane_keep_their_least_in_the_default_dock() {
             "{size:?}: panes overlap"
         );
     }
+}
+
+// Given: the default dock at 1024×768, where the four tabs of the right-hand top leaf are wider
+//        than their column, with subagents running
+// When: the tab bar is scrolled and each of the four tabs is pressed
+// Then: each comes to the front, and the Agents tab still shows the band and the first pane's
+//       text beside the conversation's composer
+#[test]
+fn a_narrow_default_dock_still_reaches_every_tab_of_the_top_right() {
+    let mut screen = window(vec2(1024.0, 768.0), &KIDS);
+    let agents = CoreTab::Feature(FeatureId::Execution);
+    for (name, tab, scroll) in [
+        ("Working note tab", CoreTab::WorkingNote, -10_000.0),
+        ("Shell jobs tab", CoreTab::ShellJobs, -10_000.0),
+        ("Decisions tab", CoreTab::Decisions, 0.0),
+        ("Agents tab", agents, 0.0),
+    ] {
+        let dock = &mut screen.harness.state_mut().dock;
+        let path = dock.find_tab(&agents).unwrap().node_path();
+        dock.leaf_mut(path).unwrap().scroll = scroll;
+        screen.harness.run_steps(3);
+        screen.harness.get_by_label(name).click();
+        screen.harness.run_steps(4);
+        assert_eq!(screen.front_of_leaf(tab), tab, "{name}");
+    }
+    let tab = screen.rect(TAB);
+    let band = screen.rect(&band_label(1, 1));
+    let text = screen.rect(&transcript("run-1-a"));
+    assert!(band.bottom() <= text.top() + 1.0, "{band:?} {text:?}");
+    let lines = MIN_BODY_LINES as f32 * screen.body_font_size();
+    assert!(text.intersect(tab).height() >= lines, "{text:?} in {tab:?}");
+    screen.harness.get_by_label("Message");
 }
 
 // Given: three subagents running in the 1024×768 dock, more than the column shows at once

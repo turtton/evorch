@@ -691,7 +691,8 @@ fn action_name(action: &Action) -> String {
         }
         Action::Body(_) => "body".into(),
         Action::ApprovalInput(_) => "approval input".into(),
-        Action::QuestionContext(..) => "question context".into(),
+        Action::QuestionContext { .. } => "question context".into(),
+        Action::OldQuestions { .. } => "old questions".into(),
         Action::ReadClickTarget(_) => "click target read".into(),
         Action::Upload { .. } => "upload".into(),
         Action::Feature(action) => {
@@ -980,7 +981,7 @@ impl Built {
                     continue;
                 }
                 // Every question card reads its group's context; these groups have no reports.
-                if let Action::QuestionContext(_, group) = &action {
+                if let Action::QuestionContext { group, request, .. } = &action {
                     let context = workbench_protocol::views::QuestionGroupContextView {
                         group: group.clone(),
                         reports: Vec::new(),
@@ -996,7 +997,10 @@ impl Built {
                         .question_contexts
                         .insert(
                             group.to_string(),
-                            gui::core_client::cache::QuestionContext::Loaded(Box::new(context)),
+                            gui::core_client::cache::QuestionContext::Loaded {
+                                request: *request,
+                                context: Box::new(context),
+                            },
                         );
                     answered = true;
                     continue;

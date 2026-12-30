@@ -1,11 +1,12 @@
 //! A disposable projection. Drafts and pending commands intentionally live
 //! outside this cache so replacing an epoch cannot erase unsent human input.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
+use workbench_protocol::lane_attention::LaneId;
 use workbench_protocol::namespaces::execution::CacheMissNoticeView;
 use workbench_protocol::namespaces::{
-    ApprovalsEvent, ConversationEvent, ExecutionEvent, LifecycleEvent, ProjectionEvent,
-    QuestionsEvent, WorkspaceEvent,
+    ApprovalsEvent, ConversationEvent, ExecutionEvent, LanesEvent, LifecycleEvent, ProjectionEvent,
+    QuestionsEvent, WorkspaceEvent, pull_requests::PullRequestsEvent,
 };
 
 use super::{composing::Composing, live_compaction::LiveCompactions, tool_activity::LiveTools};
@@ -98,17 +99,104 @@ pub struct Cache {
     pub question_contexts: BTreeMap<String, QuestionContext>,
     /// Where unanswered questions of an earlier version are stuck (read once per projection).
     pub legacy_questions: Option<LegacyQuestions>,
-    /// How many lane changes this projection has delivered: a lane report may have arrived,
-    /// so the context of a visible question group is read again.
-    pub lane_changes: u64,
+    /// The questions of a replaced group, read once a projection when the cache does not hold
+    /// them, so that its drafts can be shown beside the options they were chosen from.
+    pub old_questions: BTreeMap<String, OldQuestions>,
+    /// What the events of this projection say may have changed a question group's context.
+    pub changes: ChangeLog,
     cursor: Option<CursorTracker>,
 }
 
+/// The latest change the delivered events named, by thread and by lane. It lives as long as
+/// the cache: a new projection starts over and every context is read again.
+#[derive(Debug, Clone, Default)]
+pub struct ChangeLog {
+    seq: u64,
+    threads: BTreeMap<ThreadId, u64>,
+    lanes: BTreeMap<LaneId, u64>,
+}
+
+impl ChangeLog {
+    /// The number of the latest change recorded.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Whether one of `threads` or `lanes` changed after the change numbered `since`.
+    pub fn changed_since(
+        &self,
+        since: u64,
+        threads: &BTreeSet<ThreadId>,
+        lanes: &BTreeSet<LaneId>,
+    ) -> bool {
+        threads
+            .iter()
+            .any(|thread| self.threads.get(thread).is_some_and(|at| *at > since))
+            || lanes
+                .iter()
+                .any(|lane| self.lanes.get(lane).is_some_and(|at| *at > since))
+    }
+
+    fn record(&mut self, event: &UiEvent, context_only: bool) {
+        let thread = match event {
+            UiEvent::Lanes(LanesEvent::LaneChanged { lane, .. }) => {
+                self.seq += 1;
+                self.lanes.insert(lane.lane_id.clone(), self.seq);
+                &lane.thread_id
+            }
+            UiEvent::PullRequests(PullRequestsEvent::PullRequestChanged { thread, .. })
+            | UiEvent::Execution(ExecutionEvent::ConversationPlanChanged { thread, .. }) => {
+                self.seq += 1;
+                thread
+            }
+            UiEvent::Execution(ExecutionEvent::RunChanged { run }) if !context_only => {
+                self.seq += 1;
+                &run.thread
+            }
+            UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread }) => {
+                self.seq += 1;
+                &thread.id
+            }
+            _ => return,
+        };
+        self.threads.insert(thread.clone(), self.seq);
+    }
+}
+
 /// What the read of a question group's context found. A group without reports is `Loaded`
-/// with none; only a read that failed is `Failed`.
+/// with none; only a read that failed is `Failed`. `request` numbers the read it answers, so
+/// that an earlier read's answer never replaces a later one's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuestionContext {
-    Loaded(Box<workbench_protocol::views::QuestionGroupContextView>),
+    Loaded {
+        request: u64,
+        context: Box<workbench_protocol::views::QuestionGroupContextView>,
+    },
+    Failed {
+        request: u64,
+        reason: String,
+    },
+}
+
+impl QuestionContext {
+    pub fn request(&self) -> u64 {
+        match self {
+            Self::Loaded { request, .. } | Self::Failed { request, .. } => *request,
+        }
+    }
+
+    pub fn loaded(&self) -> Option<&workbench_protocol::views::QuestionGroupContextView> {
+        match self {
+            Self::Loaded { context, .. } => Some(context),
+            Self::Failed { .. } => None,
+        }
+    }
+}
+
+/// What the read of a replaced group's questions found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OldQuestions {
+    Loaded(Vec<QuestionView>),
     Failed(String),
 }
 
@@ -345,6 +433,7 @@ impl Cache {
             _ => false,
         };
         deliver(&envelope.event, context_only);
+        self.changes.record(&envelope.event, context_only);
         match envelope.event {
             UiEvent::Lifecycle(LifecycleEvent::CoreStatusChanged { status }) => {
                 self.tool_sandbox = Some(status.tool_sandbox);
@@ -397,7 +486,6 @@ impl Cache {
             UiEvent::Questions(QuestionsEvent::QuestionChanged { question }) => {
                 self.questions.insert(question.id.to_string(), question);
             }
-            UiEvent::Lanes(_) => self.lane_changes += 1,
             UiEvent::Approvals(ApprovalsEvent::ApprovalChanged { approval }) => {
                 self.approval_inputs.remove(approval.id.as_str());
                 self.approvals.insert(approval.id.to_string(), approval);

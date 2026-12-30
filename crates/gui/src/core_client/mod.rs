@@ -29,6 +29,7 @@ use crate::attachments::AttachmentFile;
 pub use attachments::ClientAttachmentDraft;
 pub mod connection;
 pub mod conversation;
+mod decisions;
 pub mod features;
 mod idle_countdown;
 mod inline_live;
@@ -561,6 +562,24 @@ impl Shared {
                 TranscriptCut::Held(pull)
             }
             HistoryArrival::Reading(_) => TranscriptCut::LiveWhileReading,
+        }
+    }
+
+    /// Keeps the answer of a context read for `group`, unless it was asked in a projection that
+    /// has since been replaced, or a later read of the group has answered.
+    fn question_context_answered(
+        &mut self,
+        projection: u64,
+        group: &workbench_protocol::ids::QuestionGroupId,
+        found: cache::QuestionContext,
+    ) {
+        let held = self.cache.question_contexts.get(group.as_str());
+        if self.projection == projection
+            && held.is_none_or(|held| held.request() <= found.request())
+        {
+            self.cache
+                .question_contexts
+                .insert(group.to_string(), found);
         }
     }
 
@@ -1152,6 +1171,7 @@ impl CoreClientScreen {
             }
             keep_web_panes_only(&mut self.dock, &mut self.side);
         }
+        shell::place_decisions(&mut self.dock, &mut self.side);
         self.window_rects = persistence::WindowRects::default();
         self.pending_run_tab_prune = !state.run_tabs.is_empty();
         self.run_tabs.restore_hidden(state.run_tabs);
@@ -1364,6 +1384,7 @@ fn keep_web_panes_only(
 /// Makes the selection and the dock follow the screen the address names, once per change of
 /// the address; then, in the dock layout, makes the address follow the selection. A conversation
 /// the core has not listed yet is waited for while the core is not connected.
+#[allow(clippy::too_many_arguments)] // each one is a part of the screen the address moves
 fn follow_web_route(
     web: &mut web_shell::WebShell,
     layout: Option<web_shell::Layout>,
@@ -1372,6 +1393,7 @@ fn follow_web_route(
     project: &mut Option<ProjectId>,
     selected: &mut Option<ThreadId>,
     dock: &mut egui_dock::DockState<shell::CoreTab>,
+    side: &mut side_panes::SidePanes,
 ) {
     use web_shell::Route;
     if web.unapplied() {
@@ -1438,13 +1460,17 @@ fn follow_web_route(
             }
             _ => {}
         }
-        if layout == Some(web_shell::Layout::Dock) {
-            match &route {
-                Route::Conversation(_) => shell::focus(dock, shell::CoreTab::Conversation),
-                Route::Pane { tab, .. } => shell::focus(dock, *tab),
-                Route::Inbox => shell::focus(dock, shell::CoreTab::Inbox),
-                _ => {}
+        if layout == Some(web_shell::Layout::Dock)
+            && let Some(tab) = match &route {
+                Route::Conversation(_) => Some(shell::CoreTab::Conversation),
+                Route::Pane { tab, .. } => Some(*tab),
+                Route::Decisions => Some(shell::CoreTab::Decisions),
+                _ => None,
             }
+        {
+            // A tab of a folded column is unfolded, so that it is not opened a second time.
+            side.reveal(dock, tab);
+            shell::focus(dock, tab);
         }
         if settled {
             web.mark_applied();
@@ -1712,7 +1738,8 @@ pub fn enqueue(
             Action::History(..)
             | Action::Body(_)
             | Action::ApprovalInput(_)
-            | Action::QuestionContext(..)
+            | Action::QuestionContext { .. }
+            | Action::OldQuestions { .. }
             | Action::ShellOutput { .. }
             | Action::Receipts(_) => return false,
             _ => {}
@@ -2104,8 +2131,9 @@ impl CoreClientScreen {
                 &mut self.project,
                 &mut self.selected,
                 &mut self.dock,
+                &mut self.side,
             );
-            web_shell::set_inbox_count(ui.ctx(), web_shell::inbox::counts(&shared.cache).total());
+            web_shell::set_decisions_count(ui.ctx(), decisions::counts(&shared.cache).total());
         }
         let selection_at_start = (self.project.clone(), self.selected.clone());
         // Over the window even while no core is connected: it is about builds, not the core.
@@ -2705,6 +2733,7 @@ impl CoreClientScreen {
                 matches!(
                     effect,
                     shell::Effect::Open(_)
+                        | shell::Effect::OpenDecision(_)
                         | shell::Effect::OpenContext(_)
                         | shell::Effect::OpenRun(_)
                 )
@@ -2734,6 +2763,7 @@ impl CoreClientScreen {
         }
         if web_reset {
             self.dock = shell::web_default_dock();
+            shell::place_decisions(&mut self.dock, &mut self.side);
         }
         if opens_screen
             && let Some(tab) = self.dock.find_active_focused().map(|(_, tab)| *tab)
@@ -2996,6 +3026,9 @@ fn revealed_by(effect: &shell::Effect) -> Vec<shell::CoreTab> {
     match effect {
         shell::Effect::Open(tab @ (CoreTab::Plan | CoreTab::File(_))) => vec![*tab, execution],
         shell::Effect::Open(tab @ CoreTab::Diff) => vec![*tab, CoreTab::Notifications],
+        shell::Effect::Open(CoreTab::Decisions) | shell::Effect::OpenDecision(_) => {
+            vec![CoreTab::Decisions, execution]
+        }
         shell::Effect::Open(tab) => vec![*tab],
         shell::Effect::OpenContext(_) => vec![CoreTab::Context],
         shell::Effect::Settings(features::settings::SettingsIntent::ChooseNormalProject) => {
@@ -3104,7 +3137,8 @@ fn apply_effect(
         match effect {
             shell::Effect::Send(action) => {
                 let context = match &*action {
-                    Action::QuestionContext(_, group) => Some(group.clone()),
+                    Action::QuestionContext { group, .. } => Some((group.clone(), false)),
+                    Action::OldQuestions { group, .. } => Some((group.clone(), true)),
                     _ => None,
                 };
                 // While the cut is replaced the read is left out on purpose, and the new cut
@@ -3112,12 +3146,20 @@ fn apply_effect(
                 let syncing = shared.syncing();
                 if !enqueue(actions, shared, *action)
                     && !syncing
-                    && let Some(group) = context
+                    && let Some((group, old)) = context
                 {
-                    conversation.questions.context_not_sent(&group);
+                    if old {
+                        conversation.questions.old_questions_not_sent(&group);
+                    } else {
+                        conversation.questions.context_not_sent(&group);
+                    }
                 }
             }
             shell::Effect::ReadWebBodies(ids) => enqueue_web_bodies(actions, shared, ids),
+            shell::Effect::OpenDecision(target) => {
+                conversation.decisions.jump(target);
+                shell::focus(dock, shell::CoreTab::Decisions);
+            }
             shell::Effect::Outbox(intent) => apply_outbox(actions, shared, intent),
             shell::Effect::SnapshotCandidate(_) | shell::Effect::ImageCandidate(_) => {}
             // Taken by the shell right after the conversation is drawn.
@@ -3279,6 +3321,7 @@ fn apply_effect(
             shell::Effect::ResetLayout => {
                 *dock = shell::default_dock();
                 side.reset();
+                shell::place_decisions(dock, side);
                 for run in run_tabs.clear() {
                     // The Subagents tab keeps the history of the runs it stacks.
                     if !subagents.holds(&run) {

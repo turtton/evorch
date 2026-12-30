@@ -47,14 +47,46 @@ pub(super) struct RefScript {
     queued: Mutex<HashMap<String, VecDeque<providers::ContentBlock>>>,
     /// Calls for a delegated child that does not exist yet: the run told the marker takes them.
     unstarted: Mutex<Vec<(String, VecDeque<providers::ContentBlock>)>>,
+    /// Lets a run held at a [`hold`] go on.
+    pub(super) release: tokio::sync::Notify,
+}
+
+/// The name of a queued step that keeps the model's answer back until `release`.
+const HOLD: &str = "hold";
+
+/// The run's turn stays open here, so what it asks next belongs to the same turn.
+pub(super) fn hold() -> providers::ContentBlock {
+    tool(HOLD, HOLD, json!({}))
 }
 
 impl RefScript {
-    pub(super) fn respond(
+    pub(super) async fn respond(
         &self,
         run: &str,
         messages: &[providers::Message],
     ) -> Option<providers::ChatResponse> {
+        let mut block = self.next(run, messages)?;
+        if matches!(&block, providers::ContentBlock::ToolUse { name, .. } if name == HOLD) {
+            self.release.notified().await;
+            block = self.next(run, messages)?;
+        }
+        Some(LearningScript::reply(
+            block,
+            providers::FinishReason::ToolUse,
+        ))
+    }
+
+    /// Queues `call` for `run`'s next model calls without prompting it.
+    pub(super) fn queue(&self, run: runtime::RunId, call: providers::ContentBlock) {
+        self.queued
+            .lock()
+            .unwrap()
+            .entry(run.to_string())
+            .or_default()
+            .push_back(call);
+    }
+
+    fn next(&self, run: &str, messages: &[providers::Message]) -> Option<providers::ContentBlock> {
         let mut queued = self.queued.lock().unwrap();
         if !queued.contains_key(run) {
             let mut unstarted = self.unstarted.lock().unwrap();
@@ -68,15 +100,11 @@ impl RefScript {
             })?;
             queued.insert(run.to_owned(), unstarted.remove(at).1);
         }
-        let block = queued.get_mut(run)?.pop_front()?;
-        Some(LearningScript::reply(
-            block,
-            providers::FinishReason::ToolUse,
-        ))
+        queued.get_mut(run)?.pop_front()
     }
 }
 
-fn tool(id: &str, name: &str, input: Value) -> providers::ContentBlock {
+pub(super) fn tool(id: &str, name: &str, input: Value) -> providers::ContentBlock {
     providers::ContentBlock::ToolUse {
         id: id.into(),
         name: name.into(),
@@ -84,11 +112,11 @@ fn tool(id: &str, name: &str, input: Value) -> providers::ContentBlock {
     }
 }
 
-fn key(number: u64) -> PullRequestKey {
+pub(super) fn key(number: u64) -> PullRequestKey {
     PullRequestKey::github("owner/repo", number).unwrap()
 }
 
-fn fetched(number: u64, head: &str) -> FetchedPullRequest {
+pub(super) fn fetched(number: u64, head: &str) -> FetchedPullRequest {
     FetchedPullRequest {
         requested: key(number),
         canonical: key(number),
@@ -119,13 +147,13 @@ fn fetched(number: u64, head: &str) -> FetchedPullRequest {
     }
 }
 
-fn lane_query(lane: &str) -> Query {
+pub(super) fn lane_query(lane: &str) -> Query {
     Query::Lanes(LanesQuery::GetLane {
         lane_id: LaneId::new(lane).unwrap(),
     })
 }
 
-fn context_query(thread: &str, group_id: &str) -> Query {
+pub(super) fn context_query(thread: &str, group_id: &str) -> Query {
     Query::Questions(QuestionsQuery::GetQuestionGroupContext(
         QuestionGroupContextQuery {
             thread: ThreadId::new(thread).unwrap(),
@@ -135,17 +163,17 @@ fn context_query(thread: &str, group_id: &str) -> Query {
 }
 
 /// Lanes L1 (`e2e objective`) and L2 under one lead, L1 and L2 linked to pull requests 7 and 8.
-struct Refs {
-    world: World,
-    script: Arc<RefScript>,
-    source: Arc<FakePullRequestSource>,
-    l1: runtime::lanes::LaneOpened,
-    l2: runtime::lanes::LaneOpened,
+pub(super) struct Refs {
+    pub(super) world: World,
+    pub(super) script: Arc<RefScript>,
+    pub(super) source: Arc<FakePullRequestSource>,
+    pub(super) l1: runtime::lanes::LaneOpened,
+    pub(super) l2: runtime::lanes::LaneOpened,
     calls: usize,
 }
 
 impl Refs {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let source = Arc::new(FakePullRequestSource::new());
         let config = format!(
             "version = {}\n[pull_requests]\nenabled = true\n",
@@ -190,14 +218,14 @@ impl Refs {
         self.world._dir.path().canonicalize().unwrap()
     }
 
-    fn next_id(&mut self, what: &str) -> String {
+    pub(super) fn next_id(&mut self, what: &str) -> String {
         self.calls += 1;
         format!("{what}-{}", self.calls)
     }
 
     /// Makes `run` call `name` once; returns what it returned and the questions announced
     /// meanwhile.
-    async fn call_asking(
+    pub(super) async fn call_asking(
         &mut self,
         run: runtime::RunId,
         name: &str,
@@ -222,13 +250,17 @@ impl Refs {
         (output, questions)
     }
 
-    async fn call(&mut self, run: runtime::RunId, name: &str, input: Value) -> String {
+    pub(super) async fn call(&mut self, run: runtime::RunId, name: &str, input: Value) -> String {
         self.call_asking(run, name, input).await.0
     }
 
     /// A visual Worker delegated by `lane_root` renders each of `files` and finishes; the
     /// artifact ids are returned in the order of the files.
-    async fn capture(&mut self, lane_root: runtime::RunId, files: &[&str]) -> Vec<String> {
+    pub(super) async fn capture(
+        &mut self,
+        lane_root: runtime::RunId,
+        files: &[&str],
+    ) -> Vec<String> {
         let marker = self.next_id("refs-capture-marker");
         let mut calls = VecDeque::new();
         let mut ids = Vec::new();
@@ -367,7 +399,7 @@ impl Refs {
         asked
     }
 
-    fn manage(&self, operation: &str, revision: Revision, action: LaneManagementAction) {
+    pub(super) fn manage(&self, operation: &str, revision: Revision, action: LaneManagementAction) {
         let lane_id = LaneId::new(&self.l1.lane_id).unwrap();
         let family_revision = matches!(action, LaneManagementAction::Reattach { .. }).then(|| {
             let ReplyPayload::Query(QueryReply::Lanes(LanesReply::LaneManagement(state))) = request(
@@ -430,7 +462,7 @@ impl Refs {
         assert!(revised > summary.brief_revision, "{output}");
     }
 
-    async fn detail(&self) -> LaneDetail {
+    pub(super) async fn detail(&self) -> LaneDetail {
         let ReplyPayload::Query(QueryReply::Lanes(LanesReply::Lane(detail))) = request(
             &self.world.backend,
             "lane",
@@ -441,7 +473,7 @@ impl Refs {
         *detail
     }
 
-    fn pull_requests(&self, thread: &str) -> ThreadPullRequest {
+    pub(super) fn pull_requests(&self, thread: &str) -> ThreadPullRequest {
         let ReplyPayload::Query(QueryReply::PullRequests(PullRequestsReply::Thread(view))) =
             request(
                 &self.world.backend,
@@ -461,7 +493,12 @@ impl Refs {
 
     /// The person links `owner/repo#number` to `thread`. With an `answer`, returns once the
     /// first fetch is stored; without one the fetch never ends.
-    async fn link(&mut self, thread: &str, number: u64, answer: Option<FetchedPullRequest>) {
+    pub(super) async fn link(
+        &mut self,
+        thread: &str,
+        number: u64,
+        answer: Option<FetchedPullRequest>,
+    ) {
         let awaited = answer.is_some();
         match answer {
             Some(answer) => self.source.push_ok(&key(number), answer),
@@ -528,7 +565,7 @@ impl Refs {
     }
 
     /// The core's announcements from now on.
-    fn changes(&self) -> workbench_host::subscriptions::Subscription {
+    pub(super) fn changes(&self) -> workbench_host::subscriptions::Subscription {
         self.world
             .boot
             .host
@@ -577,7 +614,7 @@ impl Refs {
         release.send(()).unwrap();
     }
 
-    fn page(&self, thread: &str) -> Desktop {
+    pub(super) fn page(&self, thread: &str) -> Desktop {
         Desktop::page(
             self.world.shared.clone(),
             self.world.actions.clone(),
@@ -596,7 +633,7 @@ async fn pull_requests_changed(events: &mut workbench_host::subscriptions::Subsc
 }
 
 /// Receives until the tool call `call` completed without error, noting announced questions.
-async fn returned(
+pub(super) async fn returned(
     events: &mut EventReceiver,
     call: &str,
     questions: &mut Vec<event_bus::UserQuestion>,
@@ -625,7 +662,7 @@ impl Desktop {
     /// As [`Desktop::until`], and draws again when a frame was asked for from outside one, as a
     /// picture's decode does when it ends.
     #[track_caller]
-    fn drawn<'d>(
+    pub(super) fn drawn<'d>(
         &'d mut self,
         done: impl Fn(&Desktop) -> bool + 'd,
     ) -> impl std::future::Future<Output = ()> + 'd {
@@ -665,7 +702,7 @@ impl Desktop {
     }
 
     /// The widgets whose text holds `part`; a label's text runs are not counted again.
-    fn count(&self, part: &str) -> usize {
+    pub(super) fn count(&self, part: &str) -> usize {
         self.harness
             .query_all_by_label_contains(part)
             .filter(|node| node.accesskit_node().role() != egui::accesskit::Role::TextRun)
@@ -673,7 +710,7 @@ impl Desktop {
     }
 
     /// The accessible names of the thumbnails in view, in the order of the tree.
-    fn thumbnails(&self) -> Vec<String> {
+    pub(super) fn thumbnails(&self) -> Vec<String> {
         self.harness
             .query_all_by_role(egui::accesskit::Role::Image)
             .filter_map(|node| node.accesskit_node().label())
@@ -681,7 +718,7 @@ impl Desktop {
             .collect()
     }
 
-    fn wanted(&self) -> Vec<workbench_protocol::namespaces::artifacts::ArtifactRef> {
+    pub(super) fn wanted(&self) -> Vec<workbench_protocol::namespaces::artifacts::ArtifactRef> {
         self.shared.lock().unwrap().features.wanted_previews()
     }
 
@@ -762,7 +799,7 @@ async fn a_lane_card_shows_another_lanes_picture_and_opens_only_the_selected_thr
 }
 
 // G2. Given: L1's report, a question of L1 routed to the person and one the lead asks itself
-// When: the Questions tab shows them; then the report's stored references are broken
+// When: Decisions shows them; then the report's stored references are broken
 // Then: each reference reads as what it is, the lead's own question has none, and the broken
 //       ones are counted on both cards
 #[tokio::test(flavor = "multi_thread")]
@@ -774,7 +811,7 @@ async fn a_question_card_shows_each_reference_as_what_it_resolved_to() {
     let routed = refs.routed_question().await;
 
     let mut desktop = refs.page(LEAD);
-    // The lead's own card is above its composer; its details open the Questions tab.
+    // The lead's own card is above its composer; its details open Decisions.
     desktop.drawn(|d| d.shows("Question details")).await;
     desktop.click("Question details").await;
     // The window read the context of the lead's own group, which has no report to draw.
@@ -792,17 +829,11 @@ async fn a_question_card_shows_each_reference_as_what_it_resolved_to() {
     assert!(!desktop.shows_part(BEFORE));
     assert!(!desktop.shows_part("owner/repo"));
 
-    // The tab's list row has the title on a line of its own; the sidebar's row does not.
-    desktop
-        .press(|d| {
-            d.harness
-                .query_all_by_label_contains("Routed?\n")
-                .next()
-                .expect("the group in the list")
-                .rect()
-                .center()
-        })
-        .await;
+    // The lane's group is a row of Decisions, folded until it is pressed. It is below the lead's
+    // own card, so the window is made tall before the press.
+    desktop.harness.set_size(egui::vec2(1024.0, 1600.0));
+    desktop.drawn(|d| d.shows("Routed?")).await;
+    desktop.click_button("Routed?").await;
     desktop.show_reports().await;
     desktop
         .drawn(|d| d.shows_part("owner/repo#7 · Add refs"))
@@ -1336,7 +1367,8 @@ async fn a_context_read_that_did_not_fit_the_queue_is_asked_again() {
         desktop.harness.step();
         let inbox = desktop.inbox.as_mut().expect("a whole page");
         while let Ok(action) = inbox.try_recv() {
-            if matches!(&action, Action::QuestionContext(_, id) if id.as_str() == group) {
+            if matches!(&action, Action::QuestionContext { group: id, .. } if id.as_str() == group)
+            {
                 asked += 1;
             }
             desktop.actions.send(action).await.unwrap();

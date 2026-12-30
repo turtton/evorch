@@ -42,6 +42,8 @@
 //! job runs it with `--run-ignored only`.
 
 mod common;
+#[path = "common/decisions_fixture.rs"]
+mod decisions;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
@@ -125,6 +127,8 @@ struct World {
     history: Vec<Value>,
     /// A lane detail shown over the conversation in the keyboard resize test.
     lane: Option<Value>,
+    /// The reads of [`decisions::reply`] are answered.
+    decisions: bool,
     /// The review setting a `/run` inherits from the project.
     sandbox_review: Option<Value>,
     thread_detail: Option<Value>,
@@ -275,6 +279,13 @@ impl WorkbenchBackend for Backend {
                 "project_layout",
                 json!({"uncategorized": [], "categories": [], "revision": "1"}),
             ),
+            ("query", _)
+                if world.decisions
+                    && let Some((namespace, kind, payload)) =
+                        decisions::reply(&name, &value["payload"]["payload"]["payload"]) =>
+            {
+                query_reply(namespace, kind, payload)
+            }
             ("query", "list_lanes") if let Some(lane) = &world.lane => query_reply(
                 "lanes",
                 "lanes",
@@ -878,8 +889,20 @@ for (const Kind of [window.WebGLRenderingContext, window.WebGL2RenderingContext]
 /// same page whose scripts did not run. Returns the two sizes. The page has [`COUNT_DRAWS`]
 /// installed: a screenshot that shows too little is taken again after the canvas draws again.
 async fn painted(browser: &Browser, base: &str, page: &Page) -> (usize, usize) {
+    let blank = browser.new_page("about:blank").await.unwrap();
+    let (drawn, empty) = until_shown(blank, base, page).await;
+    if let Some(dir) = std::env::var_os("WORKBENCH_WEB_SCREENSHOT_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(PathBuf::from(&dir).join("wasm-ui.png"), &drawn).unwrap();
+    }
+    (drawn.len(), empty)
+}
+
+/// Waits as [`painted`] does, with `blank` as the page whose scripts do not run; it has the size
+/// of `page`. Returns the screenshot of `page` and the size of the blank one.
+async fn until_shown(blank: Page, base: &str, page: &Page) -> (Vec<u8>, usize) {
     eprintln!("waiting for canvas paint");
-    let empty = blank_size(browser, base).await;
+    let empty = blank_size(blank, base).await;
     let mut drawn;
     loop {
         // Counted before the screenshot, so that a draw during it is not missed.
@@ -898,15 +921,10 @@ async fn painted(browser: &Browser, base: &str, page: &Page) -> (usize, usize) {
         );
         wait_for_web_state(page, &format!("window.__canvasDraws > {counted}")).await;
     }
-    if let Some(dir) = std::env::var_os("WORKBENCH_WEB_SCREENSHOT_DIR") {
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(PathBuf::from(&dir).join("wasm-ui.png"), &drawn).unwrap();
-    }
-    (drawn.len(), empty)
+    (drawn, empty)
 }
 
-async fn blank_size(browser: &Browser, base: &str) -> usize {
-    let blank = browser.new_page("about:blank").await.unwrap();
+async fn blank_size(blank: Page, base: &str) -> usize {
     blank
         .execute(
             chromiumoxide::cdp::browser_protocol::emulation::SetScriptExecutionDisabledParams::new(
@@ -1540,14 +1558,9 @@ async fn a_message_the_adapter_refuses_as_too_large_is_a_refusal_and_is_not_aske
 
 /// A project and a thread in the first snapshot, so that the page has a conversation to type in.
 fn with_a_thread(world: &mut World) {
-    world.items = vec![
-        json!({"type": "core_status", "payload": serde_json::to_value(common::core_status()).unwrap()}),
-        json!({"type": "project", "payload": {"id": "proj-1", "display_name": "evorch",
-            "thread_count": 1, "revision": "1"}}),
-        json!({"type": "thread", "payload": {"id": "thr-1", "project": "proj-1",
-            "title": "Fix the login redirect", "state": "idle", "revision": "1",
-            "updated_at": "1700000000000"}}),
-    ];
+    let core_status = serde_json::to_value(common::core_status()).unwrap();
+    world.items = vec![json!({"type": "core_status", "payload": core_status})];
+    world.items.extend(decisions::thread_items());
 }
 
 async fn js<T: serde::de::DeserializeOwned>(page: &Page, expression: &str) -> T {
@@ -2486,25 +2499,10 @@ async fn a_message_refused_as_too_large_is_not_sent_and_can_be_restored_to_the_c
     fixture.shutdown().await;
 }
 
-/// A question the Inbox asks (free text or one of two options), in the first snapshot.
+/// A question Decisions asks (free text or one of two options), in the first snapshot.
 fn with_a_question(world: &mut World) {
     with_a_thread(world);
-    let agent = json!({"actor": "agent", "surface": "none", "agent_run_id": "run-root"});
-    world.items.push(
-        json!({"type": "run", "payload": {"id": "run-root", "thread": "thr-1",
-        "role": "orchestrator", "phase": "waiting_for_user", "revision": "1"}}),
-    );
-    world.items.push(json!({"type": "question", "payload": {
-        "id": "q-1",
-        "requester": {"run": "run-root", "thread": "thr-1", "root_run": "run-root"},
-        "target": {"type": "user"},
-        "management_revision": "1", "routing_revision": "1",
-        "blocking": true,
-        "group": {"id": "g-1", "title": "Which fallback?", "index": 0, "size": 1},
-        "heading": "Fallback", "body": "Where should an invalid next go?",
-        "options": ["home", "root"],
-        "revision": "9000", "sequence": "1", "raised_by": agent,
-    }}));
+    world.items.extend(decisions::question_items());
 }
 
 fn with_a_question_in_a_lane(world: &mut World) {
@@ -2568,14 +2566,183 @@ async fn hidden(page: &Page, selector: &str) -> bool {
     .await
 }
 
-/// The answer field of the first question of the Inbox, "Done" of the edit sheet, and "Send answer".
-const ANSWER_FIELD: (f64, f64) = (200.0, 359.0);
-const SHEET_DONE: (f64, f64) = (353.0, 806.0);
-const SEND_ANSWER: (f64, f64) = (68.0, 398.0);
-/// "Inbox" in the top bar of a conversation.
-const INBOX_BUTTON: (f64, f64) = (300.0, 25.0);
+/// A lead, its lane and what waits for the person: each one's own question and an approval.
+fn with_a_lead_and_its_lane(world: &mut World) {
+    let core_status = serde_json::to_value(common::core_status()).unwrap();
+    world.items = vec![json!({"type": "core_status", "payload": core_status})];
+    world.items.extend(decisions::lead_snapshot());
+    world.lane = Some(decisions::lane("ready", decisions::FUTURE));
+    world.decisions = true;
+}
 
-// Given: a question in the Inbox of a phone-sized page, reached from a conversation
+/// Notes the kinds of the replies that the page read (`__replies`) and which of them it has drawn
+/// the canvas since (`__paintedReplies`). The client takes a reply in microtasks of its read, so
+/// a frame drawn after the read shows it.
+const REPLY_PROBE: &str = r#"
+(() => {
+    window.__replies = {};
+    window.__paintedReplies = {};
+    const read = Response.prototype.arrayBuffer;
+    Response.prototype.arrayBuffer = async function (...args) {
+        const buffer = await read.apply(this, args);
+        if (this.url.endsWith('/api/v1/request')) {
+            const reply = JSON.parse(new TextDecoder().decode(buffer));
+            const kind = reply.payload?.payload?.payload?.type;
+            if (kind) window.__replies[kind] = (window.__replies[kind] ?? 0) + 1;
+        }
+        return buffer;
+    };
+    for (const Context of [WebGLRenderingContext, WebGL2RenderingContext]) {
+        const draw = Context.prototype.drawElements;
+        Context.prototype.drawElements = function (...args) {
+            const result = draw.apply(this, args);
+            if (this.canvas.id === 'evorch-canvas') {
+                Object.assign(window.__paintedReplies, window.__replies);
+                window.dispatchEvent(new Event('evorch-test-state'));
+            }
+            return result;
+        };
+    }
+})()
+"#;
+
+/// Waits until the page has drawn at least `count` replies of each kind.
+async fn until_painted_replies(page: &Page, replies: &[(&str, usize)]) {
+    let predicate: Vec<String> = replies
+        .iter()
+        .map(|(kind, count)| format!("(window.__paintedReplies.{kind} ?? 0) >= {count}"))
+        .collect();
+    wait_for_web_state(page, &predicate.join(" && ")).await;
+}
+
+/// The page of the lead of [`with_a_lead_and_its_lane`] at `points`' size, taken to Decisions and
+/// used there. The lane's item and the lead's question are only there for the selected lead, so
+/// the presses fail on a page that shows nothing of it.
+async fn check_a_leads_decisions(points: &decisions::LeadPoints) {
+    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+    let fixture = Fixture::start_with(|_| {}, false, with_a_lead_and_its_lane).await;
+    let (width, height) = points.size;
+    // A phone's page is the browser's own size.
+    let wide = points.collapse_below.is_some().then(|| {
+        SetDeviceMetricsOverrideParams::new(i64::from(width), i64::from(height), 1.0, false)
+    });
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    if let Some(size) = wide.clone() {
+        page.execute(size).await.unwrap();
+    }
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document(COUNT_DRAWS).await.unwrap();
+    page.evaluate_on_new_document(REPLY_PROBE).await.unwrap();
+    page.goto(format!("{}/#/t/thr-lead", fixture.base))
+        .await
+        .unwrap();
+    until_connected(&page, &fixture.glue()).await;
+    until_painted_replies(&page, &[("committed_history", 1)]).await;
+
+    if wide.is_some() {
+        js::<bool>(&page, "(location.hash = '#/decisions', true)").await;
+    } else {
+        let (x, y) = decisions::DECISIONS_BUTTON;
+        tap(&page, x, y).await;
+    }
+    until_hash(&page, "#/decisions").await;
+    fixture
+        .until("Decisions reads the lead's and the lane's", |backend| {
+            backend.count("query:list_lead_attention") >= 1
+                && backend.count("query:get_question_group_context") >= 2
+        })
+        .await;
+    until_painted_replies(&page, &[("lead_attention", 1), ("group_context", 2)]).await;
+    let blank = fixture.browser.new_page("about:blank").await.unwrap();
+    if let Some(size) = wide {
+        blank.execute(size).await.unwrap();
+    }
+    until_shown(blank, &fixture.base, &page).await;
+    page.bring_to_front().await.unwrap();
+    assert_eq!(problems(&page).await, json!([]));
+    save(&page, &format!("decisions-lead-{width}x{height}.png")).await;
+
+    if let Some(collapse) = points.collapse_below {
+        tap(&page, collapse.0, collapse.1).await;
+        next_frame(&page).await;
+    }
+    assert_eq!(fixture.backend.count("query:get_lane"), 0);
+    tap(&page, points.lane_item.0, points.lane_item.1).await;
+    fixture
+        .until("the lane's report is read", |backend| {
+            backend.count("query:get_lane") >= 1
+        })
+        .await;
+    until_painted_replies(&page, &[("lane", 1)]).await;
+    save(&page, &format!("decisions-evidence-{width}x{height}.png")).await;
+
+    for point in [points.lead_row, points.option, points.send] {
+        next_frame(&page).await;
+        tap(&page, point.0, point.1).await;
+    }
+    fixture
+        .until_http("the lead's question is answered", |http| {
+            !posted_commands(http).is_empty()
+        })
+        .await;
+    let posted = posted_commands(&fixture.http);
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    let body = posted[0].request_body.as_deref().unwrap_or_default();
+    assert!(
+        body.contains("answer_user_question_group") && body.contains("g-lead"),
+        "{body}"
+    );
+    assert_eq!(fixture.backend.count("query:get_lane"), 1);
+    assert_eq!(problems(&page).await, json!([]));
+    fixture.shutdown().await;
+}
+
+// Given: a lead with its own question, a lane ready to close and an approval, on a phone
+// When: the person goes from the lead's conversation to Decisions, opens the lane's item and
+//       answers the lead's question
+// Then: the screen draws them, the lane's report is read once on opening, and the answer names
+//       the lead's group
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_leads_decisions_are_read_and_answered_on_a_phone() {
+    check_a_leads_decisions(&decisions::LEAD_PHONE).await;
+}
+
+// Given: the same, on the dock of a desktop's width
+// When: it is used in the same way
+// Then: as on a phone
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_leads_decisions_are_read_and_answered_at_a_desktops_width() {
+    check_a_leads_decisions(&decisions::LEAD_WIDE).await;
+}
+
+/// "Done" of the edit sheet. The points of the canvas are [`decisions`]'.
+const SHEET_DONE: (f64, f64) = (353.0, 806.0);
+
+/// [`with_a_question`], with what was attached to it readable.
+fn with_a_question_to_decide(world: &mut World) {
+    with_a_question(world);
+    world.decisions = true;
+}
+
+/// Waits until the canvas had an animation frame to take what was just pressed.
+async fn next_frame(page: &Page) {
+    let _: bool = js(
+        page,
+        "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))",
+    )
+    .await;
+}
+
+/// Presses the row of the question of [`with_a_question`], which shows its answer field.
+async fn open_the_question(page: &Page) {
+    next_frame(page).await;
+    tap(page, decisions::QUESTION_ROW.0, decisions::QUESTION_ROW.1).await;
+    next_frame(page).await;
+}
+
+// Given: a question in the Decisions of a phone-sized page, reached from a conversation
 // When: its answer field is tapped
 // Then: the edit sheet's field is an element of the page that takes the focus (egui's text edit
 //       would take none); and when the person goes back before pressing Done the sheet and its
@@ -2584,14 +2751,16 @@ const INBOX_BUTTON: (f64, f64) = (300.0, 25.0);
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn the_edit_sheet_is_a_page_element_and_going_back_drops_it_and_what_was_typed_in_it() {
-    let fixture = Fixture::start_with(|_| {}, false, with_a_question).await;
+    let fixture = Fixture::start_with(|_| {}, false, with_a_question_to_decide).await;
     let page = fixture.open_at("#/t/thr-1").await;
     until_composer(&page).await;
-    tap(&page, INBOX_BUTTON.0, INBOX_BUTTON.1).await;
-    until_hash(&page, "#/inbox").await;
-    quiet(1).await;
+    let (x, y) = decisions::DECISIONS_BUTTON;
+    tap(&page, x, y).await;
+    until_hash(&page, "#/decisions").await;
+    open_the_question(&page).await;
 
-    tap(&page, ANSWER_FIELD.0, ANSWER_FIELD.1).await;
+    let (x, y) = decisions::ANSWER_FIELD;
+    tap(&page, x, y).await;
     until_js(
         &page,
         "the sheet's field takes the focus",
@@ -2622,13 +2791,13 @@ async fn the_edit_sheet_is_a_page_element_and_going_back_drops_it_and_what_was_t
     assert!(hidden(&page, &field("edit-sheet")).await);
 
     js::<bool>(&page, "(history.forward(), true)").await;
-    until_hash(&page, "#/inbox").await;
+    until_hash(&page, "#/decisions").await;
     quiet(1).await;
     assert!(
         hidden(&page, &field("edit-sheet")).await,
         "the sheet did not come back"
     );
-    tap(&page, ANSWER_FIELD.0, ANSWER_FIELD.1).await;
+    tap(&page, x, y).await;
     until_js(
         &page,
         "the sheet's field takes the focus again",
@@ -2661,7 +2830,8 @@ async fn the_edit_sheet_is_a_page_element_and_going_back_drops_it_and_what_was_t
         ),
     )
     .await;
-    tap(&page, SEND_ANSWER.0, SEND_ANSWER.1).await;
+    let (x, y) = decisions::SEND_ANSWER;
+    tap(&page, x, y).await;
     fixture
         .until("the answer arrives", |backend| {
             backend
@@ -2693,7 +2863,7 @@ async fn the_question_editor_stays_focused_and_moves_with_the_visual_viewport() 
     use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
     use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
 
-    let fixture = Fixture::start_with(|_| {}, false, with_a_question).await;
+    let fixture = Fixture::start_with(|_| {}, false, with_a_question_to_decide).await;
     let page = fixture.browser.new_page("about:blank").await.unwrap();
     page.evaluate_on_new_document(PROBE).await.unwrap();
     // CDP overrides window.devicePixelRatio, but not ResizeObserver's physical-pixel box on
@@ -2710,18 +2880,24 @@ async fn the_question_editor_stays_focused_and_moves_with_the_visual_viewport() 
         .await
         .unwrap();
     until_composer(&page).await;
-    touch_at(&page, INBOX_BUTTON.0, INBOX_BUTTON.1).await;
-    until_hash(&page, "#/inbox").await;
+    let (x, y) = decisions::DECISIONS_BUTTON;
+    touch_at(&page, x, y).await;
+    until_hash(&page, "#/decisions").await;
     until_js(
         &page,
-        "the Inbox has replaced the conversation",
+        "Decisions has replaced the conversation",
         &format!(
             "document.querySelector('{}').style.display === 'none'",
             field("composer")
         ),
     )
     .await;
-    touch_at(&page, ANSWER_FIELD.0, ANSWER_FIELD.1).await;
+    next_frame(&page).await;
+    let (x, y) = decisions::QUESTION_ROW;
+    touch_at(&page, x, y).await;
+    next_frame(&page).await;
+    let (x, y) = decisions::ANSWER_FIELD;
+    touch_at(&page, x, y).await;
     until_js(
         &page,
         "the sheet's field takes the focus",
@@ -2792,7 +2968,7 @@ async fn the_question_editor_stays_focused_and_moves_with_the_visual_viewport() 
     fixture.shutdown().await;
 }
 
-// Keep the question in the conversation, rather than editing a reply in the Inbox. A wrapping
+// Keep the question in the conversation, rather than editing a reply in Decisions. A wrapping
 // lane report in portrait and the small landscape viewport both used to push the composer off
 // screen. A resize of just the visual viewport models the browser leaving innerHeight unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

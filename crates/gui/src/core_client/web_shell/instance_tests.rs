@@ -148,7 +148,7 @@ fn a_sheet_opened_in_one_column_gives_its_text_to_the_dock_after_a_resize() {
 #[test]
 fn leaving_a_screen_by_a_link_or_back_drops_the_sheet() {
     for leave in [
-        (|web: &mut WebShell| web.go(Route::Inbox)) as fn(&mut WebShell),
+        (|web: &mut WebShell| web.go(Route::Decisions)) as fn(&mut WebShell),
         |web| web.apply_hash("#/inbox"),
     ] {
         let mut web = WebShell::default();

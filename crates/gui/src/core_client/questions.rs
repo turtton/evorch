@@ -12,9 +12,11 @@ use workbench_protocol::ids::{QuestionGroupId, ThreadId};
 use workbench_protocol::views::QuestionView;
 
 use super::cache::Cache;
+use super::tool_activity::Clock;
 
 pub(super) mod card;
-pub(super) mod pane;
+mod context;
+mod old_draft;
 
 /// The longest answer the core stores (the protocol's own bound).
 pub(super) const MAX_ANSWER_BYTES: usize = workbench_protocol::limits::MAX_QUESTION_ANSWER_BYTES;
@@ -112,17 +114,26 @@ pub struct QuestionsState {
     /// The text typed for each question: `(group, question)`. A resync of the same
     /// revision, a move to the other tab or another thread leaves it where it is.
     drafts: BTreeMap<(String, String), String>,
+    /// The option each draft was set from by pressing it, until it is edited.
+    picked: BTreeMap<(String, String), usize>,
+    /// Groups a draft of an earlier group was copied into.
+    copied: BTreeSet<String>,
     /// The question (slot) in front of each group's heading tabs.
     active: BTreeMap<String, usize>,
-    /// The group the Questions tab shows in its right-hand pane.
+    /// A group a notification named, for Decisions to bring into view once.
     selected: Option<String>,
     /// Groups whose answers were sent, with the projection they were sent in. A group is
     /// sent once per projection: a reconnect lets the person look and send again.
     sent: BTreeMap<String, u64>,
     /// Focus moves to this question's input in the next frame (Enter went to the next one).
     focus: Option<(String, usize)>,
-    /// Groups whose context was asked for, with the projection and lane-change count.
-    requested: BTreeMap<String, (u64, u64)>,
+    /// Where each group's context read stands in this projection.
+    contexts: BTreeMap<String, context::ContextSlot>,
+    /// Numbers the context reads; never reused, so a late answer is told apart.
+    next_request: u64,
+    /// Replaced groups whose questions were asked for in this projection.
+    old_asked: BTreeSet<String>,
+    clock: Clock,
     projection: u64,
     /// A Japanese IME conversion is in progress in an answer input: Enter confirms it.
     composing: bool,
@@ -143,20 +154,28 @@ impl QuestionsState {
         if self.projection != projection {
             self.projection = projection;
             self.sent.clear();
-            self.requested.clear();
+            self.contexts.clear();
+            self.old_asked.clear();
         }
     }
 
-    pub(super) fn selected(&self) -> Option<&str> {
-        self.selected.as_deref()
+    #[cfg(test)]
+    pub(super) fn set_clock(&mut self, clock: Clock) {
+        self.clock = clock;
+    }
+
+    pub(super) fn take_selected(&mut self) -> Option<String> {
+        self.selected.take()
     }
 
     pub(super) fn select(&mut self, group: &QuestionGroupId) {
         self.selected = Some(group.to_string());
     }
 
-    /// Drafts of groups that were answered or are gone are not kept: only a group that
-    /// still waits has anything to keep.
+    /// Drafts of groups that were answered or are gone are not kept, but those of a replaced
+    /// group stay, with where they came from, until its successor is done with
+    /// ([`old_draft::retained`]). Call only while the projection is complete: a cut being
+    /// replaced lacks groups that are still there.
     pub(super) fn forget_settled(&mut self, cache: &Cache) {
         let all = groups(cache);
         let open: BTreeSet<String> = all
@@ -166,9 +185,19 @@ impl QuestionsState {
             .collect();
         // The heading tab of a sent group is looked at too, so it is kept while it is listed.
         let listed: BTreeSet<String> = all.iter().map(|g| g.id.to_string()).collect();
-        self.drafts.retain(|(group, _), _| open.contains(group));
+        let drafted: BTreeSet<&str> = self
+            .drafts
+            .keys()
+            .map(|(group, _)| group.as_str())
+            .collect();
+        let kept: BTreeSet<String> = old_draft::retained(cache, drafted.into_iter())
+            .into_iter()
+            .collect();
+        self.drafts.retain(|(group, _), _| kept.contains(group));
+        self.picked.retain(|key, _| self.drafts.contains_key(key));
+        self.copied.retain(|group| open.contains(group));
         self.answer_heights
-            .retain(|(group, _), _| open.contains(group));
+            .retain(|(group, _), _| kept.contains(group));
         self.active.retain(|group, _| listed.contains(group));
         self.sent.retain(|group, _| open.contains(group));
     }
@@ -193,39 +222,9 @@ impl QuestionsState {
             .filter(|q| valid_answer(self.draft(group.id.as_str(), q.id.as_str())))
             .count()
     }
-
-    /// Asks the core for the lane reports around `group`, once per projection and lane
-    /// change. Every group is asked for: the core knows which have reports.
-    pub(super) fn want_context(
-        &mut self,
-        cache: &Cache,
-        group: &QuestionGroup<'_>,
-        effects: &mut Vec<super::shell::Effect>,
-    ) {
-        let key = (self.projection, cache.lane_changes);
-        if self.requested.get(group.id.as_str()) == Some(&key) {
-            return;
-        }
-        self.requested.insert(group.id.to_string(), key);
-        effects.push(super::shell::Effect::send(
-            super::connection::Action::QuestionContext(group.thread().clone(), group.id.clone()),
-        ));
-    }
-
-    /// The read for `group` could not be queued: the next frame asks again.
-    pub(super) fn context_not_sent(&mut self, group: &QuestionGroupId) {
-        self.requested.remove(group.as_str());
-    }
-
-    pub(super) fn context_requested(&self, group: &QuestionGroupId) -> bool {
-        self.requested.contains_key(group.as_str())
-    }
 }
 
 /// An answer the core accepts: something besides blanks, within its size bound.
 pub(super) fn valid_answer(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= MAX_ANSWER_BYTES
 }
-
-#[cfg(test)]
-mod tests;

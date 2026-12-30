@@ -47,16 +47,16 @@ const TREE_PAGE: u32 = 100;
 
 /// One read: at most one request is outstanding.
 #[derive(Default)]
-struct Slot {
+pub(super) struct Slot {
     /// A read from the top is wanted.
-    dirty: bool,
-    in_flight: Option<u64>,
+    pub(super) dirty: bool,
+    pub(super) in_flight: Option<u64>,
     /// The answer of the request in flight is to be discarded.
     void: bool,
 }
 
 impl Slot {
-    fn wanted() -> Self {
+    pub(super) fn wanted() -> Self {
         Self {
             dirty: true,
             ..Self::default()
@@ -64,18 +64,18 @@ impl Slot {
     }
 
     /// What is in flight was asked before a change: it is discarded and read again.
-    fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         self.void |= self.in_flight.is_some();
         self.dirty = true;
     }
 
-    fn sent(&mut self, tag: u64) {
+    pub(super) fn sent(&mut self, tag: u64) {
         self.in_flight = Some(tag);
         self.void = false;
     }
 
     /// Whether the answer of `tag` is to be applied.
-    fn accept(&mut self, tag: u64) -> bool {
+    pub(super) fn accept(&mut self, tag: u64) -> bool {
         if self.in_flight != Some(tag) {
             return false;
         }
@@ -169,7 +169,7 @@ impl LeadBoard {
         self.next_tick.map(|due| due.saturating_duration_since(now))
     }
 
-    fn repaint(&self) {
+    pub(super) fn repaint(&self) {
         if let Some(egui) = &self.egui {
             egui.request_repaint();
         }
@@ -180,6 +180,22 @@ impl LeadBoard {
             .iter()
             .find(|(_, (held, _))| held == thread)
             .map(|(lane, _)| lane)
+    }
+
+    fn summary_of_attention(&self) -> AttentionSummary<'_> {
+        AttentionSummary {
+            fetched: self
+                .groups
+                .values()
+                .map(|(group, _)| group.items.len())
+                .sum(),
+            listed: self.generation > 0,
+            more: self.next_after.is_some(),
+            unlisted: self.unlisted,
+            failure: self.attention_error.as_deref(),
+            loading: !self.attention.idle() || self.attention_more,
+            groups: &self.groups,
+        }
     }
 
     fn attention_of(&self, lane: &LaneId) -> LaneAttention<'_> {
@@ -315,6 +331,9 @@ pub struct AttentionGroupView<'a> {
 pub struct AttentionSummary<'a> {
     /// Items in the groups held now. Not a total.
     pub fetched: usize,
+    /// A first page was applied for this lead since the last reset: without it, no group
+    /// is known to be absent.
+    pub listed: bool,
     /// Lanes follow that were not examined.
     pub more: bool,
     /// Examined lanes that have no group.
@@ -437,24 +456,42 @@ impl LanesFeature {
             more_lanes: self.next_cursor.is_some() && !board.list_unknown,
             lanes_failure: self.list_failure.as_deref(),
             unreadable_lanes: self.list_unreadable.as_ref(),
-            attention: AttentionSummary {
-                fetched: board
-                    .groups
-                    .values()
-                    .map(|(group, _)| group.items.len())
-                    .sum(),
-                more: board.next_after.is_some(),
-                unlisted: board.unlisted,
-                failure: board.attention_error.as_deref(),
-                loading: !board.attention.idle() || board.attention_more,
-                groups: &board.groups,
-            },
+            attention: board.summary_of_attention(),
             settled: board.settled()
                 && !self.list_stale
                 && !self.more_requested
                 && !board.list_restart
                 && !self.list_in_flight(),
         })
+    }
+
+    /// What the attention of `lead`'s lanes holds now; `None` unless it is the selected lead.
+    pub fn attention(&self, lead: &ThreadId) -> Option<AttentionSummary<'_>> {
+        (self.thread.as_ref() == Some(lead)).then(|| self.board.summary_of_attention())
+    }
+
+    /// The management revision the lane list last applied for `lane`.
+    pub fn relation(&self, lane: &LaneId) -> Option<Revision> {
+        self.board
+            .relations
+            .get(lane)
+            .map(|(_, revision)| *revision)
+    }
+
+    pub(super) fn board_repaint(&self) {
+        self.board.repaint();
+    }
+
+    /// Whether the detail of `lane` may be read for Decisions: a current, fresh group of the
+    /// lane that the lane list does not contradict.
+    pub(super) fn detail_member(&self, lane: &LaneId) -> bool {
+        let Some((group, false)) = self.board.groups.get(lane).map(|(g, stale)| (g, *stale)) else {
+            return false;
+        };
+        let Some(revision) = group.management_revision else {
+            return false;
+        };
+        self.relation(lane).is_none_or(|held| held == revision)
     }
 
     /// Show the plan tree of a listed lane, and read it again.
@@ -524,6 +561,7 @@ impl LanesFeature {
         self.board.was_decisions = decisions;
         if !board && !decisions {
             self.board.next_tick = None;
+            self.detail_pass(ctx, usable, false);
             return;
         }
         // Showing one more level never postpones the deadline of the one already shown.
@@ -555,6 +593,7 @@ impl LanesFeature {
                 egui.request_repaint_after(wait);
             }
         }
+        self.detail_pass(ctx, usable, due);
         if ctx.reads_held() {
             return;
         }
@@ -814,6 +853,7 @@ impl LanesFeature {
 
     /// The lane belongs to the lead in another way than before (`None`: no longer).
     fn relation_changed(&mut self, lane: &LaneId, relation: Option<(ThreadId, Revision)>) {
+        self.details.lane_changed(lane);
         let board = &mut self.board;
         board.header.invalidate();
         board.header_stale = true;

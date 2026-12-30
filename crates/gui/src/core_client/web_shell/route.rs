@@ -55,7 +55,7 @@ pub enum Route {
         thread: Option<ThreadId>,
         tab: CoreTab,
     },
-    Inbox,
+    Decisions,
     Admin,
 }
 
@@ -84,7 +84,8 @@ impl Route {
             (Some("pane"), Some(pane), None, _) => pane_of(pane)
                 .filter(tab_allowed)
                 .map_or(Self::Projects, |tab| Self::Pane { thread: None, tab }),
-            (Some("inbox"), None, ..) => Self::Inbox,
+            // `inbox` is the address this pane had before.
+            (Some("decisions" | "inbox"), None, ..) => Self::Decisions,
             (Some("admin"), None, ..) => Self::Admin,
             _ => Self::Projects,
         }
@@ -107,7 +108,7 @@ impl Route {
                 Some(name) => format!("#/pane/{name}"),
                 None => "#/".to_owned(),
             },
-            Self::Inbox => "#/inbox".to_owned(),
+            Self::Decisions => "#/decisions".to_owned(),
             Self::Admin => "#/admin".to_owned(),
         }
     }
@@ -117,7 +118,7 @@ impl Route {
     pub fn parent(&self, project_of: impl Fn(&ThreadId) -> Option<ProjectId>) -> Option<Self> {
         match self {
             Self::Projects => None,
-            Self::Threads(_) | Self::Inbox | Self::Admin => Some(Self::Projects),
+            Self::Threads(_) | Self::Decisions | Self::Admin => Some(Self::Projects),
             Self::Conversation(thread) => {
                 Some(project_of(thread).map_or(Self::Projects, Self::Threads))
             }
@@ -134,7 +135,7 @@ impl Route {
         match self {
             Self::Conversation(_) => Some(CoreTab::Conversation),
             Self::Pane { tab, .. } => Some(*tab),
-            Self::Inbox => Some(CoreTab::Inbox),
+            Self::Decisions => Some(CoreTab::Decisions),
             _ => None,
         }
     }
@@ -181,7 +182,7 @@ mod tests {
                     tab: CoreTab::Feature(FeatureId::Execution),
                 },
             ),
-            ("#/inbox", Route::Inbox),
+            ("#/decisions", Route::Decisions),
             ("#/admin", Route::Admin),
             (
                 "#/pane/usage",

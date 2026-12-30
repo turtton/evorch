@@ -37,7 +37,8 @@ fn read_requests(actions: &[Action]) -> Vec<&Action> {
                     | Action::Body(_)
                     | Action::Receipts(_)
                     | Action::ApprovalInput(_)
-                    | Action::QuestionContext(..)
+                    | Action::QuestionContext { .. }
+                    | Action::OldQuestions { .. }
                     | Action::ShellOutput { .. }
             )
         })

@@ -114,10 +114,13 @@ fn the_four_tabs_fit_the_column_whatever_the_subagent_count() {
         screen.serve_execution(&|_| None);
         let agents = "Agents tab".to_owned();
         let execution = CoreTab::Feature(FeatureId::Execution);
-        let names = [(agents.as_str(), execution)]
-            .into_iter()
-            .chain(ids.iter().map(|(name, tab)| (*name, *tab)))
-            .collect::<Vec<_>>();
+        let names = [
+            ("Decisions tab", CoreTab::Decisions),
+            (agents.as_str(), execution),
+        ]
+        .into_iter()
+        .chain(ids.iter().map(|(name, tab)| (*name, *tab)))
+        .collect::<Vec<_>>();
         for front in std::iter::once(None).chain(names.iter().rev().map(Some)) {
             if let Some((name, tab)) = front {
                 screen.harness.get_by_label(name).click();

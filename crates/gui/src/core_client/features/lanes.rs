@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod board;
 mod card;
 mod close;
+mod details;
 mod move_lane;
 
 pub use crate::panes::lane_widgets::CloseChoice;
@@ -29,6 +30,7 @@ pub use board::{
     MAX_EXPANDED, RowView, TreeView, link_phase, run_strip, subtree_runs,
 };
 pub use card::{CardChoice, CardPlace, LaneCardView, LaneRefs, lane_body};
+pub use details::{DetailHolder, DetailView};
 pub use move_lane::{LaneObserved, management_refusal_text};
 
 use super::layout::{
@@ -70,6 +72,7 @@ use workbench_protocol::{
             LaneDetail, LaneStartState, LaneSummary, ListLanes, ResumeLaneDeliveries,
             UnreadableLanes,
         },
+        pull_requests::PullRequestsEvent,
     },
     queries::{PageRequest, Query, QueryReply},
     views::Page,
@@ -78,6 +81,10 @@ use workbench_protocol::{
 
 #[derive(Debug, Clone)]
 enum Pending {
+    /// The read of a lane's detail a screen holds open (see [`details`]).
+    HeldDetail {
+        lane: LaneId,
+    },
     List {
         thread: ThreadId,
         append: bool,
@@ -365,6 +372,8 @@ pub struct LanesFeature {
     managed_target_pages: usize,
     /// The board and Decisions read model of the selected lead (see [`board`]).
     board: board::LeadBoard,
+    /// The lane details held open (see [`details`]).
+    details: details::Details,
     clock: Clock,
     opened: Option<LaneId>,
     detail: Option<LaneDetail>,
@@ -521,6 +530,7 @@ impl LanesFeature {
                     | Pending::BoardHeader
                     | Pending::BoardAttention { .. }
                     | Pending::BoardTree { .. }
+                    | Pending::HeldDetail { .. }
             );
             if forgotten {
                 sent_at.remove(tag);
@@ -530,6 +540,7 @@ impl LanesFeature {
         self.managed_pages = 0;
         self.managed_target_pages = 0;
         self.board.clear_data();
+        self.details.slots.clear();
     }
 
     fn switch_thread(&mut self, thread: Option<ThreadId>) {
@@ -1582,6 +1593,7 @@ impl LanesFeature {
             return;
         };
         match (pending, reply) {
+            (Pending::HeldDetail { lane }, reply) => self.detail_answered(tag, &lane, reply),
             (Pending::BoardHeader, reply) => self.header_answered(tag, reply),
             (Pending::BoardAttention { first, generation }, reply) => {
                 self.attention_answered(tag, first, generation, reply);
@@ -1999,7 +2011,7 @@ impl Feature for LanesFeature {
     fn listens_to(&self, namespace: &str) -> bool {
         matches!(
             namespace,
-            "lanes" | "questions" | "execution" | "conversation"
+            "lanes" | "questions" | "execution" | "conversation" | "pull_requests"
         )
     }
 
@@ -2018,6 +2030,9 @@ impl Feature for LanesFeature {
                     UiEvent::Execution(ExecutionEvent::RunChanged { run }) => {
                         self.board_tree_changed(&run.thread);
                     }
+                    UiEvent::PullRequests(PullRequestsEvent::PullRequestChanged {
+                        thread, ..
+                    }) => self.details_pull_request_changed(thread),
                     _ => {}
                 }
                 return;
@@ -2029,6 +2044,7 @@ impl Feature for LanesFeature {
                 .insert(lane.thread_id.clone(), self.event_seq);
         }
         self.remember(std::slice::from_ref(lane));
+        self.details.lane_changed(&lane.lane_id);
         if let Some(card) = &mut self.card
             && card.thread == lane.thread_id
         {
@@ -2074,6 +2090,7 @@ impl Feature for LanesFeature {
                     | Pending::BoardHeader
                     | Pending::BoardAttention { .. }
                     | Pending::BoardTree { .. }
+                    | Pending::HeldDetail { .. }
             )
         ) {
             self.sent_at.insert(tag, self.event_seq);

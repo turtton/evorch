@@ -38,8 +38,10 @@ pub enum CoreTab {
     Projects,
     Conversation,
     Notifications,
-    /// The question groups waiting for the person, opened from a conversation's card.
-    Questions,
+    /// What waits for the person: the lead's and the lanes' questions, the tool approvals and
+    /// the lanes that need a person, of the selected thread, with the rest folded. In the
+    /// right-hand column of both shells; never closed or moved to a window.
+    Decisions,
     /// The selected thread's plan, opened from the composer band.
     Plan,
     /// What the selected thread's run holds of context, opened from the conversation's header
@@ -62,9 +64,6 @@ pub enum CoreTab {
     File(FileTabId),
     /// The selected project's Discord connection, opened from the badge on its row.
     Discord,
-    /// What waits for the person in every conversation: the questions and the tool approvals.
-    /// The Web's pane; the desktop dock never holds it.
-    Inbox,
 }
 
 /// What a frame asks the screen to do once the dock is drawn and the shared state is free.
@@ -94,6 +93,8 @@ pub enum Effect {
     /// Dismiss pressed on the one-column Web's notice of a refused Stop.
     DismissStopNotice,
     Open(CoreTab),
+    /// Bring Decisions forward at one group or one lane, unfolding what holds it.
+    OpenDecision(super::decisions::Target),
     /// The Context tab is to show a thread's latest run, or one run, and come to the front.
     OpenContext(super::features::diagnostics::ContextTarget),
     /// Open pane pressed on an Execution row.
@@ -217,6 +218,7 @@ pub fn default_leaves() -> [Vec<CoreTab>; 6] {
         ),
         vec![CoreTab::Conversation],
         vec![
+            CoreTab::Decisions,
             CoreTab::Feature(FeatureId::Execution),
             CoreTab::ShellJobs,
             CoreTab::WorkingNote,
@@ -251,8 +253,8 @@ pub fn default_dock() -> DockState<CoreTab> {
 }
 
 /// The tabs of each leaf of the Web's default dock, as the desktop's with the panes the Web
-/// does not offer left out and the Inbox first among those below the projects: the projects,
-/// the Inbox and the area tabs under them, the conversation, and the two areas on the right.
+/// does not offer left out: the projects, the area tabs under them, the conversation, and the
+/// two areas on the right.
 /// The Terminal's leaf goes with the Terminal, so the conversation keeps the whole height.
 pub fn web_leaves() -> [Vec<CoreTab>; 5] {
     let mut leaves = default_leaves()
@@ -264,10 +266,7 @@ pub fn web_leaves() -> [Vec<CoreTab>; 5] {
         })
         .filter(|tabs| !tabs.is_empty());
     let mut next = || leaves.next().unwrap_or_default();
-    let [projects, mut bottom_left, centre, right_top, right_bottom] =
-        [next(), next(), next(), next(), next()];
-    bottom_left.insert(0, CoreTab::Inbox);
-    [projects, bottom_left, centre, right_top, right_bottom]
+    [next(), next(), next(), next(), next()]
 }
 
 /// The dock the Web starts with, laid out as [`default_dock`] is.
@@ -288,6 +287,7 @@ pub fn web_default_dock() -> DockState<CoreTab> {
 pub fn focus(dock: &mut DockState<CoreTab>, tab: CoreTab) {
     if dock.find_tab(&tab).is_none() && !place_home(dock, tab) {
         match dock.find_tab(&CoreTab::Conversation) {
+            _ if tab == CoreTab::Decisions => place_beside_conversation(dock, tab),
             Some(conversation) => {
                 dock.set_focused_node_and_surface(conversation.node_path());
                 dock.push_to_focused_leaf(tab);
@@ -301,6 +301,40 @@ pub fn focus(dock: &mut DockState<CoreTab>, tab: CoreTab) {
         if let Ok(leaf) = dock.leaf_mut(path.node_path()) {
             leaf.collapsed = false;
         }
+    }
+}
+
+/// Decisions cannot be closed, so a layout without it (an older one, or a hand-edited one) gets
+/// it back: beside the tabs of its default leaf, else in the folded column that holds one of
+/// them (which stays folded), else in a column of its own right of the conversation.
+pub fn place_decisions(dock: &mut DockState<CoreTab>, side: &mut super::side_panes::SidePanes) {
+    let tab = CoreTab::Decisions;
+    if dock.find_tab(&tab).is_some() || side.docks().any(|column| column.find_tab(&tab).is_some()) {
+        return;
+    }
+    if place_home(dock, tab)
+        || side
+            .docks_mut()
+            .into_iter()
+            .any(|column| place_home(column, tab))
+    {
+        return;
+    }
+    place_beside_conversation(dock, tab);
+}
+
+/// A column of its own right of the conversation; without one, the first leaf.
+fn place_beside_conversation(dock: &mut DockState<CoreTab>, tab: CoreTab) {
+    match dock.find_tab(&CoreTab::Conversation) {
+        Some(conversation) => {
+            dock.split(
+                conversation.node_path(),
+                egui_dock::Split::Right,
+                CONVERSATION_FRACTION,
+                egui_dock::Node::leaf(tab),
+            );
+        }
+        None => dock.push_to_first_leaf(tab),
     }
 }
 
@@ -434,7 +468,8 @@ fn is_compact(tab: CoreTab) -> bool {
                 | FeatureId::Artifacts
                 | FeatureId::PullRequests
                 | FeatureId::Browser
-        ) | CoreTab::ShellJobs
+        ) | CoreTab::Decisions
+            | CoreTab::ShellJobs
             | CoreTab::WorkingNote
     )
 }
@@ -508,7 +543,7 @@ impl Viewer<'_, '_> {
             CoreTab::Projects => (icons::FOLDER_SIMPLE, "Projects"),
             CoreTab::Conversation => (icons::CHAT_CIRCLE_TEXT, "Conversation"),
             CoreTab::Notifications => (icons::BELL, "Notifications"),
-            CoreTab::Questions => (icons::QUESTION, "Questions"),
+            CoreTab::Decisions => (icons::TRAY, "Decisions"),
             CoreTab::Plan => (icons::LIST_CHECKS, "Plan"),
             CoreTab::Context => (icons::STACK, "Context"),
             CoreTab::Diff => (icons::GIT_DIFF, "Diff"),
@@ -516,7 +551,6 @@ impl Viewer<'_, '_> {
             CoreTab::ShellJobs => (icons::TERMINAL, "Jobs"),
             CoreTab::WorkingNote => (icons::NOTEPAD, "Note"),
             CoreTab::Discord => (icons::CHAT_CIRCLE_DOTS, "Discord"),
-            CoreTab::Inbox => (icons::TRAY, "Inbox"),
             CoreTab::Feature(FeatureId::Execution) => {
                 return (feature_icon(FeatureId::Execution), Cow::Borrowed("Agents"));
             }
@@ -540,7 +574,7 @@ impl Viewer<'_, '_> {
     fn attention(&self, tab: CoreTab) -> PaneAttention {
         match tab {
             CoreTab::Notifications if self.notifications.unread_count() > 0 => PaneAttention::Info,
-            CoreTab::Inbox if super::web_shell::inbox::counts(self.io.cache).total() > 0 => {
+            CoreTab::Decisions if super::decisions::counts(self.io.cache).total() > 0 => {
                 PaneAttention::Info
             }
             _ => self.attention.of(tab),
@@ -566,15 +600,19 @@ impl Viewer<'_, '_> {
             .collect()
     }
 
-    fn questions(&mut self, ui: &mut Ui) {
-        super::questions::pane::show(
+    fn decisions(&mut self, ui: &mut Ui) {
+        if let Some(navigation) = super::decisions::show(
             ui,
-            &mut self.conversation.questions,
+            self.conversation,
             self.io.cache,
-            self.io.connected,
+            self.pass,
             self.selection,
+            self.io.connected,
             self.effects,
-        );
+        ) {
+            self.pass.navigate(navigation);
+            self.effects.push(Effect::Open(CoreTab::Conversation));
+        }
     }
 
     fn notifications(&mut self, ui: &mut Ui) {
@@ -797,7 +835,7 @@ impl TabViewer for Viewer<'_, '_> {
         match *tab {
             CoreTab::Projects => self.projects(ui),
             CoreTab::Notifications => self.notifications(ui),
-            CoreTab::Questions => self.questions(ui),
+            CoreTab::Decisions => self.decisions(ui),
             CoreTab::Conversation => {
                 // The live page's newest frame is taken in before anything borrows the pass to read.
                 self.pass.inline_begin(ui.ctx());
@@ -908,19 +946,6 @@ impl TabViewer for Viewer<'_, '_> {
             CoreTab::WorkingNote => self.working_note(ui),
             CoreTab::Diff => self.local.diff_tab(ui),
             CoreTab::Terminal => self.local.terminal_tab(ui),
-            CoreTab::Inbox => {
-                if let Some(navigation) = super::web_shell::inbox::show(
-                    ui,
-                    self.conversation,
-                    self.io.cache,
-                    self.io.connected,
-                    self.selection,
-                    self.effects,
-                ) {
-                    self.pass.navigate(navigation);
-                    self.effects.push(Effect::Open(CoreTab::Conversation));
-                }
-            }
             CoreTab::File(id) => self.local.file_tab(ui, id),
             CoreTab::Run(id) => {
                 let phase = self.attention.run_phase(id);
@@ -1030,7 +1055,6 @@ fn is_movable(tab: &CoreTab) -> bool {
             | CoreTab::Diff
             | CoreTab::Terminal
             | CoreTab::File(_)
-            | CoreTab::Inbox
     )
 }
 
@@ -1328,7 +1352,7 @@ fn panels_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) 
         for tab in [
             CoreTab::Projects,
             CoreTab::Conversation,
-            CoreTab::Inbox,
+            CoreTab::Decisions,
             CoreTab::Notifications,
             CoreTab::Plan,
             CoreTab::ShellJobs,
@@ -1336,18 +1360,13 @@ fn panels_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) 
             CoreTab::Diff,
             CoreTab::Terminal,
         ] {
-            // The Inbox is the Web's; the Diff and the Terminal are not on the Web.
-            let offered = if web {
-                super::web_shell::allow::tab_allowed(&tab)
-            } else {
-                tab != CoreTab::Inbox
-            };
-            if !offered {
+            // The Diff and the Terminal are not on the Web.
+            if web && !super::web_shell::allow::tab_allowed(&tab) {
                 continue;
             }
             let label = match tab {
                 CoreTab::Projects => "Projects",
-                CoreTab::Inbox => "Inbox",
+                CoreTab::Decisions => "Decisions",
                 CoreTab::Notifications => "Notifications",
                 CoreTab::Plan => "Plan",
                 CoreTab::ShellJobs => "Shell jobs",
@@ -1456,11 +1475,11 @@ fn usage_text(state: &FooterState<'_>) -> String {
     crate::panes::system_footer::usage_label(state.today_cost.clone())
 }
 
-fn inbox_text(count: usize) -> String {
+fn decisions_text(count: usize) -> String {
     if count == 0 {
-        "Inbox".to_owned()
+        "Decisions".to_owned()
     } else {
-        format!("Inbox {count}")
+        format!("Decisions {count}")
     }
 }
 
@@ -1517,8 +1536,8 @@ fn left_reserved_width(ui: &Ui, state: &FooterState<'_>) -> f32 {
         + gap
         + warnings_width(ui, state)
         + gap;
-    if let Some(count) = super::web_shell::dock_inbox_count(ui.ctx()) {
-        width += button_width(ui, icons::with_icon(icons::TRAY, inbox_text(count))) + gap;
+    if let Some(count) = super::web_shell::dock_decisions_count(ui.ctx()) {
+        width += button_width(ui, icons::with_icon(icons::TRAY, decisions_text(count))) + gap;
     }
     if super::features::diagnostics::quota::any_in_footer(state.quotas) {
         width += QUOTA_MIN_WIDTH + gap;
@@ -1541,11 +1560,12 @@ fn footer_content(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect
     {
         effects.push(Effect::Open(CoreTab::Feature(FeatureId::Diagnostics)));
     }
-    // The Web's Inbox, which the desktop's footer has no counterpart of.
-    if let Some(count) = super::web_shell::dock_inbox_count(ui.ctx())
-        && ghost_icon_button(ui, icons::TRAY, &inbox_text(count)).clicked()
+    // The Web's footer counts what waits in Decisions, which the desktop's footer has no
+    // counterpart of.
+    if let Some(count) = super::web_shell::dock_decisions_count(ui.ctx())
+        && ghost_icon_button(ui, icons::TRAY, &decisions_text(count)).clicked()
     {
-        effects.push(Effect::Open(CoreTab::Inbox));
+        effects.push(Effect::Open(CoreTab::Decisions));
     }
     let gap = ui.spacing().item_spacing.x;
     let rest = ui.available_rect_before_wrap();
@@ -1673,6 +1693,73 @@ mod tests {
         leaf.tabs[leaf.active.0]
     }
 
+    // Given: a dock without Decisions whose other tabs of that leaf are gone too, with and
+    //        without the conversation
+    // When: Decisions is placed
+    // Then: it gets a column of its own right of the conversation, else the first leaf
+    #[test]
+    fn decisions_without_its_neighbours_goes_beside_the_conversation() {
+        let gone = [
+            CoreTab::Decisions,
+            CoreTab::Feature(FeatureId::Execution),
+            CoreTab::ShellJobs,
+            CoreTab::WorkingNote,
+        ];
+        let mut side = super::super::side_panes::SidePanes::default();
+        let mut dock = default_dock();
+        for tab in gone {
+            remove(&mut dock, tab);
+        }
+        place_decisions(&mut dock, &mut side);
+        assert_eq!(leaf_of(&dock, CoreTab::Decisions), [CoreTab::Decisions]);
+        assert_eq!(
+            leaf_of(&dock, CoreTab::Conversation),
+            [CoreTab::Conversation]
+        );
+
+        let mut dock = DockState::new(vec![CoreTab::Projects]);
+        place_decisions(&mut dock, &mut side);
+        assert_eq!(
+            leaf_of(&dock, CoreTab::Decisions),
+            [CoreTab::Projects, CoreTab::Decisions]
+        );
+    }
+
+    // Given: the right column folded, without Decisions
+    // When: Decisions is placed, then asked for
+    // Then: it goes into the folded column, which stays folded until then
+    #[test]
+    fn decisions_is_placed_in_a_folded_column_without_unfolding_it() {
+        use super::super::side_panes::{Side, SidePanes};
+        let mut dock = default_dock();
+        let mut side = SidePanes::default();
+        assert!(side.fold(&mut dock, Side::Right).is_ok());
+        for column in side.docks_mut() {
+            if let Some(path) = column.find_tab(&CoreTab::Decisions) {
+                column.remove_tab(path);
+            }
+        }
+
+        place_decisions(&mut dock, &mut side);
+
+        assert!(dock.find_tab(&CoreTab::Decisions).is_none());
+        assert_eq!(
+            side.docks()
+                .filter(|column| column.find_tab(&CoreTab::Decisions).is_some())
+                .count(),
+            1
+        );
+        assert!(side.reveal(&mut dock, CoreTab::Decisions));
+        assert!(dock.find_tab(&CoreTab::Decisions).is_some());
+    }
+
+    // Given: the Decisions tab
+    // Then: a person can neither close it nor take it out into a window
+    #[test]
+    fn decisions_cannot_be_closed_or_moved_out() {
+        assert!(!is_movable(&CoreTab::Decisions));
+    }
+
     #[test]
     fn the_default_dock_has_the_default_leaves() {
         let dock = default_dock();
@@ -1688,8 +1775,8 @@ mod tests {
 
     // Given: the default dock
     // When: its right-hand top leaf is read
-    // Then: Subagents, Shell jobs and Working note are there in that order, with
-    //       Subagents in front
+    // Then: Decisions, Subagents, Shell jobs and Working note are there in that order, with
+    //       Decisions in front
     #[test]
     fn the_subagents_leaf_holds_shell_jobs_and_the_working_note_before_teams() {
         let dock = default_dock();
@@ -1697,9 +1784,14 @@ mod tests {
 
         assert_eq!(
             leaf_of(&dock, execution),
-            [execution, CoreTab::ShellJobs, CoreTab::WorkingNote,]
+            [
+                CoreTab::Decisions,
+                execution,
+                CoreTab::ShellJobs,
+                CoreTab::WorkingNote,
+            ]
         );
-        assert_eq!(front(&dock, execution), execution);
+        assert_eq!(front(&dock, execution), CoreTab::Decisions);
     }
 
     // Given: the default dock with Shell jobs closed, then Working note too
@@ -1718,7 +1810,12 @@ mod tests {
         let execution = CoreTab::Feature(FeatureId::Execution);
         assert_eq!(
             leaf_of(&dock, execution),
-            [execution, CoreTab::ShellJobs, CoreTab::WorkingNote,]
+            [
+                CoreTab::Decisions,
+                execution,
+                CoreTab::ShellJobs,
+                CoreTab::WorkingNote,
+            ]
         );
         assert_eq!(front(&dock, execution), CoreTab::ShellJobs);
     }
@@ -1781,9 +1878,13 @@ mod tests {
         let mut dock = default_dock();
         remove(&mut dock, note);
         focus(&mut dock, note);
-        assert_eq!(leaf_of(&dock, note), [execution, CoreTab::ShellJobs, note]);
+        assert_eq!(
+            leaf_of(&dock, note),
+            [CoreTab::Decisions, execution, CoreTab::ShellJobs, note]
+        );
 
-        for tab in [note, execution, CoreTab::ShellJobs] {
+        // A person cannot close Decisions; it goes too, so that the whole leaf is gone.
+        for tab in [CoreTab::Decisions, note, execution, CoreTab::ShellJobs] {
             remove(&mut dock, tab);
         }
         focus(&mut dock, note);

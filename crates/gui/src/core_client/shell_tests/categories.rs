@@ -837,7 +837,7 @@ mod web {
         );
         assert!(website < evorch);
         screen.harness.get_by_label("Work");
-        let _ = Route::Inbox;
+        let _ = Route::Decisions;
     }
 
     // Given: the question before a category is deleted, open in the Web dock
