@@ -1086,6 +1086,7 @@ impl Built {
                     // The Config file tab has the core read the file again when it opens; the
                     // file is the one the snapshot shows.
                     let ready = workbench_protocol::namespaces::settings::SettingsOperationView {
+                        route_append: None,
                         operation: workbench_protocol::operation::OperationView {
                             operation_id: refresh.operation_id.clone(),
                             state: workbench_protocol::operation::OperationState::Ready,

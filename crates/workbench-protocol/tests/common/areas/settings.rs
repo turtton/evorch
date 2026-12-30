@@ -29,6 +29,7 @@ fn operation(state: OperationState, kind: SettingsOperationKind) -> SettingsOper
         revision: matches!(state, OperationState::Ready).then(|| revision(0x22)),
         message: matches!(state, OperationState::Failed { .. })
             .then(|| "core.restart.targets: restart targets may only be changed locally".into()),
+        route_append: None,
     }
 }
 
@@ -42,6 +43,64 @@ fn saved_initial_routing_failure() -> SettingsOperationView {
             },
             SettingsOperationKind::ResolveInitialRouting,
         )
+    }
+}
+
+fn saved_provider_with_routes() -> SettingsOperationView {
+    SettingsOperationView {
+        route_append: Some(RouteAppendSummary {
+            added: 1,
+            skipped: 3,
+            catalog_unavailable: false,
+        }),
+        ..operation(OperationState::Ready, SettingsOperationKind::SaveProvider)
+    }
+}
+
+fn route_append_report() -> RouteAppendReport {
+    let skipped = |reason, scope, file: Option<&str>, models: &[&str]| RouteAppendSkipped {
+        scope,
+        route: Some("fast".into()),
+        provider: Some("work".into()),
+        models: models.iter().map(|model| (*model).to_owned()).collect(),
+        models_withheld: 1,
+        reason,
+        file: file.map(str::to_owned),
+    };
+    RouteAppendReport {
+        operation_id: op("op-provider"),
+        catalog_fetched_at: Some(1_800_000_000),
+        added: vec![RouteAppended {
+            scope: ReportScope::Default,
+            route: Some("fast".into()),
+            provider: Some("work".into()),
+            model: Some("model-a".into()),
+        }],
+        skipped: [
+            RouteEditSkipReason::IncludedFile,
+            RouteEditSkipReason::NameConflict,
+            RouteEditSkipReason::UneditableForm,
+            RouteEditSkipReason::SeveralModelsMatch,
+            RouteEditSkipReason::CandidateLimit,
+            RouteEditSkipReason::SizeLimit,
+            RouteEditSkipReason::ConfigChanged,
+        ]
+        .into_iter()
+        .map(|reason| match reason {
+            RouteEditSkipReason::IncludedFile => skipped(
+                reason,
+                ReportScope::Named("cheap".into()),
+                Some("/settings/routes.d/team.toml"),
+                &["model-a"],
+            ),
+            RouteEditSkipReason::SeveralModelsMatch => {
+                skipped(reason, ReportScope::Withheld, None, &["model-a", "model-b"])
+            }
+            _ => skipped(reason, ReportScope::Default, None, &["model-a"]),
+        })
+        .collect(),
+        omitted_added: 0,
+        omitted_skipped: 2,
     }
 }
 
@@ -558,6 +617,9 @@ pub fn samples() -> AreaSamples {
             Query::Settings(SettingsQuery::GetProviderModels {
                 operation_id: op("op-fetch"),
             }),
+            Query::Settings(SettingsQuery::GetRouteAppendReport {
+                operation_id: op("op-provider"),
+            }),
             Query::Settings(SettingsQuery::GetInitialRoutingPreview {
                 operation_id: op("op-prepare"),
             }),
@@ -761,9 +823,13 @@ pub fn samples() -> AreaSamples {
                     daybreak_red: CapabilityState::Unsupported,
                 }),
             })),
+            QueryReply::Settings(SettingsReply::RouteAppendReport(Box::new(
+                route_append_report(),
+            ))),
             QueryReply::Settings(SettingsReply::Operations {
                 operations: vec![
                     operation(OperationState::Ready, SettingsOperationKind::SaveDocument),
+                    saved_provider_with_routes(),
                     operation(OperationState::Pending, SettingsOperationKind::ReloadModels),
                     operation(
                         OperationState::Failed {

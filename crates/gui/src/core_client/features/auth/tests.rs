@@ -1076,6 +1076,7 @@ fn settings_view(
     state: OperationState,
 ) -> workbench_protocol::namespaces::settings::SettingsOperationView {
     workbench_protocol::namespaces::settings::SettingsOperationView {
+        route_append: None,
         operation: OperationView {
             operation_id: id.clone(),
             state,

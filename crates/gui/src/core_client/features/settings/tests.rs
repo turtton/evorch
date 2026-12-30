@@ -157,6 +157,7 @@ pub(super) fn view(
     state: OperationState,
 ) -> SettingsOperationView {
     SettingsOperationView {
+        route_append: None,
         operation: OperationView {
             operation_id: id.clone(),
             state,

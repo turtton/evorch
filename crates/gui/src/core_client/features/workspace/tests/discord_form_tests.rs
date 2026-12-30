@@ -167,6 +167,7 @@ impl Core {
         tag: u64,
     ) {
         let view = |state| SettingsOperationView {
+            route_append: None,
             operation: operation(id, state),
             kind,
             revision: matches!(state, OperationState::Ready).then(|| revision(self.rev)),

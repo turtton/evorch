@@ -573,6 +573,7 @@ fn save_view(
     state: workbench_protocol::operation::OperationState,
 ) -> workbench_protocol::namespaces::settings::SettingsOperationView {
     workbench_protocol::namespaces::settings::SettingsOperationView {
+        route_append: None,
         operation: workbench_protocol::operation::OperationView {
             operation_id: operation_id.clone(),
             state,

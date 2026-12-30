@@ -60,6 +60,7 @@ mod reorder;
 mod request_limit;
 mod resident_limit;
 mod roles;
+mod route_notice;
 mod routing;
 mod rows;
 mod setup;
@@ -103,6 +104,8 @@ enum Pending {
     FeatureView,
     /// The read of what a finished fetch of provider models found.
     ProviderModels(OperationId),
+    /// The read of what a finished provider save did to the routes.
+    RouteAppendReport(OperationId),
     InitialRoutingPreview(OperationId),
     SetupStart,
     SetupDiagnostics,
@@ -230,6 +233,8 @@ pub struct SettingsFeature {
     /// The provider quotas the footer holds, for the stop state under each provider of the list.
     /// Set before each draw from the diagnostics feature; it is not asked for here.
     quota_profiles: Vec<workbench_protocol::namespaces::diagnostics::ProviderQuota>,
+    /// What provider saves did to the routes; it outlives the modal and a reconnect.
+    route_notices: route_notice::RouteNotices,
 }
 
 #[cfg(test)]
@@ -293,6 +298,7 @@ impl Default for SettingsFeature {
             read_initial_routing: None,
             onboarding: Default::default(),
             quota_profiles: Vec::new(),
+            route_notices: Default::default(),
         }
     }
 }
@@ -621,6 +627,7 @@ impl SettingsFeature {
         {
             return;
         }
+        let first_end = view.operation.state.is_final() && !known.operation.state.is_final();
         let state = view.operation.state;
         let kind = view.kind;
         let message = view.message.clone();
@@ -632,6 +639,9 @@ impl SettingsFeature {
             && wrote.is_some()
             && kind != SettingsOperationKind::SaveResidentSessionLimit;
         let saved = state == OperationState::Ready || unapplied;
+        if first_end && kind == SettingsOperationKind::SaveProvider {
+            self.route_notices.ended(&id, view.route_append);
+        }
         self.operations.insert(id.clone(), view);
         self.lost.remove(&id);
         if kind == SettingsOperationKind::SaveFeatureSettings {
@@ -887,6 +897,7 @@ impl SettingsFeature {
             SettingsCommand::SaveProvider(save) => {
                 self.provider_quoted
                     .insert(id.clone(), save.expected_revision.clone());
+                self.route_notices.sent(id.clone(), save.provider.name());
             }
             SettingsCommand::DeleteProvider(delete) => {
                 self.provider_quoted
@@ -914,6 +925,7 @@ impl SettingsFeature {
                 kind,
                 revision: None,
                 message: None,
+                route_append: None,
             },
         );
         let tag = self.tag(Pending::Command(id));
@@ -1016,6 +1028,7 @@ impl Feature for SettingsFeature {
         self.snapshot_error = None;
         self.stale = true;
         self.read_models.clear();
+        self.route_notices.reconnected();
         self.account_reset();
         if let Some(fetch) = &mut self.fetch {
             fetch.phase = model_fetch::FetchPhase::Failed(
@@ -1146,6 +1159,15 @@ impl Feature for SettingsFeature {
                 };
                 self.fetch_read(&id, found);
             }
+            (Pending::RouteAppendReport(id), FeatureReply::Query(result)) => {
+                let report = match result {
+                    Ok(QueryReply::Settings(SettingsReply::RouteAppendReport(report))) => {
+                        Some(*report)
+                    }
+                    _ => None,
+                };
+                self.route_notices.report_arrived(&id, report);
+            }
             (Pending::InitialRoutingPreview(id), FeatureReply::Query(result)) => {
                 let found = match result {
                     Ok(QueryReply::Settings(SettingsReply::InitialRoutingPreview(found))) => {
@@ -1179,6 +1201,7 @@ impl Feature for SettingsFeature {
                         self.close_initial_operation(&id, error.message.clone());
                         self.feature_save_dropped(&id, Some(error.message.clone()));
                         self.operations.remove(&id);
+                        self.route_notices.forget(&id);
                         self.saving.remove(&id);
                         self.refresh_forgotten(&id);
                         self.provider_quoted.remove(&id);
@@ -1247,6 +1270,13 @@ impl Feature for SettingsFeature {
                 Query::Settings(SettingsQuery::GetProviderModels { operation_id: id }),
             );
         }
+        if let Some(operation_id) = self.route_notices.take_read() {
+            let tag = self.tag(Pending::RouteAppendReport(operation_id.clone()));
+            ctx.query(
+                tag,
+                Query::Settings(SettingsQuery::GetRouteAppendReport { operation_id }),
+            );
+        }
         if let Some(operation_id) = self.read_initial_routing.take() {
             let tag = self.tag(Pending::InitialRoutingPreview(operation_id.clone()));
             ctx.query(
@@ -1304,6 +1334,7 @@ impl Feature for SettingsFeature {
         self.render_model_settings(egui_ctx, ctx);
         self.render_features(egui_ctx, ctx);
         self.render_setup_diagnostics(egui_ctx, ctx);
+        self.route_notices.show(egui_ctx);
     }
 
     fn as_settings_mut(&mut self) -> Option<&mut SettingsFeature> {

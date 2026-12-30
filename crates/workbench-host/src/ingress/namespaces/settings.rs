@@ -185,6 +185,11 @@ impl CommandHost {
             SettingsQuery::GetProviderModels { operation_id } => {
                 SettingsReply::ProviderModels(settings.provider_models(operation_id)?)
             }
+            SettingsQuery::GetRouteAppendReport { operation_id } => {
+                SettingsReply::RouteAppendReport(Box::new(
+                    settings.route_append_report(operation_id)?,
+                ))
+            }
             SettingsQuery::GetInitialRoutingPreview { operation_id } => {
                 SettingsReply::InitialRoutingPreview(
                     settings.initial_routing_preview(operation_id)?,

@@ -196,7 +196,10 @@ impl ProtocolVersion {
     /// an earlier peer refuses (its bound is 2,048 bytes).
     /// Version 81 adds `QuestionRefOrigin::{wake, lead_and_wake}`, the `reminder` claim and resolution, and
     /// `QuestionGroupContextView::wake`; an earlier peer cannot decode them.
-    pub const CURRENT: Self = Self(81);
+    /// Version 82 adds `SettingsOperationView::route_append`,
+    /// `SettingsQuery::GetRouteAppendReport` and `SettingsReply::RouteAppendReport`, which an earlier
+    /// peer cannot decode (it denies unknown fields and variants).
+    pub const CURRENT: Self = Self(82);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

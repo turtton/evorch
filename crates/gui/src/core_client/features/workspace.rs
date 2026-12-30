@@ -2894,6 +2894,7 @@ mod tests {
             revision: revision.clone(),
         };
         let operation = |id: &str, state| SettingsOperationView {
+            route_append: None,
             operation: OperationView {
                 operation_id: OperationId::new(id).unwrap(),
                 state,
@@ -4861,6 +4862,7 @@ mod tests {
         let operation = |kind, state| {
             UiEvent::Settings(SettingsEvent::SettingsOperationCompleted {
                 operation: SettingsOperationView {
+                    route_append: None,
                     operation: OperationView {
                         operation_id: OperationId::new("op-1").unwrap(),
                         state,
