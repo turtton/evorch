@@ -511,10 +511,24 @@ async fn a_message_to_an_unbound_lane_keeps_the_lane_roots_sent_prefix_on_the_pr
         .send_message(lane.root_run_id, "and a next turn".into())
         .unwrap();
     cache::through(&mut h.receiver, lane.root_run_id, AgentRunPhase::Waiting).await;
-    let (provider_events, lagged) = provider_events.drain_pending_snapshot_counting_lag();
-    assert_eq!(lagged, 0, "provider event receiver must not lag");
+    let all_requests = provider.requests();
+    let total_requests = all_requests.len();
+    let lane_requests: Vec<_> = all_requests
+        .into_iter()
+        .filter(|request| {
+            request["messages"]
+                .to_string()
+                .contains("Agent-authored lane brief from")
+        })
+        .collect();
+    assert_eq!(lane_requests.len(), 3);
+    cache::assert_frozen(&provider, &lane_requests);
+
+    // Count all completions, regardless of run ID. A bad affinity must reach the assertion below,
+    // not stall the test's event-drain condition.
     let mut completions = Vec::new();
-    for event in provider_events {
+    while completions.len() < total_requests {
+        let event = provider_events.recv().await.unwrap();
         match event.kind {
             event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
                 run_id,
@@ -529,19 +543,6 @@ async fn a_message_to_an_unbound_lane_keeps_the_lane_roots_sent_prefix_on_the_pr
         }
     }
 
-    // Every request that carries the lane's brief belongs to the lane root: its own turns.
-    let all_requests = provider.requests();
-    let total_requests = all_requests.len();
-    let lane_requests: Vec<_> = all_requests
-        .into_iter()
-        .filter(|request| {
-            request["messages"]
-                .to_string()
-                .contains("Agent-authored lane brief from")
-        })
-        .collect();
-    assert_eq!(lane_requests.len(), 3);
-    cache::assert_frozen(&provider, &lane_requests);
     assert_eq!(
         completions.len(),
         total_requests,
