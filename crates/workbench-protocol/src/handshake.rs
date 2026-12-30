@@ -189,9 +189,9 @@ impl ProtocolVersion {
     /// `RefResolution`, and `unreadable_refs`; an earlier peer cannot decode them (it denies unknown fields).
     /// Version 78 adds `SnapshotView::diff_totals` and `PullRequestCardView::diff_totals` (`DiffTotalsView`),
     /// which an earlier peer cannot decode (it denies unknown fields).
-    /// Version 78 raises the bounds of a question view's group title and body to 4,096 bytes, which
+    /// Version 79 raises the bounds of a question view's group title and body to 4,096 bytes, which
     /// an earlier peer refuses (its bound is 2,048 bytes).
-    pub const CURRENT: Self = Self(78);
+    pub const CURRENT: Self = Self(79);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
