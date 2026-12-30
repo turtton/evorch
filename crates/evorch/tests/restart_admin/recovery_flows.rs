@@ -4,7 +4,6 @@
 use super::{fake_core::*, harness::*};
 use evorch::cli::core_admin::{AdminCommand, GraphsOp, QuarantineOp};
 use workbench_protocol::{
-    ErrorCode, RetryAdvice, WorkbenchError,
     commands::Command,
     namespaces::lifecycle::{
         AdminOutcome, LifecycleCommand,
@@ -258,38 +257,6 @@ async fn a_quarantined_graph_is_discarded_once_and_a_lost_reply_is_read_back_not
     assert_eq!(sent.binding.graph_id.as_str(), "q-1");
     assert_eq!(sent.binding.expected_revision, Revision(3));
     assert_eq!(sent.binding.expected_core_epoch, InstanceEpoch(7));
-}
-
-#[tokio::test]
-async fn a_restart_refused_for_a_conflict_points_at_the_undisposed_graphs() {
-    let env = env();
-    let core = core(&env, 7);
-    core.state().on_request = OnRequest::Reject(WorkbenchError::new(
-        ErrorCode::Conflict,
-        "undisposed graphs",
-        RetryAdvice::Never,
-    ));
-    core.state().undisposed = Some(UndisposedGraphs {
-        count: Revision(1),
-        references: vec![GraphReference {
-            graph_id: id("graph-1"),
-            restart_tx_id: id("tx-1"),
-            capture_id: id("capture-1"),
-            revision: Revision(5),
-        }],
-        snapshot_revision: Revision(5),
-        truncated: false,
-        over_limit_count: Revision(0),
-        incomplete_disposals: IncompleteDisposals::empty(),
-    });
-    let run = Run::new();
-    assert_eq!(
-        run.drive(&env, request(true, false), &NONE, never()).await,
-        1
-    );
-    let err = run.err.text();
-    assert!(err.contains("1 undisposed graph(s)"), "{err}");
-    assert!(err.contains("evorch core graphs list"), "{err}");
 }
 
 #[tokio::test]

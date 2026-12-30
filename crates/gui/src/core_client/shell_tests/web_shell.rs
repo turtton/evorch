@@ -321,7 +321,7 @@ fn the_menus_list_only_what_the_web_offers() {
         "Features",
         "MCP servers",
         "Config file",
-        "Restart · Stop · Update…",
+        "Update…",
         "Maintenance",
         "Evaluations",
         "Settings assistant…",

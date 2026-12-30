@@ -567,7 +567,7 @@ fn the_settings_menu_has_three_groups_of_named_entries() {
         "MCP servers",
         "Appearance",
         "Config file",
-        "Restart · Stop · Update…",
+        "Update…",
         "Usage",
         "Agent context",
         "Evaluations",
@@ -606,15 +606,8 @@ impl Screen {
     pub(super) fn open_core_lifecycle(&mut self) {
         self.harness.get_by_label("⚙").click();
         self.harness.run_steps(2);
-        self.harness
-            .get_by_label("Restart · Stop · Update…")
-            .click();
+        self.harness.get_by_label("Update…").click();
         self.harness.run_steps(3);
-    }
-
-    pub(super) fn core_tab(&mut self, tab: &str) {
-        self.harness.get_by_label(tab).click();
-        self.harness.run_steps(2);
     }
 
     pub(super) fn dock_fronts(&self) -> Vec<CoreTab> {
@@ -663,12 +656,11 @@ fn core_lifecycle_is_modal_and_not_a_dock_tab() {
     screen.harness.run_steps(2);
 
     screen.open_core_lifecycle();
-    screen
-        .harness
-        .get_by_label("The connected core does not offer safe restart or clean stop.");
-    screen.core_tab("Stop tab");
-    let stop = screen.harness.get_by_label("Confirm core stop");
-    assert!(stop.accesskit_node().is_disabled());
+    screen.harness.get_by_label("Update tab");
+    assert!(screen.harness.query_by_label("Stop tab").is_none());
+    assert!(screen.harness.query_by_label("Confirm core stop").is_none());
+    let build = screen.harness.get_by_label("Build");
+    assert!(build.accesskit_node().is_disabled());
     assert_eq!(screen.dock_fronts(), fronts);
 
     // Let the backdrop receive a real pointer click at the gear's position.
@@ -685,12 +677,11 @@ fn core_lifecycle_is_modal_and_not_a_dock_tab() {
     screen.harness.run_steps(3);
     assert!(screen.harness.query_by_label("Core").is_none());
     assert!(screen.harness.query_by_label("CONFIGURE").is_none());
-    assert!(screen.harness.query_by_label("Confirm core stop").is_none());
 
     screen.open_core_lifecycle();
     screen.harness.key_press(egui::Key::Escape);
     assert!(!screen.settle().iter().any(is_lifecycle_action));
-    assert!(screen.harness.query_by_label("Confirm core stop").is_none());
+    assert!(screen.harness.query_by_label("Core").is_none());
     assert_eq!(screen.dock_fronts(), fronts);
     assert!(
         screen
@@ -700,6 +691,57 @@ fn core_lifecycle_is_modal_and_not_a_dock_tab() {
             .find_tab(&CoreTab::Feature(FeatureId::Restart))
             .is_none()
     );
+}
+
+// Given: the Core dialog on a core with or without safe restart, connected or not
+// Then: Update is offered (its targets are read) only while connected to a core with safe
+//       restart, and says why otherwise
+#[test]
+#[cfg_attr(
+    not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+    ignore = "updates are offered on Linux and on Apple Silicon Macs only"
+)]
+fn the_core_dialog_offers_update_only_while_connected_to_a_core_with_safe_restart() {
+    use crate::core_client::update::UpdateAction;
+    for (safe_restart, connected, reason) in [
+        (true, true, None),
+        (false, true, Some("This core does not offer Update.")),
+        (true, false, Some("Connect to the core to use Update.")),
+    ] {
+        let mut screen = screen(egui::vec2(960.0, 600.0));
+        screen.settle();
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            shared
+                .capabilities
+                .retain(|cap| *cap != Capability::SafeRestart);
+            if safe_restart {
+                shared.capabilities.push(Capability::SafeRestart);
+            }
+            shared.connected = connected;
+        }
+        screen.settle();
+        screen.open_core_lifecycle();
+        let reads = screen
+            .settle()
+            .iter()
+            .any(|action| matches!(action, Action::Update(UpdateAction::Targets)));
+        assert_eq!(
+            reads,
+            reason.is_none(),
+            "{safe_restart} {connected}: the targets"
+        );
+        for text in [
+            "This core does not offer Update.",
+            "Connect to the core to use Update.",
+        ] {
+            assert_eq!(
+                screen.harness.query_by_label(text).is_some(),
+                reason == Some(text),
+                "{safe_restart} {connected}: {text}"
+            );
+        }
+    }
 }
 
 // Given: a connected window whose Config file tab is not open

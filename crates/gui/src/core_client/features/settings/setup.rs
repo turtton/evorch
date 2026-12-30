@@ -309,17 +309,7 @@ impl SettingsFeature {
         ui.horizontal_wrapped(|ui| {
             if self.setup.availability == Some(true) {
                 ui.label("Restart the core to start the Settings assistant");
-                if !from_failure && ctx.has(Capability::SafeRestart) {
-                    if ui
-                        .add_enabled(ready, egui::Button::new("Restart now"))
-                        .clicked()
-                    {
-                        self.close_modal();
-                        ctx.settings(SettingsIntent::RestartCore);
-                    }
-                } else {
-                    ui.label("Restart the core manually, then return here.");
-                }
+                ui.label("Restart the core manually, then return here.");
             } else if ui
                 .add_enabled(
                     ready

@@ -2542,8 +2542,10 @@ impl CoreClientScreen {
             }
             pass.render_overlays(ui.ctx());
             if !minimized {
-                let available = pass.is_available(features::FeatureId::Restart);
-                let restart_busy = pass.restart_in_flight();
+                // The Web offers neither a clean stop nor an update.
+                let available = cfg!(not(target_arch = "wasm32"))
+                    && s.connected
+                    && s.capabilities.contains(&Capability::SafeRestart);
                 #[cfg(not(target_arch = "wasm32"))]
                 let update_busy = s.update.busy();
                 #[cfg(target_arch = "wasm32")]
@@ -2553,7 +2555,6 @@ impl CoreClientScreen {
                     clean_stop::ModalState {
                         connected: s.connected,
                         syncing: syncing_now,
-                        restart_busy,
                         update_busy,
                     },
                     available,
@@ -2561,9 +2562,6 @@ impl CoreClientScreen {
                     &self.actions,
                     #[cfg(not(target_arch = "wasm32"))]
                     &mut s.update,
-                    |ui, max_height| {
-                        pass.render_modal_section(features::FeatureId::Restart, ui, max_height)
-                    },
                 );
                 let (mut running, mut waiting) = (0, 0);
                 for thread in s.cache.threads.values() {
@@ -3298,9 +3296,9 @@ fn apply_effect(
             shell::Effect::Status(status) => shared.status = status,
             // The screen opens its own theme picker; nothing shared changes.
             shell::Effect::ThemeSettings => {}
-            shell::Effect::CoreLifecycle
-            | shell::Effect::Settings(features::settings::SettingsIntent::RestartCore) => {
-                shared.clean_stop.open(clean_stop::Tab::Restart);
+            shell::Effect::CoreLifecycle => {
+                #[cfg(not(target_arch = "wasm32"))]
+                shared.clean_stop.open(clean_stop::Tab::Update);
             }
             // Model Settings is the settings feature's own overlay: no tab is created or selected.
             shell::Effect::Settings(features::settings::SettingsIntent::ChooseNormalProject) => {
