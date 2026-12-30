@@ -584,6 +584,8 @@ fn trio_context() -> QuestionContext {
             ),
         ],
         unreadable_reports: 0,
+        refs: Vec::new(),
+        unreadable_refs: 0,
     }))
 }
 

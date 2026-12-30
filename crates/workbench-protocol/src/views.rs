@@ -21,7 +21,7 @@ use crate::limits::{
 };
 use crate::namespaces::artifacts::ArtifactPresentationView;
 use crate::namespaces::conversation::{ReminderDeliveryView, ThreadReminderSummary};
-use crate::refs::{ReportRefView, check_report_refs};
+use crate::refs::{QuestionRefView, ReportRefView, check_question_refs, check_report_refs};
 use crate::validation::{ValidationError, check_bytes, check_count, check_text};
 use crate::wire::{
     ByteOffset, InstanceEpoch, MessageCount, QuestionOrder, Revision, Sequence, UnixMillis,
@@ -296,6 +296,21 @@ pub struct QuestionGroupInfo {
     pub title: String,
     pub index: u32,
     pub size: u32,
+    /// The group that replaced this one. A replaced question is cancelled and unanswered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<QuestionGroupId>,
+    /// The group this one replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<QuestionReplacement>,
+}
+
+/// The group another group replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionReplacement {
+    pub group: QuestionGroupId,
+    /// When the replaced group was asked.
+    pub asked_at: UnixMillis,
 }
 
 impl QuestionGroupInfo {
@@ -337,8 +352,9 @@ pub struct QuestionView {
     pub lead_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<QuestionAnswer>,
-    /// Closed without an answer (offline maintenance). Terminal and never combined with
-    /// `answer`: it is not an answer, an approval or a pending request.
+    /// Closed without an answer: by offline maintenance, or because a newer group replaced
+    /// this one (`group.superseded_by`). Terminal and never combined with `answer`: it is not
+    /// an answer, an approval or a pending request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
     /// The revision `AnswerUserQuestionGroup` must quote for this question.
@@ -360,6 +376,23 @@ impl QuestionView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         // Agent-authored text: bounded, not restricted to a character set.
         self.group.validate()?;
+        if self.group.superseded_by.is_some() && (!self.cancelled || self.answer.is_some()) {
+            return Err(ValidationError::Inconsistent {
+                field: "group.superseded_by",
+                reason: "a replaced question is cancelled and unanswered",
+            });
+        }
+        if self
+            .group
+            .replaces
+            .as_ref()
+            .is_some_and(|replaced| replaced.group == self.group.id)
+        {
+            return Err(ValidationError::Inconsistent {
+                field: "group.replaces",
+                reason: "a group does not replace itself",
+            });
+        }
         check_bytes("heading", &self.heading, MAX_QUESTION_HEADING_BYTES, false)?;
         check_bytes("body", &self.body, MAX_QUESTION_BODY_BYTES, false)?;
         if let Some(note) = &self.lead_note {
@@ -423,6 +456,13 @@ pub struct QuestionGroupContextView {
     /// Reports of the lane that the context read found but cannot read, each counted once.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unreadable_reports: u32,
+    /// What the group itself refers to, in the order it was asked; with `unreadable_refs` at
+    /// most [`crate::MAX_QUESTION_REFS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<QuestionRefView>,
+    /// Stored references of the group that cannot be shown, so they are left out of `refs`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unreadable_refs: u32,
 }
 
 pub(crate) fn is_zero(value: &u32) -> bool {
@@ -432,6 +472,7 @@ pub(crate) fn is_zero(value: &u32) -> bool {
 impl QuestionGroupContextView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         check_count("reports", self.reports.len(), MAX_QUESTION_CONTEXT_REPORTS)?;
+        check_question_refs(&self.refs, self.unreadable_refs)?;
         self.reports.iter().try_for_each(|r| {
             check_bytes("summary", &r.summary, MAX_TITLE_BYTES, true)?;
             check_report_refs(&r.refs, r.unreadable_refs)

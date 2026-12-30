@@ -1,7 +1,7 @@
 //! Core-local read projection and its single publication boundary.
 use crate::{
     queries::{self, Bodies, Models, Pager},
-    refs::{RefRead, ReportRefs},
+    refs::{QuestionRefs, RefRead, ReportRefs},
     subscriptions::{self, Subscriber, Subscription, SubscriptionLimits},
 };
 use event_bus::{EventKind, RecvError};
@@ -1841,13 +1841,14 @@ impl Projection {
 
     /// The lane reports around one question group. Only a group the user can see is
     /// readable: one that waits on a lead, or belongs to another conversation, is unknown here.
-    /// The references of the reports are read in the same snapshot and are still to be
-    /// resolved; the second value holds them, one per report.
+    /// The references of the reports and of the group itself are read in the same snapshot and
+    /// are still to be resolved: the second value holds the reports', one per report, and the
+    /// third the group's. A group has its own references whether or not a lane reported.
     pub(crate) fn question_group_context_parts(
         &self,
         context: &QuestionGroupContextQuery,
         request: &mut RefRead<'_>,
-    ) -> Result<(QuestionGroupContextView, Vec<ReportRefs>), WorkbenchError> {
+    ) -> Result<(QuestionGroupContextView, Vec<ReportRefs>, QuestionRefs), WorkbenchError> {
         let visible = self.with_models(|m| {
             Ok(m.questions.values().any(|view| {
                 view.group.id == context.group_id
@@ -1865,49 +1866,60 @@ impl Projection {
             group: context.group_id.clone(),
             reports: Vec::new(),
             unreadable_reports: 0,
+            // Filled once the artifact files were checked.
+            refs: Vec::new(),
+            unreadable_refs: 0,
         };
         let mut refs = Vec::new();
+        let mut group = QuestionRefs::default();
         self.runtime
             .with_storage_reader(|db| {
                 // One snapshot: the reports and what they refer to are one commit.
                 db.read_snapshot(|db| {
-                    let Some(found) = db.question_group_reports(context.group_id.as_str())? else {
-                        return Ok(());
-                    };
-                    view.unreadable_reports =
-                        u32::try_from(found.unreadable.len()).unwrap_or(u32::MAX);
-                    let Ok(lane_thread) = ThreadId::new(&found.lane_thread_id) else {
-                        return Ok(());
-                    };
-                    for row in found.reports.into_iter().take(MAX_QUESTION_CONTEXT_REPORTS) {
-                        refs.push(request.report(
-                            db,
-                            &found.lane_thread_id,
-                            &row.report.artifact_refs,
-                        )?);
-                        view.reports.push(QuestionContextReport {
-                            lane_thread: lane_thread.clone(),
-                            seq: Sequence(row.report.report_seq),
-                            placement: if row.after {
-                                QuestionContextPlacement::After
-                            } else {
-                                QuestionContextPlacement::Before
-                            },
-                            explicit: row.explicit,
-                            summary: queries::protected_text(&row.report.summary, MAX_TITLE_BYTES),
-                            created_at: UnixMillis(
-                                (row.report.created_at_ns.max(0) / 1_000_000) as u64,
-                            ),
-                            // Filled once the artifact files were checked.
-                            refs: Vec::new(),
-                            unreadable_refs: 0,
-                        });
+                    if let Some(found) = db.question_group_reports(context.group_id.as_str())? {
+                        view.unreadable_reports =
+                            u32::try_from(found.unreadable.len()).unwrap_or(u32::MAX);
+                        if let Ok(lane_thread) = ThreadId::new(&found.lane_thread_id) {
+                            for row in found.reports.into_iter().take(MAX_QUESTION_CONTEXT_REPORTS)
+                            {
+                                refs.push(request.report(
+                                    db,
+                                    &found.lane_thread_id,
+                                    &row.report.artifact_refs,
+                                )?);
+                                view.reports.push(QuestionContextReport {
+                                    lane_thread: lane_thread.clone(),
+                                    seq: Sequence(row.report.report_seq),
+                                    placement: if row.after {
+                                        QuestionContextPlacement::After
+                                    } else {
+                                        QuestionContextPlacement::Before
+                                    },
+                                    explicit: row.explicit,
+                                    summary: queries::protected_text(
+                                        &row.report.summary,
+                                        MAX_TITLE_BYTES,
+                                    ),
+                                    created_at: UnixMillis(
+                                        (row.report.created_at_ns.max(0) / 1_000_000) as u64,
+                                    ),
+                                    // Filled once the artifact files were checked.
+                                    refs: Vec::new(),
+                                    unreadable_refs: 0,
+                                });
+                            }
+                        }
                     }
+                    group = request.question_refs(
+                        db,
+                        context.thread.as_str(),
+                        context.group_id.as_str(),
+                    )?;
                     Ok(())
                 })
             })
             .map_err(queries::storage_error)?;
-        Ok((view, refs))
+        Ok((view, refs, group))
     }
 
     /// The approval input is read by the host, which owns the registry check.

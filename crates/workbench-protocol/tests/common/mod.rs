@@ -550,6 +550,8 @@ pub fn question(target: QuestionTarget) -> QuestionView {
             title: "Release plan".into(),
             index: 0,
             size: 2,
+            superseded_by: None,
+            replaces: None,
         },
         heading: "Proceed".into(),
         body: "Proceed?".into(),
@@ -887,6 +889,8 @@ pub fn query_replies() -> Vec<QueryReply> {
                 unreadable_refs: 1,
             }],
             unreadable_reports: 2,
+            refs: Vec::new(),
+            unreadable_refs: 0,
         })),
         QueryReply::Questions(QuestionsReply::LegacyPending(page(vec![
             LegacyPendingQuestionsEntry {
