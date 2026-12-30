@@ -243,6 +243,49 @@ impl BridgeError {
     }
 }
 
+/// What a logical start did, counted where it happens and never inferred from its error: how
+/// many attempts entered `launch` (only from there on can a process exist), how many of their
+/// trees were confirmed gone, and the last of those trees. A launch with a launch record reads
+/// it when the start fails (see [`stop::finish_failed`]).
+#[derive(Debug, Default)]
+pub(super) struct StartTrace {
+    /// A refusal after `ready` retires the tree (a launch with a launch record).
+    retire_refusals: bool,
+    entered: u32,
+    gone: u32,
+    last: Option<(ProcId, Option<ProcId>, Vec<ProcId>)>,
+}
+
+impl StartTrace {
+    /// The trace of a launch that keeps a launch record.
+    pub(super) fn recorded() -> Self {
+        Self {
+            retire_refusals: true,
+            ..Self::default()
+        }
+    }
+
+    const fn enter(&mut self) {
+        self.entered += 1;
+    }
+
+    /// Counts the attempt of `session` if its tree was confirmed gone.
+    fn note_retired(&mut self, session: &BridgeSession) {
+        if session.retired().is_some() {
+            self.gone += 1;
+            self.last = session.tree_taken();
+        }
+    }
+
+    pub(super) fn end(&self) -> stop::StartEnd {
+        match (self.entered, self.gone) {
+            (0, _) => stop::StartEnd::NothingSpawned,
+            (entered, gone) if entered == gone => stop::StartEnd::Gone(self.last.clone()),
+            _ => stop::StartEnd::Unknown,
+        }
+    }
+}
+
 /// The one upstream the launcher may reach before authentication and the
 /// provider terms are approved (ADR 0048, K9): a loopback TLS server standing in
 /// for `api.anthropic.com`. There is no constructor for the real service.
@@ -595,6 +638,8 @@ pub struct BridgeSession {
     /// The launch the product client recorded for this session (see [`super::stop`]), which the
     /// check of a changed credential marks its record for. `None` for every other launch.
     launched: Option<stop::Launched>,
+    /// The bridge reported `ready`, whatever the host made of it.
+    ready_received: bool,
 }
 
 impl BridgeSession {
@@ -622,7 +667,19 @@ impl BridgeSession {
         config: BridgeConfig,
         permit: ResidentPermit,
     ) -> Result<Self, BridgeError> {
-        Self::start_over(config, None, permit).await
+        Self::start_traced(config, permit, &mut StartTrace::default()).await
+    }
+
+    /// [`start_admitted`](Self::start_admitted), telling `trace` what a failed start did.
+    ///
+    /// # Errors
+    /// See [`BridgeError`].
+    pub(super) async fn start_traced(
+        config: BridgeConfig,
+        permit: ResidentPermit,
+        trace: &mut StartTrace,
+    ) -> Result<Self, BridgeError> {
+        Self::start_over(config, None, permit, trace).await
     }
 
     /// [`start`](Self::start) over a store that is already pinned (the one a running session
@@ -632,6 +689,7 @@ impl BridgeSession {
         config: BridgeConfig,
         pinned: Option<Arc<PreparedStore>>,
         permit: ResidentPermit,
+        trace: &mut StartTrace,
     ) -> Result<Self, BridgeError> {
         let verifying = config.bundle.clone();
         let verify_started = Instant::now();
@@ -691,6 +749,7 @@ impl BridgeSession {
                 bundle_verify,
                 launch_started,
                 permit,
+                trace,
             )
             .await;
         }
@@ -716,6 +775,7 @@ impl BridgeSession {
                 bundle_verify,
                 launch_started,
                 permit.take().expect("a permit for each attempt"),
+                trace,
             )
             .await?;
             let (Some(before), Some(store)) = (before, &store) else {
@@ -755,11 +815,16 @@ impl BridgeSession {
                         .retire_recorded(&config.run_id, config.reverify)
                         .await
                         .map_err(BridgeError::FirstAttemptNotGone)?;
+                    trace.note_retired(&session);
                     permit = session.permit.take();
                 }
                 Some(_) => {
                     return Err(session
-                        .refuse_recorded(AuthRefusal::CredentialGenerationChanged.into(), &config)
+                        .refuse_recorded(
+                            AuthRefusal::CredentialGenerationChanged.into(),
+                            &config,
+                            trace,
+                        )
                         .await);
                 }
                 None => {
@@ -767,6 +832,7 @@ impl BridgeSession {
                         .refuse_recorded(
                             AuthRefusal::CredentialGenerationUnverifiable.into(),
                             &config,
+                            trace,
                         )
                         .await);
                 }
@@ -776,6 +842,7 @@ impl BridgeSession {
 
     /// One launch: sandbox, bridge process, handshake and the checks of what `ready` reports.
     /// Any failure kills what was started.
+    #[allow(clippy::too_many_arguments)]
     async fn launch(
         config: &BridgeConfig,
         config_dir: &std::path::Path,
@@ -784,7 +851,11 @@ impl BridgeSession {
         bundle_verify: Duration,
         launch_started: Instant,
         permit: ResidentPermit,
+        trace: &mut StartTrace,
     ) -> Result<Self, BridgeError> {
+        // Counted before anything that can create a process: what follows may leave one even
+        // when it fails.
+        trace.enter();
         let spawn_ledger = config.ledger.clone();
         let boundary = launch_boundary(config, &relay)?;
         let (mut command, paths) =
@@ -925,6 +996,7 @@ impl BridgeSession {
             boundary,
             paths,
             launched: None,
+            ready_received: false,
         };
         let identity = store.as_ref().map(|store| store.identity());
         match session
@@ -938,7 +1010,14 @@ impl BridgeSession {
             // The check of a changed credential retires its tree before anything of its area
             // is removed: the group kill and the leader's reap do not wait for the processes of
             // its namespace. The permit goes back with the session, after the retirement.
-            Err(error) if config.reverify => Err(session.refuse_recorded(error, config).await),
+            Err(error) if config.reverify => {
+                Err(session.refuse_recorded(error, config, trace).await)
+            }
+            // A launch with a launch record retires a tree it refuses after `ready`, so that the
+            // record can say that it is gone. A failure before `ready` stays unproven.
+            Err(error) if trace.retire_refusals && session.ready_received => {
+                Err(session.refuse_recorded(error, config, trace).await)
+            }
             Err(error) => {
                 // A refusal is reported even when the guard could not confirm the stop; the
                 // failed stop is not hidden.
@@ -1092,6 +1171,7 @@ impl BridgeSession {
                 proof,
                 ..
             } => {
+                self.ready_received = true;
                 let plain_auxiliary = config
                     .auxiliary
                     .as_ref()
@@ -1233,9 +1313,10 @@ impl BridgeSession {
     /// in a warning and in the refusal, and a check that passed stays passed.
     ///
     /// When the session has a launch record (`launched`), the check marks it before its tree is
-    /// started and writes the session's own record back once the check's tree is confirmed gone
-    /// (see [`stop::mark_check`]); a record that cannot be written or removed refuses the check
-    /// before anything is spawned.
+    /// started and writes the session's own record back once the check's tree is confirmed gone,
+    /// also for a check that failed to start but spawned nothing or had its tree confirmed gone
+    /// after `ready` (see [`stop::mark_check`] and [`StartTrace`]); a record that cannot be
+    /// written or removed refuses the check before anything is spawned.
     async fn prove_again(
         config: &BridgeConfig,
         store: Arc<PreparedStore>,
@@ -1280,37 +1361,47 @@ impl BridgeSession {
                     stop::RECORD_REFUSED,
                 )))
             }
-            Ok(mark) => match Self::start_over(config, Some(store), slot).await {
-                Ok(mut check) => {
-                    let proven = check.guard.as_ref().map(|guard| guard.generation);
-                    match check.retire_recorded(&run_id, true).await {
-                        Ok(_) => {
-                            // The check's tree is confirmed gone, whatever the credential's
-                            // result: the session's own record is written back.
-                            if let (Some(mark), Some(launched)) = (mark, &launched) {
-                                stop::finish_check(mark, launched);
+            Ok(mark) => {
+                let mut trace = StartTrace::default();
+                match Self::start_over(config, Some(store), slot, &mut trace).await {
+                    Ok(mut check) => {
+                        let proven = check.guard.as_ref().map(|guard| guard.generation);
+                        match check.retire_recorded(&run_id, true).await {
+                            Ok(_) => {
+                                // The check's tree is confirmed gone, whatever the credential's
+                                // result: the session's own record is written back.
+                                if let (Some(mark), Some(launched)) = (mark, &launched) {
+                                    stop::finish_check(mark, launched);
+                                }
+                                if proven == Some(detected) {
+                                    Ok(Ok(()))
+                                } else if proven.is_some() {
+                                    Ok(Err(AuthRefusal::CredentialGenerationChanged))
+                                } else {
+                                    Ok(Err(AuthRefusal::CredentialGenerationUnverifiable))
+                                }
                             }
-                            if proven == Some(detected) {
-                                Ok(Ok(()))
-                            } else if proven.is_some() {
-                                Ok(Err(AuthRefusal::CredentialGenerationChanged))
-                            } else {
-                                Ok(Err(AuthRefusal::CredentialGenerationUnverifiable))
+                            Err(retire) => {
+                                check.stop_after_refusal().await;
+                                Err(BridgeError::CheckNotRetired {
+                                    error: Box::new(
+                                        AuthRefusal::CredentialGenerationUnverifiable.into(),
+                                    ),
+                                    why: NotRetired::of(&retire),
+                                })
                             }
-                        }
-                        Err(retire) => {
-                            check.stop_after_refusal().await;
-                            Err(BridgeError::CheckNotRetired {
-                                error: Box::new(
-                                    AuthRefusal::CredentialGenerationUnverifiable.into(),
-                                ),
-                                why: NotRetired::of(&retire),
-                            })
                         }
                     }
+                    Err(error) => {
+                        if trace.end().accounted_for()
+                            && let (Some(mark), Some(launched)) = (mark, &launched)
+                        {
+                            stop::finish_check(mark, launched);
+                        }
+                        Err(error)
+                    }
                 }
-                Err(error) => Err(error),
-            },
+            }
         };
         conclude(&area, profile.as_deref(), ended, notes)
     }
@@ -1387,8 +1478,17 @@ impl BridgeSession {
     /// and observed gone (and noted), or, when that cannot be done, stopped and reaped. Returns
     /// `error`; for the check of a changed credential, one whose tree was not confirmed gone is
     /// marked as such (`CheckNotRetired`), for `prove_again` to leave its area alone.
-    async fn refuse_recorded(&mut self, error: BridgeError, config: &BridgeConfig) -> BridgeError {
+    async fn refuse_recorded(
+        &mut self,
+        error: BridgeError,
+        config: &BridgeConfig,
+        trace: &mut StartTrace,
+    ) -> BridgeError {
         let Err(retire) = self.retire_recorded(&config.run_id, config.reverify).await else {
+            // A failure before `ready` proves nothing about the launch, its tree retired or not.
+            if self.ready_received {
+                trace.note_retired(self);
+            }
             return error;
         };
         self.stop_after_refusal().await;
@@ -2169,6 +2269,33 @@ mod tests {
                     && error.contains("offline_mock.bundle"),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn a_start_is_accounted_for_only_when_every_entered_attempt_is_gone() {
+        let last = Some((
+            ProcId {
+                pid: 400,
+                start: 40,
+            },
+            None,
+            Vec::new(),
+        ));
+        for (entered, gone, expected) in [
+            (0, 0, stop::StartEnd::NothingSpawned),
+            (1, 1, stop::StartEnd::Gone(last.clone())),
+            (2, 2, stop::StartEnd::Gone(last.clone())),
+            (1, 0, stop::StartEnd::Unknown),
+            (2, 1, stop::StartEnd::Unknown),
+        ] {
+            let trace = StartTrace {
+                entered,
+                gone,
+                last: last.clone(),
+                ..StartTrace::default()
+            };
+            assert_eq!(trace.end(), expected, "({entered}, {gone})");
         }
     }
 

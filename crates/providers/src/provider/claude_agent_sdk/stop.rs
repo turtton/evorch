@@ -7,8 +7,11 @@
 //! written by two paths only: `launch_session` (a logical launch, its second attempt included)
 //! and the check of a changed credential (`prove_again`). A launch writes `launching` before
 //! anything is spawned, and `recorded` (the tree taken right after the launch succeeded) or
-//! `capture_failed` once it did. Nothing is ever rolled back by guessing: a launch that fails,
-//! is cancelled or crashes leaves `launching`, which is never evidence.
+//! `capture_failed` once it did. A launch that fails writes only what its own start counted
+//! (see [`finish_failed`]): with nothing spawned, what the marker replaced is put back; with
+//! the tree of every attempt confirmed gone, the last tree is `recorded`. Nothing is rolled
+//! back by guessing: any other failure, a cancellation or a crash leaves `launching`, which is
+//! never evidence.
 //!
 //! [`judge`] reads only the file and looks at the recorded processes again; it never reads a
 //! holder, a binding or an in-core table, and never changes anything.
@@ -441,6 +444,15 @@ pub(super) enum Expect {
     Cleared,
 }
 
+/// What the file held when the marker replaced it.
+#[derive(Debug)]
+enum Prior {
+    Absent,
+    Valid(Stored),
+    /// Not a record of this run: it is not put back.
+    Unreadable,
+}
+
 /// A launch's claim on its run's record: what it needs to write the final state, and only if
 /// nothing marked after it. Dropping it without a final write gives the claim up and does no I/O.
 #[derive(Debug)]
@@ -449,6 +461,7 @@ pub(super) struct Ticket {
     dir: PathBuf,
     id: String,
     expect: Expect,
+    prior: Prior,
     done: bool,
 }
 
@@ -504,6 +517,11 @@ fn begin(
 ) -> Result<Ticket, RecordRefused> {
     let id = new_launch_id();
     open(guard).insert(run_id.to_owned(), id.clone());
+    let prior = match load(dir, run_id, false) {
+        Found::Absent => Prior::Absent,
+        Found::Valid(stored) => Prior::Valid(stored),
+        Found::Invalid => Prior::Unreadable,
+    };
     let expect = if publish(dir, run_id, &id, 0, &launching(run_id, &id)) == Done::Durable {
         Expect::Marked
     } else if unpublish(dir, run_id) == Done::Durable {
@@ -520,6 +538,7 @@ fn begin(
         dir: dir.to_owned(),
         id,
         expect,
+        prior,
         done: false,
     })
 }
@@ -587,11 +606,13 @@ pub(super) enum Finished {
     Superseded,
 }
 
-fn finish_as(ticket: Ticket, launch: &str, pin: Option<&TreeRecord>) -> Finished {
-    let mut ticket = ticket;
-    ticket.done = true;
-    let mut guard = records();
-    let mine = open(&mut guard)
+/// With the lock held: whether the ticket's launch still holds the run and the file is what its
+/// marker left. When not, nothing may be written, and a claim that still stands is given up.
+fn claim_unchanged(
+    guard: &mut MutexGuard<'static, Option<HashMap<String, String>>>,
+    ticket: &Ticket,
+) -> bool {
+    let mine = open(guard)
         .get(&ticket.run_id)
         .is_some_and(|current| *current == ticket.id);
     let unchanged = mine
@@ -610,8 +631,17 @@ fn finish_as(ticket: Ticket, launch: &str, pin: Option<&TreeRecord>) -> Finished
         if mine {
             // The file changed under this launch's claim; no later launch holds the run, so the
             // claim is given up here (a ticket that is done does not release on drop).
-            open(&mut guard).remove(&ticket.run_id);
+            open(guard).remove(&ticket.run_id);
         }
+    }
+    unchanged
+}
+
+fn finish_as(ticket: Ticket, launch: &str, pin: Option<&TreeRecord>) -> Finished {
+    let mut ticket = ticket;
+    ticket.done = true;
+    let mut guard = records();
+    if !claim_unchanged(&mut guard, &ticket) {
         return Finished::Superseded;
     }
     let record = match pin.and_then(stored_tree) {
@@ -643,6 +673,71 @@ fn finish_as(ticket: Ticket, launch: &str, pin: Option<&TreeRecord>) -> Finished
 pub(super) fn finish(ticket: Ticket, pin: Option<&TreeRecord>) -> Finished {
     let launch = ticket.id.clone();
     finish_as(ticket, &launch, pin)
+}
+
+/// What a start that failed can prove about its processes, from what it counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StartEnd {
+    /// No attempt got as far as creating a process.
+    NothingSpawned,
+    /// The tree of every attempt was confirmed gone; this is the last one, as retired.
+    Gone(Option<(ProcId, Option<ProcId>, Vec<ProcId>)>),
+    /// Something may still run.
+    Unknown,
+}
+
+impl StartEnd {
+    pub(super) const fn accounted_for(&self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
+
+/// The final write of a launch that failed, if it still holds the run and the file is what its
+/// marker left. With nothing spawned, what the marker replaced is put back (the file is removed
+/// if there was none): whatever it proved, or did not prove, still holds. With every tree
+/// confirmed gone, the last one is `recorded`.
+///
+/// `None` leaves the marker: something may still run, the last tree is none a genuine pin could
+/// be, or what the marker replaced cannot be read.
+pub(super) fn finish_failed(ticket: Ticket, end: StartEnd) -> Option<Finished> {
+    match end {
+        StartEnd::NothingSpawned => restore(ticket),
+        StartEnd::Gone(taken) => {
+            let tree = TreeRecord::of(taken);
+            valid(&tree, cfg!(target_os = "macos")).then(|| finish(ticket, Some(&tree)))
+        }
+        StartEnd::Unknown => None,
+    }
+}
+
+fn restore(ticket: Ticket) -> Option<Finished> {
+    // Decided before the lock: an early return drops the ticket, which takes the lock.
+    let prior = match &ticket.prior {
+        Prior::Absent => None,
+        Prior::Valid(stored) => Some(StoredRecord {
+            format: FORMAT,
+            run_id: stored.run_id.clone(),
+            launch: stored.launch.clone(),
+            state: stored.state,
+            tree: stored.tree.as_ref().and_then(stored_tree),
+        }),
+        Prior::Unreadable => return None,
+    };
+    let mut ticket = ticket;
+    ticket.done = true;
+    let mut guard = records();
+    if !claim_unchanged(&mut guard, &ticket) {
+        return Some(Finished::Superseded);
+    }
+    let done = match prior {
+        None => unpublish(&ticket.dir, &ticket.run_id),
+        Some(record) => publish(&ticket.dir, &ticket.run_id, &ticket.id, 1, &record),
+    };
+    if done == Done::Failed {
+        tracing::warn!(run_id = %ticket.run_id, "the launch record of a start that spawned nothing could not be put back");
+    }
+    open(&mut guard).remove(&ticket.run_id);
+    Some(Finished::Written(done))
 }
 
 /// What the check of a changed credential found of the record before it started its tree.
@@ -695,9 +790,10 @@ pub(super) fn mark_check(launched: &Launched) -> Result<CheckMark, RecordRefused
     }
 }
 
-/// After the check's tree was retired: writes the launch's own record back (its ID and the tree
-/// it took when it started), only for an owned record whose claim still stands. Never for an
-/// unattributed or skipped one, and never with a tree taken later.
+/// After the check's tree was retired, or after a check that failed to start with nothing
+/// spawned or every tree of it confirmed gone: writes the launch's own record back (its ID and
+/// the tree it took when it started), only for an owned record whose claim still stands. Never
+/// for an unattributed or skipped one, and never with a tree taken later.
 pub(super) fn finish_check(mark: CheckMark, launched: &Launched) -> Option<Finished> {
     match mark {
         CheckMark::Owned(ticket) => Some(finish_as(ticket, &launched.id, launched.pin.as_ref())),

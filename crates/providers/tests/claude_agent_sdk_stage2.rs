@@ -7,12 +7,17 @@
 //! requests reach the service for one host permission, whatever the service answers.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "claude_agent_sdk_bridge/diag.rs"]
+mod diag;
 #[path = "claude_agent_sdk_bridge/live_rig.rs"]
 mod live_rig;
 #[path = "claude_agent_sdk_bridge/mock.rs"]
 mod mock;
 #[path = "claude_agent_sdk_bridge/profile.rs"]
 mod profile;
+#[path = "claude_agent_sdk_bridge/tree.rs"]
+#[allow(dead_code)]
+mod tree;
 
 use live_rig::LiveRig;
 use mock::{Logged, MessagesFailure};
@@ -1886,8 +1891,8 @@ async fn a_refusal_the_cli_recovered_from_ends_the_measurement_and_a_later_succe
 
 // Given: runs the harness would end, of which nothing was ever launched (no slot, no retirement
 //        result, no launch record), a launch refused before any process was spawned, a launch
-//        refused after its child started and whose retirement nobody noted, and a launch that
-//        stopped on a refreshed credential and retired its own tree
+//        that failed after its child started and whose retirement nobody noted, and a launch
+//        refused after `ready` that retired its own tree
 // When: the driver ends them
 // Then: only the last two kinds of evidence confirm: a launch that spawned nothing, and a
 //       retirement that observed the tree gone; an empty table and an unknown run do not
@@ -1916,10 +1921,15 @@ async fn a_run_is_confirmed_gone_only_by_a_retirement_or_by_a_launch_that_spawne
         Vec::<String>::new(),
         "no child was spawned"
     );
-    // Refused after the child started, with no record of its retirement: not confirmed.
-    let other = providers::provider::claude_agent_sdk::AccountId::of_uuids("somebody", "else");
+    // Failed before `ready`, with no record of a retirement: not confirmed.
+    let stub = profile::private_dir();
+    let _ = diag::stand_in_bundle(
+        stub.path(),
+        diag::Entry::NoisyAndGone("a stand-in that goes"),
+        diag::Cli::PassThrough,
+    );
     let rig = LiveRig::with(live_rig::RigSpec {
-        expected: Some(other),
+        bundle: Some(stub.path().to_owned()),
         ..Default::default()
     })
     .await;
@@ -1932,6 +1942,23 @@ async fn a_run_is_confirmed_gone_only_by_a_retirement_or_by_a_launch_that_spawne
         rig.driver().release(&["run-after".to_owned()]).await,
         vec!["run-after".to_owned()],
         "a child was started and nothing observed its tree gone"
+    );
+    // Refused after `ready`: the launch retired its tree and noted it.
+    let other = providers::provider::claude_agent_sdk::AccountId::of_uuids("somebody", "else");
+    let rig = LiveRig::with(live_rig::RigSpec {
+        expected: Some(other),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        rig.send("run-refused", &first_turn("hello there"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        rig.driver().release(&["run-refused".to_owned()]).await,
+        Vec::<String>::new(),
+        "the refused launch's tree was observed gone"
     );
 }
 

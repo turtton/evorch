@@ -4493,7 +4493,11 @@ async fn a_run_with_history_and_no_usable_session_record_is_refused_and_the_next
 /// by the unit tests of `stop`).
 #[cfg(target_os = "linux")]
 mod stop_evidence {
-    use providers::provider::claude_agent_sdk as sdk;
+    use providers::{
+        SummaryBoundaryHost,
+        provider::claude_agent_sdk as sdk,
+        sdk_boundary::{BoundaryFact, Finding, RestartFact, SdkBoundary},
+    };
 
     use super::*;
 
@@ -4578,12 +4582,12 @@ mod stop_evidence {
 
     // Given: a live launch whose credential changes under it at every start (the Claude Code
     //        stand-in replaces the credential file), so that the second attempt fails
-    // When: the run is asked
-    // Then: the request is refused after two starts of Claude Code, and the record says
-    //       `launching` (the first attempt's tree was retired, nothing proves what the run's last
-    //       tree is), never evidence
+    // When: the run is asked, and then again after a restart of the core
+    // Then: the request is refused for the changed credential after two starts of Claude Code,
+    //       nothing is sent, and the second attempt's retired tree is `recorded`, which is
+    //       evidence
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_second_attempt_that_fails_leaves_the_launch_marker() {
+    async fn a_second_attempt_refused_for_a_changed_credential_records_its_retired_tree() {
         const RUN: &str = "stop-evidence-p1";
         let stub = private_dir();
         let _ = stand_in_bundle(stub.path(), Entry::Tee, Cli::ReplaceCredential);
@@ -4592,13 +4596,156 @@ mod stop_evidence {
             ..Default::default()
         })
         .await;
-        rig.send(RUN, &[user("hello")])
+        let refused = rig
+            .send(RUN, &[user("hello")])
             .await
             .expect_err("a credential that changes at both starts is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("the credential changed after the account was shown"),
+            "{refused}"
+        );
         let config = sdk::run_copy_dir(RUN).unwrap().join("config");
         assert_eq!(cli_starts(&config).len(), 2, "both attempts started");
-        assert_eq!(launch_json(RUN)["state"], "launching");
-        assert_eq!(judged(RUN), Err(sdk::StopCause::LaunchUnconfirmed));
+        assert_eq!(rig.mock.requests().len(), 0, "nothing was sent");
+        assert_eq!(launch_json(RUN)["state"], "recorded");
+        wait_tree_gone(&launch_json(RUN)["tree"]).await;
+        assert_eq!(judged(RUN), Ok(()));
+        sdk::install_host_services(SpawnLedger::new(), &rig.base).unwrap();
+        assert_eq!(judged(RUN), Ok(()), "after a restart");
+    }
+
+    fn cold_compaction(run: &str) -> SdkBoundary {
+        SdkBoundary::new(
+            "boundary-1",
+            run,
+            vec![
+                BoundaryFact::Cold(RestartFact::default()),
+                BoundaryFact::Compaction {
+                    checkpoint: "ckpt-1".into(),
+                },
+            ],
+        )
+        .unwrap()
+    }
+
+    // Given: a served and finished run, and a store that the next launch refuses before anything
+    //        is spawned: once where it is pinned, once where the attempt begins
+    // When: the run is asked; then its transcript copy is lost, the core restarts, and the
+    //       restart's summary is staged over the store still refused, and over the repaired one
+    // Then: each refused launch spawns and sends nothing and leaves the record as it was; the
+    //       restart passes the stop judgement and reaches the same credential check again; with
+    //       the store repaired the run starts
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_launch_refused_by_the_store_check_before_spawn_restores_the_record_and_the_restart_reaches_the_check_again()
+     {
+        type Damage = fn(&Path, bool);
+        let cases: [(&str, &str, Damage); 2] = [
+            (
+                "stop-evidence-t1-pin",
+                "readable by others or owned by someone else",
+                |store, damaged| private(store, if damaged { 0o755 } else { 0o700 }),
+            ),
+            (
+                "stop-evidence-t1-attempt",
+                "holds something besides the credential file",
+                |store, damaged| {
+                    let foreign = store.join(".claude.json");
+                    if damaged {
+                        std::fs::write(foreign, "{}").unwrap();
+                    } else {
+                        std::fs::remove_file(foreign).unwrap();
+                    }
+                },
+            ),
+        ];
+        for (run, refusal, damage) in cases {
+            let (rig, conversation, _, tree) = served_once(run).await;
+            sdk::finish_run(run);
+            sdk::wait_retired().await;
+            wait_tree_gone(&tree).await;
+            let record = launch_bytes(run).expect("the finished run's record");
+            assert_eq!(launch_json(run)["state"], "recorded", "{run}");
+            assert_eq!(judged(run), Ok(()), "{run}");
+            let sent = rig.mock.requests().len();
+
+            damage(&rig.profile.dir, true);
+            let spawned = rig.ledger.child_stats().registered;
+            let refused = rig
+                .send(run, &conversation)
+                .await
+                .expect_err("the store is refused");
+            assert!(refused.to_string().contains(refusal), "{run}: {refused}");
+            assert_eq!(rig.ledger.child_stats().registered, spawned, "{run}");
+            assert_eq!(rig.mock.requests().len(), sent, "{run}");
+            assert_eq!(launch_bytes(run), Some(record.clone()), "{run}");
+            assert_eq!(judged(run), Ok(()), "{run}");
+
+            std::fs::remove_dir_all(sdk::run_copy_dir(run).unwrap().join("config")).unwrap();
+            let ledger = SpawnLedger::new();
+            sdk::install_host_services(ledger.clone(), &rig.base).unwrap();
+            assert_eq!(judged(run), Ok(()), "{run}: after the restart");
+            let request = live_rig::LiveRig::request(run, &[user("a summary stands here")]);
+            // The host history of a restart, with the one input the lost session never got.
+            let before = conversation.as_slice();
+            let boundary = cold_compaction(run);
+            let finding = rig
+                .client
+                .restart_summary_finding(&request, before, &boundary)
+                .await
+                .unwrap();
+            assert_eq!(finding, Some(Finding::CopyMissing), "{run}");
+            let refused = rig
+                .client
+                .stage_summary_boundary(&request, before, &boundary)
+                .await
+                .map(|_| ())
+                .expect_err("the store is still refused")
+                .to_string();
+            assert!(refused.contains(refusal), "{run}: {refused}");
+            assert!(
+                !refused.contains(sdk::STOP_UNCONFIRMED_TAG)
+                    && !refused.contains("launch_unconfirmed"),
+                "{run}: {refused}"
+            );
+            assert_eq!(sdk::current_refusal(run), None, "{run}");
+            assert_eq!(ledger.child_stats().registered, 0, "{run}");
+            assert_eq!(rig.mock.requests().len(), sent, "{run}");
+            assert_eq!(launch_bytes(run), Some(record), "{run}");
+
+            damage(&rig.profile.dir, false);
+            let candidate = rig
+                .client
+                .stage_summary_boundary(&request, before, &boundary)
+                .await
+                .unwrap_or_else(|error| panic!("{run}: the repaired store starts: {error}"));
+            assert!(ledger.child_stats().registered > 0, "{run}");
+            assert_eq!(rig.mock.requests().len(), sent, "{run}");
+            drop(candidate);
+            sdk::release_run(run);
+            sdk::wait_retired().await;
+        }
+    }
+
+    // Given: a launch refused for its account after `ready` (the run is bound to another one)
+    // When: the run is asked
+    // Then: nothing is sent, and the tree retired for the refusal is `recorded`, which is evidence
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_launch_refused_for_its_account_after_ready_records_its_retired_tree() {
+        const RUN: &str = "stop-evidence-t4";
+        let rig = live_rig::LiveRig::with(live_rig::RigSpec {
+            expected: Some(AccountId::of_uuids("somebody", "else")),
+            ..Default::default()
+        })
+        .await;
+        rig.send(RUN, &[user("hello")])
+            .await
+            .expect_err("another account is refused");
+        assert_eq!(rig.mock.requests().len(), 0, "nothing was sent");
+        assert_eq!(launch_json(RUN)["state"], "recorded");
+        wait_tree_gone(&launch_json(RUN)["tree"]).await;
+        assert_eq!(judged(RUN), Ok(()));
     }
 
     // Given: a live launch whose bridge dies right after it started (the handshake fails)
@@ -4679,15 +4826,89 @@ mod stop_evidence {
         assert_eq!(judged(RUN), Err(sdk::StopCause::LaunchUnconfirmed));
     }
 
+    // Given: a served run whose credential is rotated, and a store that the check refuses before
+    //        it spawns anything
+    // When: the next input is handed over
+    // Then: no check process is started and nothing is looked up or sent; the session's own
+    //       record is there again, and it is evidence once the session's tree is gone
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_refused_by_the_store_before_its_spawn_writes_the_session_back() {
+        const RUN: &str = "stop-evidence-t3a";
+        let (rig, conversation, before, tree) = served_once(RUN).await;
+        rotate_like_another_run(&rig.mock, &rig.profile);
+        std::fs::write(rig.profile.dir.join(".claude.json"), "{}").unwrap();
+        let spawned = rig.ledger.child_stats().registered;
+        let lookups = rig.mock.profile_bearers().len();
+        let sent = rig.mock.requests().len();
+        let refused = rig
+            .send(RUN, &conversation)
+            .await
+            .expect_err("a store with a foreign file is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("holds something besides the credential file"),
+            "{refused}"
+        );
+        assert_eq!(rig.ledger.child_stats().registered, spawned, "no check");
+        assert_eq!(rig.mock.profile_bearers().len(), lookups, "no lookup");
+        assert_eq!(rig.mock.requests().len(), sent);
+        assert_eq!(launch_bytes(RUN).as_deref(), Some(before.as_slice()));
+        sdk::wait_retired().await;
+        wait_tree_gone(&tree).await;
+        assert_eq!(judged(RUN), Ok(()));
+    }
+
+    // Given: a served run whose credential is rotated, and the profile's path then naming another
+    //        directory, so that the check's bridge reports a fatal error in place of `ready`
+    // When: the next input is handed over
+    // Then: the check was spawned and its tree retired, and still nothing is written back: a
+    //       failure before `ready` proves nothing, so the record keeps the check's marker
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_refused_before_ready_writes_nothing_back_even_when_retired() {
+        const RUN: &str = "stop-evidence-t5";
+        let (rig, conversation, before, tree) = served_once(RUN).await;
+        rotate_like_another_run(&rig.mock, &rig.profile);
+        let elsewhere = private_dir();
+        let decoy = decoy_store(elsewhere.path(), &rig.profile);
+        std::fs::rename(&rig.profile.dir, elsewhere.path().join("profile.moved")).unwrap();
+        std::fs::rename(&decoy, &rig.profile.dir).unwrap();
+        let spawned = rig.ledger.child_stats().registered;
+        let lookups = rig.mock.profile_bearers().len();
+        let sent = rig.mock.requests().len();
+        let refused = rig
+            .send(RUN, &conversation)
+            .await
+            .expect_err("a swapped store is refused")
+            .to_string();
+        assert!(
+            refused.contains(&AuthRefusal::StoreChanged.to_string()),
+            "{refused}"
+        );
+        assert!(!refused.contains("was not confirmed gone"), "{refused}");
+        assert!(
+            rig.ledger.child_stats().registered > spawned,
+            "the check was started"
+        );
+        assert_eq!(rig.mock.profile_bearers().len(), lookups, "no lookup");
+        assert_eq!(rig.mock.requests().len(), sent);
+        let after = launch_json(RUN);
+        assert_eq!(after["state"], "launching");
+        assert_ne!(after["launch"], launch_json_of(&before)["launch"]);
+        sdk::wait_retired().await;
+        wait_tree_gone(&tree).await;
+        assert_eq!(judged(RUN), Err(sdk::StopCause::LaunchUnconfirmed));
+    }
+
     // Given: a served run whose credential is rotated, and a check whose own start sees the
     //        credential change again (the service holds the lookup, and the file is rotated once
     //        more while it waits)
     // When: the check is let go
-    // Then: the check is refused for the second change, its tree was never retired by its own
-    //       end, and nothing is written back: the record keeps the check's marker, and it is not
+    // Then: the check is refused for the second change; the tree retired for that refusal is
+    //       confirmed gone, so the session's own record is written back byte for byte, and it is
     //       evidence once the session's tree is gone
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_check_whose_credential_changes_while_it_starts_writes_nothing_back() {
+    async fn a_check_whose_credential_changes_while_it_starts_writes_the_session_back() {
         const RUN: &str = "stop-evidence-p3b-minus";
         let (rig, conversation, before, tree) = served_once(RUN).await;
         rotate_like_another_run(&rig.mock, &rig.profile);
@@ -4705,12 +4926,10 @@ mod stop_evidence {
             refused.to_string().contains("credential changed"),
             "{refused}"
         );
+        assert_eq!(launch_bytes(RUN).as_deref(), Some(before.as_slice()));
         sdk::wait_retired().await;
         wait_tree_gone(&tree).await;
-        let after = launch_json(RUN);
-        assert_eq!(after["state"], "launching");
-        assert_ne!(after["launch"], launch_json_of(&before)["launch"]);
-        assert_eq!(judged(RUN), Err(sdk::StopCause::LaunchUnconfirmed));
+        assert_eq!(judged(RUN), Ok(()));
     }
 
     // Given: a served run whose credential is rotated, and a check held right after its marker

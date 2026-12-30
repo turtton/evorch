@@ -34,6 +34,7 @@ use super::{
     resident::{self, ResidentPermit},
     session::{
         BridgeConfig, BridgeError, BridgeSession, HostProc, LoopbackUpstream, ProcSource, Retired,
+        StartTrace,
     },
     signals, stop,
     store::{self, RunDir},
@@ -4419,7 +4420,8 @@ async fn launch_session(
         ))
     })?;
     let registered_before = ledger.child_stats().registered;
-    let started = BridgeSession::start_admitted(config, permit).await;
+    let mut trace = StartTrace::recorded();
+    let started = BridgeSession::start_traced(config, permit, &mut trace).await;
 
     hub::note_launch(
         &step.run_id,
@@ -4428,10 +4430,15 @@ async fn launch_session(
             .registered
             .saturating_sub(registered_before),
     );
-    let mut bridge = started.map_err(|error| {
-        hub::note_launch_failure(&step.run_id, error.launch_failure());
-        bridge_error(error)
-    })?;
+    let mut bridge = match started {
+        Ok(bridge) => bridge,
+        Err(error) => {
+            hub::note_launch_failure(&step.run_id, error.launch_failure());
+            // What the failed start can prove about its processes is written to the record.
+            stop::finish_failed(ticket, trace.end());
+            return Err(bridge_error(error));
+        }
+    };
     hub::end_launch(&step.run_id);
     // What the session of this launch says about the effort asked for: judged once per launch,
     // and applied below once the launch is complete and its tree is recorded.

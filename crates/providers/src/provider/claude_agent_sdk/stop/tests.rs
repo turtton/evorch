@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::provider::claude_agent_sdk::{
     intent::tests::{INIT, INNER, ROOT, Table, tree},
-    session::{ProcStat, TreeWatch},
+    session::{ProcId, ProcStat, TreeWatch},
 };
 
 /// A launch ID of the form the writer produces (version 4, variant 8).
@@ -1320,4 +1320,190 @@ fn a_run_directory_that_is_missing_refuses_the_launch_and_the_check() {
     assert!(matches!(mark_check(&launched), Err(RecordRefused)));
     assert_eq!(rig.open_id(), None);
     assert!(!rig.dir.0.exists());
+}
+
+/// The tree of [`tree`] as a retirement reports it.
+fn taken() -> (ProcId, Option<ProcId>, Vec<ProcId>) {
+    let id = |pid, start| ProcId { pid, start };
+    (
+        id(400, 40),
+        Some(id(401, 41)),
+        vec![id(400, 40), id(401, 41), id(402, 42)],
+    )
+}
+
+// Given: each state the record can be in when a launch marks it
+// When: the launch fails with nothing spawned
+// Then: what the marker replaced is there again, byte for byte or as no file, and judges as it
+//       did before: a launch that was already unconfirmed stays so
+#[test]
+fn a_start_that_spawned_nothing_puts_back_what_its_marker_replaced() {
+    let recorded = linux_only().then(|| {
+        (
+            "recorded",
+            Some(record_bytes(
+                "stop-put-back",
+                L,
+                State::Recorded,
+                Some(&tree()),
+            )),
+            Ok(()),
+        )
+    });
+    let rows = [
+        ("absent", None, Err(StopCause::NotRecorded)),
+        (
+            "launching",
+            Some(record_bytes("stop-put-back", L, State::Launching, None)),
+            Err(StopCause::LaunchUnconfirmed),
+        ),
+        (
+            "capture failed",
+            Some(record_bytes("stop-put-back", L, State::CaptureFailed, None)),
+            Err(StopCause::CaptureFailed),
+        ),
+    ];
+    for (name, before, judged) in rows.into_iter().chain(recorded) {
+        let rig = Rig::new("put-back");
+        if let Some(bytes) = &before {
+            rig.put(bytes);
+        }
+        let ticket = mark(&rig.dir, &rig.run).unwrap();
+        assert_eq!(rig.judged(), Err(StopCause::LaunchUnconfirmed), "{name}");
+        assert_eq!(
+            finish_failed(ticket, StartEnd::NothingSpawned),
+            Some(Finished::Written(Done::Durable)),
+            "{name}"
+        );
+        assert_eq!(rig.bytes(), before, "{name}");
+        assert_eq!(rig.judged(), judged, "{name}");
+        assert_eq!(rig.open_id(), None, "{name}");
+    }
+}
+
+// Given: a record that is not this run's to put back (unreadable, or another run's)
+// When: the launch that marked over it fails with nothing spawned
+// Then: the marker stays and the claim is given up
+#[test]
+fn a_start_over_an_unreadable_record_leaves_its_marker() {
+    for before in [
+        b"not json".to_vec(),
+        record_bytes("another-run", L, State::Launching, None),
+    ] {
+        let rig = Rig::new("put-back-unreadable");
+        rig.put(&before);
+        let ticket = mark(&rig.dir, &rig.run).unwrap();
+        let marker = rig.bytes();
+        assert_eq!(finish_failed(ticket, StartEnd::NothingSpawned), None);
+        assert_eq!(rig.bytes(), marker);
+        assert_eq!(rig.judged(), Err(StopCause::LaunchUnconfirmed));
+        assert_eq!(rig.open_id(), None);
+    }
+}
+
+// Given: a marked launch whose attempts all had their trees confirmed gone
+// When: it fails
+// Then: the last tree is `recorded` under the launch's ID, and it is judged by looking again
+#[test]
+fn a_failed_start_with_every_tree_gone_records_the_last_tree() {
+    if !linux_only() {
+        return;
+    }
+    let rig = Rig::new("failed-gone");
+    let ticket = mark(&rig.dir, &rig.run).unwrap();
+    let id = ticket.id().to_owned();
+    assert_eq!(
+        finish_failed(ticket, StartEnd::Gone(Some(taken()))),
+        Some(Finished::Written(Done::Durable))
+    );
+    let stored = rig.stored();
+    assert_eq!((stored.launch, stored.state), (id, State::Recorded));
+    assert_eq!(stored.tree, Some(tree()));
+    assert_eq!(rig.judged(), Ok(()));
+    assert_eq!(
+        rig.judged_by(&Table::default().running(402, 42)),
+        Err(StopCause::StillRunning)
+    );
+    assert_eq!(rig.open_id(), None);
+}
+
+// Given: a marked launch over a record that is evidence
+// When: it fails with a tree no genuine pin can be, or with something that may still run
+// Then: the marker stays, which is never evidence, and the claim is given up
+#[test]
+fn a_failed_start_that_proves_nothing_leaves_its_marker() {
+    let (root, _, members) = taken();
+    for (name, end) in [
+        ("no tree", StartEnd::Gone(None)),
+        (
+            "no init on Linux",
+            StartEnd::Gone(Some((root, None, members))),
+        ),
+        ("unknown", StartEnd::Unknown),
+    ] {
+        if !linux_only() && name == "no init on Linux" {
+            continue;
+        }
+        let rig = Rig::new("failed-unknown");
+        rig.put_record(L, State::Recorded, Some(&tree()));
+        let ticket = mark(&rig.dir, &rig.run).unwrap();
+        let marker = rig.bytes();
+        assert_eq!(finish_failed(ticket, end), None, "{name}");
+        assert_eq!(rig.bytes(), marker, "{name}");
+        assert_eq!(rig.judged(), Err(StopCause::LaunchUnconfirmed), "{name}");
+        assert_eq!(rig.open_id(), None, "{name}");
+    }
+}
+
+// Given: a marked launch, and another launch that marked after it
+// When: the earlier one fails with nothing spawned
+// Then: the later marker is not replaced by what the earlier one found
+#[test]
+fn a_later_marker_is_not_replaced_by_an_earlier_launch_that_spawned_nothing() {
+    let rig = Rig::new("put-back-later");
+    rig.put_record(L, State::CaptureFailed, None);
+    let earlier = mark(&rig.dir, &rig.run).unwrap();
+    let later = mark(&rig.dir, &rig.run).unwrap();
+    let marker = rig.bytes();
+    assert_eq!(
+        finish_failed(earlier, StartEnd::NothingSpawned),
+        Some(Finished::Superseded)
+    );
+    assert_eq!(rig.bytes(), marker);
+    assert_eq!(rig.open_id(), Some(later.id().to_owned()));
+}
+
+// Given: a marked launch that spawned nothing
+// When: what the marker replaced cannot be written or removed durably
+// Then: a failed write leaves the marker; a write whose directory sync failed is visible
+#[test]
+fn a_put_back_that_fails_leaves_the_marker() {
+    use RecordFault::{DirSync, Io};
+    let before = record_bytes("stop-put-back-fault", L, State::CaptureFailed, None);
+    for (name, prior) in [("write", Some(&before)), ("removal", None)] {
+        let rig = Rig::new("put-back-fault");
+        if let Some(bytes) = prior {
+            rig.put(bytes);
+        }
+        let ticket = mark(&rig.dir, &rig.run).unwrap();
+        let marker = rig.bytes();
+        rig.script(vec![Io]);
+        assert_eq!(
+            finish_failed(ticket, StartEnd::NothingSpawned),
+            Some(Finished::Written(Done::Failed)),
+            "{name}"
+        );
+        assert_eq!(rig.bytes(), marker, "{name}");
+        assert_eq!(rig.judged(), Err(StopCause::LaunchUnconfirmed), "{name}");
+        assert_eq!(rig.open_id(), None, "{name}");
+    }
+    let rig = Rig::new("put-back-fault");
+    rig.put(&before);
+    let ticket = mark(&rig.dir, &rig.run).unwrap();
+    rig.script(vec![DirSync]);
+    assert_eq!(
+        finish_failed(ticket, StartEnd::NothingSpawned),
+        Some(Finished::Written(Done::Visible))
+    );
+    assert_eq!(rig.bytes(), Some(before));
 }
