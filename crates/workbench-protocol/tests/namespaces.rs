@@ -593,9 +593,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // version 81 client refuses an earlier core at the handshake.
 // Version 82 added what a provider save did to the routes, which an earlier peer cannot decode, so a version 82
 // client refuses an earlier core at the handshake.
+// Version 84 added the preview and the add of routes generated from models.dev, which an earlier peer cannot
+// decode, so a version 84 client refuses an earlier core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(82));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(84));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -679,6 +681,8 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(79),
         ProtocolVersion(80),
         ProtocolVersion(81),
+        ProtocolVersion(82),
+        ProtocolVersion(83),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];
