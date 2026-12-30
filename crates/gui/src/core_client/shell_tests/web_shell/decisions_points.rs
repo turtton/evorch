@@ -14,6 +14,10 @@ mod fixture;
 
 const PHONE_SIZE: egui::Vec2 = egui::vec2(390.0, 844.0);
 
+/// The margin the test harness leaves around the window; the browser's canvas has none, so the
+/// harness is that much larger and a point of the page is pressed that far in.
+const MARGIN: f32 = 8.0;
+
 /// A page as the browser's: nothing but the served first cut, at the address `hash`.
 fn page(size: egui::Vec2, items: Vec<Value>, hash: &str) -> Screen {
     let mut shared = Shared {
@@ -34,7 +38,8 @@ fn page(size: egui::Vec2, items: Vec<Value>, hash: &str) -> Screen {
         .with_local_panes(local())
         // The browser tests emulate a touch screen.
         .with_web_shell(WebShell::default().with_coarse_pointer(true));
-    let mut screen = build(size, screen, shared, actions);
+    let outer = size + egui::Vec2::splat(2.0 * MARGIN);
+    let mut screen = build(outer, screen, shared, actions);
     screen
         .harness
         .state_mut()
@@ -127,7 +132,7 @@ impl Backend {
 
     /// Presses at `point`, which must lie in the button named `label`.
     fn tap(&mut self, screen: &mut Screen, point: (f64, f64), label: &str) {
-        let pos = egui::pos2(point.0 as f32, point.1 as f32);
+        let pos = egui::pos2(point.0 as f32, point.1 as f32) + egui::Vec2::splat(MARGIN);
         let rects: Vec<egui::Rect> = screen
             .harness
             .query_all_by_role(Role::Button)
@@ -243,7 +248,7 @@ fn the_points_of_a_leads_decisions() {
             .expect("the report's evidence")
             .rect();
         assert!(
-            egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(evidence),
+            egui::Rect::from_min_size(egui::pos2(MARGIN, MARGIN), size).contains_rect(evidence),
             "{evidence:?}"
         );
         backend.tap(&mut screen, points.lead_row, "Ship it this week?");

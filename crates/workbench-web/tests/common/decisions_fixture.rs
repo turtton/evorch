@@ -12,9 +12,9 @@ pub const FUTURE: &str = "4102444800000";
 pub const DECISIONS_BUTTON: (f64, f64) = (300.0, 25.0);
 
 // `with_a_question` on a phone: the row of the question, its answer field and "Send answer".
-pub const QUESTION_ROW: (f64, f64) = (195.0, 174.0);
-pub const ANSWER_FIELD: (f64, f64) = (200.0, 465.0);
-pub const SEND_ANSWER: (f64, f64) = (92.0, 503.0);
+pub const QUESTION_ROW: (f64, f64) = (195.0, 166.0);
+pub const ANSWER_FIELD: (f64, f64) = (200.0, 457.0);
+pub const SEND_ANSWER: (f64, f64) = (84.0, 495.0);
 
 /// Project `proj-1` with its thread `thr-1`.
 pub fn thread_items() -> Vec<Value> {
@@ -164,21 +164,21 @@ pub struct LeadPoints {
 pub const LEAD_PHONE: LeadPoints = LeadPoints {
     size: (390, 844),
     collapse_below: None,
-    lane_item: (195.0, 564.0),
+    lane_item: (195.0, 556.0),
     lane_label: "lane-1",
-    lead_row: (192.0, 174.0),
-    option: (61.0, 458.0),
-    send: (92.0, 564.0),
+    lead_row: (192.0, 166.0),
+    option: (53.0, 450.0),
+    send: (84.0, 556.0),
 };
 
 pub const LEAD_WIDE: LeadPoints = LeadPoints {
     size: (1280, 800),
-    collapse_below: Some((972.0, 398.0)),
-    lane_item: (1111.0, 521.0),
+    collapse_below: Some((976.0, 398.0)),
+    lane_item: (1120.0, 484.0),
     lane_label: "Fix the login redirect",
-    lead_row: (1111.0, 179.0),
-    option: (1009.0, 456.0),
-    send: (1040.0, 561.0),
+    lead_row: (1117.0, 171.0),
+    option: (1013.0, 447.0),
+    send: (1044.0, 553.0),
 };
 
 /// The first cut of the lead `thr-lead`, its lane `thr-1` and what waits for the person: each
