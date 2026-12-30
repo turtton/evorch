@@ -73,7 +73,8 @@ impl Palette {
             // Next blue-gray elevation: raised + (9, 10, 14), preserving its hue.
             OVERLAY: Color32::from_rgb(0x32, 0x38, 0x50),
             TEXT: Color32::from_rgb(0xc0, 0xca, 0xf5),
-            TEXT_MUTED: Color32::from_rgb(0x73, 0x7a, 0xa2),
+            // Official (enkia: Markdown text). folke's `dark5` #737aa2 is only 2.77:1 on `OVERLAY`.
+            TEXT_MUTED: Color32::from_rgb(0x9a, 0xa5, 0xce),
             BORDER: Color32::from_rgb(0x29, 0x2e, 0x42),
             INPUT: Color32::from_rgb(0x16, 0x16, 0x1e),
             ACCENT: Color32::from_rgb(0x7a, 0xa2, 0xf7),
@@ -86,7 +87,7 @@ impl Palette {
             // Semantic surfaces: 85% canvas + 15% base role, rounded in sRGB.
             ERROR_SURFACE: Color32::from_rgb(0x37, 0x22, 0x2c),
             WARNING: Color32::from_rgb(0xff, 0x9e, 0x64),
-            WARNING_FG: Color32::from_rgb(0xff, 0xc7, 0x77),
+            WARNING_FG: Color32::from_rgb(0xe0, 0xaf, 0x68),
             WARNING_SURFACE: Color32::from_rgb(0x3c, 0x2f, 0x2f),
             SUCCESS: Color32::from_rgb(0x9e, 0xce, 0x6a),
             INFO: Color32::from_rgb(0x2a, 0xc3, 0xde),

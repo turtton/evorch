@@ -372,6 +372,37 @@ mod tests {
         }
     }
 
+    // Given: Tokyo Night
+    // Then: muted and warning text reach WCAG AA (4.5:1) on every ground and semantic surface
+    #[test]
+    fn tokyo_night_muted_and_warning_text_reach_aa_on_every_ground() {
+        let p = Palette::tokyo_night();
+        for (text, color) in [("TEXT_MUTED", p.TEXT_MUTED), ("WARNING_FG", p.WARNING_FG)] {
+            for (ground, fill) in [
+                ("CANVAS", p.CANVAS),
+                ("SURFACE", p.SURFACE),
+                ("SURFACE_RAISED", p.SURFACE_RAISED),
+                ("OVERLAY", p.OVERLAY),
+                ("INPUT", p.INPUT),
+                ("HOVER_ROW", p.HOVER_ROW),
+                ("ACTIVE_ROW", p.ACTIVE_ROW),
+                ("SELECTED_ROW", p.SELECTED_ROW),
+                ("ERROR_SURFACE", p.ERROR_SURFACE),
+                ("WARNING_SURFACE", p.WARNING_SURFACE),
+                ("QUESTION_SURFACE", p.QUESTION_SURFACE),
+                ("UNREAD_SURFACE", p.UNREAD_SURFACE),
+                ("EXTERNAL_WORKING_SURFACE", p.EXTERNAL_WORKING_SURFACE),
+            ] {
+                let ratio = contrast_ratio(color, fill);
+                assert!(ratio >= 4.5, "{text} on {ground}: {ratio}");
+            }
+        }
+        // The Features cards' "unavailable" chip: muted text on an 18% tint of itself.
+        let chip = p.SURFACE.blend(p.TEXT_MUTED.gamma_multiply(0.18));
+        let ratio = contrast_ratio(p.TEXT_MUTED, chip);
+        assert!(ratio >= 4.5, "TEXT_MUTED on its own tint: {ratio}");
+    }
+
     fn contrast_ratio(foreground: Color32, background: Color32) -> f32 {
         fn luminance(color: Color32) -> f32 {
             fn linearize(channel: u8) -> f32 {
