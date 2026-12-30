@@ -61,8 +61,7 @@ impl SettingsFeature {
         revision: &SettingsRevision,
         provider: Option<&str>,
     ) -> bool {
-        !self.stale
-            && !self.snapshot_in_flight
+        self.snapshot_current()
             && self.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.revision == *revision
                     && snapshot.applied_revision.as_ref() == Some(revision)
@@ -386,8 +385,7 @@ impl SettingsFeature {
                 .filter(|snapshot| &snapshot.revision == revision)
                 .and_then(|snapshot| snapshot.apply_failure.as_deref());
             ui.colored_label(palette().WARNING_FG, latest.unwrap_or(reason));
-        } else if !self.stale
-            && !self.snapshot_in_flight
+        } else if self.snapshot_current()
             && self
                 .snapshot
                 .as_ref()

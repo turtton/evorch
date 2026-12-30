@@ -1223,6 +1223,48 @@ fn save_and_sign_in_starts_the_login_only_after_the_save_worked() {
     assert_eq!(start.profile, name);
 }
 
+// Given: Save & sign in whose save worked, and the read of the settings after it failed
+// When: Retry is pressed and that read is answered
+// Then: no sign-in starts before the retry, and the sign-in of the saved provider starts after it
+#[test]
+fn a_failed_read_after_the_save_keeps_the_sign_in_for_the_retry() {
+    let (mut screen, id, name) = save_and_sign_in();
+    screen
+        .state_mut()
+        .feature
+        .event(&settings_ended(&id, OperationState::Ready));
+    screen.run_steps(4);
+    let queries = asked(&mut screen);
+    let read = queries
+        .iter()
+        .find(|a| {
+            matches!(
+                &a.request,
+                FeatureRequest::Query(Query::Settings(SettingsQuery::GetSettingsSnapshot {}))
+            )
+        })
+        .expect("the settings are read again");
+    answer(
+        &mut screen,
+        read.tag,
+        FeatureReply::Query(Err(FeatureError::new("the core is not reachable"))),
+    );
+    answer_credential_reads(&mut screen, &queries);
+    let sent = settle(&mut screen, &status_reply());
+    no_login_started(&mut screen, &sent);
+
+    screen.get_by_label("Retry reading settings").click();
+    screen.run_steps(4);
+    let sent: Vec<_> = answer_new_snapshot(&mut screen, &name)
+        .into_iter()
+        .filter(|a| matches!(a.request, FeatureRequest::Command(_)))
+        .collect();
+    let [AuthCommand::StartLogin(start)] = commands(&sent)[..] else {
+        panic!("one login start was expected: {sent:?}");
+    };
+    assert_eq!(start.profile, name);
+}
+
 // Given: Save & sign in whose save is refused
 // When: the refusal is seen and the settings are read again
 // Then: no sign-in starts

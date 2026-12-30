@@ -233,8 +233,7 @@ impl SettingsFeature {
     pub fn applied_model_capabilities(&self) -> BTreeMap<String, Vec<ModelCapabilities>> {
         match &self.snapshot {
             Some(snapshot)
-                if !self.stale
-                    && !self.snapshot_in_flight
+                if self.snapshot_current()
                     && snapshot.applied_revision.as_ref() == Some(&snapshot.revision) =>
             {
                 self.model_capabilities()
