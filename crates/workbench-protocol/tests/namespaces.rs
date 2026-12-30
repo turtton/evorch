@@ -585,6 +585,8 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // version 77 client refuses an earlier core at the handshake.
 // Version 78 added `DiffTotalsView` on `SnapshotView` and `PullRequestCardView`, which an earlier peer cannot decode,
 // so a version 78 client refuses an earlier core at the handshake.
+// Version 79 added the question references and supersession links, which a version 78 or earlier peer cannot decode, so
+// a version 79 client refuses an earlier core at the handshake.
 // Version 79 raised the bounds of a question view's group title and body, which a version 78 peer refuses, so a
 // version 79 client refuses an earlier core at the handshake.
 #[test]

@@ -22,6 +22,8 @@ use workbench_web::{WebSession, WorkbenchBackend};
 
 #[path = "ask_supersede.rs"]
 mod ask_supersede;
+#[path = "question_refs.rs"]
+mod question_refs;
 #[path = "report_refs/scenarios.rs"]
 mod scenarios;
 

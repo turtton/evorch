@@ -1,27 +1,37 @@
-//! The references a lane's report names, with what the core verified about them at one read.
+//! The references a lane's report or a question group names, with what the core verified about
+//! them at one read.
 use crate::{
+    ids::{RunId, ThreadId},
+    limits::MAX_TITLE_BYTES,
     namespaces::{
         artifacts::ArtifactMetadata,
-        lanes::{LaneReportRefView, MAX_LANE_REPORT_REFS},
+        execution::plan::PlanTaskStatus,
+        lanes::{LaneReportRefView, LaneReportStatus, MAX_LANE_REPORT_REFS},
         pull_requests::{
             ChecksVerdict, DiffTotalsView, PullRequestRef, PullRequestState, ReviewDecision,
         },
     },
-    validation::{ValidationError, check_count, check_line},
-    wire::Revision,
+    validation::{ValidationError, check_bytes, check_count, check_line},
+    wire::{Revision, Sequence, UnixMillis},
 };
 use serde::{Deserialize, Serialize};
 
-/// Longest title or branch name of a [`PullRequestCardView`], in bytes.
+/// Longest title or branch name of a [`PullRequestCardView`], and longest plan task title, in
+/// bytes.
 pub const MAX_REF_LABEL_BYTES: usize = 256;
+/// The most references one question group may name, shown and unreadable together.
+pub const MAX_QUESTION_REFS: usize = 8;
+/// Longest lane or plan task id a question reference may name, in bytes.
+const MAX_LANE_ID_BYTES: usize = 128;
+const MAX_TASK_ID_BYTES: usize = 256;
 
 /// Why a reference could not be resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefUnavailableReason {
-    /// The report's lane thread has no such artifact or pull request.
+    /// The owning thread has no such artifact, pull request, report, task or run.
     NotFound,
-    /// The lane thread holds no active link to the pull request.
+    /// The owning thread holds no active link to the pull request.
     Unlinked,
     /// The caller may not read artifact metadata.
     Denied,
@@ -39,9 +49,26 @@ pub enum RefResolution {
     Artifact {
         metadata: ArtifactMetadata,
     },
-    /// The pull request of the lane thread's active link.
+    /// The pull request of the owning thread's active link.
     PullRequest {
         card: PullRequestCardView,
+    },
+    /// A report of a lane. Only a question reference names one.
+    LaneReport {
+        lane_thread: ThreadId,
+        status: LaneReportStatus,
+        summary: String,
+        created_at: UnixMillis,
+    },
+    /// A task of the conversation plan. Only a question reference names one.
+    PlanTask {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<PlanTaskStatus>,
+    },
+    /// The conversation thread of a run. Only a question reference names one.
+    Run {
+        thread: ThreadId,
     },
     Unavailable {
         reason: RefUnavailableReason,
@@ -133,16 +160,165 @@ impl ReportRefView {
                 let LaneReportRefView::PullRequest { repo, number } = &self.claim else {
                     return Err(inconsistent("a pull request for another kind of claim"));
                 };
-                let named = &card.pull_request;
-                if named.provider != "github"
-                    || named.host != "github.com"
-                    || named.repository != repo.trim().to_ascii_lowercase()
-                    || named.number != *number
-                {
+                if !card_matches(repo, *number, card) {
                     return Err(inconsistent("another pull request than the claim"));
                 }
                 card.validate()
             }
+            Some(
+                RefResolution::LaneReport { .. }
+                | RefResolution::PlanTask { .. }
+                | RefResolution::Run { .. },
+            ) => Err(inconsistent("not a resolution of a report reference")),
+        }
+    }
+}
+
+/// Whether `card` is the pull request `repo#number` names.
+fn card_matches(repo: &str, number: u64, card: &PullRequestCardView) -> bool {
+    let named = &card.pull_request;
+    named.provider == "github"
+        && named.host == "github.com"
+        && named.repository == repo.trim().to_ascii_lowercase()
+        && named.number == number
+}
+
+/// What a question group refers to, as it was asked. A claim says where to look and is not a
+/// permission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QuestionRefClaim {
+    LaneReport {
+        lane_id: String,
+        seq: Sequence,
+    },
+    Artifact {
+        id: String,
+    },
+    PullRequest {
+        repo: String,
+        #[serde(with = "crate::wire")]
+        number: u64,
+    },
+    PlanTask {
+        task_id: String,
+    },
+    Run {
+        run: RunId,
+    },
+}
+
+impl QuestionRefClaim {
+    /// The wire's rule for a claim: the identifier is well formed for its kind.
+    pub fn check(&self) -> Result<(), ValidationError> {
+        let malformed = |reason| ValidationError::OutOfRange {
+            field: "claim",
+            reason,
+        };
+        match self {
+            Self::LaneReport { lane_id, seq } => {
+                check_bytes("claim.lane_id", lane_id, MAX_LANE_ID_BYTES, false)?;
+                if !lane_id.is_ascii() || seq.0 == 0 {
+                    return Err(malformed("expected a lane id and a report from 1"));
+                }
+                Ok(())
+            }
+            Self::Artifact { id } => {
+                let valid = id.strip_prefix("artifact-").is_some_and(|hex| {
+                    hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+                if !valid {
+                    return Err(malformed("expected an artifact id"));
+                }
+                Ok(())
+            }
+            Self::PullRequest { repo, number } => {
+                if !is_repository(repo) || !(1..=u64::from(u32::MAX)).contains(number) {
+                    return Err(malformed("expected owner/name and a pull request number"));
+                }
+                Ok(())
+            }
+            Self::PlanTask { task_id } => {
+                check_line("claim.task_id", task_id, MAX_TASK_ID_BYTES, false)?;
+                if task_id.chars().any(char::is_whitespace) {
+                    return Err(malformed("a task id has no whitespace"));
+                }
+                Ok(())
+            }
+            Self::Run { .. } => Ok(()),
+        }
+    }
+}
+
+/// `owner/name` in GitHub's characters.
+fn is_repository(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    let owner_ok = !owner.is_empty()
+        && owner.len() <= 39
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let name_ok = !name.is_empty()
+        && name.len() <= 100
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    owner_ok && name_ok
+}
+
+/// Who added a question reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionRefOrigin {
+    /// Named by the agent that asked.
+    Lead,
+}
+
+/// One reference of a question group: what was claimed, and what it resolved to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionRefView {
+    pub claim: QuestionRefClaim,
+    pub origin: QuestionRefOrigin,
+    pub resolution: RefResolution,
+}
+
+impl QuestionRefView {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.claim.check()?;
+        let inconsistent = |reason| ValidationError::Inconsistent {
+            field: "resolution",
+            reason,
+        };
+        match (&self.claim, &self.resolution) {
+            (_, RefResolution::Unavailable { .. }) => Ok(()),
+            (QuestionRefClaim::Artifact { id }, RefResolution::Artifact { metadata }) => {
+                if metadata.reference.artifact_id != *id {
+                    return Err(inconsistent("another artifact than the claim"));
+                }
+                crate::namespaces::artifacts::metadata(metadata)
+            }
+            (
+                QuestionRefClaim::PullRequest { repo, number },
+                RefResolution::PullRequest { card },
+            ) => {
+                if !card_matches(repo, *number, card) {
+                    return Err(inconsistent("another pull request than the claim"));
+                }
+                card.validate()
+            }
+            (QuestionRefClaim::LaneReport { .. }, RefResolution::LaneReport { summary, .. }) => {
+                check_bytes("summary", summary, MAX_TITLE_BYTES, true)
+            }
+            (QuestionRefClaim::PlanTask { .. }, RefResolution::PlanTask { title, .. }) => {
+                check_line("title", title, MAX_REF_LABEL_BYTES, true)
+            }
+            (QuestionRefClaim::Run { .. }, RefResolution::Run { .. }) => Ok(()),
+            _ => Err(inconsistent("a resolution of another kind than the claim")),
         }
     }
 }
@@ -159,4 +335,18 @@ pub(crate) fn check_report_refs(
         MAX_LANE_REPORT_REFS,
     )?;
     refs.iter().try_for_each(ReportRefView::validate)
+}
+
+/// The references of one question group: those shown and those counted as unreadable stay within
+/// what a group may name.
+pub(crate) fn check_question_refs(
+    refs: &[QuestionRefView],
+    unreadable: u32,
+) -> Result<(), ValidationError> {
+    check_count(
+        "refs",
+        refs.len().saturating_add(unreadable as usize),
+        MAX_QUESTION_REFS,
+    )?;
+    refs.iter().try_for_each(QuestionRefView::validate)
 }

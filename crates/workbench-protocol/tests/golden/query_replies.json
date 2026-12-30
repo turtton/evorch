@@ -328,6 +328,88 @@
     "payload": {
       "payload": {
         "group": "qgroup-1",
+        "refs": [
+          {
+            "claim": {
+              "kind": "lane_report",
+              "lane_id": "lane-1",
+              "seq": "3"
+            },
+            "origin": "lead",
+            "resolution": {
+              "created_at": "1700000000000",
+              "lane_thread": "thread-2",
+              "state": "lane_report",
+              "status": "ready",
+              "summary": "Two environments exist"
+            }
+          },
+          {
+            "claim": {
+              "id": "artifact-0123456789abcdef0123456789abcdef",
+              "kind": "artifact"
+            },
+            "origin": "lead",
+            "resolution": {
+              "reason": "denied",
+              "state": "unavailable"
+            }
+          },
+          {
+            "claim": {
+              "kind": "pull_request",
+              "number": "9",
+              "repo": "turtton/evorch"
+            },
+            "origin": "lead",
+            "resolution": {
+              "card": {
+                "link_revision": "1",
+                "pull_request": {
+                  "host": "github.com",
+                  "number": "9",
+                  "provider": "github",
+                  "repository": "turtton/evorch"
+                }
+              },
+              "state": "pull_request"
+            }
+          },
+          {
+            "claim": {
+              "kind": "plan_task",
+              "task_id": "task-1"
+            },
+            "origin": "lead",
+            "resolution": {
+              "state": "plan_task",
+              "status": "in_progress",
+              "title": "Ship the release"
+            }
+          },
+          {
+            "claim": {
+              "kind": "plan_task",
+              "task_id": "task-2"
+            },
+            "origin": "lead",
+            "resolution": {
+              "state": "plan_task",
+              "title": "Announce it"
+            }
+          },
+          {
+            "claim": {
+              "kind": "run",
+              "run": "run-7"
+            },
+            "origin": "lead",
+            "resolution": {
+              "state": "run",
+              "thread": "thread-2"
+            }
+          }
+        ],
         "reports": [
           {
             "created_at": "1700000000000",
@@ -418,6 +500,7 @@
             "unreadable_refs": 1
           }
         ],
+        "unreadable_refs": 1,
         "unreadable_reports": 2
       },
       "type": "group_context"
@@ -459,6 +542,78 @@
             "group": {
               "id": "qgroup-1",
               "index": 0,
+              "size": 2,
+              "title": "Release plan"
+            },
+            "heading": "Proceed",
+            "id": "q-1",
+            "management_revision": "2",
+            "options": [
+              "yes",
+              "no"
+            ],
+            "raised_by": {
+              "actor": "agent",
+              "agent_run_id": "run-1",
+              "surface": "none"
+            },
+            "requester": {
+              "root_run": "run-root",
+              "run": "run-1",
+              "thread": "thr-1"
+            },
+            "revision": "5",
+            "routing_revision": "1",
+            "sequence": "1",
+            "target": {
+              "type": "user"
+            }
+          },
+          {
+            "blocking": true,
+            "body": "Proceed?",
+            "cancelled": true,
+            "group": {
+              "id": "qgroup-0",
+              "index": 0,
+              "size": 2,
+              "superseded_by": "qgroup-1",
+              "title": "Release plan"
+            },
+            "heading": "Proceed",
+            "id": "q-old",
+            "management_revision": "2",
+            "options": [
+              "yes",
+              "no"
+            ],
+            "raised_by": {
+              "actor": "agent",
+              "agent_run_id": "run-1",
+              "surface": "none"
+            },
+            "requester": {
+              "root_run": "run-root",
+              "run": "run-1",
+              "thread": "thr-1"
+            },
+            "revision": "5",
+            "routing_revision": "1",
+            "sequence": "1",
+            "target": {
+              "type": "user"
+            }
+          },
+          {
+            "blocking": true,
+            "body": "Proceed?",
+            "group": {
+              "id": "qgroup-1",
+              "index": 0,
+              "replaces": {
+                "asked_at": "1700000000000",
+                "group": "qgroup-0"
+              },
               "size": 2,
               "title": "Release plan"
             },

@@ -364,10 +364,111 @@ fn the_largest_question_context_the_mappers_can_build_fits_one_frame() {
             group: workbench_protocol::ids::QuestionGroupId::new("\"".repeat(128)).unwrap(),
             reports: vec![report; MAX_QUESTION_CONTEXT_REPORTS],
             unreadable_reports: u32::MAX,
+            refs: Vec::new(),
+            unreadable_refs: 0,
         };
         let reply = QuestionsReply::GroupContext(view);
         reply.validate(&WireLimits::default()).unwrap();
         let size = serde_json::to_vec(&reply).unwrap().len();
         assert!(size < DEFAULT_FRAME_BYTES as usize - 1024, "{size}");
     }
+}
+
+// Given: stored references of a lead's group to its own artifact, a managed lane's and another
+// conversation's / When: the group is read, then again with the lane's row unreadable / Then:
+// each is judged alone and only the lane's own becomes unreadable
+#[test]
+fn a_question_artifact_is_checked_against_its_scope_alone() {
+    let store = Store::new(&["lead", "other"]);
+    store
+        .storage
+        .handle()
+        .create_lane(storage::lanes::NewLane {
+            lane_id: "lane-1".into(),
+            thread_id: "l1".into(),
+            origin_thread_id: "lead".into(),
+            origin_run_id: "run".into(),
+            creation_key: "open".into(),
+            brief: storage::lanes::LaneBrief {
+                verification_requirements: Default::default(),
+                objective: "implement".into(),
+                inputs: vec![],
+                deliverables: vec![],
+                acceptance_criteria: vec!["verified".into()],
+                constraints: vec![],
+                workspace: Default::default(),
+                report_policy: storage::lanes::LanePolicy::Attached,
+            },
+            start_seed: "seed".into(),
+            project_id: Some("p".into()),
+            project_root: Some(store.dir.path().to_string_lossy().into_owned()),
+            title: None,
+            at_ns: 1,
+        })
+        .unwrap();
+    let id = |digit: char| format!("artifact-{}", digit.to_string().repeat(32));
+    for (digit, owner) in [('a', "lead"), ('b', "l1"), ('c', "other")] {
+        store.artifact(owner, &id(digit));
+    }
+    let sql = rusqlite::Connection::open(store.dir.path().join("refs.db")).unwrap();
+    // The rows alone: reading references needs no question.
+    sql.pragma_update(None, "foreign_keys", false).unwrap();
+    for (position, (digit, owner)) in [('a', "lead"), ('b', "l1"), ('c', "other")]
+        .into_iter()
+        .enumerate()
+    {
+        sql.execute(
+            "INSERT INTO user_question_refs(first_question_id,position,kind,target,origin) \
+             VALUES ('question-g-0',?1,'artifact',?2,'lead')",
+            rusqlite::params![
+                position,
+                serde_json::json!({"id": id(digit), "owner_thread": owner}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    let read = || {
+        let root = store.dir.path().to_path_buf();
+        let root_of = move |_: &ProjectId| Some(root.clone());
+        let mut request = RefRead {
+            collector: Collector::default(),
+            allowed: true,
+            root_of: &root_of,
+            hook: &None,
+        };
+        let refs = store
+            .db
+            .read_snapshot(|db| request.question_refs(db, "lead", "qgroup-g"))
+            .unwrap();
+        // What is left to phase 2 is an artifact the database admits.
+        let resolutions: Vec<_> = request
+            .collector
+            .into_entries()
+            .into_iter()
+            .map(|pending| match pending {
+                Pending::Done(resolution) => Some(resolution),
+                Pending::Artifact { .. } => None,
+            })
+            .map(|done| {
+                done.unwrap_or(RefResolution::Unavailable {
+                    reason: RefUnavailableReason::Unverified,
+                })
+            })
+            .collect();
+        refs.resolved(&resolutions)
+            .into_iter()
+            .map(|view| match view.resolution {
+                RefResolution::Unavailable { reason } => reason,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    use RefUnavailableReason::{NotFound, Unreadable, Unverified};
+    assert_eq!(read(), [Unverified, Unverified, NotFound]);
+    sql.execute(
+        "UPDATE lanes SET brief_json='[invalid' WHERE lane_id='lane-1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(read(), [Unverified, Unreadable, NotFound]);
 }

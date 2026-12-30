@@ -18,14 +18,14 @@ For running `cargo` commands inside the evorch sandbox (loading `LIBCLANG_PATH`,
 - Every Cargo sharing the pool must be `turtton.5` or newer: older GC can mistake an active host/sandbox symlink for a dangling link and delete it (fixed in [turtton/cargo v0.103.0-9-turtton.5](https://github.com/turtton/cargo/tree/v0.103.0-9-turtton.5)).
   - After updating the flake, re-enter the host dev shell and restart evorch from that shell.
   - The current floor is [`v0.103.0-9-turtton.9`](https://github.com/turtton/cargo/tree/v0.103.0-9-turtton.9): check `cargo -V` on the host and in the sandbox for `turtton/cargo 0.103.0-9-turtton.9` or newer.
-  - **Follow-up (not done yet):** move the `turtton-cargo` input to `v0.103.0-9-turtton.10` once it is released ([turtton/cargo#23](https://github.com/turtton/cargo/pull/23)). Until then the [`cargo nextest` protection](#tests-run-by-cargo-nextest) below is not in effect.
+  - **Follow-up (pending in a separate PR):** move the `turtton-cargo` input to `v0.103.0-9-turtton.10` ([turtton/cargo#23](https://github.com/turtton/cargo/pull/23), [#24](https://github.com/turtton/cargo/pull/24)). Until that evorch flake bump lands, the [`cargo nextest` protection](#tests-run-by-cargo-nextest) below is not in effect for evorch builds.
   - Once all pool users are updated, this GC race no longer requires `CARGO_BUILD_GC_ENABLED=false`, serialized builds, or a fallback to `nix develop .#upstream-cargo`. Adjust job counts for CPU/memory separately.
 - Concurrent builds sharing the pool can rarely stop with an error containing `retry the build` (`… changed after this build checked it …`): another build rebuilt a unit after this build had checked it. Since `turtton.8` Cargo stops instead of linking the rebuilt unit, and nothing was built from the outdated check. Run the same command again to recover.
 - The sandbox does not inherit `RUSTC_WRAPPER` or `sccache` settings. When needed, run `RUSTC_WRAPPER= cargo ...` explicitly; `sccache` configuration and server access are not implicitly shared.
 
 ### Early release of package locks (opt-in marker)
 
-Status (2026-12-27): the marker does not exist, so early release is **OFF**.
+Status (2026-12-28 06:57:53 UTC): the empty marker was created per the procedure, so early release is **ON**. The process check must use host-visible `ps` (a sandbox's `pgrep` cannot see host processes); one pre-existing `cargo-nextest` was still running for about 3 minutes when the marker was enabled.
 
 `~/.cargo/targets/.cargo-gc-early-release` switches `turtton.9` to early release. Each Cargo process reads it once at startup and keeps that mode until it exits.
 
@@ -40,21 +40,21 @@ Status (2026-12-27): the marker does not exist, so early release is **OFF**.
 2. Pause new Cargo launches (lane builds, terminals, editors) until step 5.
 3. Verify that **every launch path** reports `turtton/cargo 0.103.0-9-turtton.9,` in `cargo -V`: host shells and every sandbox, direnv and already-open dev shells, editors, `~/.cargo/bin`, the Nix profile, queued jobs, other projects using the pool, and **old worktrees**. `.agents/skills/sandbox-build/scripts/with-dev-env.sh cargo -V` picks the dev shell from that worktree's own flake, so an old worktree can still start an old Cargo.
    - Also run `stat -L -c '%d:%i' "${CARGO_HOME:-$HOME/.cargo}/targets"` on the host and in a sandbox of each pool access type (read-write: Worker and Reviewer; read-only: other roles). The same value means the shared pool. A different value is a private pool that the marker does not affect.
-4. Wait until every running Cargo has exited (`pgrep -a cargo` is empty), then `touch ~/.cargo/targets/.cargo-gc-early-release`.
+4. Wait until the host-visible process list shows that every running Cargo has exited, then `touch ~/.cargo/targets/.cargo-gc-early-release`.
 5. While still paused, run `test -e "${CARGO_HOME:-$HOME/.cargo}/targets/.cargo-gc-early-release"` on the host and in each sandbox that shares the pool, without starting Cargo. Lift the pause only if all of them see it; record the date, the paths checked and the `dev:ino` values here.
    - If any check fails or cannot be run: stay paused, remove the marker, confirm with `test ! -e` in the same places, then resume in OFF mode. Fix the cause before trying again.
 
 #### Disable
 
 1. Pause new Cargo launches.
-2. Wait until every Cargo running in ON mode has exited.
-3. Remove the marker and confirm with `test ! -e` on the host and in each sharing sandbox.
+2. Wait until the host-visible process list (`ps`) shows zero `cargo`, `rustc`, and `cargo-nextest` processes.
+3. Run `rm ~/.cargo/targets/.cargo-gc-early-release` and confirm with `test ! -e` on the host and in each sharing sandbox.
 4. Optionally revert the `turtton-cargo` input.
 5. Resume.
 
 #### Tests run by `cargo nextest`
 
-`cargo nextest` runs the tests after the building Cargo has exited. With `turtton.10` or newer, on Linux and in ON mode, the units of that build and its project build directory stay protected for a direct `cargo nextest run` and for `scripts/guard-cargo.sh run`:
+`cargo nextest` runs the tests after the building Cargo has exited. Fork version `v0.103.0-9-turtton.10` (turtton/cargo#23 and #24) keeps unit pins and the project lock for the whole nextest run. With `turtton.10` or newer, on Linux and in ON mode, the units of that build and its project build directory stay protected for a direct `cargo nextest run` and for `scripts/guard-cargo.sh run`:
 
 | Event | Protection |
 |---|---|
@@ -63,6 +63,8 @@ Status (2026-12-27): the marker does not exist, so early release is **OFF**.
 | the whole job (process group) is killed | released |
 | `kill -9` of nextest alone | released; tests it had started in their own process groups are unprotected |
 | only the pin holder process is killed | released while the run goes on (not supported) |
+
+If the pin holder cannot be started (for example, because `pidfd` or `close_range` is unavailable), the build continues with a warning, but the nextest run is not protected.
 
 - The guard lists and then `exec`s the run in one subshell. On Linux with the marker present it names that subshell in `CARGO_FORK_GC_PIN_OWNER`, on the `list` command only. Cargo alone decides whether to use it; `turtton.9` and stock cargo ignore it.
 - Never `export CARGO_FORK_GC_PIN_OWNER` in a shell: the units of every build would stay pinned while that shell lives.

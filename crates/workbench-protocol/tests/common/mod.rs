@@ -533,6 +533,28 @@ pub fn run_summary() -> RunSummary {
     }
 }
 
+/// A question whose group was replaced: cancelled, unanswered, and naming the replacement.
+fn superseded_question() -> QuestionView {
+    let mut view = question(QuestionTarget::User);
+    view.id = QuestionId::new("q-old").unwrap();
+    view.group.id = QuestionGroupId::new("qgroup-0").unwrap();
+    view.group.superseded_by = Some(QuestionGroupId::new("qgroup-1").unwrap());
+    view.answer = None;
+    view.cancelled = true;
+    view
+}
+
+/// A question of the group that replaced it.
+fn replacing_question() -> QuestionView {
+    let mut view = question(QuestionTarget::User);
+    view.group.replaces = Some(QuestionReplacement {
+        group: QuestionGroupId::new("qgroup-0").unwrap(),
+        asked_at: UnixMillis(1_700_000_000_000),
+    });
+    view.answer = None;
+    view
+}
+
 pub fn question(target: QuestionTarget) -> QuestionView {
     QuestionView {
         id: QuestionId::new("q-1").unwrap(),
@@ -550,6 +572,8 @@ pub fn question(target: QuestionTarget) -> QuestionView {
             title: "Release plan".into(),
             index: 0,
             size: 2,
+            superseded_by: None,
+            replaces: None,
         },
         heading: "Proceed".into(),
         body: "Proceed?".into(),
@@ -852,9 +876,11 @@ pub fn query_replies() -> Vec<QueryReply> {
                 output_end: 12,
             },
         )),
-        QueryReply::Questions(QuestionsReply::Questions(page(vec![question(
-            QuestionTarget::User,
-        )]))),
+        QueryReply::Questions(QuestionsReply::Questions(page(vec![
+            question(QuestionTarget::User),
+            superseded_question(),
+            replacing_question(),
+        ]))),
         QueryReply::Questions(QuestionsReply::GroupContext(QuestionGroupContextView {
             group: QuestionGroupId::new("qgroup-1").unwrap(),
             reports: vec![QuestionContextReport {
@@ -887,6 +913,31 @@ pub fn query_replies() -> Vec<QueryReply> {
                 unreadable_refs: 1,
             }],
             unreadable_reports: 2,
+            // Every kind of claim a question group makes and every resolution only it has.
+            refs: serde_json::from_value(serde_json::json!([
+                {"claim": {"kind": "lane_report", "lane_id": "lane-1", "seq": "3"}, "origin": "lead",
+                    "resolution": {"state": "lane_report", "lane_thread": "thread-2",
+                        "status": "ready", "summary": "Two environments exist",
+                        "created_at": "1700000000000"}},
+                {"claim": {"kind": "artifact", "id": "artifact-0123456789abcdef0123456789abcdef"},
+                    "origin": "lead",
+                    "resolution": {"state": "unavailable", "reason": "denied"}},
+                {"claim": {"kind": "pull_request", "repo": "turtton/evorch", "number": "9"},
+                    "origin": "lead",
+                    "resolution": {"state": "pull_request", "card": {
+                        "pull_request": {"provider": "github", "host": "github.com",
+                            "repository": "turtton/evorch", "number": "9"},
+                        "link_revision": "1"}}},
+                {"claim": {"kind": "plan_task", "task_id": "task-1"}, "origin": "lead",
+                    "resolution": {"state": "plan_task", "title": "Ship the release",
+                        "status": "in_progress"}},
+                {"claim": {"kind": "plan_task", "task_id": "task-2"}, "origin": "lead",
+                    "resolution": {"state": "plan_task", "title": "Announce it"}},
+                {"claim": {"kind": "run", "run": "run-7"}, "origin": "lead",
+                    "resolution": {"state": "run", "thread": "thread-2"}}
+            ]))
+            .unwrap(),
+            unreadable_refs: 1,
         })),
         QueryReply::Questions(QuestionsReply::LegacyPending(page(vec![
             LegacyPendingQuestionsEntry {

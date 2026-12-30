@@ -1,4 +1,4 @@
-//! Resolves the artifact and pull request references a lane report names.
+//! Resolves the references a lane report or a question group names.
 //!
 //! Phase 1 reads only the database, inside the request's read snapshot and under the host lock.
 //! Phase 2 reads artifact files and holds no lock, storage reader or runtime.
@@ -27,6 +27,9 @@ use crate::areas::lanes::report_ref_view;
 use crate::areas::pull_requests::{reference, review_view, state_view, verdict_view};
 use crate::queries::text;
 
+mod question;
+pub(crate) use question::QuestionRefs;
+
 /// Where a test can act in the middle of a resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefHookPoint {
@@ -36,6 +39,8 @@ pub enum RefHookPoint {
     BetweenPhases,
     /// Phase 2 is about to read an artifact's record.
     BeforeLoad,
+    /// Phase 1 is about to check the scope of a question's artifact.
+    ScopeLookup,
 }
 
 /// Set only by tests.
@@ -50,8 +55,27 @@ pub(crate) fn run_hook(hook: &RefHook, point: RefHookPoint) {
 /// What a reference names, within the thread that claims it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RefTarget {
-    Artifact { id: String },
-    PullRequest { key: PullRequestKey },
+    Artifact {
+        id: String,
+    },
+    PullRequest {
+        key: PullRequestKey,
+    },
+    /// The one link a question was asked with; a later link of the same pull request is not it.
+    DirectPullRequest {
+        key: PullRequestKey,
+        link_id: u64,
+    },
+    LaneReport {
+        lane_id: String,
+        seq: u64,
+    },
+    PlanTask {
+        task_id: String,
+    },
+    Run {
+        run_id: String,
+    },
 }
 
 /// The thread a reference belongs to, and where the projects are.
@@ -140,24 +164,61 @@ fn look_up(
                 _ => unavailable(RefUnavailableReason::NotFound),
             }
         }
-        RefTarget::PullRequest { key } => {
-            let wanted = RefTargetKey::PullRequest { key: key.clone() };
-            match db.ref_target(scope.owner, &wanted)? {
-                Ok(RefTargetFacts::PullRequest { link }) => {
-                    run_hook(hook, RefHookPoint::AfterLinkRead);
-                    let snapshot = db.pull_request_snapshot(key)?;
-                    let card = card(&link, snapshot.as_ref());
-                    if card.validate().is_ok() {
-                        Pending::Done(RefResolution::PullRequest { card })
-                    } else {
-                        tracing::warn!("a stored pull request cannot be shown");
-                        unavailable(RefUnavailableReason::Unreadable)
-                    }
-                }
-                Err(RefTargetMiss::NotLinked) => unavailable(RefUnavailableReason::Unlinked),
-                _ => unavailable(RefUnavailableReason::NotFound),
+        RefTarget::PullRequest { key } => pull_request(db, scope, key, None, hook)?,
+        RefTarget::DirectPullRequest { key, link_id } => {
+            pull_request(db, scope, key, Some(*link_id), hook)?
+        }
+        RefTarget::LaneReport { lane_id, seq } => question::named_target(
+            db,
+            scope.owner,
+            &RefTargetKey::LaneReport {
+                lane_id: lane_id.clone(),
+                seq: *seq,
+            },
+        )?,
+        RefTarget::PlanTask { task_id } => question::named_target(
+            db,
+            scope.owner,
+            &RefTargetKey::PlanTask {
+                task_id: task_id.clone(),
+            },
+        )?,
+        RefTarget::Run { run_id } => question::named_target(
+            db,
+            scope.owner,
+            &RefTargetKey::Run {
+                run_id: run_id.clone(),
+            },
+        )?,
+    })
+}
+
+/// The owner's active link to `key`; with `pin`, only that link.
+fn pull_request(
+    db: &Database,
+    scope: &RefScope<'_>,
+    key: &PullRequestKey,
+    pin: Option<u64>,
+    hook: &RefHook,
+) -> Result<Pending, StorageError> {
+    let wanted = RefTargetKey::PullRequest { key: key.clone() };
+    Ok(match db.ref_target(scope.owner, &wanted)? {
+        Ok(RefTargetFacts::PullRequest { link }) => {
+            if pin.is_some_and(|pinned| pinned != link.link_id) {
+                return Ok(unavailable(RefUnavailableReason::Unlinked));
+            }
+            run_hook(hook, RefHookPoint::AfterLinkRead);
+            let snapshot = db.pull_request_snapshot(key)?;
+            let card = card(&link, snapshot.as_ref());
+            if card.validate().is_ok() {
+                Pending::Done(RefResolution::PullRequest { card })
+            } else {
+                tracing::warn!("a stored pull request cannot be shown");
+                unavailable(RefUnavailableReason::Unreadable)
             }
         }
+        Err(RefTargetMiss::NotLinked) => unavailable(RefUnavailableReason::Unlinked),
+        _ => unavailable(RefUnavailableReason::NotFound),
     })
 }
 

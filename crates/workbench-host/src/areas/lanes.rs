@@ -402,7 +402,7 @@ fn management_policy(policy: LanePolicy) -> LaneManagementPolicy {
     }
 }
 
-fn report_status(status: LaneStatus) -> LaneReportStatus {
+pub(crate) fn report_status(status: LaneStatus) -> LaneReportStatus {
     match status {
         LaneStatus::Working => LaneReportStatus::Working,
         LaneStatus::Waiting => LaneReportStatus::Waiting,

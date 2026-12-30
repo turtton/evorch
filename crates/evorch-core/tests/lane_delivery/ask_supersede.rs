@@ -9,7 +9,7 @@ const OTHER_LEAD: &str = "other-lead";
 
 impl Core {
     /// Makes `run` call `name` once and returns what the call returned, failed or not.
-    async fn attempt(
+    pub(super) async fn attempt(
         &mut self,
         run: RunId,
         call_id: &str,
@@ -26,7 +26,7 @@ impl Core {
     }
 
     /// Sends `text` to `thread` the way a client does; returns the run that took it.
-    fn say(&self, thread: &str, submission: &str, text: &str) -> RunId {
+    pub(super) fn say(&self, thread: &str, submission: &str, text: &str) -> RunId {
         let ReplyPayload::Command(reply) = self.request(
             submission,
             RequestBody::Command(Command::Conversation(ConversationCommand::SendChat(
@@ -49,7 +49,7 @@ impl Core {
         reply.run_id.unwrap().as_str().parse().unwrap()
     }
 
-    fn stored_group(&self, group_id: &str) -> Vec<event_bus::UserQuestion> {
+    pub(super) fn stored_group(&self, group_id: &str) -> Vec<event_bus::UserQuestion> {
         self.boot
             .runtime
             .user_question_group(group_id)
@@ -57,12 +57,16 @@ impl Core {
             .unwrap()
     }
 
-    fn database(&self) -> storage::Database {
+    pub(super) fn database(&self) -> storage::Database {
         storage::Database::open(&self.boot.composition.storage).unwrap()
     }
 
     /// The person answers every question of `group` in `thread`.
-    fn answer_from_host(&self, thread: &str, group: &[event_bus::UserQuestion]) -> ReplyResult {
+    pub(super) fn answer_from_host(
+        &self,
+        thread: &str,
+        group: &[event_bus::UserQuestion],
+    ) -> ReplyResult {
         let answers = group
             .iter()
             .map(|question| QuestionGroupAnswer {
@@ -91,7 +95,7 @@ impl Core {
     }
 
     /// Adds one task to the plan of `run`'s conversation and returns its ID.
-    async fn planned_task(&mut self, run: RunId, call_id: &str) -> String {
+    pub(super) async fn planned_task(&mut self, run: RunId, call_id: &str) -> String {
         let output = self
             .call(
                 run,
@@ -107,7 +111,7 @@ impl Core {
     }
 }
 
-fn one_question(body: &str, refs: Option<&Value>, supersedes: Option<&str>) -> Value {
+pub(super) fn one_question(body: &str, refs: Option<&Value>, supersedes: Option<&str>) -> Value {
     let mut input = json!({"title": "Scope", "questions": [
         {"heading": "Scope", "body": body, "blocking": false}
     ]});
@@ -120,13 +124,13 @@ fn one_question(body: &str, refs: Option<&Value>, supersedes: Option<&str>) -> V
     input
 }
 
-fn group_of(output: &str) -> String {
+pub(super) fn group_of(output: &str) -> String {
     let value: Value = serde_json::from_str(output).unwrap();
     value["group_id"].as_str().unwrap().to_owned()
 }
 
 /// `output` with the IDs of its group replaced by fixed words.
-fn without_ids(core: &Core, output: &str) -> String {
+pub(super) fn without_ids(core: &Core, output: &str) -> String {
     let group = core.stored_group(&group_of(output));
     let mut text = output.replace(&group[0].group_id, "<group>");
     for question in &group {
@@ -135,28 +139,28 @@ fn without_ids(core: &Core, output: &str) -> String {
     text
 }
 
-fn artifact(id: &str) -> Value {
+pub(super) fn artifact(id: &str) -> Value {
     json!({"kind": "artifact", "id": id})
 }
 
-fn report(lane: &runtime::lanes::LaneOpened, seq: u64) -> Value {
+pub(super) fn report(lane: &runtime::lanes::LaneOpened, seq: u64) -> Value {
     json!({"kind": "lane_report", "lane_id": lane.lane_id, "seq": seq})
 }
 
-fn pull_request(number: u64) -> Value {
+pub(super) fn pull_request(number: u64) -> Value {
     json!({"kind": "pull_request", "repo": "owner/repo", "number": number})
 }
 
-fn run(run: RunId) -> Value {
+pub(super) fn run(run: RunId) -> Value {
     json!({"kind": "run", "run_id": run.to_string()})
 }
 
-fn task(id: &str) -> Value {
+pub(super) fn task(id: &str) -> Value {
     json!({"kind": "plan_task", "task_id": id})
 }
 
 impl World {
-    fn report_seq(&self, lane_id: &str) -> u64 {
+    pub(super) fn report_seq(&self, lane_id: &str) -> u64 {
         self.core.lane_detail(lane_id).latest_report.unwrap().seq.0
     }
 }

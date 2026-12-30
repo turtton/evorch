@@ -303,6 +303,8 @@ pub fn answered_question(answer: String) -> QuestionView {
             title: "Release".into(),
             index: 0,
             size: 1,
+            superseded_by: None,
+            replaces: None,
         },
         heading: "Proceed".into(),
         body: "Proceed?".into(),

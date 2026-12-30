@@ -26,19 +26,20 @@ const INTACT: [&str; 8] = [
     "-",
 ];
 
-fn shape(refs: &[ReportRefView]) -> Vec<String> {
+pub(super) fn shape(refs: &[ReportRefView]) -> Vec<String> {
     refs.iter()
         .map(|reference| match &reference.resolution {
             None => "-".into(),
             Some(RefResolution::Artifact { metadata }) => metadata.media_type.clone(),
             Some(RefResolution::PullRequest { card }) => format!("#{}", card.pull_request.number),
             Some(RefResolution::Unavailable { reason }) => format!("{reason:?}"),
+            Some(other) => format!("{other:?}"),
         })
         .collect()
 }
 
 /// [`INTACT`] with the given places changed.
-fn intact_but(changed: &[(usize, &str)]) -> Vec<String> {
+pub(super) fn intact_but(changed: &[(usize, &str)]) -> Vec<String> {
     let mut expected = INTACT.map(str::to_owned).to_vec();
     for (at, value) in changed {
         expected[*at] = (*value).into();
@@ -46,7 +47,7 @@ fn intact_but(changed: &[(usize, &str)]) -> Vec<String> {
     expected
 }
 
-fn latest(detail: &LaneDetail) -> &[ReportRefView] {
+pub(super) fn latest(detail: &LaneDetail) -> &[ReportRefView] {
     &detail.latest_report.as_ref().unwrap().artifact_refs
 }
 
@@ -57,7 +58,7 @@ fn card(refs: &[ReportRefView], at: usize) -> &PullRequestCardView {
     }
 }
 
-fn detail_of(reply: ReplyResult) -> LaneDetail {
+pub(super) fn detail_of(reply: ReplyResult) -> LaneDetail {
     match reply {
         ReplyResult::Success(ReplyPayload::Query(QueryReply::Lanes(LanesReply::Lane(detail)))) => {
             *detail
@@ -66,7 +67,7 @@ fn detail_of(reply: ReplyResult) -> LaneDetail {
     }
 }
 
-fn view_of(reply: ReplyResult) -> QuestionGroupContextView {
+pub(super) fn view_of(reply: ReplyResult) -> QuestionGroupContextView {
     match reply {
         ReplyResult::Success(ReplyPayload::Query(QueryReply::Questions(
             QuestionsReply::GroupContext(view),
@@ -86,7 +87,7 @@ fn assert_not_found(reply: ReplyResult) {
 
 /// Runs `body` on a connection of its own while the single writer is paused, so that breaking a
 /// row never takes the write lock from under what the runs are saving at the same time.
-fn while_paused<T>(
+pub(super) fn while_paused<T>(
     writer: &storage::StorageHandle,
     database: &std::path::Path,
     body: impl FnOnce(&rusqlite::Connection) -> T,
@@ -100,13 +101,13 @@ fn while_paused<T>(
     result
 }
 
-fn lane_query(lane_id: &str) -> Query {
+pub(super) fn lane_query(lane_id: &str) -> Query {
     Query::Lanes(LanesQuery::GetLane {
         lane_id: workbench_protocol::lane_attention::LaneId::new(lane_id).unwrap(),
     })
 }
 
-fn context_query(thread: &str, group_id: &str) -> Query {
+pub(super) fn context_query(thread: &str, group_id: &str) -> Query {
     Query::Questions(QuestionsQuery::GetQuestionGroupContext(
         QuestionGroupContextQuery {
             thread: ThreadId::new(thread).unwrap(),
@@ -116,28 +117,28 @@ fn context_query(thread: &str, group_id: &str) -> Query {
 }
 
 impl World {
-    fn config_dir(&self) -> PathBuf {
+    pub(super) fn config_dir(&self) -> PathBuf {
         self.core._dir.path().canonicalize().unwrap()
     }
 
-    fn database_path(&self) -> PathBuf {
+    pub(super) fn database_path(&self) -> PathBuf {
         self.config_dir().join("evorch-events.db")
     }
 
-    fn database(&self) -> rusqlite::Connection {
+    pub(super) fn database(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(self.database_path()).unwrap()
     }
 
     /// Changes rows while the core's writer is paused; see [`while_paused`].
-    fn broken<T>(&self, body: impl FnOnce(&rusqlite::Connection) -> T) -> T {
+    pub(super) fn broken<T>(&self, body: impl FnOnce(&rusqlite::Connection) -> T) -> T {
         while_paused(self.core.boot.storage_writer(), &self.database_path(), body)
     }
 
-    fn execute(&self, sql: &str, params: impl rusqlite::Params) {
+    pub(super) fn execute(&self, sql: &str, params: impl rusqlite::Params) {
         self.broken(|db| assert!(db.execute(sql, params).unwrap() > 0, "{sql}"));
     }
 
-    async fn detail(&self) -> LaneDetail {
+    pub(super) async fn detail(&self) -> LaneDetail {
         detail_of(self.core.lane_read(&self.l1.lane_id).await)
     }
 
@@ -145,11 +146,11 @@ impl World {
         shape(latest(&self.detail().await))
     }
 
-    async fn context(&self, thread: &str, group_id: &str) -> QuestionGroupContextView {
+    pub(super) async fn context(&self, thread: &str, group_id: &str) -> QuestionGroupContextView {
         view_of(self.core.context_read(thread, group_id).await)
     }
 
-    fn manage(&self, operation: &str, revision: Revision, action: LaneManagementAction) {
+    pub(super) fn manage(&self, operation: &str, revision: Revision, action: LaneManagementAction) {
         let lane_id = workbench_protocol::lane_attention::LaneId::new(&self.l1.lane_id).unwrap();
         let family_revision = matches!(action, LaneManagementAction::Reattach { .. }).then(|| {
             let QueryReply::Lanes(LanesReply::LaneManagement(state)) = self.core.query(
@@ -188,7 +189,7 @@ impl World {
     }
 
     /// L1's root asks and its lead hands the question to the person.
-    async fn routed_question(&mut self) -> event_bus::UserQuestion {
+    pub(super) async fn routed_question(&mut self) -> event_bus::UserQuestion {
         let asked = self.ask(self.l1.root_run_id, "routed", "Routed?").await;
         self.core
             .call(
@@ -233,7 +234,7 @@ impl World {
     }
 
     /// The person unlinks `owner/repo#number` from L1; returns once the link has ended.
-    async fn unlink(&mut self, operation: &str, number: u64) {
+    pub(super) async fn unlink(&mut self, operation: &str, number: u64) {
         let thread = self.l1.thread_id.clone();
         let active = |core: &Core| {
             let PullRequestsReply::Thread(view) = core.pull_requests(&thread) else {
@@ -269,13 +270,13 @@ impl World {
         }
     }
 
-    async fn link_l1(&mut self, answer: FetchedPullRequest) {
+    pub(super) async fn link_l1(&mut self, answer: FetchedPullRequest) {
         let thread = self.l1.thread_id.clone();
         self.core.link(&self.source, &thread, answer).await;
     }
 
     /// Counts the artifact records read from now on.
-    fn count_loads(&self) -> Arc<AtomicUsize> {
+    pub(super) fn count_loads(&self) -> Arc<AtomicUsize> {
         let loads = Arc::new(AtomicUsize::new(0));
         let counted = loads.clone();
         self.core
@@ -291,7 +292,7 @@ impl World {
         loads
     }
 
-    async fn shutdown(self) {
+    pub(super) async fn shutdown(self) {
         let World { mut core, .. } = self;
         core.boot.shutdown().await.unwrap();
     }

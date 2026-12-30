@@ -92,6 +92,14 @@ pub(super) fn report_refs(
                 }
                 ui.add(Label::new(muted(facts.join(" · "))).wrap());
             }
+            // A report reference never resolves to these; the wire refuses it.
+            Some(
+                RefResolution::LaneReport { .. }
+                | RefResolution::PlanTask { .. }
+                | RefResolution::Run { .. },
+            ) => {
+                ui.add(Label::new(muted(claim_text(&item.claim))).wrap());
+            }
             Some(RefResolution::Unavailable { reason }) => {
                 let kind = match item.claim {
                     LaneReportRefView::PullRequest { .. } => "Pull request",
