@@ -71,6 +71,20 @@ pub enum AutoDestroyScope {
     Install,
 }
 
+/// Why no destroy of the environment of a closed lane is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unrecorded {
+    /// The lane was closed before the restore: a destroy may have been sent and its record
+    /// lost, so none is sent automatically.
+    ClosedBeforeRestore,
+    /// A destroy record that cannot be read halts the automatic destroys.
+    AutoDestroyHalted,
+    /// No create or fork of the lane is known to have taken effect.
+    CreateUnproven,
+    /// The storage failed the record; the next reconcile tries again.
+    RecordFailed,
+}
+
 /// Something in the ledger that limits what may be done, to be shown while it is there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Condition {
@@ -101,4 +115,15 @@ pub enum Condition {
     },
     /// A waiver was committed and the cap refused it.
     WaiverNotApplied { id: ObligationId },
+    /// The environment of a closed lane may be there and no destroy of it is recorded.
+    DestroyUnrecorded {
+        thread: ThreadKey,
+        incarnation: u32,
+        env: EnvKey,
+        cause: Unrecorded,
+    },
+    /// The storage failed to record what a destroy did; every reconcile retries it.
+    DestroyOutcomePending { op_id: u64, env: EnvKey },
+    /// The ledger refused the record of what a destroy did for good.
+    DestroyOutcomeRefused { op_id: u64, env: EnvKey },
 }

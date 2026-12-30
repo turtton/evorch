@@ -1,5 +1,5 @@
-//! Every create and wake reaches the provider under the start record committed for that very
-//! call (S29 and S30).
+//! Every create, wake and destroy reaches the provider under the record committed for that
+//! very call (S29 and S30, T31 and T32).
 //!
 //! The probe takes the operation ID from the task local of the call, inside its task, and
 //! reads that row from another connection. Counting rows would not do: a surplus row would
@@ -17,15 +17,18 @@ use cloud::{
     SpendLimit, UsageQuery, UsageReport,
 };
 use rusqlite::{Connection, OptionalExtension as _};
-use storage::cloud_ledger::{ProviderTag, StartKindTag};
+use storage::cloud_ledger::{
+    DestroyOrigin, DestroyTarget, NewCloudDestroy, ProviderTag, StartKindTag, WaiverProvenance,
+    WaiverSurface,
+};
 
 use super::support::*;
-use crate::control::actor::START_OP;
+use crate::control::actor::{DESTROY_OP, START_OP, SessionRetire as _};
 
-fn start_ops(db: &PathBuf) -> BTreeSet<i64> {
+fn ops(db: &PathBuf, table: &str) -> BTreeSet<i64> {
     Connection::open(db)
         .unwrap()
-        .prepare("SELECT op_id FROM cloud_start_ops")
+        .prepare(&format!("SELECT op_id FROM {table}"))
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -41,6 +44,10 @@ struct Probe {
     used: Mutex<BTreeSet<i64>>,
     checks: AtomicUsize,
     violations: Mutex<Vec<&'static str>>,
+    /// The same two for destroys, which are numbered on their own.
+    destroy_baseline: BTreeSet<i64>,
+    destroys_used: Mutex<BTreeSet<i64>>,
+    retired: Arc<Retired>,
 }
 
 impl Probe {
@@ -48,11 +55,14 @@ impl Probe {
         let db = fixture.db_path();
         Arc::new(Self {
             inner: fixture.provider.clone(),
-            baseline: start_ops(&db),
+            baseline: ops(&db, "cloud_start_ops"),
+            destroy_baseline: ops(&db, "cloud_destroy_ops"),
             db,
             used: Mutex::default(),
             checks: AtomicUsize::new(0),
             violations: Mutex::default(),
+            destroys_used: Mutex::default(),
+            retired: fixture.retired.clone(),
         })
     }
 
@@ -91,6 +101,41 @@ impl Probe {
         .unwrap();
         if row != Some((kind.to_owned(), env.to_owned())) {
             self.violated("no committed row of this call");
+        }
+    }
+
+    /// A destroy is sent under its own committed record, after the sessions of the
+    /// incarnation were closed.
+    async fn check_destroy(&self, env: &str) {
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        let Ok(op) = DESTROY_OP.try_with(|op| i64::try_from(*op).unwrap()) else {
+            return self.violated("no destroy");
+        };
+        if self.destroy_baseline.contains(&op) {
+            return self.violated("a destroy of before");
+        }
+        if !self.destroys_used.lock().unwrap().insert(op) {
+            return self.violated("a used destroy");
+        }
+        let db = self.db.clone();
+        let row: Option<String> = tokio::task::spawn_blocking(move || {
+            Connection::open(db)
+                .unwrap()
+                .query_row(
+                    "SELECT env_name FROM cloud_destroy_ops WHERE op_id=?1",
+                    [op],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        if row.as_deref() != Some(env) {
+            return self.violated("no committed row of this call");
+        }
+        if !self.retired.calls().contains(&(env.to_owned(), 1)) {
+            self.violated("sessions still open");
         }
     }
 }
@@ -136,6 +181,7 @@ impl CloudProvider for Probe {
     }
 
     async fn destroy(&self, env: &EnvironmentId) -> Result<(), CloudError> {
+        self.check_destroy(env.as_str()).await;
         self.inner.destroy(env).await
     }
 
@@ -219,5 +265,84 @@ async fn a_surplus_row_does_not_hide_a_missing_record() {
     assert_eq!(
         probe.violations(),
         ["a start of before", "no start", "a used start"]
+    );
+}
+
+// T11 and T31, R7
+// Given: two lanes that own environments, the destroy of one failing before it reaches the
+// provider
+// When: both are closed and every destroy passes the probe
+// Then: each is made under its own committed record, with the sessions closed before it
+#[tokio::test(flavor = "multi_thread")]
+async fn each_destroy_call_has_its_own_new_record() {
+    let fixture = Fixture::new();
+    fixture.own(1).await;
+    fixture.own(2).await;
+    let probe = Probe::new(&fixture);
+    let control = fixture.spawn_with(probe.clone(), 8);
+    control.reconcile().await.unwrap();
+    fixture.provider.inject(
+        Op::Destroy,
+        When::Before,
+        CloudError::Unreachable { op: Op::Destroy },
+    );
+
+    fixture.close_lane(1);
+    fixture.close_lane(2);
+    control.reconcile().await.unwrap();
+    control.destroys_settled(2).await;
+
+    assert_eq!(probe.violations(), Vec::<&str>::new());
+    assert_eq!(probe.checks.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.provider.count(Op::Destroy), 2);
+}
+
+/// A human's destroy of the environment of a lane, recorded and never sent.
+fn record_destroy(fixture: &Fixture, lane: u32) -> u64 {
+    let destroy = NewCloudDestroy {
+        target: DestroyTarget::Lane {
+            thread_id: thread(lane),
+            incarnation: 1,
+        },
+        origin: DestroyOrigin::Human(WaiverProvenance {
+            surface: WaiverSurface::Cli,
+            client_id: "client".into(),
+        }),
+        epoch: fixture.epoch(),
+        at_ns: 5,
+    };
+    let recorded = fixture.store.record_cloud_destroy(destroy).unwrap();
+    recorded.unwrap().op_id
+}
+
+// T32, R7
+// Given: a destroy that was recorded and never sent
+// When: calls are made under it, under no record, under a record used already and under the
+// record of another environment
+// Then: each of the four is a violation
+#[tokio::test(flavor = "multi_thread")]
+async fn a_surplus_destroy_row_does_not_hide_a_missing_record() {
+    let fixture = Fixture::new();
+    fixture.own(1).await;
+    let surplus = record_destroy(&fixture, 1);
+    let probe = Probe::new(&fixture);
+    fixture.retired.close(&id(1), 1);
+
+    let _ = DESTROY_OP.scope(surplus, probe.destroy(&id(1))).await;
+    let _ = probe.destroy(&id(1)).await;
+    let new = record_destroy(&fixture, 1);
+    let _ = DESTROY_OP.scope(new, probe.destroy(&id(1))).await;
+    let _ = DESTROY_OP.scope(new, probe.destroy(&id(1))).await;
+    let other = record_destroy(&fixture, 1);
+    let _ = DESTROY_OP.scope(other, probe.destroy(&id(2))).await;
+
+    assert_eq!(
+        probe.violations(),
+        [
+            "a destroy of before",
+            "no destroy",
+            "a used destroy",
+            "no committed row of this call"
+        ]
     );
 }

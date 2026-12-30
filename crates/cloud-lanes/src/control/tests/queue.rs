@@ -73,7 +73,7 @@ async fn an_unknown_start_stays_until_waived() {
 // S24 (i), R2
 // Given: a closed lane
 // When: it is opened
-// Then: nothing is sent
+// Then: no start is sent and its environment is destroyed
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_lane_never_starts() {
     let fixture = Fixture::new();
@@ -86,12 +86,15 @@ async fn a_closed_lane_never_starts() {
     assert_eq!(fixture.provider.count(Op::Create), 0);
     assert_eq!(fixture.provider.count(Op::Wake), 0);
     assert!(idle(&control.snapshot().await.unwrap()));
+    control.destroys_settled(1).await;
+    assert_eq!(fixture.provider.count(Op::Destroy), 1);
 }
 
 // S24 (ii), R2
 // Given: a lane that waits for a slot
 // When: it is closed and a slot then frees up, or a reconcile reads the close
-// Then: it is answered as closed and holds nothing
+// Then: it is answered as closed, holds nothing and its environment is destroyed, also when
+// the close was found while a grant was delivered and no further message arrives
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lane_closed_while_waiting_is_withdrawn() {
     for reconciled in [false, true] {
@@ -112,7 +115,9 @@ async fn a_lane_closed_while_waiting_is_withdrawn() {
         }
 
         assert_eq!(queued.await, Err(ControlRefusal::Closed));
+        control.destroys_settled(1).await;
         assert!(idle(&control.snapshot().await.unwrap()));
+        assert_eq!(fixture.provider.count(Op::Destroy), 1);
         assert_eq!(fixture.provider.count(Op::Wake), 0);
         assert_eq!(fixture.rows("cloud_start_ops WHERE kind='wake'"), 0);
     }
@@ -218,8 +223,13 @@ async fn an_immediate_grant_is_rechecked() {
     assert_eq!(fixture.rows("cloud_start_ops WHERE kind='wake'"), 0);
     let snapshot = control.snapshot().await.unwrap();
     assert!(idle(&snapshot));
-    assert_eq!(state(&snapshot, 1), Ownership::Closed);
+    assert_eq!(
+        state(&snapshot, 1),
+        Ownership::Ended(EndedBy::DestroyRecorded)
+    );
     assert_eq!(fixture.retired.calls(), [(name(1), 1)]);
+    control.destroys_settled(1).await;
+    assert_eq!(fixture.provider.count(Op::Destroy), 1);
 }
 
 // S27 (i), M2

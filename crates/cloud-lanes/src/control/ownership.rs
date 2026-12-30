@@ -93,6 +93,9 @@ pub struct LaneEnvironment {
     /// `None` when the binding of the thread cannot be read.
     pub project: Option<ProjectKey>,
     pub state: Ownership,
+    /// What the creates and forks of the incarnation alone show: [`Ownership::Owned`],
+    /// [`Ownership::Unproven`] or [`Ownership::Unestablished`]. A close leaves it as it is.
+    pub created: Ownership,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -173,6 +176,7 @@ pub fn derive(
                 env,
                 project: binding.map(|binding| ProjectKey(binding.project_key.clone())),
                 state,
+                created: Ownership::Unestablished,
             },
         );
     }
@@ -244,12 +248,14 @@ fn apply_creates(table: &mut OwnershipTable, ledger: &CloudLedger) {
         if let StartRead::Readable(start) = read
             && matches!(start.kind, StartKindTag::Create | StartKindTag::Fork)
         {
-            add(
-                table,
-                (&start.thread_id, start.incarnation),
-                (start.provider, &start.env_name),
-                Ownership::of_create(resolved.get(&start.op_id).copied()),
-            );
+            let shown = Ownership::of_create(resolved.get(&start.op_id).copied());
+            let key = (ThreadKey(start.thread_id.clone()), start.incarnation);
+            if let Some(entry) = table.incarnations.get_mut(&key)
+                && env_key(start.provider, &start.env_name).as_ref() == Some(&entry.env)
+            {
+                entry.state = entry.state.with(shown);
+                entry.created = entry.created.with(shown);
+            }
         }
     }
 }

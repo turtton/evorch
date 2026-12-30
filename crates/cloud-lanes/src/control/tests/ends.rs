@@ -228,8 +228,8 @@ async fn a_refused_end_write_quarantines_and_is_not_retried() {
 // R2
 // Given: two owned lanes, one closed before a reconcile and one before a sleep
 // When: the closes are seen, and seen again after a restart
-// Then: each lane is closed to requests, its sessions are closed once per actor and no end is
-// recorded for it
+// Then: each lane is closed to requests, its sessions are closed once per actor, its
+// environment is destroyed once and no end is recorded for it
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_lane_is_retired_once() {
     let fixture = Fixture::new();
@@ -246,9 +246,11 @@ async fn a_closed_lane_is_retired_once() {
     control.reconcile().await.unwrap();
     assert_eq!(control.sleep(thread(1)).await, Err(ControlRefusal::Closed));
     assert_eq!(fixture.retired.calls(), [(name(1), 1), (name(2), 1)]);
+    control.destroys_settled(2).await;
     let snapshot = control.snapshot().await.unwrap();
-    assert_eq!(state(&snapshot, 1), Ownership::Closed);
-    assert_eq!(state(&snapshot, 2), Ownership::Closed);
+    let destroyed = Ownership::Ended(EndedBy::DestroyRecorded);
+    assert_eq!(state(&snapshot, 1), destroyed);
+    assert_eq!(state(&snapshot, 2), destroyed);
     control.stop().await;
 
     let next = fixture.open().await;
@@ -258,6 +260,7 @@ async fn a_closed_lane_is_retired_once() {
         [(name(1), 1), (name(2), 1), (name(1), 1), (name(2), 1)]
     );
     assert_eq!(fixture.provider.count(Op::Sleep), 0);
+    assert_eq!(fixture.provider.count(Op::Destroy), 2);
     assert_eq!(fixture.rows("cloud_env_ends"), 0);
 }
 

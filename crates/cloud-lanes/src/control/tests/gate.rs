@@ -235,6 +235,7 @@ async fn another_providers_lane_is_left_alone() {
     control.reconcile().await.unwrap();
 
     assert_eq!(fixture.provider.count(Op::Sleep), 0);
+    assert_eq!(fixture.provider.count(Op::Destroy), 0);
     assert_eq!(fixture.retired.calls(), []);
     let snapshot = control.snapshot().await.unwrap();
     assert!(
