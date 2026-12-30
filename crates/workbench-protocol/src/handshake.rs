@@ -189,7 +189,10 @@ impl ProtocolVersion {
     /// `RefResolution`, and `unreadable_refs`; an earlier peer cannot decode them (it denies unknown fields).
     /// Version 78 adds `SnapshotView::diff_totals` and `PullRequestCardView::diff_totals` (`DiffTotalsView`),
     /// which an earlier peer cannot decode (it denies unknown fields).
-    pub const CURRENT: Self = Self(78);
+    /// Version 79 adds `QuestionGroupContextView::refs`/`unreadable_refs` (`QuestionRefView`, `QuestionRefClaim`,
+    /// `QuestionRefOrigin`), the `RefResolution` variants `lane_report`, `plan_task`, `run`, and
+    /// `QuestionGroupInfo::superseded_by`/`replaces`; an earlier peer cannot decode them (it denies unknown fields).
+    pub const CURRENT: Self = Self(79);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

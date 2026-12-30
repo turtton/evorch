@@ -585,9 +585,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // version 77 client refuses an earlier core at the handshake.
 // Version 78 added `DiffTotalsView` on `SnapshotView` and `PullRequestCardView`, which an earlier peer cannot decode,
 // so a version 78 client refuses an earlier core at the handshake.
+// Version 79 added the question references and supersession links, which a version 78 or earlier peer cannot decode, so
+// a version 79 client refuses an earlier core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(78));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(79));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -667,6 +669,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(75),
         ProtocolVersion(76),
         ProtocolVersion(77),
+        ProtocolVersion(78),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

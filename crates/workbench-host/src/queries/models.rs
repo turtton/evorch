@@ -297,6 +297,7 @@ pub(crate) fn collect(
                 }
             }
         }
+        link_supersessions(db, &mut m, &mut skips)?;
         // Questions of the old format cannot be read, so nobody can answer the pending ones:
         // they are reported per conversation, and the answered or cancelled ones are only
         // history that is no longer readable, which needs no one to act.
@@ -425,6 +426,66 @@ pub(crate) fn collect(
     }
     Ok((m, skips))
 }
+/// Marks the listed questions of a group that replaced another, and of the group it replaced.
+///
+/// The listing is not one snapshot, so a replacement committed during it can be newer than a
+/// view read before: a record is applied to all of its views or to none. One whose replaced
+/// group was read as pending waits for the next refresh, which the commit itself causes.
+fn link_supersessions(
+    db: &storage::Database,
+    m: &mut Models,
+    skips: &mut ReadSkips,
+) -> Result<(), storage::StorageError> {
+    let mut groups: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    for (id, view) in &m.questions {
+        groups
+            .entry(view.requester.thread.as_str().to_owned())
+            .or_default()
+            .entry(view.group.id.as_str().to_owned())
+            .or_default()
+            .push(id.clone());
+    }
+    for (thread, groups) in groups {
+        let rows = db.question_supersessions_lenient(&thread)?;
+        skips.add(SkipKind::Question, Some(&thread), rows.skipped);
+        for row in rows.value {
+            let members = |group: &str| groups.get(group).map(Vec::as_slice).unwrap_or_default();
+            let replaced = members(&row.old_group);
+            if row.old_group == row.new_group
+                || replaced.iter().any(|id| m.questions[id].answer.is_some())
+            {
+                skips.add(SkipKind::Question, Some(&thread), 1);
+                continue;
+            }
+            if replaced.iter().any(|id| m.questions[id].is_pending()) {
+                continue;
+            }
+            let (Ok(old), Ok(new)) = (
+                QuestionGroupId::new(row.old_group.as_str()),
+                QuestionGroupId::new(row.new_group.as_str()),
+            ) else {
+                skips.add(SkipKind::Question, Some(&thread), 1);
+                continue;
+            };
+            for id in replaced {
+                if let Some(view) = m.questions.get_mut(id) {
+                    view.group.superseded_by = Some(new.clone());
+                }
+            }
+            let replacement = QuestionReplacement {
+                group: old,
+                asked_at: UnixMillis((row.replaced_created_at_ns.max(0) / 1_000_000) as u64),
+            };
+            for id in members(&row.new_group) {
+                if let Some(view) = m.questions.get_mut(id) {
+                    view.group.replaces = Some(replacement.clone());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn question_view(
     db: &storage::Database,
     q: &UserQuestion,
@@ -503,6 +564,9 @@ fn question_view(
             title: protected_text(&q.group_title, MAX_QUESTION_TITLE_BYTES),
             index: q.group_index,
             size: q.group_size,
+            // Set over the whole listing by `link_supersessions`.
+            superseded_by: None,
+            replaces: None,
         },
         heading: protected_text(&q.heading, MAX_QUESTION_HEADING_BYTES),
         body: protected_text(&q.body, MAX_QUESTION_BODY_BYTES),
@@ -1242,3 +1306,7 @@ mod tests {
         storage.close();
     }
 }
+
+#[cfg(test)]
+#[path = "models/supersession_tests.rs"]
+mod supersession_tests;

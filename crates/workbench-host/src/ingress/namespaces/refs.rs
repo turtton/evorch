@@ -1,4 +1,4 @@
-//! The reads that resolve report references: `GetLane` and `GetQuestionGroupContext`. They read
+//! The reads that resolve references: `GetLane` and `GetQuestionGroupContext`. They read
 //! artifact files, so a transport prepares them under the host lock, releases it and runs them.
 use std::path::PathBuf;
 
@@ -15,7 +15,8 @@ use super::artifacts::metadata_surface;
 use crate::ingress::CommandHost;
 use crate::queries::error;
 use crate::refs::{
-    ArtifactVerifier, Collector, Pending, RefHookPoint, RefRead, ReportRefs, finish_all, run_hook,
+    ArtifactVerifier, Collector, Pending, QuestionRefs, RefHookPoint, RefRead, ReportRefs,
+    finish_all, run_hook,
 };
 
 /// A reference read after phase 1: everything the database says, and the files still to check.
@@ -33,11 +34,12 @@ enum PendingView {
     Context {
         view: QuestionGroupContextView,
         refs: Vec<ReportRefs>,
+        group: QuestionRefs,
     },
 }
 
 impl CommandHost {
-    /// `Some` for a read that resolves report references: prepare it here, release the host
+    /// `Some` for a read that resolves references: prepare it here, release the host
     /// lock, then [`RefQueryJob::run`] it. `provenance` is the transport's.
     pub fn prepare_ref_query(
         &self,
@@ -56,10 +58,10 @@ impl CommandHost {
             }
             Query::Questions(QuestionsQuery::GetQuestionGroupContext(context)) => {
                 Some(self.prepare_refs(provenance, |request| {
-                    let (view, refs) = self
+                    let (view, refs, group) = self
                         .projection
                         .question_group_context_parts(context, request)?;
-                    Ok(PendingView::Context { view, refs })
+                    Ok(PendingView::Context { view, refs, group })
                 }))
             }
             _ => None,
@@ -109,11 +111,17 @@ impl RefQueryJob {
                 let checked = detail.validate();
                 (QueryReply::Lanes(LanesReply::Lane(detail)), checked)
             }
-            PendingView::Context { mut view, refs } => {
+            PendingView::Context {
+                mut view,
+                refs,
+                group,
+            } => {
                 for (report, refs) in view.reports.iter_mut().zip(refs) {
                     report.unreadable_refs = refs.unreadable;
                     report.refs = resolved(refs, &resolutions);
                 }
+                view.unreadable_refs = group.unreadable;
+                view.refs = group.resolved(&resolutions);
                 let checked = view.validate();
                 (
                     QueryReply::Questions(QuestionsReply::GroupContext(view)),

@@ -40,5 +40,6 @@ pub use errors::{ErrorCode, RetryAdvice, WorkbenchError};
 pub use handshake::{Capability, ProtocolVersion};
 pub use namespaces::conversation;
 pub use refs::{
-    MAX_REF_LABEL_BYTES, PullRequestCardView, RefResolution, RefUnavailableReason, ReportRefView,
+    MAX_QUESTION_REFS, MAX_REF_LABEL_BYTES, PullRequestCardView, QuestionRefClaim,
+    QuestionRefOrigin, QuestionRefView, RefResolution, RefUnavailableReason, ReportRefView,
 };

@@ -995,6 +995,8 @@ impl Built {
                         group: group.clone(),
                         reports: Vec::new(),
                         unreadable_reports: 0,
+                        refs: Vec::new(),
+                        unreadable_refs: 0,
                     };
                     self.shared
                         .lock()

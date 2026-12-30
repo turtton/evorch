@@ -218,6 +218,8 @@ fn the_largest_question_context_fits_one_frame() {
             group: serde_json::from_value(id.clone().into()).unwrap(),
             reports: vec![report; MAX_QUESTION_CONTEXT_REPORTS],
             unreadable_reports: u32::MAX,
+            refs: Vec::new(),
+            unreadable_refs: 0,
         });
         reply.validate(&WireLimits::default()).unwrap();
         let size = serde_json::to_vec(&reply).unwrap().len();
