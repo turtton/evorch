@@ -43,9 +43,10 @@ fn notice_view(request_id: &str, notice: &CacheMissNotice) -> CacheMissNoticeVie
     }
 }
 
-/// Below 2 MiB even with maximally escaped 16 KiB inline inputs and summaries.
-/// Excess parallel starts are not displayed; durable history is unaffected.
-pub(super) const MAX_LIVE_TOOLS: usize = 16;
+/// Keep the large input payloads below 2 MiB even with maximally escaped 16 KiB
+/// inline inputs and summaries. Above this concurrency, retain only card metadata
+/// until completion or run termination. Durable history still has the input.
+pub(super) const MAX_LIVE_TOOL_INPUTS: usize = 16;
 pub(super) struct LiveTool {
     pub tool: ToolActivityView,
     pub started_ns: i64,
@@ -179,26 +180,27 @@ impl Projection {
                 input,
             }) => {
                 let key = (run.clone(), call_id.clone());
-                let (thread, epoch) = {
+                let (thread, epoch, include_input) = {
                     let state = self.state.lock().unwrap();
-                    if state.activities.len() >= MAX_LIVE_TOOLS
-                        && !state.activities.contains_key(&key)
-                    {
-                        return;
-                    }
+                    let include_input = state.activities.len() < MAX_LIVE_TOOL_INPUTS
+                        || state
+                            .activities
+                            .get(&key)
+                            .is_some_and(|live| live.tool.input.is_some());
                     let Some(run) = state.models.runs.get(&run) else {
                         return;
                     };
-                    (run.thread.clone(), state.epoch)
+                    (run.thread.clone(), state.epoch, include_input)
                 };
                 let Ok(run) = RunId::new(run) else { return };
+                let shell_poll_handle = shell_poll_handle(&tool_name, input.as_ref());
+                let input = input.filter(|_| include_input);
                 // The activity goes to the owner's own clients as the agent wrote it
                 // (ADR 0045 §5). Format exactly once, outside State's lock, using the
                 // same formatter as durable E2 rows.
                 #[cfg(test)]
                 self.activity_formats
                     .fetch_add(usize::from(input.is_some()), Ordering::Relaxed);
-                let shell_poll_handle = shell_poll_handle(&tool_name, input.as_ref());
                 let input = input
                     .as_ref()
                     .map(|v| storage::history::rows::tool_input(&tool_name, v, false));

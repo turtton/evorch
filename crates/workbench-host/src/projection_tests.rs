@@ -2615,24 +2615,37 @@ fn only_a_shell_poll_with_a_well_formed_job_id_carries_a_poll_handle() {
     }
 }
 #[test]
-fn activity_capacity_terminal_and_lag_snapshots_are_bounded_and_empty_after_loss() {
+fn activity_bounds_inputs_but_shows_all_starts_until_terminal_or_lag() {
     use workbench_protocol::namespaces::execution::ToolActivityStatus;
     let (rt, _dir, _store, p, _now, bus) = activity_fixture();
     let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
-    for n in 0..activity::MAX_LIVE_TOOLS + 10 {
+    for n in 0..17 {
         p.observe_activity(activity_start(
             &format!("call-{n}"),
             "run_js",
             serde_json::json!({"code":"x".repeat(16 * 1024)}),
         ));
     }
-    assert_eq!(activity_snapshot(&p).len(), activity::MAX_LIVE_TOOLS);
+    let running = activity_snapshot(&p);
+    assert_eq!(running.len(), 17);
+    let last = running
+        .iter()
+        .find(|tool| tool.call_id == "call-16")
+        .unwrap();
+    assert_eq!(last.elapsed_ms, 1000);
+    assert!(last.input.is_none());
     assert_eq!(
         p.activity_formats.load(Ordering::Relaxed),
-        activity::MAX_LIVE_TOOLS
+        activity::MAX_LIVE_TOOL_INPUTS
     );
-    for _ in 0..activity::MAX_LIVE_TOOLS {
-        let _ = rt.block_on(sub.recv()).unwrap();
+    for n in 0..17 {
+        let UiEvent::Execution(ExecutionEvent::ToolStarted { tool }) =
+            rt.block_on(sub.recv()).unwrap().event
+        else {
+            panic!("expected a live card for call-{n}");
+        };
+        assert_eq!(tool.call_id, format!("call-{n}"));
+        assert_eq!(tool.input.is_some(), n < activity::MAX_LIVE_TOOL_INPUTS);
     }
     p.observe_activity(activity_at(
         LifecycleEvent::AgentRunStateChanged {
@@ -2644,7 +2657,7 @@ fn activity_capacity_terminal_and_lag_snapshots_are_bounded_and_empty_after_loss
         },
         3000,
     ));
-    for _ in 0..activity::MAX_LIVE_TOOLS {
+    for _ in 0..17 {
         assert!(matches!(
             rt.block_on(sub.recv()).unwrap().event,
             UiEvent::Execution(ExecutionEvent::ToolFinished {
@@ -2799,7 +2812,7 @@ fn optional_activity_cannot_overflow_an_almost_full_workspace_snapshot() {
         })
         .collect();
     store.handle().upsert_threads_host(&threads).unwrap();
-    for n in 0..activity::MAX_LIVE_TOOLS {
+    for n in 0..activity::MAX_LIVE_TOOL_INPUTS {
         p.observe_activity(activity_start(
             &format!("call-{n}"),
             "run_js",
@@ -2813,8 +2826,8 @@ fn optional_activity_cannot_overflow_an_almost_full_workspace_snapshot() {
         .iter()
         .filter(|item| matches!(item, SnapshotItem::ToolActivity(_)))
         .count();
-    assert!(shown < activity::MAX_LIVE_TOOLS);
-    assert_eq!(state.activities.len(), activity::MAX_LIVE_TOOLS);
+    assert!(shown < activity::MAX_LIVE_TOOL_INPUTS);
+    assert_eq!(state.activities.len(), activity::MAX_LIVE_TOOL_INPUTS);
     assert!(serde_json::to_vec(items).unwrap().len() <= MAX_SNAPSHOT_BYTES);
 }
 
