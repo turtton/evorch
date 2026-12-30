@@ -46,6 +46,25 @@ impl HostInputStatus {
     }
 }
 
+/// Prompt ID prefix every cloud recovery notice receipt carries: its ID is the notice ID.
+/// Only this kind is required to use it; other kinds keep accepting any ID.
+pub const CLOUD_RECOVERY_PREFIX: &str = "cloud-recovery-";
+const INTERRUPTION_ID_MAX_BYTES: usize = 256;
+
+/// What storage holds under one cloud recovery notice ID, read column by column: a column
+/// of another type, or text that is not UTF-8, is `None` in its own row only. The input
+/// text is never returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeReceiptRow {
+    pub prompt_id: String,
+    pub run_id: Option<String>,
+    pub status: Option<String>,
+    /// The stored provenance as it is, not yet decoded.
+    pub provenance_text: Option<String>,
+    pub text_empty: bool,
+    pub evidence_null: bool,
+}
+
 /// A durable input receipt. For User provenance, `text` is kept verbatim so an
 /// undelivered submission can be edited again. Lane notifications carry no human
 /// text or approval evidence and survive host-input reconciliation.
@@ -191,6 +210,19 @@ impl HostInputReceipt {
                 "non-user receipt cannot carry human text or approval evidence".into(),
             ));
         }
+        if let HostInputProvenance::CloudRecoveryNotice { interruption_id } = &self.provenance
+            && (interruption_id.is_empty()
+                || interruption_id.len() > INTERRUPTION_ID_MAX_BYTES
+                || !self.prompt_id.starts_with(CLOUD_RECOVERY_PREFIX)
+                || self.status != HostInputStatus::Delivered
+                || self.evidence_id.is_some()
+                || !self.text.is_empty())
+        {
+            return Err(StorageError::Serialization(
+                "cloud recovery receipt must be a delivered, bodiless notice of one interruption"
+                    .into(),
+            ));
+        }
         for (field, text) in [
             ("text", Some(self.text.as_str())),
             ("reason", self.reason.as_deref()),
@@ -298,6 +330,10 @@ pub enum HostInputProvenance {
         notification_id: String,
         destination_thread_id: String,
     },
+    /// The host's recovery notice of an interrupted cloud tool call, taken into the run
+    /// history (ADR 0056 §10). Never the owner's input: the receipt only proves that the
+    /// notice was adopted once.
+    CloudRecoveryNotice { interruption_id: String },
 }
 
 /// A chat message a host accepted, kept so a resend under the same submission id can be

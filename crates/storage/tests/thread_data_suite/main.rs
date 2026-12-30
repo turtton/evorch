@@ -6,6 +6,7 @@
 #[path = "../support/single_question.rs"]
 mod single_question;
 
+mod cloud_recovery_receipts;
 mod diagnostic;
 mod diagnostic_cleanup;
 mod durable_work_list;

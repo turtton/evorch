@@ -7,6 +7,8 @@ mod attention_groups;
 mod close;
 #[path = "closed_lane_grace.rs"]
 mod closed_lane_grace;
+#[path = "cloud_recovery_report.rs"]
+mod cloud_recovery_report;
 #[path = "forward_return.rs"]
 mod forward_return;
 #[path = "inspect_lanes.rs"]

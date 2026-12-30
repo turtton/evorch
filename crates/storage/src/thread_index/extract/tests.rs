@@ -617,3 +617,33 @@ fn an_ask_user_call_keeps_only_refs_that_name_no_plan_task() {
         assert_eq!(input, expected);
     }
 }
+
+#[test]
+fn a_cloud_recovery_notice_origin_round_trips_and_is_never_indexed() {
+    let origin = BlockOrigin::CloudRecoveryNotice {
+        notice_id: "cloud-recovery-1".into(),
+    };
+    let json = serde_json::to_value(&origin).unwrap();
+    assert_eq!(
+        json,
+        json!({"origin":"cloud_recovery_notice","notice_id":"cloud-recovery-1"})
+    );
+    assert_eq!(serde_json::from_value::<BlockOrigin>(json).unwrap(), origin);
+
+    let messages = json!([
+        {"role":"user","content":[{"type":"text","text":"typed by the user"}]},
+        {"role":"user","content":[{"type":"text","text":"host recovery notice"}]},
+    ]);
+    let mut provenance = native_provenance(&messages);
+    // No excluded reason: the origin alone keeps the block out of the index.
+    provenance.map.messages[1].blocks[0].origin = origin;
+    let extracted = extract_index_input(input(&messages, &provenance), &redactor()).unwrap();
+    assert_eq!(extracted.blocks.len(), 1);
+    assert_eq!(
+        extracted.blocks[0].locator,
+        BlockLocator::Message {
+            ordinal: 0,
+            block_index: 0
+        }
+    );
+}

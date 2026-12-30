@@ -949,6 +949,30 @@ pub(crate) fn append_report(
     tx.commit()?;
     Ok(appended)
 }
+/// [`append_report`] only while the lane's root run is `root_run_id` at
+/// `expected_generation`; otherwise `None` with nothing written. The check and the
+/// append share one transaction, so a restart in between cannot receive the report.
+pub(crate) fn append_report_for_root(
+    conn: &Connection,
+    lane_id: &str,
+    expected_management_revision: u64,
+    expected_generation: u64,
+    root_run_id: &str,
+    input: crate::lanes::LaneReportInput,
+    at_ns: i64,
+) -> Result<Option<crate::lanes::LaneReportAppended>, StorageError> {
+    let tx = transaction(conn)?;
+    let current = lane(&tx, lane_id)?;
+    if current.generation != expected_generation
+        || current.root_run_id.as_deref() != Some(root_run_id)
+    {
+        return Ok(None);
+    }
+    let appended =
+        append_report_in_transaction(&tx, lane_id, expected_management_revision, input, at_ns)?;
+    tx.commit()?;
+    Ok(Some(appended))
+}
 pub(crate) fn append_report_in_transaction(
     tx: &Transaction<'_>,
     lane_id: &str,
@@ -994,6 +1018,7 @@ pub(crate) fn append_report_in_transaction(
                     | crate::lane_delivery::CHAT_RESUME_REQUIRED
                     | crate::lane_delivery::ACTIVATED_CLAIM_REQUIRES_CHAT_RESUME
                     | crate::lane_delivery::SETUP_REQUIRED
+                    | crate::lane_delivery::CLOUD_RECOVERY_ATTENTION
             )
         );
     // Repairing a restore source is NOT a wake-guard reset signal. The diagnostic

@@ -713,3 +713,34 @@ fn a_tokenized_prompt_shows_its_user_text_and_dedupes_like_an_inline_one() {
         "a receipt dedupes by body identity either way"
     );
 }
+
+#[test]
+fn a_cloud_recovery_notice_receipt_is_not_a_transcript_input() {
+    let db = Database::open_in_memory().unwrap();
+    scope(&db);
+    // Accepted before the human input: it must not take that input's place either.
+    db.conn
+        .execute(
+            "INSERT INTO host_input_receipts(prompt_id,run_id,root_run_id,text,status,accepted_at_ns,status_at_ns,acceptance_seq,provenance_json)
+             VALUES ('cloud-recovery-1','run','run','','delivered',?1,0,0,?2)",
+            params![
+                TICK as i64,
+                r#"{"kind":"cloud_recovery_notice","interruption_id":"i"}"#
+            ],
+        )
+        .unwrap();
+    receipt(&db, "first", 1, 9, "delivered", "initial");
+    event(&db, 10, prompt());
+    answer(&db, 13, "answer");
+    let snapshot = db.history_snapshot("thread", None).unwrap().unwrap();
+    let page = prepared(&snapshot, snapshot.latest, Direction::Forward)
+        .page(Direction::Forward, None, 50, 768 * 1024)
+        .unwrap();
+    assert_eq!(
+        words(page),
+        [
+            (0, Role::User, "initial".into()),
+            (1, Role::Assistant, "answer".into())
+        ]
+    );
+}
