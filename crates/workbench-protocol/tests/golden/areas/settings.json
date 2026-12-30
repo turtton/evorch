@@ -472,6 +472,15 @@
     },
     "type": "settings"
   },
+  "query/settings/get_route_append_report": {
+    "payload": {
+      "payload": {
+        "operation_id": "op-provider"
+      },
+      "type": "get_route_append_report"
+    },
+    "type": "settings"
+  },
   "query/settings/get_settings_operation": {
     "payload": {
       "payload": {
@@ -858,6 +867,22 @@
             "revision": "2222222222222222222222222222222222222222222222222222222222222222"
           },
           {
+            "kind": "save_provider",
+            "operation": {
+              "operation_id": "op-1",
+              "revision": "4",
+              "state": {
+                "type": "ready"
+              }
+            },
+            "revision": "2222222222222222222222222222222222222222222222222222222222222222",
+            "route_append": {
+              "added": 1,
+              "catalog_unavailable": false,
+              "skipped": 3
+            }
+          },
+          {
             "kind": "reload_models",
             "operation": {
               "operation_id": "op-1",
@@ -1088,6 +1113,108 @@
         "truncated": true
       },
       "type": "provider_models"
+    },
+    "type": "settings"
+  },
+  "query_reply/settings/route_append_report": {
+    "payload": {
+      "payload": {
+        "added": [
+          {
+            "model": "model-a",
+            "provider": "work",
+            "route": "fast",
+            "scope": "default"
+          }
+        ],
+        "catalog_fetched_at": 1800000000,
+        "omitted_added": 0,
+        "omitted_skipped": 2,
+        "operation_id": "op-provider",
+        "skipped": [
+          {
+            "file": "/settings/routes.d/team.toml",
+            "models": [
+              "model-a"
+            ],
+            "models_withheld": 1,
+            "provider": "work",
+            "reason": "included_file",
+            "route": "fast",
+            "scope": {
+              "named": "cheap"
+            }
+          },
+          {
+            "file": null,
+            "models": [
+              "model-a"
+            ],
+            "models_withheld": 1,
+            "provider": "work",
+            "reason": "name_conflict",
+            "route": "fast",
+            "scope": "default"
+          },
+          {
+            "file": null,
+            "models": [
+              "model-a"
+            ],
+            "models_withheld": 1,
+            "provider": "work",
+            "reason": "uneditable_form",
+            "route": "fast",
+            "scope": "default"
+          },
+          {
+            "file": null,
+            "models": [
+              "model-a",
+              "model-b"
+            ],
+            "models_withheld": 1,
+            "provider": "work",
+            "reason": "several_models_match",
+            "route": "fast",
+            "scope": "withheld"
+          },
+          {
+            "file": null,
+            "models": [
+              "model-a"
+            ],
+            "models_withheld": 1,
+            "provider": "work",
+            "reason": "candidate_limit",
+            "route": "fast",
+            "scope": "default"
+          },
+          {
+            "file": null,
+            "models": [
+              "model-a"
+            ],
+            "models_withheld": 1,
+            "provider": "work",
+            "reason": "size_limit",
+            "route": "fast",
+            "scope": "default"
+          },
+          {
+            "file": null,
+            "models": [
+              "model-a"
+            ],
+            "models_withheld": 1,
+            "provider": "work",
+            "reason": "config_changed",
+            "route": "fast",
+            "scope": "default"
+          }
+        ]
+      },
+      "type": "route_append_report"
     },
     "type": "settings"
   },

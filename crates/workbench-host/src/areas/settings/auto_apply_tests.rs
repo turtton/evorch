@@ -9,8 +9,8 @@ use event_bus::EventBus;
 use runtime::AgentRuntime;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use workbench_protocol::namespaces::settings::{
-    CredentialRef, DeleteProvider, ModelInput, OpenaiCompatibleKind, ProviderInput, RouteCandidate,
-    RouteEdit, SaveDocument, SaveProvider, SaveRouting,
+    CredentialRef, DeleteProvider, ModelInput, OpenaiCompatibleKind, ProviderInput,
+    RouteAppendSummary, RouteCandidate, RouteEdit, SaveDocument, SaveProvider, SaveRouting,
 };
 
 const BASE: &str = "version = 3\n\
@@ -203,6 +203,7 @@ async fn a_read_back_that_does_not_show_the_written_revision_is_a_stale_failure_
         let saved = store::Saved {
             revision: written.clone(),
             models_unchanged: false,
+            route_append: None,
         };
         let Err((failure, revision)) = inner.apply_written(&rev(BASE), saved, note.clone()).await
         else {
@@ -239,6 +240,7 @@ async fn the_sign_in_note_survives_a_failure_reason_of_the_longest_length() {
     let saved = store::Saved {
         revision: rev(&written),
         models_unchanged: false,
+        route_append: None,
     };
 
     let Err((failure, revision)) = inner
@@ -433,4 +435,84 @@ async fn an_evaluator_apply_and_a_settings_save_are_ordered_under_one_writer() {
     assert_eq!(snapshot.revision, rev(&world.file()));
     assert_eq!(snapshot.applied_revision.as_ref(), Some(&snapshot.revision));
     assert_eq!(snapshot.apply_failure, None);
+}
+
+/// `BASE` with a role that uses `fast`, and a catalog that knows its model.
+fn routed(world: &World) -> String {
+    let text = format!("{BASE}\n[agents.roles.planner]\nmodels = [{{ route = 'fast' }}]\n");
+    std::fs::write(world.dir.path().join("config.toml"), &text).unwrap();
+    let catalog = world.dir.path().join("catalog");
+    std::fs::create_dir(&catalog).unwrap();
+    std::fs::write(
+        catalog.join("models-dev.json"),
+        r#"{"fetched_at":1800000000,"api":{"vendor":{"models":{"m":{"id":"m","canonical_model_id":"maker/m"}}}}}"#,
+    )
+    .unwrap();
+    text
+}
+
+// Given: a route a role uses and a provider save that newly enables a model of its pool
+// When: the save writes the file, and the reload succeeds or fails
+// Then: the operation counts the addition and the rows stay readable either way; a save that
+//       enables nothing new says nothing about routes
+#[tokio::test]
+async fn a_provider_save_reports_its_route_additions_whether_or_not_it_applies() {
+    for fail in [None, Some("a project did not load".to_owned())] {
+        let world = World::new();
+        let text = routed(&world);
+        *world.gate.fail.lock().unwrap() = fail.clone();
+
+        let done = world
+            .finish(save_provider("add", rev(&text), "added"))
+            .await;
+
+        assert_eq!(
+            done.operation.state == OperationState::Ready,
+            fail.is_none()
+        );
+        assert_eq!(
+            done.route_append,
+            Some(RouteAppendSummary {
+                added: 1,
+                skipped: 0,
+                catalog_unavailable: false,
+            })
+        );
+        assert_eq!(
+            world.area.operations().unwrap(),
+            std::slice::from_ref(&done)
+        );
+        let report = world.area.route_append_report(&op("add")).unwrap();
+        assert_eq!(report.operation_id, op("add"));
+        assert_eq!(report.added.len(), 1);
+        assert_eq!(report.added[0].route.as_deref(), Some("fast"));
+        assert_eq!(report.added[0].provider.as_deref(), Some("added"));
+        assert!(
+            world
+                .file()
+                .contains(r#"{ profile = "added", model = "m", auto = true }"#)
+        );
+
+        let again = SettingsCommand::SaveProvider(Box::new(SaveProvider {
+            sign_in: None,
+            api_key: None,
+            operation_id: op("again"),
+            expected_revision: rev(&world.file()),
+            original_name: Some("added".into()),
+            provider: provider("added"),
+            management_key: None,
+        }));
+        let again = world.finish(again).await;
+        assert_eq!(again.route_append, None, "{again:?}");
+        for unknown in ["again", "never"] {
+            assert_eq!(
+                world
+                    .area
+                    .route_append_report(&op(unknown))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::NotFound
+            );
+        }
+    }
 }

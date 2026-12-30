@@ -153,19 +153,30 @@ impl Inner {
         if let Some(login_id) = &sign_in {
             self.check_sign_in(&save, login_id).await?;
         }
-        let saved = if save.api_key.is_some() || save.management_key.is_some() {
-            self.save_provider_with_keys(save).await?
+        // Only what is cached is read: a save never waits for the network. Without it the
+        // provider is saved and no route is looked at.
+        let catalog = catalog::ModelCatalog::load_cached(&store.dir().join("catalog"))
+            .await
+            .ok()
+            .map(std::sync::Arc::new);
+        let operation_id = save.operation_id.clone();
+        let mut saved = if save.api_key.is_some() || save.management_key.is_some() {
+            self.save_provider_with_keys(save, catalog).await?
         } else {
             Self::blocking(move || {
                 store.save_provider(
                     &save.expected_revision,
                     save.original_name.as_deref(),
                     &save.provider,
+                    catalog.as_deref(),
                 )
             })
             .await?
             .map_err(Failure::from)?
         };
+        if let Some(routes) = saved.route_append.take() {
+            self.keep_route_append(operation_id, routes);
+        }
         let message = match &sign_in {
             Some(login_id) => self.keep_sign_in(login_id, &name).await,
             None => None,
@@ -265,5 +276,6 @@ fn changed(revision: SettingsRevision) -> store::Saved {
     store::Saved {
         revision,
         models_unchanged: false,
+        route_append: None,
     }
 }

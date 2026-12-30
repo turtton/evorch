@@ -27,6 +27,7 @@ pub mod model_capabilities;
 pub mod model_tool_descriptions;
 pub mod presets;
 pub mod prompt_sources;
+mod route_append_edit;
 pub mod save;
 mod save_agent_features;
 mod save_agents;
@@ -42,6 +43,7 @@ mod save_self_improvement;
 mod save_subscription;
 mod schema;
 mod strict;
+mod toml_decor;
 pub mod types;
 
 pub use discord_contract::{
@@ -64,11 +66,12 @@ pub use include::{IncludeReport, legacy_step as legacy_include_step};
 pub use load::{
     LoadOptions, PROJECT_CONFIG_DIR, discord_binding_defining_files, inspect_includes,
     project_cloud_config, project_cpu_limit, project_main_config_path, project_role_profile,
-    role_profile_defining_files, user_config_dir, user_main_config_path,
+    role_profile_defining_files, routes_defining_files, user_config_dir, user_main_config_path,
 };
 pub use main_file_identity::MainFileIdentity;
 pub use presets::{PresetOrigin, PresetStore};
 pub use prompt_sources::{AgentPromptSources, resolve_prompt_sources};
+pub use route_append_edit::{append_route_candidate, is_single_insertion};
 pub use save::{
     MaxConcurrentEdit, OpenAiCompatibleProviderInput, ProfileKeyEdits, ProviderCredentialInput,
     ShowQuotaEdit, StopRuleEdit, UnchangedKeys, provider_models_in_text,

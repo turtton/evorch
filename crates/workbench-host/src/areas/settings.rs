@@ -42,8 +42,9 @@ use workbench_protocol::{
     events::UiEvent,
     ids::OperationId,
     namespaces::settings::{
-        MAX_MESSAGE_BYTES, MAX_OPERATIONS, ProviderModelCandidates, SettingsCommand, SettingsEvent,
-        SettingsOperationView, SettingsRevision, SettingsSnapshot,
+        MAX_MESSAGE_BYTES, MAX_OPERATIONS, ProviderModelCandidates, RouteAppendReport,
+        RouteAppendSummary, SettingsCommand, SettingsEvent, SettingsOperationView,
+        SettingsRevision, SettingsSnapshot,
     },
     operation::{OperationState, OperationView},
 };
@@ -178,6 +179,8 @@ struct State {
     /// What finished fetches found, kept while their operation is in the table.
     found: Vec<ProviderModelCandidates>,
     initial_routing: Option<initial_routing::Prepared>,
+    /// What provider saves did to the routes, kept while their operation is in the table.
+    route_appends: Vec<(RouteAppendSummary, RouteAppendReport)>,
 }
 
 /// How an accepted command stands.
@@ -319,6 +322,10 @@ impl From<SaveError> for Failure {
             SaveError::Io(message) => Self {
                 code: ErrorCode::StorageUnavailable,
                 message,
+            },
+            SaveError::RoutingLayersChanged => Self {
+                code: ErrorCode::StaleRevision,
+                message: "the configuration changed while it was saved; read it again".into(),
             },
             SaveError::NoSuchProvider => Self {
                 code: ErrorCode::NotFound,
@@ -474,6 +481,7 @@ impl SettingsArea {
                     reads_published: 0,
                     found: Vec::new(),
                     initial_routing: None,
+                    route_appends: Vec::new(),
                 }),
                 writer: Arc::default(),
                 quota_changed: tokio::sync::watch::channel(0).0,
@@ -590,6 +598,7 @@ impl SettingsArea {
                 kind: command.kind(),
                 revision: None,
                 message: None,
+                route_append: None,
             };
             state.operations.insert(view.clone(), digest)?;
             if state
@@ -690,6 +699,35 @@ impl SettingsArea {
                 error(
                     ErrorCode::NotFound,
                     "no models were found by this operation",
+                    RetryAdvice::Never,
+                )
+            })
+    }
+
+    /// What the finished provider save `id` did to the routes.
+    ///
+    /// # Errors
+    /// `NotFound` for an operation the core does not hold, or one that left no report.
+    pub fn route_append_report(
+        &self,
+        id: &OperationId,
+    ) -> Result<RouteAppendReport, WorkbenchError> {
+        let state = lock(&self.inner()?.state);
+        state
+            .operations
+            .get(id)
+            .filter(|view| view.operation.state.is_final())
+            .and_then(|_| {
+                state
+                    .route_appends
+                    .iter()
+                    .find(|(_, report)| &report.operation_id == id)
+            })
+            .map(|(_, report)| report.clone())
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::NotFound,
+                    "this operation has no report about routes",
                     RetryAdvice::Never,
                 )
             })
@@ -1043,6 +1081,7 @@ impl Inner {
     async fn save_provider_with_keys(
         &self,
         save: workbench_protocol::namespaces::settings::SaveProvider,
+        catalog: Option<Arc<catalog::ModelCatalog>>,
     ) -> Result<store::Saved, Failure> {
         let refused = |code, message: &str| Failure {
             code,
@@ -1130,7 +1169,12 @@ impl Inner {
                 }
                 stored.push(account.clone());
             }
-            match store.save_provider(&expected, original_name.as_deref(), &provider) {
+            match store.save_provider(
+                &expected,
+                original_name.as_deref(),
+                &provider,
+                catalog.as_deref(),
+            ) {
                 Ok(saved) => Ok(saved),
                 Err(error) => {
                     if !Self::take_back(&credentials, &stored) {
@@ -1355,6 +1399,19 @@ impl Inner {
         })
     }
 
+    /// Keeps what the provider save `id` did to the routes until its operation leaves the table.
+    fn keep_route_append(&self, id: OperationId, routes: store::RouteAppendPlan) {
+        let entry = routes.into_report(id);
+        let mut state = lock(&self.state);
+        let State {
+            operations,
+            route_appends,
+            ..
+        } = &mut *state;
+        route_appends.retain(|(_, kept)| operations.get(&kept.operation_id).is_some());
+        route_appends.push(entry);
+    }
+
     fn finish(
         &self,
         id: &OperationId,
@@ -1363,16 +1420,24 @@ impl Inner {
     ) {
         let view = {
             let mut state = lock(&self.state);
-            state.operations.update(id, |view| match outcome {
-                Ok(done) => {
-                    view.operation.state = OperationState::Ready;
-                    view.revision = done.revision;
-                    view.message = done.message;
-                }
-                Err(failure) => {
-                    view.operation.state = OperationState::Failed { code: failure.code };
-                    view.message = Some(failure.message);
-                    view.revision = written;
+            let routes = state
+                .route_appends
+                .iter()
+                .find(|(_, report)| &report.operation_id == id)
+                .map(|(summary, _)| *summary);
+            state.operations.update(id, |view| {
+                view.route_append = routes;
+                match outcome {
+                    Ok(done) => {
+                        view.operation.state = OperationState::Ready;
+                        view.revision = done.revision;
+                        view.message = done.message;
+                    }
+                    Err(failure) => {
+                        view.operation.state = OperationState::Failed { code: failure.code };
+                        view.message = Some(failure.message);
+                        view.revision = written;
+                    }
                 }
             })
         };

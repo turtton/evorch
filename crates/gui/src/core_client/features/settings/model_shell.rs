@@ -181,7 +181,7 @@ impl SettingsFeature {
     /// in Routing and Agent Roles also Discard and Save for every unsaved route or the selected role, and in
     /// Providers those of the selected provider.
     fn footer(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         busy: bool,
     ) -> (
@@ -236,6 +236,7 @@ impl SettingsFeature {
         } else {
             0.0
         };
+        self.route_notices.footer_link(ui);
         let reserved = buttons + if state.is_some() { 190.0 } else { 0.0 };
         let mut chosen = None;
         ui.scope(|ui| {

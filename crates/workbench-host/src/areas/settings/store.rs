@@ -16,8 +16,8 @@ use std::{
 use workbench_protocol::namespaces::settings::{
     CredentialRef, MAX_DOCUMENT_BYTES, MAX_INCLUDE_NOTICE_BYTES, MAX_INCLUDE_NOTICES, ModelInput,
     ModelKind, ModelView, OpenaiCompatibleKind, ProviderInput, ProviderKind, ProviderTemplate,
-    ProviderView, ResidentSessionsView, SettingsProblem, SettingsRevision, SettingsSnapshot,
-    SubscriptionKind,
+    ProviderView, ResidentSessionsView, RouteEditSkipReason, SettingsProblem, SettingsRevision,
+    SettingsSnapshot, SubscriptionKind,
 };
 
 /// What a new provider of each kind the screens offer starts as: credential-free, and from the
@@ -120,6 +120,9 @@ pub(super) fn provider_templates() -> Vec<ProviderTemplate> {
     ]
 }
 
+mod route_append;
+pub(super) use route_append::RouteAppendPlan;
+
 pub(super) const CONFIG_FILE: &str = "config.toml";
 
 /// Why a save did not write.
@@ -140,6 +143,9 @@ pub(super) enum SaveError {
     Io(String),
     /// The file has no such provider.
     NoSuchProvider,
+    /// An included file that decides which routes a role uses changed while routes were being
+    /// added. Never leaves the save: the provider is then written without the additions.
+    RoutingLayersChanged,
 }
 
 impl From<ConfigError> for SaveError {
@@ -708,12 +714,14 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Write one provider through the configuration crate's typed save.
+    /// Write one provider through the configuration crate's typed save, appending the models it
+    /// newly enables to the matching routes (`route_append`).
     pub(super) fn save_provider(
         &self,
         expected: &SettingsRevision,
         original_name: Option<&str>,
         input: &ProviderInput,
+        catalog: Option<&catalog::ModelCatalog>,
     ) -> Result<Saved, SaveError> {
         self.check_revision(expected)?;
         let before = Config::load_unresolved(&self.options()).ok();
@@ -803,7 +811,7 @@ impl ConfigStore {
             kind == ProviderKind::OpenaiCompatible
                 && (renamed || *requested != saved.is_some_and(|profile| profile.supports_fast))
         });
-        let revision = self.typed_save(expected, |options, path| {
+        let provider_edit = |options: &LoadOptions, path: &Path| -> Result<(), ConfigError> {
             let context = config::LayeredSaveContext::new(options);
             // A rename leaves a Management key reference that another layer defines under the old
             // name behind, whether or not this save changes it: refused before anything is edited.
@@ -842,13 +850,52 @@ impl ConfigStore {
                 context.save_provider_management_credential(path, name, requested.as_ref())?;
             }
             Ok(())
-        })?;
+        };
+        let mut routes: Option<RouteAppendPlan> = None;
+        let written = self.typed_save_guarded(expected, |options, path| {
+            provider_edit(options, path)?;
+            let Some(before) = &before else {
+                return Ok(None);
+            };
+            let text = std::fs::read_to_string(path)?;
+            let Some(planned) = self.plan_route_append(
+                before,
+                original_name,
+                name,
+                catalog,
+                &text,
+                route_append::Limits::default(),
+            ) else {
+                return Ok(None);
+            };
+            routes = Some(planned.plan);
+            let Some((text, layers)) = planned.addition else {
+                return Ok(None);
+            };
+            std::fs::write(path, text)?;
+            Ok(Some(layers))
+        });
+        let revision = match written {
+            Ok(revision) => revision,
+            // The additions never fail the provider save: it is written again without them.
+            Err(error) => match &mut routes {
+                Some(routes) if routes.has_added() => {
+                    routes.skip_added(match error {
+                        SaveError::RoutingLayersChanged => RouteEditSkipReason::ConfigChanged,
+                        _ => RouteEditSkipReason::UneditableForm,
+                    });
+                    self.typed_save(expected, provider_edit)?
+                }
+                _ => return Err(error),
+            },
+        };
         let after = Config::load_unresolved(&self.options()).ok();
         Ok(Saved {
             revision,
             models_unchanged: before
                 .zip(after)
                 .is_some_and(|(before, after)| same_but_quota(before, after)),
+            route_append: routes,
         })
     }
 
@@ -873,6 +920,7 @@ impl ConfigStore {
             return Ok(Saved {
                 revision: expected.clone(),
                 models_unchanged: true,
+                route_append: None,
             });
         }
         let revision = self.typed_save(expected, |options, path| {
@@ -881,6 +929,7 @@ impl ConfigStore {
         Ok(Saved {
             revision,
             models_unchanged: false,
+            route_append: None,
         })
     }
 
@@ -1134,6 +1183,19 @@ impl ConfigStore {
         expected: &SettingsRevision,
         save: impl FnOnce(&LoadOptions, &Path) -> Result<(), ConfigError>,
     ) -> Result<SettingsRevision, SaveError> {
+        self.typed_save_guarded(expected, |options, path| save(options, path).map(|()| None))
+    }
+
+    /// [`Self::typed_save`]; a `save` that returns the digest of the routing layers it judged
+    /// is written only while they still have it just before the rename.
+    fn typed_save_guarded(
+        &self,
+        expected: &SettingsRevision,
+        save: impl FnOnce(
+            &LoadOptions,
+            &Path,
+        ) -> Result<Option<route_append::RoutingLayers>, ConfigError>,
+    ) -> Result<SettingsRevision, SaveError> {
         let original = self.read()?;
         if &self.revision_for(&original) != expected {
             return Err(SaveError::Stale);
@@ -1152,13 +1214,19 @@ impl ConfigStore {
             ..self.options()
         };
         let target = scratch.path().join(CONFIG_FILE);
-        save(&options, &target)?;
+        let layers = save(&options, &target)?;
         let text = String::from_utf8(std::fs::read(&target).map_err(io)?)
             .map_err(|_| SaveError::Io("the configuration file is not text".into()))?;
         self.strict_check(&text)?;
         // A typed save edits what it names and carries no local proof: the configuration
         // crate refuses a change of the restart targets in what it writes.
-        self.write(&text, expected, None, None)?;
+        let unchanged_layers = || match layers {
+            Some(layers) if self.routing_layers(&text) != layers => {
+                Err(SaveError::RoutingLayersChanged)
+            }
+            _ => Ok(()),
+        };
+        self.write_guarded(&text, expected, None, None, Some(&unchanged_layers))?;
         Ok(self.revision_for(text.as_bytes()))
     }
 
@@ -1401,6 +1469,18 @@ impl ConfigStore {
         restart: Option<&crate::issue_submission::VerifiedLocal>,
         discord: Option<&crate::issue_submission::VerifiedLocal>,
     ) -> Result<(), SaveError> {
+        self.write_guarded(text, expected, restart, discord, None)
+    }
+
+    /// [`Self::write`] with one more check after the revision's, just before the rename.
+    fn write_guarded(
+        &self,
+        text: &str,
+        expected: &SettingsRevision,
+        restart: Option<&crate::issue_submission::VerifiedLocal>,
+        discord: Option<&crate::issue_submission::VerifiedLocal>,
+        precondition: Option<&dyn Fn() -> Result<(), SaveError>>,
+    ) -> Result<(), SaveError> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.path();
         let io = |_| SaveError::Io("the configuration file could not be written".into());
@@ -1442,6 +1522,9 @@ impl ConfigStore {
         }
         if discord.is_some_and(|proof| !proof.is_live()) {
             return Err(remove(SaveError::DiscordBinding));
+        }
+        if let Some(precondition) = precondition {
+            precondition().map_err(remove)?;
         }
         std::fs::rename(&temporary, &path).map_err(|error| remove(io(error)))?;
         crate::discord::host::observe_saved(&self.dir);
@@ -1730,6 +1813,8 @@ pub(super) struct Saved {
     /// The effective configuration is the same but for `show_quota`, so the
     /// models the runs use do not differ from what the file now says.
     pub models_unchanged: bool,
+    /// What a provider save did to the routes, when it newly enabled a model.
+    pub route_append: Option<RouteAppendPlan>,
 }
 
 fn same_but_quota(mut before: Config, mut after: Config) -> bool {
@@ -1843,7 +1928,7 @@ mod tests {
             };
 
             store
-                .save_provider(&store.revision().unwrap(), None, &input)
+                .save_provider(&store.revision().unwrap(), None, &input, None)
                 .unwrap();
 
             let (_, config) = store.effective().unwrap();
@@ -2494,7 +2579,7 @@ mod tests {
         let empty = store.revision().unwrap();
         external_edit_before_replace(&store, dir.path(), EXTERNAL);
         assert!(matches!(
-            store.save_provider(&empty, None, &provider_input("local")),
+            store.save_provider(&empty, None, &provider_input("local"), None),
             Err(SaveError::Stale)
         ));
         assert_eq!(
@@ -2503,7 +2588,12 @@ mod tests {
         );
 
         let saved = store
-            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .save_provider(
+                &store.revision().unwrap(),
+                None,
+                &provider_input("local"),
+                None,
+            )
             .unwrap();
         let after_save = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
         assert_eq!(saved.revision, revision_of(after_save.as_bytes()));
@@ -2528,7 +2618,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let saved = store
-            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .save_provider(
+                &store.revision().unwrap(),
+                None,
+                &provider_input("local"),
+                None,
+            )
             .unwrap();
         let text = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
         assert!(text.contains("local"), "{text}");
@@ -2549,7 +2644,12 @@ mod tests {
         let store = store(dir.path());
         std::fs::write(store.path(), "include = ['config.d/*.toml']\nversion = 3\n").unwrap();
         let saved = store
-            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .save_provider(
+                &store.revision().unwrap(),
+                None,
+                &provider_input("local"),
+                None,
+            )
             .unwrap();
         std::fs::create_dir_all(dir.path().join("config.d")).unwrap();
         std::fs::write(
@@ -2560,7 +2660,12 @@ mod tests {
         let before = std::fs::read(dir.path().join(CONFIG_FILE)).unwrap();
 
         let renamed = store
-            .save_provider(&saved.revision, Some("local"), &provider_input("moved"))
+            .save_provider(
+                &saved.revision,
+                Some("local"),
+                &provider_input("moved"),
+                None,
+            )
             .map(|_| ());
         let deleted = store.delete_provider(&saved.revision, "local").map(|_| ());
 
@@ -2583,16 +2688,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let local = store
-            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .save_provider(
+                &store.revision().unwrap(),
+                None,
+                &provider_input("local"),
+                None,
+            )
             .unwrap();
         let saved = store
-            .save_provider(&local.revision, None, &provider_input("old"))
+            .save_provider(&local.revision, None, &provider_input("old"), None)
             .unwrap();
         let before = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
 
         for original_name in [None, Some("old")] {
             assert!(matches!(
-                store.save_provider(&saved.revision, original_name, &provider_input("local")),
+                store.save_provider(&saved.revision, original_name, &provider_input("local"), None),
                 Err(SaveError::Invalid(message)) if message.contains("already exists")
             ));
             assert_eq!(
@@ -2603,7 +2713,12 @@ mod tests {
         }
 
         store
-            .save_provider(&saved.revision, Some("local"), &provider_input("local"))
+            .save_provider(
+                &saved.revision,
+                Some("local"),
+                &provider_input("local"),
+                None,
+            )
             .unwrap();
     }
 
@@ -2620,7 +2735,12 @@ mod tests {
         let empty = store.revision().unwrap();
         store.save_document(&empty, "version = 2\n", None).unwrap();
         store
-            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .save_provider(
+                &store.revision().unwrap(),
+                None,
+                &provider_input("local"),
+                None,
+            )
             .unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join(&temporary)).unwrap(),
@@ -2660,12 +2780,17 @@ mod tests {
         let store = store(dir.path());
         std::fs::write(store.path(), "include = ['extra.toml']\nversion = 3\n").unwrap();
         let saved = store
-            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .save_provider(
+                &store.revision().unwrap(),
+                None,
+                &provider_input("local"),
+                None,
+            )
             .unwrap();
         let before = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
         std::fs::create_dir(dir.path().join("extra.toml")).unwrap();
         assert!(matches!(
-            store.save_provider(&saved.revision, None, &provider_input("other")),
+            store.save_provider(&saved.revision, None, &provider_input("other"), None),
             Err(SaveError::Invalid(_))
         ));
         assert!(matches!(
@@ -2804,7 +2929,12 @@ mod tests {
         )
         .unwrap();
         let saved = store
-            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .save_provider(
+                &store.revision().unwrap(),
+                None,
+                &provider_input("local"),
+                None,
+            )
             .unwrap();
         assert!(store.read().unwrap().windows(5).any(|w| w == b"local"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
@@ -2828,7 +2958,7 @@ mod tests {
         let revision = store.revision().unwrap();
         let results = [
             store
-                .save_provider(&revision, None, &provider_input("local"))
+                .save_provider(&revision, None, &provider_input("local"), None)
                 .map(|_| ()),
             store
                 .save_document(
@@ -2863,7 +2993,7 @@ mod tests {
         let revision = store.revision().unwrap();
         let results = [
             store
-                .save_provider(&revision, None, &provider_input("local"))
+                .save_provider(&revision, None, &provider_input("local"), None)
                 .map(|_| ()),
             store
                 .save_document(
@@ -2901,7 +3031,7 @@ mod tests {
         let revision = store.revision().unwrap();
         let results = [
             store
-                .save_provider(&revision, None, &provider_input("local"))
+                .save_provider(&revision, None, &provider_input("local"), None)
                 .map(|_| ()),
             store
                 .save_document(

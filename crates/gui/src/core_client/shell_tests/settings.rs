@@ -618,6 +618,7 @@ fn fetch_models_of(screen: &mut Screen, provider: &str, models: &[&str]) {
         })
         .expect("Fetch models sent a fetch command");
     let view = |state| SettingsOperationView {
+        route_append: None,
         operation: OperationView {
             operation_id: operation_id.clone(),
             state,

@@ -870,6 +870,54 @@ pub fn role_profile_defining_files(
     Ok(defining)
 }
 
+/// The first included file (not the main file) that owns each of `routes`, named as (role
+/// profile, route): for `default` (the top-level `[routing]`) a file that defines the route,
+/// for a named profile a file that defines any part of the profile. A route no included file
+/// owns has no entry. Reads the included files once.
+///
+/// What an included file owns is not extended in the main file by the automatic grouping
+/// (#1989), as the settings screens do not edit such a role profile there.
+///
+/// # Errors
+/// The list or one of its files cannot be resolved or read.
+pub fn routes_defining_files(
+    opts: &LoadOptions,
+    main_text: &str,
+    routes: &[(String, String)],
+) -> Result<BTreeMap<(String, String), PathBuf>, ConfigError> {
+    let report = inspect_includes(opts, Some(main_text))?;
+    let mut defining = BTreeMap::new();
+    for file in report.files {
+        let Some(layer) =
+            read_included_migrated(&file, &opts.file_overrides, &mut FileSource::default())?
+        else {
+            continue;
+        };
+        for (scope, route) in routes {
+            let owns = if scope == crate::DEFAULT_ROLE_PROFILE {
+                layer
+                    .value
+                    .get("routing")
+                    .and_then(|routing| routing.get("routes"))
+                    .and_then(|routes| routes.get(route))
+                    .is_some()
+            } else {
+                layer
+                    .value
+                    .get("role_profiles")
+                    .and_then(|profiles| profiles.get(scope))
+                    .is_some()
+            };
+            if owns {
+                defining
+                    .entry((scope.clone(), route.clone()))
+                    .or_insert_with(|| file.clone());
+            }
+        }
+    }
+    Ok(defining)
+}
+
 /// The included files (not the main file) that define the Discord binding `name`, in whole or in
 /// part.
 ///

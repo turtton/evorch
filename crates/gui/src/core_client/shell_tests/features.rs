@@ -186,6 +186,7 @@ impl Screen {
                         let reply = FeatureReply::Command(Ok(CommandReply::with_result(
                             CommandResult::Settings(SettingsResult::Operation(
                                 SettingsOperationView {
+                                    route_append: None,
                                     operation: OperationView {
                                         operation_id: save.operation_id.clone(),
                                         state: OperationState::Ready,

@@ -642,6 +642,7 @@ pub(super) fn save_of(
 pub(super) fn saved(id: &OperationId) -> UiEvent {
     UiEvent::Settings(SettingsEvent::SettingsOperationCompleted {
         operation: SettingsOperationView {
+            route_append: None,
             operation: OperationView {
                 operation_id: id.clone(),
                 state: OperationState::Ready,

@@ -28,7 +28,7 @@ use workbench_protocol::namespaces::settings::{
 };
 
 /// The most the serialized view may weigh, so it fits a frame with room to spare.
-const MAX_VIEW_BYTES: usize = 512 * 1024;
+pub(super) const MAX_VIEW_BYTES: usize = 512 * 1024;
 
 /// What the Claude subscription accepts is the transport's, and the other kinds accept the
 /// levels written for the model, or this common set.
@@ -420,6 +420,30 @@ fn view_of(
     }
 }
 
+fn fits(view: &BindingSettingsView, max_bytes: usize) -> bool {
+    view.validate().is_ok() && serde_json::to_vec(view).is_ok_and(|bytes| bytes.len() <= max_bytes)
+}
+
+/// Whether the Routing and Agent roles screens can show `profile` of the file `text` within
+/// `max_bytes`. Fast is left off, which is never the shorter value.
+pub(super) fn view_fits(text: &str, profile: &str, max_bytes: usize) -> bool {
+    let Ok(config) = Config::load_standalone_text(text) else {
+        return false;
+    };
+    config
+        .role_profile_config(Some(profile))
+        .is_some_and(|selected| {
+            let view = view_of(
+                super::store::revision_of(text.as_bytes()),
+                &config,
+                profile,
+                &selected,
+                &BTreeSet::new(),
+            );
+            fits(&view, max_bytes)
+        })
+}
+
 impl SettingsArea {
     /// One role profile of the saved file. `None` is `default`. Answered from the last read
     /// of the file; nothing blocks.
@@ -457,8 +481,7 @@ impl SettingsArea {
             &selected,
             &saved.fast_enabled,
         );
-        let fits = view.validate().is_ok()
-            && serde_json::to_vec(&view).is_ok_and(|bytes| bytes.len() <= MAX_VIEW_BYTES);
+        let fits = fits(&view, MAX_VIEW_BYTES);
         Ok(if fits {
             view
         } else {
