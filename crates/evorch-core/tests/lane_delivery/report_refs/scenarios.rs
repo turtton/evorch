@@ -344,7 +344,12 @@ async fn a_broken_reference_is_unavailable_alone() {
 
     world.unlink("unlink-7", 7).await;
     assert_eq!(world.detail_shape().await, intact_but(&[(4, "Unlinked")]));
-    world.link_l1(fetched(7)).await;
+    // The old snapshot still has a state. Wait for the relink's title, stored with its
+    // checks, so the fetch cannot overwrite the corruption below.
+    let mut relink = fetched(7);
+    relink.display.title =
+        Some(storage::pull_requests::DisplayTitle::from_untrusted("Relinked").unwrap());
+    world.link_l1(relink).await;
     assert_eq!(world.detail_shape().await, intact_but(&[]));
 
     let checks: String = world

@@ -176,7 +176,7 @@ impl Core {
         );
     }
 
-    /// Links the pull request the source answers with; returns once its first fetch is stored.
+    /// Links the pull request the source answers with; use a distinct short title to wait for a relink.
     async fn link(
         &mut self,
         source: &FakePullRequestSource,
@@ -184,6 +184,7 @@ impl Core {
         answer: FetchedPullRequest,
     ) {
         let number = answer.requested.number;
+        let title = answer.display.title.clone();
         source.push_ok(&key(number), answer);
         let mut client = self.client();
         self.send_link(thread, number);
@@ -191,10 +192,11 @@ impl Core {
             let PullRequestsReply::Thread(view) = self.pull_requests(thread) else {
                 panic!("a thread view was expected");
             };
-            let fetched = view
-                .links
-                .iter()
-                .any(|link| link.link.pull_request.number == number && link.state.is_some());
+            let fetched = view.links.iter().any(|link| {
+                link.link.pull_request.number == number
+                    && link.state.is_some()
+                    && link.title.as_deref() == title.as_ref().map(|title| title.as_str())
+            });
             if fetched {
                 return;
             }
