@@ -236,6 +236,14 @@ define_categories! {
         overlay_preset: "category-lesson-review",
         overlay_body: include_str!("../assets/presets/category-lesson-review.md"),
     }
+    Intake {
+        name: "intake",
+        role: "orchestrator",
+        settings_visible: false,
+        delegation: Delegation::Internal,
+        overlay_preset: "category-intake",
+        overlay_body: include_str!("../assets/presets/category-intake.md"),
+    }
 }
 
 /// Enumerate all public categories with their owning roles in stable order.
@@ -346,6 +354,7 @@ mod tests {
             ("lesson", "worker"),
             ("lesson_review", "reviewer"),
             ("tool-execution", "reviewer"),
+            ("intake", "orchestrator"),
         ] {
             let definition = category_for_role(role, name).expect("internal category exists");
             assert!(matches!(definition.delegation, Delegation::Internal));
@@ -407,6 +416,16 @@ mod tests {
             assert!(category_for_role(category.role, category.id.as_str()).is_some());
             assert_ne!(category.id.as_str(), "conversation");
         }
+    }
+
+    #[test]
+    fn intake_not_public_not_settings_visible() {
+        let intake = CategoryId::parse("intake").expect("registered");
+        assert_eq!(intake.role(), "orchestrator");
+        assert!(!intake.settings_visible());
+        assert_eq!(intake.public_guidance(), None);
+        assert!(public_categories().all(|category| category.id != intake));
+        assert!(settings_categories().all(|category| category.id != intake));
     }
 
     #[test]

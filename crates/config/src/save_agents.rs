@@ -24,12 +24,12 @@ pub fn save_agent_bindings(path: &Path, agents: &AgentsConfig) -> Result<(), Con
 /// ロール・カテゴリ・追加ロールを含む agents セクションを構築する。
 pub(crate) fn agents_document_table(agents: &AgentsConfig) -> Table {
     let mut agents_table = Table::new();
-    for (name, binding) in [
-        ("orchestrator", &agents.orchestrator),
-        ("explorer", &agents.explorer),
-    ] {
-        insert_binding(&mut agents_table, name, binding);
+    let orchestrator =
+        categorized_table(&agents.orchestrator.base, &agents.orchestrator.categories);
+    if !orchestrator.is_empty() {
+        agents_table.insert("orchestrator", Item::Table(orchestrator));
     }
+    insert_binding(&mut agents_table, "explorer", &agents.explorer);
 
     let mut worker = binding_table(&agents.worker.base);
     insert_chain(&mut worker, "review_models", &agents.worker.review_models);

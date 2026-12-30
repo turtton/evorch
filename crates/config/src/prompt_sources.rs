@@ -182,6 +182,7 @@ fn resolve_appendices(
         .categories
         .values()
         .map(|category| &category.binding)
+        .chain(agents.orchestrator.categories.values())
         .chain(agents.reviewer.categories.values())
         .chain(agents.roles.advisor.categories.values())
     {
@@ -226,6 +227,13 @@ fn resolve_appendices(
             .categories
             .iter()
             .map(|(c, b)| ("worker", c, &b.binding))
+            .chain(
+                agents
+                    .orchestrator
+                    .categories
+                    .iter()
+                    .map(|(c, b)| ("orchestrator", c, b)),
+            )
             .chain(
                 agents
                     .reviewer

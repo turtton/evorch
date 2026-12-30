@@ -13,7 +13,7 @@ use crate::agent_categories::{CATEGORIES, CategoryId, category_for_role};
 #[serde(default, deny_unknown_fields)]
 pub struct AgentsConfig {
     /// Binding for the orchestrator role.
-    pub orchestrator: RoleBindingConfig,
+    pub orchestrator: CategorizedRoleBindingConfig,
     /// Binding for the explorer role.
     pub explorer: RoleBindingConfig,
     /// Binding for the worker role.
@@ -27,8 +27,8 @@ pub struct AgentsConfig {
 /// agents 内の明示的な route 参照 (チェーンの要素) を旧名→新名で置き換える。
 ///
 /// 各 role (orchestrator/explorer/worker/reviewer/roles.web_researcher/roles.planner/
-/// roles.advisor/roles.multimodal_looker/roles.evaluator) と worker.categories / reviewer.categories /
-/// roles.advisor.categories の全 category が対象。
+/// roles.advisor/roles.multimodal_looker/roles.evaluator) と orchestrator.categories /
+/// worker.categories / reviewer.categories / roles.advisor.categories の全 category が対象。
 /// `models` が空 (暗黙の role 名参照) のものは変更しない。
 /// 変換は元の値に対する1回の map lookup で行い、chain/swap での連続置換誤接続を防ぐ。
 pub fn rename_route_refs(agents: &mut AgentsConfig, renames: &BTreeMap<String, String>) {
@@ -37,7 +37,7 @@ pub fn rename_route_refs(agents: &mut AgentsConfig, renames: &BTreeMap<String, S
     }
 
     for models in [
-        &mut agents.orchestrator.models,
+        &mut agents.orchestrator.base.models,
         &mut agents.explorer.models,
         &mut agents.worker.base.models,
         &mut agents.worker.review_models,
@@ -51,6 +51,13 @@ pub fn rename_route_refs(agents: &mut AgentsConfig, renames: &BTreeMap<String, S
         &mut agents.roles.image_generator.models,
     ]
     .into_iter()
+    .chain(
+        agents
+            .orchestrator
+            .categories
+            .values_mut()
+            .map(|binding| &mut binding.models),
+    )
     .chain(
         agents
             .worker
@@ -81,7 +88,7 @@ pub fn rename_route_refs(agents: &mut AgentsConfig, renames: &BTreeMap<String, S
     }
 }
 
-/// 指定した route を明示的に使用するロールと worker/reviewer カテゴリを返す。
+/// 指定した route を明示的に使用するロールとカテゴリを返す。
 pub fn roles_using(logical: &str, agents: &AgentsConfig) -> Vec<String> {
     explicit_refs(agents)
         .into_iter()
@@ -128,6 +135,7 @@ pub fn explicit_refs(agents: &AgentsConfig) -> Vec<(String, String)> {
         );
     }
     for (role, categories) in [
+        ("orchestrator", &agents.orchestrator.categories),
         ("reviewer", &agents.reviewer.categories),
         ("roles.advisor", &agents.roles.advisor.categories),
     ] {
@@ -171,7 +179,7 @@ pub fn chain_at_mut<'a>(
         );
     }
     let binding = match address {
-        "orchestrator" => &mut agents.orchestrator,
+        "orchestrator" => &mut agents.orchestrator.base,
         "explorer" => &mut agents.explorer,
         "worker" => &mut agents.worker.base,
         "reviewer" => &mut agents.reviewer.base,
@@ -186,6 +194,8 @@ pub fn chain_at_mut<'a>(
             let (categories, category) =
                 if let Some(category) = address.strip_prefix("roles.advisor.categories.") {
                     (&mut agents.roles.advisor.categories, category)
+                } else if let Some(category) = address.strip_prefix("orchestrator.categories.") {
+                    (&mut agents.orchestrator.categories, category)
                 } else {
                     (
                         &mut agents.reviewer.categories,
@@ -273,8 +283,11 @@ impl AgentsConfig {
     /// ロール名そのもの (小文字) の route 1 要素。プリセットは名前の参照のみで、本文は
     /// 設定に含まれない。
     ///
+    /// ただし `family_presets` はカテゴリに継承しない。例外は `orchestrator` の `intake` で、
+    /// カテゴリ側が空ならロール値を使う。
+    ///
     /// # Errors
-    /// worker/reviewer 以外、またはカテゴリの所属ロールと異なる指定は
+    /// orchestrator/worker/reviewer/advisor 以外、またはカテゴリの所属ロールと異なる指定は
     /// [`ConfigError::CategoryNotAllowedForRole`] を返す。
     /// 未知のロール・カテゴリは型付きエラーになる。
     pub fn binding_for(
@@ -285,7 +298,7 @@ impl AgentsConfig {
         let role = if role == "oracle" { "advisor" } else { role };
         if let Some(category) = category
             && category_for_role(role, category).is_none()
-            && (!matches!(role, "worker" | "reviewer" | "advisor")
+            && (!matches!(role, "orchestrator" | "worker" | "reviewer" | "advisor")
                 || CATEGORIES
                     .iter()
                     .any(|defined| defined.id.as_str() == category))
@@ -296,7 +309,7 @@ impl AgentsConfig {
             });
         }
         let binding = match role {
-            "orchestrator" => &self.orchestrator,
+            "orchestrator" => &self.orchestrator.base,
             "explorer" => &self.explorer,
             "worker" => &self.worker.base,
             "reviewer" => &self.reviewer.base,
@@ -320,6 +333,7 @@ impl AgentsConfig {
             });
         }
         let category_binding = match role {
+            "orchestrator" => category.and_then(|name| self.orchestrator.categories.get(name)),
             "worker" => {
                 category.and_then(|name| self.worker.categories.get(name).map(|c| &c.binding))
             }
@@ -340,11 +354,16 @@ impl AgentsConfig {
             Some(found) => merge_generation(&binding.generation, &found.generation),
             None => binding.generation.clone(),
         };
-        let family_presets = match category {
-            None => binding.family_presets.clone(),
-            Some(_) => category_binding
-                .map(|found| found.family_presets.clone())
-                .unwrap_or_default(),
+        let category_family_presets = category_binding.map(|found| &found.family_presets);
+        let inherits_family_presets = category.is_none_or(|name| {
+            role == "orchestrator"
+                && name == CategoryId::Intake.as_str()
+                && category_family_presets.is_none_or(BTreeMap::is_empty)
+        });
+        let family_presets = if inherits_family_presets {
+            binding.family_presets.clone()
+        } else {
+            category_family_presets.cloned().unwrap_or_default()
         };
         Ok(ResolvedAgentBinding {
             models,
@@ -1116,12 +1135,162 @@ models = [{ route = "B" }]
         let result = agents.binding_for("explorer", Some("quick"));
         // Then: ロールの既定値へ黙ってフォールバックしない。
         match result {
-            Err(ConfigError::CategoryNotAllowedForRole { role, category }) => {
-                assert_eq!(role, "explorer");
-                assert_eq!(category, "quick");
+            Err(error @ ConfigError::CategoryNotAllowedForRole { .. }) => {
+                assert_eq!(
+                    error.to_string(),
+                    "category `quick` is not allowed for role `explorer`; categories are only \
+                     allowed on worker, reviewer, advisor and orchestrator"
+                );
             }
             other => panic!("CategoryNotAllowedForRole を期待した: {other:?}"),
         }
+        assert!(matches!(
+            agents.binding_for("orchestrator", Some("wide")),
+            Err(ConfigError::CategoryNotAllowedForRole { .. })
+        ));
+        assert!(matches!(
+            agents.binding_for("orchestrator", Some("nope")),
+            Err(ConfigError::UnknownCategory { .. })
+        ));
+    }
+
+    /// An orchestrator binding with every field set, followed by `intake`.
+    fn orchestrator_with(intake: &str) -> AgentsConfig {
+        let base = r#"
+[agents.orchestrator]
+models = [{ route = "base" }]
+preset = "base-preset"
+family_presets = { claude = "base-claude" }
+[agents.orchestrator.generation]
+temperature = 0.5
+max_tokens = 100
+"#;
+        toml::from_str::<Config>(&format!("{base}{intake}"))
+            .expect("agents fixture")
+            .agents
+    }
+
+    #[test]
+    fn intake_unset_inherits_orchestrator_including_nonempty_family_presets() {
+        for intake in ["", "[agents.orchestrator.categories.intake]\n"] {
+            let agents = orchestrator_with(intake);
+            let role = agents.binding_for("orchestrator", None).unwrap();
+            assert_eq!(role.family_presets["claude"], "base-claude");
+
+            assert_eq!(
+                agents.binding_for("orchestrator", Some("intake")).unwrap(),
+                role
+            );
+        }
+    }
+
+    #[test]
+    fn intake_partial_binding_inherits_only_missing_fields() {
+        let agents = orchestrator_with(
+            r#"
+[agents.orchestrator.categories.intake]
+preset = "intake-preset"
+[agents.orchestrator.categories.intake.generation]
+max_tokens = 7
+"#,
+        );
+        let mut expected = agents.binding_for("orchestrator", None).unwrap();
+        expected.preset = Some("intake-preset".into());
+        expected.generation.max_tokens = Some(7);
+
+        assert_eq!(
+            agents.binding_for("orchestrator", Some("intake")).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn intake_explicit_binding_overrides_and_only_changes_intake() {
+        let agents = orchestrator_with(
+            r#"
+[agents.orchestrator.categories.intake]
+models = [{ route = "triage" }]
+preset = "intake-preset"
+family_presets = { gpt = "intake-gpt" }
+[agents.orchestrator.categories.intake.generation]
+temperature = 0.1
+max_tokens = 7
+"#,
+        );
+
+        assert_eq!(
+            agents.binding_for("orchestrator", Some("intake")).unwrap(),
+            ResolvedAgentBinding {
+                models: vec![ChainEntryConfig::route("triage")],
+                preset: Some("intake-preset".into()),
+                family_presets: [("gpt".into(), "intake-gpt".into())].into(),
+                generation: GenerationOverridesConfig {
+                    temperature: Some(0.1),
+                    max_tokens: Some(7),
+                },
+            }
+        );
+        assert_eq!(
+            agents.binding_for("orchestrator", None).unwrap(),
+            orchestrator_with("")
+                .binding_for("orchestrator", None)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn existing_category_resolution_unchanged() {
+        let agents = toml::from_str::<Config>(
+            r#"
+[agents.worker]
+family_presets = { claude = "w" }
+[agents.worker.categories.wide]
+preset = "p"
+[agents.reviewer]
+family_presets = { claude = "r" }
+[agents.reviewer.categories.plan-review]
+preset = "p"
+[agents.roles.advisor]
+family_presets = { claude = "a" }
+[agents.roles.advisor.categories.requirements]
+preset = "p"
+"#,
+        )
+        .expect("agents fixture")
+        .agents;
+
+        // A category that is set and one that is unset: neither inherits the family presets.
+        for (role, category) in [
+            ("worker", "wide"),
+            ("worker", "quick"),
+            ("reviewer", "plan-review"),
+            ("reviewer", "tool-execution"),
+            ("advisor", "requirements"),
+            ("advisor", "optimization"),
+        ] {
+            let binding = agents.binding_for(role, Some(category)).unwrap();
+            assert!(binding.family_presets.is_empty(), "{role}/{category}");
+        }
+    }
+
+    #[test]
+    fn rename_route_refs_covers_orchestrator_categories() {
+        let mut agents = toml::from_str::<Config>(
+            "[agents.orchestrator.categories.intake]\nmodels = [{ route = 'old' }]\n",
+        )
+        .expect("agents fixture")
+        .agents;
+        let address = "orchestrator.categories.intake";
+        assert_eq!(explicit_refs(&agents), [(address.into(), "old".into())]);
+        assert_eq!(roles_using("old", &agents), [address]);
+
+        rename_route_refs(&mut agents, &[("old".into(), "new".into())].into());
+
+        assert_eq!(
+            chain_at_mut(&mut agents, address).cloned(),
+            Some(vec![ChainEntryConfig::route("new")])
+        );
+        assert!(agents.reviewer.categories.is_empty());
     }
 
     #[test]

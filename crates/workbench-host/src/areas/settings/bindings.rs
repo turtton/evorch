@@ -46,7 +46,10 @@ type RoleParts<'a> = (
 
 fn parts<'a>(agents: &'a AgentsConfig, address: &str) -> Option<RoleParts<'a>> {
     Some(match address {
-        "orchestrator" => (&agents.orchestrator, None),
+        "orchestrator" => (
+            &agents.orchestrator.base,
+            Some(&agents.orchestrator.categories),
+        ),
         "explorer" => (&agents.explorer, None),
         "worker" => (&agents.worker.base, None),
         "reviewer" => (&agents.reviewer.base, Some(&agents.reviewer.categories)),
@@ -71,7 +74,10 @@ type RolePartsMut<'a> = (
 
 fn parts_mut<'a>(agents: &'a mut AgentsConfig, address: &str) -> Option<RolePartsMut<'a>> {
     Some(match address {
-        "orchestrator" => (&mut agents.orchestrator, None),
+        "orchestrator" => (
+            &mut agents.orchestrator.base,
+            Some(&mut agents.orchestrator.categories),
+        ),
         "explorer" => (&mut agents.explorer, None),
         "worker" => (&mut agents.worker.base, None),
         "reviewer" => (

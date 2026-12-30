@@ -770,6 +770,49 @@ async fn a_role_is_saved_with_its_categories_only() {
     assert_eq!(saved(&f).agents.worker.base.generation.temperature, None);
 }
 
+// Given: an intake binding on the orchestrator, which the screens do not offer
+// When: the orchestrator is saved, then a save names the intake category itself
+// Then: the first keeps the intake binding, and the second is refused and writes nothing
+#[tokio::test(flavor = "multi_thread")]
+async fn role_settings_save_preserves_hidden_intake_category() {
+    let mut f = Fixture::new(&format!(
+        "{TWO_ROUTES}\n[agents.orchestrator.categories.intake]\nmodels = [{{ route = \"spare\" }}]\n"
+    ));
+    let view = f.binding_view(None).unwrap();
+    assert!(role(&view, "orchestrator").categories.is_empty());
+
+    let (state, message) = f
+        .save_role(
+            "save-orchestrator",
+            "orchestrator",
+            chain(&["slow"]),
+            vec![],
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    let config = saved(&f);
+    assert_eq!(config.agents.orchestrator.models[0].route, "slow");
+    assert_eq!(
+        config.agents.orchestrator.categories["intake"].head_route(),
+        Some("spare")
+    );
+
+    let before = f.state();
+    let (state, message) = f
+        .save_role(
+            "save-intake",
+            "orchestrator",
+            chain(&["slow"]),
+            vec![CategoryBinding {
+                category: "intake".into(),
+                binding: chain(&["fast"]),
+            }],
+        )
+        .await;
+    assert_eq!(state, invalid(), "{message}");
+    assert_eq!(f.state(), before);
+}
+
 // Given: the two learning categories
 // When: the Worker and Reviewer are saved with a route for each, then with an unknown route,
 // then with the categories cleared
