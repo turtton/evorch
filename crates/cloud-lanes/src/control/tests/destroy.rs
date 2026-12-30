@@ -1,10 +1,11 @@
 //! The destroy of the environments of closed lanes (T11 to T16, T28 to T30, T33b and T36 of
-//! U3b-3c). T27, what the ledger alone says afterwards, is asserted along the way.
+//! U3b-3c), and what a person may do where the actor destroys nothing. T27, what the ledger
+//! alone says afterwards, is asserted along the way.
 
 use std::pin::pin;
 
 use cloud::{CloudError, CloudProvider as _, EnvState, Op};
-use storage::cloud_ledger::{CloudIncarnationState, EndCause, ProviderTag};
+use storage::cloud_ledger::{CloudIncarnationState, DestroyOutcomeTag, EndCause, ProviderTag};
 use tokio::task::JoinHandle;
 
 use super::support::*;
@@ -336,11 +337,11 @@ async fn a_refused_destroy_outcome_is_shown_and_not_retried() {
     assert_eq!(fixture.provider.count(Op::Destroy), 1);
 }
 
-// T12b (automatic side), T27, K-3c-4
+// T12b, T27, K-3c-4
 // Given: a closed lane whose destroy record was lost with the tail of the database
-// When: the actor is started again
-// Then: nothing is sent, the environment is shown as closed before the restore and stays
-// counted
+// When: the actor is started again and a person then disposes of the environment
+// Then: nothing is sent by the actor itself, the environment is shown as closed before the
+// restore and stays counted, and the person's destroy is confirmed
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_destroy_record_is_not_replaced() {
     let fixture = Fixture::new();
@@ -370,6 +371,21 @@ async fn a_lost_destroy_record_is_not_replaced() {
     assert_eq!(fixture.ledger_state(1), CloudIncarnationState::Closing);
     assert_eq!(fixture.provider.count(Op::Destroy), 1);
     assert_eq!(fixture.rows("cloud_destroy_ops"), 0);
+
+    let observation = observe(&next).await;
+    assert_eq!(
+        dispose(&next, picked(&observation, env(1))).await,
+        Ok(DestroyOutcomeTag::Confirmed)
+    );
+
+    let disposed = next.snapshot().await.unwrap();
+    assert!(unrecorded(&disposed).is_empty());
+    assert!(!counted(&disposed, 1));
+    assert_eq!(
+        fixture.ledger_state(1),
+        CloudIncarnationState::DestroyConfirmed
+    );
+    assert_eq!(fixture.provider.count(Op::Destroy), 2);
 }
 
 // T13, D-3c-2
@@ -447,8 +463,9 @@ async fn a_destroy_resolves_no_start() {
 
 // T16a, Q3
 // Given: a destroy record without a name that names thread-4
-// When: the lanes 2 and 4 are closed
-// Then: only the environment of lane 2 is destroyed
+// When: the lanes 2 and 4 are closed and a person then disposes of the one left
+// Then: only the environment of lane 2 is destroyed by the actor, and the person's destroy
+// of lane 4 is carried out
 #[tokio::test(flavor = "multi_thread")]
 async fn a_broken_destroy_of_a_thread_stops_only_its_lane() {
     let fixture = Fixture::new();
@@ -471,12 +488,22 @@ async fn a_broken_destroy_of_a_thread_stops_only_its_lane() {
     assert_eq!(fixture.provider.count(Op::Destroy), 1);
     assert_eq!(fixture.environment_state(2).await, None);
     assert_eq!(fixture.environment_state(4).await, Some(EnvState::Awake));
+
+    let observation = observe(&control).await;
+    assert_eq!(
+        dispose(&control, picked(&observation, env(4))).await,
+        Ok(DestroyOutcomeTag::Confirmed)
+    );
+    let disposed = control.snapshot().await.unwrap();
+    assert_eq!(state(&disposed, 4), DESTROYED);
+    assert_eq!(fixture.environment_state(4).await, None);
 }
 
 // T16b, Q3
 // Given: a destroy record that names neither an environment nor a thread
-// When: lanes are closed
-// Then: no environment of this install is destroyed automatically, and each is shown
+// When: lanes are closed and a person then disposes of one
+// Then: no environment of this install is destroyed automatically, each is shown and the
+// person's destroy is carried out
 #[tokio::test(flavor = "multi_thread")]
 async fn a_broken_destroy_of_no_thread_stops_every_automatic_destroy() {
     let fixture = Fixture::new();
@@ -503,6 +530,17 @@ async fn a_broken_destroy_of_no_thread_stops_every_automatic_destroy() {
     );
     assert_eq!(fixture.provider.count(Op::Destroy), 0);
     assert_eq!(fixture.rows("cloud_destroy_ops"), 1);
+
+    let observation = observe(&control).await;
+    assert_eq!(
+        dispose(&control, picked(&observation, env(1))).await,
+        Ok(DestroyOutcomeTag::Confirmed)
+    );
+    let disposed = control.snapshot().await.unwrap();
+    assert_eq!(
+        unrecorded(&disposed),
+        [(name(2), Unrecorded::AutoDestroyHalted)]
+    );
 }
 
 // §5.2, K-3c-2
@@ -680,10 +718,11 @@ async fn a_newer_restore_halts_at_the_destroy_record() {
     assert_eq!(fixture.rows("cloud_destroy_ops"), 0);
 }
 
-// T36 (automatic side)
+// T36
 // Given: a create that may have taken effect
-// When: the lane is closed
-// Then: nothing is destroyed automatically and the environment is shown as unproven
+// When: the lane is closed and a person then disposes of the environment
+// Then: nothing is destroyed automatically, the environment is shown as unproven and the
+// person's destroy is carried out
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unproven_create_is_not_destroyed() {
     let fixture = Fixture::new();
@@ -712,4 +751,14 @@ async fn an_unproven_create_is_not_destroyed() {
     assert_eq!(fixture.environment_state(1).await, Some(EnvState::Awake));
     assert_eq!(fixture.provider.count(Op::Destroy), 0);
     assert_eq!(fixture.rows("cloud_destroy_ops"), 0);
+
+    let observation = observe(&control).await;
+    assert_eq!(
+        dispose(&control, picked(&observation, env(1))).await,
+        Ok(DestroyOutcomeTag::Confirmed)
+    );
+    let disposed = control.snapshot().await.unwrap();
+    assert_eq!(state(&disposed, 1), DESTROYED);
+    assert!(unrecorded(&disposed).is_empty());
+    assert_eq!(fixture.environment_state(1).await, None);
 }

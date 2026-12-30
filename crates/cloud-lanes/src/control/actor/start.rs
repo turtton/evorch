@@ -260,6 +260,9 @@ impl Actor {
             Some(ControlRefusal::NotOpened) if opening => {}
             Some(refusal) => return Err(refusal),
         }
+        if self.sessions_closed(&entry.env, incarnation) {
+            return Err(ControlRefusal::SessionsClosed);
+        }
         let env = entry.env.clone();
         Ok((thread, project, env, Some(incarnation)))
     }
@@ -307,6 +310,12 @@ impl Actor {
         let kind = self.start_kind(start)?;
         if self.busy().contains(&start.env) {
             return Err(ControlRefusal::Busy);
+        }
+        // A dispose that could not be recorded may have closed them while this waited.
+        if let Some(incarnation) = start.incarnation
+            && self.sessions_closed(&start.env, incarnation)
+        {
+            return Err(ControlRefusal::SessionsClosed);
         }
         let incarnation = match start.incarnation {
             Some(incarnation) => incarnation,

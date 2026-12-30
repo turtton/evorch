@@ -1,4 +1,4 @@
-//! Destroy: the environments of closed lanes.
+//! Destroy: the environments of closed lanes, and the flight of every destroy call.
 //!
 //! The last environment of a lane whose close is first seen while the actor runs is destroyed,
 //! once a create is known to have made it and nothing else goes on with it. A close that was
@@ -13,7 +13,7 @@ use storage::cloud_ledger::{
     DestroyOrigin, DestroyOutcomeTag, DestroyRefusal, DestroyTarget, NewCloudDestroy,
 };
 
-use super::{Actor, Answer, HaltCause, blocking, not_running, now_ns};
+use super::{Actor, Answer, DisposeOutcome, HaltCause, Reply, blocking, not_running, now_ns};
 use crate::cap::{EnvKey, ThreadKey};
 use crate::control::ownership::{EndedBy, Ownership};
 use crate::control::{AutoDestroyScope, Condition, Unrecorded};
@@ -24,7 +24,7 @@ tokio::task_local! {
     pub(crate) static DESTROY_OP: u64;
 }
 
-const DESTROYED: Ownership = Ownership::Ended(EndedBy::DestroyRecorded);
+pub(super) const DESTROYED: Ownership = Ownership::Ended(EndedBy::DestroyRecorded);
 
 /// When the actor learnt of the close of a lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +43,20 @@ pub(super) struct AutoDestroy {
 pub(super) struct DestroyFlight {
     op_id: u64,
     pub(super) env: EnvKey,
+    /// The person who asked for it, if one did.
+    reply: Option<Reply<DisposeOutcome>>,
+}
+
+impl DestroyFlight {
+    /// Answers a call whose result will not be used.
+    pub(super) fn abandon(self) {
+        if let Some(reply) = self.reply {
+            let _ = reply.send(Ok(DisposeOutcome {
+                op_id: self.op_id,
+                result: DestroyOutcomeTag::Unknown,
+            }));
+        }
+    }
 }
 
 /// What a destroy did, to be recorded. While the storage fails it, it is held back and its
@@ -132,7 +146,7 @@ impl Actor {
                 self.retire(&key.0, key.1, DESTROYED);
                 // A stop may have arrived while the record was committed.
                 if self.may_send().is_ok() {
-                    self.send_destroy(record.op_id, env);
+                    self.send_destroy(record.op_id, env, None);
                 }
             }
             // Recorded before, so it may have been sent.
@@ -163,7 +177,13 @@ impl Actor {
         true
     }
 
-    fn send_destroy(&mut self, op_id: u64, env: EnvKey) {
+    /// Sends the call a committed record is about.
+    pub(super) fn send_destroy(
+        &mut self,
+        op_id: u64,
+        env: EnvKey,
+        reply: Option<Reply<DisposeOutcome>>,
+    ) {
         self.changed.insert(env.clone(), self.seq);
         let provider = Arc::clone(&self.provider);
         let id = EnvironmentId::new(env.name.as_str());
@@ -173,13 +193,17 @@ impl Actor {
         let call = DESTROY_OP.scope(op_id, call);
         let task = self.tasks.spawn(call);
         self.destroys
-            .insert(task.id(), DestroyFlight { op_id, env });
+            .insert(task.id(), DestroyFlight { op_id, env, reply });
     }
 
     pub(super) async fn destroyed(&mut self, flight: DestroyFlight, result: DestroyOutcomeTag) {
-        let DestroyFlight { op_id, env } = flight;
+        let DestroyFlight { op_id, env, reply } = flight;
         self.changed.insert(env.clone(), self.seq);
         self.write_destroy(HeldDestroy { op_id, env, result }).await;
+        // What the call did is known, whatever became of its record.
+        if let Some(reply) = reply {
+            let _ = reply.send(Ok(DisposeOutcome { op_id, result }));
+        }
         #[cfg(test)]
         self.destroys_done.send_modify(|done| *done += 1);
     }
@@ -209,7 +233,7 @@ impl Actor {
         }
     }
 
-    fn destroys_halted(&self, thread: &ThreadKey) -> bool {
+    pub(super) fn destroys_halted(&self, thread: &ThreadKey) -> bool {
         self.owned
             .conditions
             .iter()

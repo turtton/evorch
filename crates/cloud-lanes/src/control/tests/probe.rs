@@ -16,13 +16,15 @@ use cloud::{
     EnvironmentId, EnvironmentInfo, EnvironmentName, ExecSpec, ExecStream, Op, ProviderKind,
     SpendLimit, UsageQuery, UsageReport,
 };
+use config::CloudProviderKind;
 use rusqlite::{Connection, OptionalExtension as _};
 use storage::cloud_ledger::{
-    DestroyOrigin, DestroyTarget, NewCloudDestroy, ProviderTag, StartKindTag, WaiverProvenance,
-    WaiverSurface,
+    DestroyOrigin, DestroyOutcomeTag, DestroyTarget, NewCloudDestroy, ProviderTag, StartKindTag,
+    WaiverProvenance, WaiverSurface,
 };
 
 use super::support::*;
+use crate::cap::EnvKey;
 use crate::control::actor::{DESTROY_OP, START_OP, SessionRetire as _};
 
 fn ops(db: &PathBuf, table: &str) -> BTreeSet<i64> {
@@ -104,8 +106,9 @@ impl Probe {
         }
     }
 
-    /// A destroy is sent under its own committed record, after the sessions of the
-    /// incarnation were closed.
+    /// A destroy is sent under its own committed record, which names the provider and the
+    /// incarnation the environment has, after the sessions of that incarnation were closed.
+    /// An orphan has no incarnation and no sessions.
     async fn check_destroy(&self, env: &str) {
         self.checks.fetch_add(1, Ordering::SeqCst);
         let Ok(op) = DESTROY_OP.try_with(|op| i64::try_from(*op).unwrap()) else {
@@ -118,12 +121,16 @@ impl Probe {
             return self.violated("a used destroy");
         }
         let db = self.db.clone();
-        let row: Option<String> = tokio::task::spawn_blocking(move || {
+        let name = env.to_owned();
+        let row: Option<Option<u32>> = tokio::task::spawn_blocking(move || {
             Connection::open(db)
                 .unwrap()
                 .query_row(
-                    "SELECT env_name FROM cloud_destroy_ops WHERE op_id=?1",
-                    [op],
+                    "SELECT d.incarnation FROM cloud_destroy_ops d \
+                     WHERE d.op_id=?1 AND d.provider='local' AND d.env_name=?2 \
+                     AND d.incarnation IS (SELECT i.incarnation FROM cloud_incarnations i \
+                     WHERE i.provider=d.provider AND i.env_name=d.env_name)",
+                    (op, name),
                     |row| row.get(0),
                 )
                 .optional()
@@ -131,10 +138,15 @@ impl Probe {
         })
         .await
         .unwrap();
-        if row.as_deref() != Some(env) {
+        let Some(incarnation) = row else {
             return self.violated("no committed row of this call");
-        }
-        if !self.retired.calls().contains(&(env.to_owned(), 1)) {
+        };
+        if incarnation.is_some_and(|incarnation| {
+            !self
+                .retired
+                .calls()
+                .contains(&(env.to_owned(), incarnation))
+        }) {
             self.violated("sessions still open");
         }
     }
@@ -291,6 +303,39 @@ async fn each_destroy_call_has_its_own_new_record() {
     fixture.close_lane(2);
     control.reconcile().await.unwrap();
     control.destroys_settled(2).await;
+
+    assert_eq!(probe.violations(), Vec::<&str>::new());
+    assert_eq!(probe.checks.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.provider.count(Op::Destroy), 2);
+}
+
+// T31, R7
+// Given: an open lane and an orphan
+// When: a person disposes of both and every destroy passes the probe
+// Then: each is made under its own committed record, the lane's with its sessions closed
+#[tokio::test(flavor = "multi_thread")]
+async fn each_dispose_call_has_its_own_new_record() {
+    let fixture = Fixture::new();
+    fixture.own(1).await;
+    let stray = EnvKey {
+        provider: CloudProviderKind::Local,
+        name: EnvironmentName::new("orphan-1").unwrap(),
+    };
+    let spec = CreateSpec {
+        name: stray.name.clone(),
+    };
+    fixture.local.create(&spec).await.unwrap();
+    let probe = Probe::new(&fixture);
+    let control = fixture.spawn_with(probe.clone(), 8);
+    let observation = observe(&control).await;
+
+    for picked_env in [env(1), stray] {
+        let disposal = picked(&observation, picked_env);
+        assert_eq!(
+            dispose(&control, disposal).await,
+            Ok(DestroyOutcomeTag::Confirmed)
+        );
+    }
 
     assert_eq!(probe.violations(), Vec::<&str>::new());
     assert_eq!(probe.checks.load(Ordering::SeqCst), 2);

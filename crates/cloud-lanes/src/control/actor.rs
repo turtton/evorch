@@ -8,7 +8,8 @@
 //! It restores the ledger and applies one complete list before it sends any change. Every
 //! decision of the cap is delivered before the next message is handled, and each lane has at
 //! most one request waiting, one slot reserved or one call in flight. It destroys the
-//! environment of a lane it sees closed.
+//! environment of a lane it sees closed, and the environment a person disposes of after
+//! looking at a list.
 //!
 //! # Caller contract
 //! Two actors of one database must not run at once: the storage fences only the writes of an
@@ -21,15 +22,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cloud::{CloudError, CloudProvider, EnvState, EnvironmentId, EnvironmentInfo, EnvironmentName};
 use config::CloudProviderKind;
 use storage::cloud_ledger::{
-    CloudBindingRead, DestroyOutcomeTag, EndCause, EnvEndRefusal, Epoch, LedgerNames, NewEnvEnd,
-    ProviderTag, StartKey, WakeAbsentRefusal,
+    CloudBindingRead, DestroyOutcomeTag, EndCause, EnvEndRefusal, Epoch, IncarnationRead,
+    LedgerNames, NewEnvEnd, ProviderTag, StartKey, WakeAbsentRefusal,
 };
 use storage::{StorageError, StorageHandle};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{self, JoinError, JoinSet};
 
 use super::classify::{create_result, destroy_result, sleep_result, wake_result};
-use super::observe::{ListContext, plan_list};
+use super::observe::{Classes, ListContext, class_of, plan_list};
 use super::ownership::{EndedBy, Ownership, OwnershipTable, derive};
 use super::{Condition, NoOpCause, OpResult};
 use crate::cap::{
@@ -39,11 +40,13 @@ use crate::cap::{
 use crate::ledger::{HumanWaiver, LedgerIssue, apply_restore, plan_restore, record_waiver};
 
 mod destroy;
+mod dispose;
 mod start;
 
 #[cfg(test)]
 pub(super) use destroy::DESTROY_OP;
 use destroy::{AutoDestroy, CloseSeen, DestroyFlight, HeldDestroy};
+pub use dispose::{Disposal, DisposeOutcome, Observation, ObservationId, Observed};
 #[cfg(test)]
 pub(super) use start::START_OP;
 use start::{Flight, Start, StartReply, refusal_of};
@@ -53,12 +56,20 @@ pub use start::{OpenOutcome, WakeStep};
 pub trait SessionRetire: Send + Sync {
     /// Called on the actor: it must not block.
     fn close(&self, env: &EnvironmentId, incarnation: u32);
+
+    /// Whether this process closed this incarnation of the environment or a later one, so
+    /// that no session can reach it any more. Called on the actor: it must not block.
+    fn closed(&self, env: &EnvironmentId, incarnation: u32) -> bool;
 }
 
 /// Names the environment of a lane that has none.
 pub trait NameSource {
     /// Called on the actor: it must not block.
     fn next(&mut self) -> EnvironmentName;
+
+    /// Whether an environment of this name is one of this install. Called on the actor: it
+    /// must not block.
+    fn is_ours(&self, name: &EnvironmentName) -> bool;
 }
 
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -92,6 +103,10 @@ impl NameSource for RandomNames {
             .map(|byte| char::from(BASE32[usize::from(byte % 32)]))
             .collect();
         EnvironmentName::new(format!("{}{suffix}", self.prefix)).expect("checked by new")
+    }
+
+    fn is_ours(&self, name: &EnvironmentName) -> bool {
+        name.as_str().starts_with(&self.prefix)
     }
 }
 
@@ -152,6 +167,14 @@ pub enum ControlRefusal {
     NameTaken,
     Waive(WaiveError),
     Storage,
+    /// The observation is not the current one, does not show the environment as named, or
+    /// the environment changed after it.
+    Stale,
+    /// No person may destroy it here: this install did not name it, or only rows that do not
+    /// tell whose it is name it.
+    NotDisposable,
+    /// This process closed the sessions of the environment: it starts nothing on it.
+    SessionsClosed,
 }
 
 /// What the actor holds, as of one moment.
@@ -164,6 +187,9 @@ pub struct ControlSnapshot {
     pub unattributed: Vec<RunKey>,
     pub conditions: Vec<Condition>,
     pub issues: Vec<LedgerIssue>,
+    /// What the last applied list shows, to be disposed of; `None` before the first list and
+    /// once the actor is halted.
+    pub observation: Option<Observation>,
 }
 
 type Reply<T> = oneshot::Sender<Result<T, ControlRefusal>>;
@@ -188,6 +214,11 @@ enum Message {
     },
     Reconcile {
         reply: Reply<()>,
+    },
+    Dispose {
+        by: HumanWaiver,
+        disposal: Disposal,
+        reply: Reply<DisposeOutcome>,
     },
     Snapshot {
         reply: Reply<ControlSnapshot>,
@@ -217,6 +248,9 @@ impl CloudControl {
         #[cfg(test)]
         let (destroyed, destroys_done) = watch::channel(0);
         let kind = deps.provider.kind();
+        let mut nonce = [0; 16];
+        // The standard library panics on the same failure when it seeds a hash map.
+        getrandom::fill(&mut nonce).expect("random source unavailable");
         let actor = Actor {
             store: deps.store,
             provider: deps.provider,
@@ -247,6 +281,10 @@ impl CloudControl {
             auto: BTreeMap::new(),
             destroys: BTreeMap::new(),
             held_destroys: VecDeque::new(),
+            disposed: BTreeSet::new(),
+            ambiguous: false,
+            nonce: u128::from_le_bytes(nonce),
+            observation: None,
             #[cfg(test)]
             destroys_done: destroyed,
         };
@@ -304,6 +342,26 @@ impl CloudControl {
     /// The actor is halted or stopped, or the bindings cannot be read.
     pub async fn reconcile(&self) -> Result<(), ControlRefusal> {
         self.call(|reply| Message::Reconcile { reply }).await
+    }
+
+    /// Destroys the environment a person picked from an observation. A lane that is open
+    /// keeps its lane and loses the environment: its sessions are closed before the destroy
+    /// is recorded.
+    ///
+    /// # Errors
+    /// Nothing was sent. When a lane's destroy could not be recorded, its sessions stay
+    /// closed until the process is restarted; a person may dispose of it again.
+    pub async fn dispose(
+        &self,
+        by: HumanWaiver,
+        disposal: Disposal,
+    ) -> Result<DisposeOutcome, ControlRefusal> {
+        self.call(|reply| Message::Dispose {
+            by,
+            disposal,
+            reply,
+        })
+        .await
     }
 
     /// # Errors
@@ -445,6 +503,14 @@ struct Actor {
     auto: BTreeMap<(ThreadKey, u32), AutoDestroy>,
     destroys: BTreeMap<task::Id, DestroyFlight>,
     held_destroys: VecDeque<HeldDestroy>,
+    /// The environments a person asked to destroy while no lane had them.
+    disposed: BTreeSet<EnvKey>,
+    /// An incarnation row cannot be read.
+    ambiguous: bool,
+    /// Tells the observations of this actor from those of any other.
+    nonce: u128,
+    /// Of the last applied list.
+    observation: Option<Observation>,
     #[cfg(test)]
     destroys_done: watch::Sender<u64>,
 }
@@ -504,6 +570,12 @@ impl Actor {
             Err(error) => return self.halt(restore_halt(&error)).await,
         };
         self.owned = derive(self.kind, &restore.ledger, &bindings, &records);
+        self.disposed = dispose::disposed(&records.destroys);
+        self.ambiguous = restore
+            .ledger
+            .incarnations
+            .iter()
+            .any(|row| matches!(row, IncarnationRead::Unreadable { .. }));
         self.names = records.names;
         self.closes = bindings
             .iter()
@@ -546,6 +618,11 @@ impl Actor {
                 let _ = reply.send(waived);
             }
             Message::Reconcile { reply } => self.reconcile(reply).await,
+            Message::Dispose {
+                by,
+                disposal,
+                reply,
+            } => self.dispose(by, disposal, reply).await,
             Message::Snapshot { reply } => {
                 let _ = reply.send(Ok(self.snapshot()));
             }
@@ -814,6 +891,7 @@ impl Actor {
         }
         self.apply(events);
         self.gate = Gate::Open;
+        self.observe(seq, plan.observed);
     }
 
     /// Records what a provider showed and only then updates the ownership table. `events`
@@ -976,18 +1054,24 @@ impl Actor {
         if let Some(entry) = self.owned.incarnations.get_mut(&key) {
             entry.state = entry.state.with(evidence);
             if matches!(evidence, Ownership::Ended(_)) {
-                for ticket in self.tickets_of(thread) {
-                    // False once the cap granted it: `revoke_grants` answers those.
-                    if self.book.cancel(ticket)
-                        && let Some(start) = self.waiting.remove(&ticket)
-                    {
-                        start.reply.refuse(ControlRefusal::Ended);
-                    }
-                }
-                self.revoke_grants(thread, ControlRefusal::Ended);
+                self.withdraw(thread, ControlRefusal::Ended);
             }
             self.close_sessions(key.0, incarnation);
         }
+    }
+
+    /// Answers what the lane waits for, and releases the slots granted to it and not yet
+    /// used.
+    fn withdraw(&mut self, thread: &ThreadKey, refusal: ControlRefusal) {
+        for ticket in self.tickets_of(thread) {
+            // False once the cap granted it: `revoke_grants` answers those.
+            if self.book.cancel(ticket)
+                && let Some(start) = self.waiting.remove(&ticket)
+            {
+                start.reply.refuse(refusal);
+            }
+        }
+        self.revoke_grants(thread, refusal);
     }
 
     fn tickets_of(&self, thread: &ThreadKey) -> Vec<TicketId> {
@@ -1060,6 +1144,12 @@ impl Actor {
         }
     }
 
+    /// Whether this process closed the sessions that reach this incarnation.
+    fn sessions_closed(&self, env: &EnvKey, incarnation: u32) -> bool {
+        let id = EnvironmentId::new(env.name.as_str());
+        self.retire.closed(&id, incarnation)
+    }
+
     fn apply(&mut self, events: Vec<Event>) {
         match self.book.apply(events, &*self.limits) {
             Ok(decisions) => self.outbox.extend(decisions),
@@ -1088,7 +1178,9 @@ impl Actor {
     async fn abandon(&mut self, refusal: ControlRefusal) {
         self.tasks.shutdown().await;
         // Nothing is recorded about a destroy whose answer was not read.
-        self.destroys.clear();
+        for flight in std::mem::take(&mut self.destroys).into_values() {
+            flight.abandon();
+        }
         for sleep in std::mem::take(&mut self.sleeps).into_values() {
             let _ = sleep.reply.send(Ok(OpResult::Unknown));
         }
@@ -1122,6 +1214,7 @@ impl Actor {
         self.pending.clear();
         self.held_destroys.clear();
         self.auto.clear();
+        self.observation = None;
         #[cfg(debug_assertions)]
         self.check_invariants();
     }
@@ -1159,6 +1252,7 @@ impl Actor {
             env: held.env.clone(),
         }));
         conditions.extend(self.destroy_conditions());
+        conditions.extend(self.closed_session_conditions());
         ControlSnapshot {
             gate: self.gate,
             cap: self.book.snapshot(),
@@ -1166,6 +1260,7 @@ impl Actor {
             unattributed: self.unattributed.clone(),
             conditions,
             issues: self.issues.clone(),
+            observation: self.observation.clone(),
         }
     }
 

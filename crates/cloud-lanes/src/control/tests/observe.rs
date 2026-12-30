@@ -5,7 +5,10 @@ use config::CloudProviderKind;
 use storage::cloud_ledger::LedgerNames;
 
 use crate::cap::{Attribution, EnvKey, Event, EvidenceToken, ProjectKey, RunKey, ThreadKey};
-use crate::control::observe::{AbsentEnvironment, ListContext, ListPlan, plan_list};
+use crate::control::EnvClass;
+use crate::control::observe::{
+    AbsentEnvironment, Classes, ListContext, ListPlan, class_of, plan_list,
+};
 use crate::control::ownership::{LaneEnvironment, Ownership, OwnershipTable};
 
 const SEQ: u64 = 5;
@@ -142,8 +145,56 @@ fn a_list_applies_only_where_nothing_changed() {
                 not_running(opaque("Gone_ID")),
             ],
             unattributed: vec![key("env-foreign"), opaque("Bad_ID")],
+            observed: vec![
+                (env("env-asleep"), EnvState::Asleep),
+                (env("env-unproven"), EnvState::Transitioning),
+                (env("env-named"), EnvState::Failed),
+                (env("env-foreign"), EnvState::Unknown),
+            ],
         }
     );
+}
+
+// T35, D-3c-8
+// Given: names that an incarnation, a destroy of an orphan, another row, this install or
+// nobody has
+// When: each is classed
+// Then: the first rule that applies gives the class
+#[test]
+fn the_first_rule_that_applies_classes_an_environment() {
+    let thread = ThreadKey("made".into());
+    let made = env("env-made");
+    let lanes = BTreeMap::from([(&made, (&thread, 2))]);
+    let disposed = BTreeSet::from([env("env-made"), env("env-disposed")]);
+    let named = |name: &str| ("local".to_owned(), name.to_owned());
+    let names = LedgerNames {
+        named: ["env-made", "env-disposed", "env-row"].map(named).into(),
+        unnamed: Vec::new(),
+    };
+    let mut classes = Classes {
+        lanes: &lanes,
+        disposed: &disposed,
+        names: &names,
+        ambiguous: false,
+    };
+    let lane = EnvClass::Lane {
+        thread: thread.clone(),
+        incarnation: 2,
+    };
+
+    for ours in [true, false] {
+        assert_eq!(class_of(&classes, &made, ours), lane);
+        let class = class_of(&classes, &env("env-disposed"), ours);
+        assert_eq!(class, EnvClass::Disposed);
+        assert_eq!(class_of(&classes, &env("env-row"), ours), EnvClass::RowOnly);
+    }
+    for ambiguous in [false, true] {
+        classes.ambiguous = ambiguous;
+        let class = class_of(&classes, &env("env-stray"), true);
+        assert_eq!(class, EnvClass::Orphan { ambiguous });
+        let class = class_of(&classes, &env("env-stray"), false);
+        assert_eq!(class, EnvClass::Foreign);
+    }
 }
 
 // D-3c-4
