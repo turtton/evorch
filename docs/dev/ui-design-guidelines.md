@@ -35,6 +35,7 @@ The native workbench uses a dock. The Web workbench reuses its theme and permitt
 - 4 つとも暗色の `Visuals::dark()` を土台にする。`Theme::Light` 側にも同じ暗色スタイルを設定する（ライト配色は存在しない）。
 - パレットは `tokens.rs` の `Palette`（`Palette::graphite()` / `Palette::tokyo_night()` / `Palette::catppuccin_mocha()`）。描画側は `palette()` 経由で現在の値を読む。
 - **CatppuccinMocha** uses only the official Mocha colours ([palette](https://github.com/catppuccin/palette)) in the roles of the official [style guide](https://github.com/catppuccin/catppuccin/blob/main/docs/style-guide.md), or one of them at a stated opacity over Base. Its `OVERLAY` is Mantle, a secondary pane darker than the canvas, not a lighter step above `SURFACE_RAISED`: muted and red text would fall under 4.5:1 on Surface 1. Every text colour reaches 4.5:1 on every ground (`catppuccin_mocha_text_reaches_aa_on_every_ground`); keep it so when changing a colour.
+- **TokyoNight** uses `#9aa5ce` (enkia, Markdown text) for `TEXT_MUTED`, not the darker official `#737aa2`: muted and warning text must reach 4.5:1 on every ground, menus included (`tokyo_night_muted_and_warning_text_reach_aa_on_every_ground`).
 
 The Web UI uses the same dark presets; it does not switch to a separate light theme when the OS does.
 
@@ -258,7 +259,7 @@ Use the shared run, question, approval, and notice widgets. Keep connection and 
 | `SURFACE_RAISED` | `#141414` | `#292e42` | `#313244` | 一段上の面（コード・通常ボタン・タブ active） |
 | `OVERLAY` | `#191919` | `#323850` | `#181825` | ウィンドウ・モーダルの背景 |
 | `TEXT` | `#f5f5f5` | `#c0caf5` | `#cdd6f4` | 通常文字 |
-| `TEXT_MUTED` | `#818181` | `#737aa2` | `#a6adc8` | 弱い文字 |
+| `TEXT_MUTED` | `#818181` | `#9aa5ce` | `#a6adc8` | 弱い文字 |
 | `BORDER` | `#191919` | `#292e42` | `#45475a` | 境界線 |
 | `INPUT` | `#1e1e1e` | `#16161e` | `#11111b` | 入力背景 |
 | `ACCENT` | `#346bf1` | `#7aa2f7` | `#89b4fa` | アクセント・リンク |
@@ -270,7 +271,7 @@ Use the shared run, question, approval, and notice widgets. Keep connection and 
 | `ERROR_FG` | `#ff6467` | `#f7768e` | `#f38ba8` | エラー前景（失敗。§7.2） |
 | `ERROR_SURFACE` | `#301214` | `#37222c` | `#3e2e40` | エラー面 |
 | `WARNING` | `#fe9a00` | `#ff9e64` | `#f9e2af` | 警告基本色（状態語の基準ではない。添付失敗の枠など一部の枠・強調。§2.2） |
-| `WARNING_FG` | `#ffb900` | `#ffc777` | `#f9e2af` | 警告前景（停止・中断・ユーザー対応が必要。§7.2） |
+| `WARNING_FG` | `#ffb900` | `#e0af68` | `#f9e2af` | 警告前景（停止・中断・ユーザー対応が必要。§7.2） |
 | `WARNING_SURFACE` | `#312108` | `#3c2f2f` | `#3f3b41` | 警告面 |
 | `SUCCESS` | `#34d399` | `#9ece6a` | `#a6e3a1` | 成功・完了（run Done、シェルジョブ exit 0、plan Completed、PR Passing） |
 | `INFO` | `#60a5fa` | `#2ac3de` | `#74c7ec` | 情報 |
