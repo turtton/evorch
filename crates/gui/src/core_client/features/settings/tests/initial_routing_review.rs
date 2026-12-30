@@ -186,6 +186,9 @@ fn assert_english(screen: &Harness<'static, Screen>) {
     );
 }
 
+/// What a core that needs a restart for the new routes says.
+const MANUAL_RESTART: &str = "Restart the core to use the normal roles.";
+
 #[test]
 fn review_shows_diff_conflicts_and_later_only_declines() {
     let mut screen = saved_screen(false);
@@ -211,7 +214,7 @@ fn review_shows_diff_conflicts_and_later_only_declines() {
 }
 
 #[test]
-fn routing_completion_uses_applied_revision_and_only_emits_existing_restart_intent() {
+fn routing_completion_uses_applied_revision_and_asks_for_a_manual_restart() {
     for (restart, capable) in [(true, true), (true, false), (false, true)] {
         let mut screen = saved_screen(capable);
         snapshot_reply(&mut screen, snapshot('b', 'b'));
@@ -221,31 +224,12 @@ fn routing_completion_uses_applied_revision_and_only_emits_existing_restart_inte
         snapshot_reply(&mut screen, snapshot('c', 'c'));
         screen.get_by_label("Initial routing applied");
         assert_english(&screen);
-        if restart && capable {
-            screen.get_by_label("Restart now").click();
-            let actions = asked(&mut screen);
-            assert!(
-                actions
-                    .iter()
-                    .all(|a| !matches!(a.request, FeatureRequest::Command(_)))
-            );
-            let state = screen.state_mut();
-            assert_eq!(state.frame.settings.len(), 1);
-            assert!(matches!(
-                state.frame.settings[0],
-                SettingsIntent::RestartCore
-            ));
-            assert!(
-                state
-                    .feature
-                    .as_settings_mut()
-                    .unwrap()
-                    .modal_tab()
-                    .is_none()
-            );
-        } else {
-            absent(&screen, "Restart now");
-        }
+        absent(&screen, "Restart now");
+        assert_eq!(
+            screen.query_by_label_contains(MANUAL_RESTART).is_some(),
+            restart
+        );
+        assert!(screen.state().frame.settings.is_empty());
     }
 }
 
@@ -288,7 +272,8 @@ fn written_failure_retries_only_reload_and_prewrite_failure_does_not() {
         answer(&mut screen, sent[0].tag, command_reply(ready));
         absent(&screen, "Restart now");
         snapshot_reply(&mut screen, snapshot('c', 'c'));
-        screen.get_by_label("Restart now");
+        absent(&screen, "Restart now");
+        screen.get_by_label_contains(MANUAL_RESTART);
     }
 }
 
@@ -349,7 +334,8 @@ fn lost_approval_reply_is_recovered_by_query_without_resending_it() {
     );
     absent(&screen, "Restart now");
     snapshot_reply(&mut screen, snapshot('c', 'c'));
-    screen.get_by_label("Restart now");
+    absent(&screen, "Restart now");
+    screen.get_by_label_contains(MANUAL_RESTART);
 }
 
 /// Saves the edited provider and ends the save as `state`, which wrote revision `b`.

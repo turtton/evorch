@@ -1,6 +1,10 @@
 use super::*;
-use workbench_protocol::namespaces::lifecycle::restart::{
-    RequestCleanStop, StopFact, StopTerminal,
+use workbench_protocol::{
+    namespaces::lifecycle::{
+        AdminOperationState, AdminReceipt,
+        restart::{RequestCleanStop, StopFact, StopTerminal},
+    },
+    wire::InstanceEpoch,
 };
 
 const OBSERVE_FOR: std::time::Duration = std::time::Duration::from_secs(120);
@@ -218,7 +222,7 @@ mod tests {
         handshake::*,
         ids::{ClientId, CoreIdentity},
         namespaces::lifecycle::{
-            LifecycleCommand, LifecycleReply, LifecycleResult,
+            AdminOutcome, LifecycleCommand, LifecycleReply, LifecycleResult,
             restart::{
                 RestartCommand, RestartManagementStatus, RestartPhase, RestartReply,
                 RestartRequest, RestartStatus, StopNotice, StopObservation, StopRejection,
@@ -292,7 +296,6 @@ mod tests {
                 env: AdminEnv {
                     target,
                     client: ClientConfig::new(ClientId::new("unused").unwrap(), hello.server_build),
-                    policy: ReconnectPolicy::default(),
                     terminal,
                     out: &mut out,
                     err: &mut err,

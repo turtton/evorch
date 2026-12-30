@@ -575,10 +575,6 @@ impl SettingsFeature {
                 self.features.draft = self.features.view.as_ref().map(Draft::of);
                 self.features.status.clear();
             }
-            Some(Action::Restart) => {
-                self.close_features();
-                ctx.settings(SettingsIntent::RestartCore);
-            }
             Some(Action::OpenConfigFile) => {
                 if self.features.dirty() {
                     self.features.confirm_close = true;
@@ -653,7 +649,6 @@ enum Action {
     KeepEditing,
     Discard,
     Save,
-    Restart,
     OpenConfigFile,
     RetryWeb,
     Cloud(CloudAction),
@@ -1365,16 +1360,15 @@ fn cleanup_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool, 
     );
 }
 
-fn band(ui: &mut egui::Ui, view: &FeatureSettingsView, dirty: bool) -> bool {
+fn band(ui: &mut egui::Ui, view: &FeatureSettingsView) {
     if view.restart_pending.is_empty() {
-        return false;
+        return;
     }
     let names: Vec<_> = view
         .restart_pending
         .iter()
         .map(|s| section_name(*s))
         .collect();
-    let mut restart = false;
     soft_frame(palette().WARNING_SURFACE).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
@@ -1389,20 +1383,8 @@ fn band(ui: &mut egui::Ui, view: &FeatureSettingsView, dirty: bool) -> bool {
             .on_hover_text(
                 "A core restart applies the saved values; work in progress stops at a safe point and continues in the new core.",
             );
-            let button = ui.add_enabled(
-                !dirty,
-                egui::Button::new(icons::with_icon(icons::ARROWS_CLOCKWISE, "Restart core\u{2026}")),
-            );
-            accessible(&button, "Restart core");
-            let button = if dirty {
-                button.on_disabled_hover_text("Save or discard your changes first")
-            } else {
-                button
-            };
-            restart = button.clicked();
         });
     });
-    restart
 }
 
 fn draw_modal(
@@ -1504,9 +1486,7 @@ fn draw_body(
         .auto_shrink([false, false])
         .show(&mut body, |ui| {
             ui.add_enabled_ui(!busy, |ui| {
-                if band(ui, &view, dirty) {
-                    *action = Some(Action::Restart);
-                }
+                band(ui, &view);
                 let pending = |section| view.restart_pending.contains(&section);
                 sandbox_review_card(ui, options, !busy, tool_sandbox);
                 pull_request_card(ui, options, pending(FeatureSection::PullRequests), !busy);

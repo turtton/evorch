@@ -897,8 +897,7 @@ mod panel_tests {
 
     // Given: two update targets
     // When: the second is chosen in the Update tab and Build is pressed
-    // Then: that target is built, which the restart that follows goes into (the Restart tab
-    //       has no target choice of its own)
+    // Then: that target is built, which the restart that follows goes into
     #[test]
     fn the_target_of_an_update_is_chosen_in_the_update_tab() {
         let state = UpdateState {

@@ -117,7 +117,7 @@ impl CloseConfirm {
                     ui.label(muted("The stop request stays with the core."));
                     return;
                 }
-                // A core that took a stop (from the Core dialog's Stop tab) is not left running.
+                // A core that took a stop (from Update, the CLI or a signal) is not left running.
                 let taken = matches!(status, StopStatus::Accepted | StopStatus::Sealed);
                 let failure = match &status {
                     StopStatus::Refused(reason) if self.asked => {

@@ -96,8 +96,6 @@ pub mod maintenance;
 pub mod mcp;
 pub mod memory;
 pub mod pull_requests;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod restart;
 pub mod settings;
 pub mod workspace;
 
@@ -722,12 +720,6 @@ pub trait Feature: Send {
     fn as_settings(&self) -> Option<&settings::SettingsFeature> {
         None
     }
-
-    /// Whether a restart this window asked for has not ended: the Core dialog's Restart tab
-    /// shows a spinner.
-    fn restart_in_flight(&self) -> bool {
-        false
-    }
 }
 
 /// Sections the composition was asked to open, and the ones moved to the top of the column.
@@ -773,8 +765,6 @@ impl Default for Features {
                 Box::<artifacts::ArtifactsFeature>::default(),
                 #[cfg(not(target_arch = "wasm32"))]
                 Box::<browser::BrowserFeature>::default(),
-                #[cfg(not(target_arch = "wasm32"))]
-                Box::<restart::RestartFeature>::default(),
             ],
         }
     }
@@ -1640,10 +1630,6 @@ impl<'a> DockPass<'a> {
         self.frame.pull_requests.push(intent);
     }
 
-    pub fn restart_in_flight(&self) -> bool {
-        self.features.iter().any(|f| f.restart_in_flight())
-    }
-
     pub fn is_available(&self, feature: FeatureId) -> bool {
         self.features.iter().any(|f| {
             f.id() == feature
@@ -1953,15 +1939,6 @@ impl<'a> DockPass<'a> {
     /// feature is unavailable, the window is minimized, or it was already drawn this pass.
     pub fn render_tab(&mut self, feature: FeatureId, ui: &mut egui::Ui) -> bool {
         self.render_pane(feature, ui, None)
-    }
-
-    pub fn render_modal_section(
-        &mut self,
-        feature: FeatureId,
-        ui: &mut egui::Ui,
-        max_height: f32,
-    ) -> bool {
-        self.render_pane(feature, ui, Some(max_height))
     }
 
     fn render_pane(

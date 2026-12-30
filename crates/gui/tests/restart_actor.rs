@@ -1,8 +1,6 @@
-//! The desktop actor against a core over a real Unix socket: after the core's
-//! own evidence of a planned restart the lost connection is waited out
-//! connect-only and the successor's session is rebuilt; a lost connection
-//! without that evidence (and without the core's goodbye) asks the launcher once,
-//! within the shared crash budget, and nothing is ever resent.
+//! The desktop actor against a core over a real Unix socket: a lost connection
+//! without the core's goodbye asks the launcher once, within the shared crash
+//! budget, and nothing is ever resent.
 //!
 //! Real sockets and real time throughout: no paused clock. Every wait is on an
 //! event (the state the actor published); nextest owns hang detection.
@@ -12,10 +10,7 @@
 mod fake_core;
 
 use core_launcher::{CoreBinary, Launcher};
-use egui_kittest::{
-    Harness,
-    kittest::{NodeT, Queryable},
-};
+use egui_kittest::{Harness, kittest::Queryable};
 use fake_core::*;
 use gui::core_client::{
     CoreClientScreen, Shared,
@@ -30,11 +25,8 @@ use tokio::sync::mpsc;
 use workbench_client::ClientConfig;
 use workbench_protocol::{
     handshake::{BuildInfo, Capability, LocalSurface},
-    ids::{ClientId, RestartId},
-    namespaces::lifecycle::{
-        RestartPhase,
-        restart::{RestartCommand, RestartRequest},
-    },
+    ids::ClientId,
+    namespaces::lifecycle::restart::{RestartCommand, RestartRequest},
     wire::InstanceEpoch,
 };
 
@@ -222,23 +214,23 @@ fn lifecycle_screen(gui: &Gui) -> Harness<'static, CoreClientScreen> {
     window.run_steps(3);
     window.get_by_label("⚙").click();
     window.run_steps(3);
-    window.get_by_label("Restart · Stop · Update…").click();
+    window.get_by_label("Update…").click();
     window.run_steps(3);
     window
 }
 
-async fn until_lifecycle_view(gui: &Gui, window: &mut Harness<'_, CoreClientScreen>, text: &str) {
-    let changed = gui.shared.lock().unwrap().changed.clone();
-    loop {
-        let notified = changed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        window.run_steps(3);
-        if window.query_by_label_contains(text).is_some() {
-            return;
-        }
-        notified.await;
-    }
+/// Closes the window and takes "Stop core and close" from the question it asks.
+fn stop_from_the_close_question(window: &mut Harness<'_, CoreClientScreen>) {
+    window
+        .input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    window.run_steps(3);
+    window.get_by_label_contains("Stop core and close").click();
+    window.run_steps(3);
 }
 
 #[tokio::test]
@@ -250,13 +242,10 @@ async fn a_lost_stop_result_reopens_the_dismissed_lifecycle_modal() {
     let mut window = lifecycle_screen(&gui);
     assert!(core.restart_commands().is_empty());
 
-    window.get_by_label("Stop tab").click();
-    window.run_steps(3);
-    window.get_by_label("Confirm core stop").click();
-    window.run_steps(3);
     window.get_by_label("Close").click();
     window.run_steps(3);
     assert!(window.query_by_label("Core").is_none());
+    stop_from_the_close_question(&mut window);
     core.wait_for(|s| !s.operations.is_empty()).await;
     assert!(matches!(
         core.restart_commands().as_slice(),
@@ -268,121 +257,17 @@ async fn a_lost_stop_result_reopens_the_dismissed_lifecycle_modal() {
         .await;
     window.run_steps(3);
     window.get_by_label("Core");
+    // The question is in front of the Core dialog that came back.
+    window.get_by_label("Cancel").click();
+    window.run_steps(3);
     window.get_by_label(
         "Clean-stop result unconfirmed. No request was resent and no core was started.",
     );
-    window.get_by_label("Restart tab").click();
-    window.run_steps(3);
-    window.get_by_label("Connect to the core to use Restart or Stop.");
+    assert!(window.query_by_label("Restart tab").is_none());
     assert_eq!(core.restart_commands().len(), 1);
     assert!(!world.marker.exists());
     gui.actions.send(Action::Shutdown).await.unwrap();
     gui.actor.await.unwrap();
-}
-
-#[tokio::test]
-async fn the_lifecycle_modal_survives_a_planned_reconnect_but_the_stop_refusal_does_not() {
-    use workbench_protocol::{ErrorCode, RetryAdvice, WorkbenchError};
-
-    let world = world();
-    let predecessor = world.core(7);
-    predecessor.state().on_request = OnRequest::Reject(WorkbenchError::new(
-        ErrorCode::UnsupportedCapability,
-        "injected stop refusal",
-        RetryAdvice::Never,
-    ));
-    let gui = Gui::start(world.launcher());
-    gui.until(|s| Gui::epoch(s) == Some(7)).await;
-    let mut window = lifecycle_screen(&gui);
-    window.get_by_label("Stop tab").click();
-    window.run_steps(3);
-    window.get_by_label("Confirm core stop").click();
-    until_lifecycle_view(&gui, &mut window, "Clean stop refused:").await;
-    assert_eq!(predecessor.restart_commands().len(), 1);
-    announce_restart(&gui, &predecessor).await;
-    predecessor.stop();
-    gui.until(|s| s.status.contains("Restarting")).await;
-    window.run_steps(3);
-    window.get_by_label("Core");
-
-    let successor = world.core(8);
-    gui.until(|s| Gui::epoch(s) == Some(8)).await;
-    window.run_steps(3);
-    window.get_by_label("Core");
-    assert!(
-        window
-            .query_by_label_contains("Clean stop refused:")
-            .is_none()
-    );
-    assert!(
-        !window
-            .get_by_label("Confirm core stop")
-            .accesskit_node()
-            .is_disabled()
-    );
-    window.get_by_label("Restart tab").click();
-    until_lifecycle_view(&gui, &mut window, "Status: Running").await;
-    assert!(successor.restart_commands().is_empty());
-    assert!(!world.marker.exists());
-    gui.actions.send(Action::Shutdown).await.unwrap();
-    gui.actor.await.unwrap();
-    successor.stop();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn after_the_cores_own_restart_evidence_the_successor_is_waited_for_and_no_core_is_started() {
-    {
-        let world = world();
-        let predecessor = world.core(7);
-        let gui = Gui::start(world.launcher());
-        gui.until(|s| Gui::epoch(s) == Some(7)).await;
-        gui.pass().await;
-        predecessor.state().restart_id = Some(RestartId::new("restart-1").unwrap());
-        predecessor.set_phase(RestartPhase::Capturing);
-        // The status the core serves is what makes it evidence; read it as the window does.
-        let changed = gui.shared.lock().unwrap().changed.clone();
-        loop {
-            // Registered before the check, so a change in between is not missed.
-            let notified = changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            gui.pass().await;
-            let seen = gui
-                .shared
-                .lock()
-                .unwrap()
-                .features
-                .planned_restart(InstanceEpoch(7), std::time::Instant::now())
-                .is_some();
-            if seen {
-                break;
-            }
-            notified.await;
-        }
-        predecessor.stop();
-        gui.until(|s| s.status.contains("Restarting")).await;
-        let successor = world.core(8);
-        gui.until(|s| Gui::epoch(s) == Some(8)).await;
-        assert!(
-            !world.marker.exists(),
-            "the wait is connect-only: no core was started"
-        );
-        assert!(
-            successor.commands().is_empty(),
-            "nothing is resent to the successor: {:?}",
-            successor.commands()
-        );
-        let evidence = gui
-            .shared
-            .lock()
-            .unwrap()
-            .features
-            .planned_restart(InstanceEpoch(8), std::time::Instant::now());
-        assert!(evidence.is_none(), "a new session starts from nothing");
-        gui.actions.send(Action::Shutdown).await.unwrap();
-        gui.actor.await.unwrap();
-        successor.stop();
-    }
 }
 
 /// How many times the core binary was started: it appends a line when run.
@@ -961,62 +846,6 @@ fn message_committed(index: u64, text: &str) -> workbench_protocol::events::UiEv
             .unwrap(),
         },
     )
-}
-
-/// The core announces a restart and the window has read it, as it does in a session.
-async fn announce_restart(gui: &Gui, predecessor: &FakeCore) {
-    predecessor.state().restart_id = Some(RestartId::new("restart-1").unwrap());
-    predecessor.set_phase(RestartPhase::Capturing);
-    // The status the core serves is what makes it evidence; read it as the window does.
-    let changed = gui.shared.lock().unwrap().changed.clone();
-    loop {
-        let notified = changed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        gui.pass().await;
-        let seen = gui
-            .shared
-            .lock()
-            .unwrap()
-            .features
-            .planned_restart(InstanceEpoch(7), std::time::Instant::now())
-            .is_some();
-        if seen {
-            break;
-        }
-        notified.await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_resync_notice_read_while_a_restart_is_planned_is_left_to_the_restart_wait() {
-    // With the restart announced, the notice is not another read on a connection the core
-    // is leaving: that is the restart wait's, which is connect-only.
-    let world = world();
-    let predecessor = world.core(7);
-    let gui = Gui::start(world.launcher());
-    gui.until(|s| Gui::epoch(s) == Some(7)).await;
-    gui.pass().await;
-    announce_restart(&gui, &predecessor).await;
-    predecessor.push(slow_subscriber());
-    predecessor.wait_for(|s| s.handshakes >= 2).await;
-    {
-        let state = predecessor.state();
-        assert_eq!(
-            state
-                .subscribes
-                .iter()
-                .filter(|(conn, ..)| *conn == 1)
-                .count(),
-            1,
-            "no further read on the first connection: {:?}",
-            state.subscribes
-        );
-    }
-    assert_eq!(starts(&world), 0, "the restart wait is connect-only");
-    gui.actions.send(Action::Shutdown).await.unwrap();
-    gui.actor.await.unwrap();
-    predecessor.stop();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1622,56 +1451,41 @@ async fn every_line_carries_what_its_own_read_had_taken_and_the_one_before_it_ap
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_page_is_read_again_in_place_unless_a_restart_is_announced_and_then_it_is_left_to_the_restart_wait()
- {
-    for announced in [false, true] {
-        let world = world();
-        let core = world.core(7);
-        {
-            let mut state = core.state();
-            state.items_per_page = 1;
-            state.snapshot_continuations = 1;
-        }
-        let gui = Gui::start(world.launcher());
-        gui.until(|s| Gui::epoch(s) == Some(7)).await;
-        gui.pass().await;
-        if announced {
-            announce_restart(&gui, &core).await;
-        }
-        // The next connection's first page query is refused as stale.
-        core.state().refuse_snapshot_pages = 1;
-        gui.actions.send(Action::Reconnect).await.unwrap();
-        if announced {
-            // A third connection: the restart wait, which is connect-only.
-            core.wait_for(|s| s.handshakes >= 3).await;
-        } else {
-            gui.until(|s| s.connected && s.cache.threads.contains_key("snap-3-p1-i0"))
-                .await;
-        }
-        let on_second_connection = core
-            .state()
-            .seen
-            .iter()
-            .filter(|seen| {
-                seen.conn == 2
-                    && matches!(
-                        &seen.body,
-                        workbench_protocol::envelope::RequestBody::Control(
-                            workbench_protocol::envelope::Control::Subscribe(_)
-                        )
-                    )
-            })
-            .count();
-        assert_eq!(
-            on_second_connection,
-            if announced { 1 } else { 2 },
-            "announced: {announced}"
-        );
-        assert_eq!(starts(&world), 0, "announced: {announced}");
-        gui.actions.send(Action::Shutdown).await.unwrap();
-        gui.actor.await.unwrap();
-        core.stop();
+async fn a_refused_page_is_read_again_in_place() {
+    let world = world();
+    let core = world.core(7);
+    {
+        let mut state = core.state();
+        state.items_per_page = 1;
+        state.snapshot_continuations = 1;
     }
+    let gui = Gui::start(world.launcher());
+    gui.until(|s| Gui::epoch(s) == Some(7)).await;
+    gui.pass().await;
+    // The next connection's first page query is refused as stale.
+    core.state().refuse_snapshot_pages = 1;
+    gui.actions.send(Action::Reconnect).await.unwrap();
+    gui.until(|s| s.connected && s.cache.threads.contains_key("snap-3-p1-i0"))
+        .await;
+    let on_second_connection = core
+        .state()
+        .seen
+        .iter()
+        .filter(|seen| {
+            seen.conn == 2
+                && matches!(
+                    &seen.body,
+                    workbench_protocol::envelope::RequestBody::Control(
+                        workbench_protocol::envelope::Control::Subscribe(_)
+                    )
+                )
+        })
+        .count();
+    assert_eq!(on_second_connection, 2);
+    assert_eq!(starts(&world), 0);
+    gui.actions.send(Action::Shutdown).await.unwrap();
+    gui.actor.await.unwrap();
+    core.stop();
 }
 
 /// A core of epoch 7 whose connection is then lost while it is already at epoch 8, with

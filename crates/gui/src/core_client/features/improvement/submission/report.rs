@@ -29,7 +29,7 @@ use workbench_protocol::{
 };
 
 use super::{Decision, FeatureReply, Request, Target, Tracked, confirmation};
-use crate::core_client::features::{FeatureContext, settings::SettingsIntent};
+use crate::core_client::features::FeatureContext;
 use crate::theme::{
     tokens::palette,
     widgets::{primary_button, surface_frame},
@@ -560,7 +560,6 @@ impl ImprovementFeature {
         let saved = view.saved.self_improvement.enabled;
         let running = view.running.self_improvement.enabled;
         let mut turn = None;
-        let mut restart = false;
         ui.horizontal_wrapped(|ui| {
             if view.problem.is_some() {
                 ui.label("Automatic collection can't be read. Check Config file.");
@@ -569,7 +568,6 @@ impl ImprovementFeature {
                     "Restart the core to apply: automatic collection is {} in Config file.",
                     if saved { "on" } else { "off" }
                 ));
-                restart = ui.button("Restart core…").clicked();
             } else if running {
                 ui.label("Collecting automatically");
                 if ui
@@ -591,9 +589,6 @@ impl ImprovementFeature {
         ui.separator();
         if let Some(kind) = turn {
             self.open_switch(kind);
-        }
-        if restart {
-            ctx.settings(SettingsIntent::RestartCore);
         }
     }
 

@@ -85,8 +85,6 @@ pub enum SettingsIntent {
     ConfigFile,
     /// Open the Features modal.
     Features,
-    /// Bring the Restart tab forward (from the Features modal's band).
-    RestartCore,
     SetupAssistant,
     /// Open the Settings assistant on a failure chosen in Usage.
     ChooseSetupFailure(workbench_protocol::namespaces::diagnostics::SetupFailureScope),

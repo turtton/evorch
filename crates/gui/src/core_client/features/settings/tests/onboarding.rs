@@ -170,31 +170,19 @@ fn after_the_first_provider_a_core_started_without_providers_asks_for_a_restart(
     assert!(screen.query_by_label(START).is_none());
 }
 
-// Given: the restart notice of a core that started without providers, on a core that can restart
-// When: "Restart now" is pressed
-// Then: the screen asks the window to restart the core (the intent the Restart tab serves) and
-//       Model Settings closes
+// Given: the restart notice of a core that started without providers, on a core that offers
+//        safe restart
+// Then: the screen asks for a manual restart and offers no button that restarts the core
 #[test]
-fn the_restart_notice_leads_to_the_core_restart() {
+fn the_restart_notice_asks_for_a_manual_restart() {
     let mut screen = restartable_onboarding_screen();
     serve(&mut screen, &core_with('a', &[]), true);
     settings_changed(&mut screen);
     serve(&mut screen, &core_with('b', &["local"]), true);
     screen.get_by_label(RESTART_NOTICE);
-    screen.get_by_label("Restart now").click();
-    assert!(
-        asked(&mut screen)
-            .iter()
-            .all(|action| !matches!(action.request, FeatureRequest::Command(_))),
-        "the restart is the window's, not a command of the settings"
-    );
-
-    let state = screen.state_mut();
-    assert!(matches!(
-        state.frame.settings.as_slice(),
-        [SettingsIntent::RestartCore]
-    ));
-    assert_eq!(feature(&mut screen).modal_tab(), None);
+    screen.get_by_label("Restart the core manually, then return here.");
+    assert!(screen.query_by_label("Restart now").is_none());
+    assert!(screen.state().frame.settings.is_empty());
 }
 
 // Given: settings that already hold a provider
