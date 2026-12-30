@@ -79,6 +79,8 @@ async fn restored_publication_invalidates_unused_scratch_observation() {
                         checkpoints: vec![],
                         trigger: None,
                         turn_completed: true,
+                        saved_turn_completed: true,
+                        saved_run_id: None,
                         idle_turn_observed: false,
                         sdk_finished: None,
                         allowed_directories: Default::default(),

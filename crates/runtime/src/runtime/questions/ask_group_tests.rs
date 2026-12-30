@@ -449,6 +449,7 @@ async fn an_answer_cached_before_the_creation_publishes_stays_answered() {
                 prompts,
                 Vec::new(),
                 Some(replaced),
+                None,
             )
         }
     })
@@ -736,6 +737,7 @@ async fn a_transferred_group_is_replaced_by_neither_side_of_a_lane_handoff() {
         vec![prompt("Which of the two?")],
         Vec::new(),
         Some(old[0].group_id.clone()),
+        None,
     );
     let refused = refused.err().unwrap();
     assert!(refused.contains("binding_conflict"), "{refused}");

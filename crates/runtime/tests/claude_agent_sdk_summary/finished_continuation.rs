@@ -1470,3 +1470,70 @@ async fn a_message_that_looks_like_the_continue_input_is_not_taken_for_it() {
     let texts = assert_continued(&rig, &process.runtime, &mut events, run, &start, false).await;
     assert_eq!(occurrences(&texts, CONTINUE_TEXT), 2, "{texts:?}");
 }
+
+/// Whether the one question `run` asked says that its work period is incomplete.
+fn asked_in_an_incomplete_period(rig: &Rig, run: RunId) -> bool {
+    let db = storage::Database::open(&storage::StorageConfig {
+        db_path: rig.dir.path().join("sdk-e2e.db"),
+        ..Default::default()
+    })
+    .unwrap();
+    let questions = db.user_questions_for_run(&run.to_string()).unwrap();
+    let [question] = questions.as_slice() else {
+        panic!("one question: {questions:?}");
+    };
+    let summary = db.question_wake_summary(&question.group_id).unwrap();
+    assert_eq!(summary.skipped, 0);
+    summary.value.is_some_and(|summary| summary.incomplete)
+}
+
+// Given: an SDK root chat that ended Done at a completed turn
+// When: its user's message continues it and it asks in the first turn of the new session
+// Then: the question says nothing is missing: the saved turn was complete
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_continued_after_a_completed_turn_asks_in_a_complete_period() {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let done = rig
+        .runtime
+        .delegate_chat(
+            "sdk-finished",
+            Role::Worker,
+            GOAL.to_owned(),
+            runtime::RunConfig {
+                interactive: false,
+                keep_alive: false,
+                ..run_config()
+            },
+        )
+        .expect("the chat starts");
+    rig.finish(done).await;
+    rig.settle().await;
+    let mut events = rig.bus.subscribe();
+
+    continue_with(&rig, done, "carry on [ask-one-question]").unwrap();
+    until_phase(&mut events, done, AgentRunPhase::Waiting).await;
+
+    assert!(!asked_in_an_incomplete_period(&rig, done));
+}
+
+// Given: an SDK root chat that ended in Error with a tool batch open
+// When: its user's message continues it and it asks in the first turn of the new session
+// Then: the question says that sources from before may be missing
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_continued_after_an_open_turn_asks_in_an_incomplete_period() {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let errored = chat_with_two_calls(&rig);
+    until_phase(&mut events, errored, AgentRunPhase::Waiting).await;
+    turn(&rig, &mut events, errored, &read_a()).await;
+    rig.runtime
+        .send_message(errored, read_a())
+        .expect("accepted");
+    until_phase(&mut events, errored, AgentRunPhase::Error).await;
+    rig.settle().await;
+
+    continue_with(&rig, errored, "after the error [ask-one-question]").unwrap();
+    until_phase(&mut events, errored, AgentRunPhase::Waiting).await;
+
+    assert!(asked_in_an_incomplete_period(&rig, errored));
+}

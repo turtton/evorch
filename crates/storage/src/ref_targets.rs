@@ -16,6 +16,7 @@ pub enum RefTargetKey {
     LaneReport { lane_id: String, seq: u64 },
     PlanTask { task_id: String },
     Run { run_id: String },
+    Reminder { id: String },
 }
 
 /// What the database holds for a target its owner has. The owner is a live thread.
@@ -40,6 +41,8 @@ pub enum RefTargetFacts {
     },
     /// The thread of a run within the owner's scope.
     Run { thread_id: String },
+    /// A reminder of the owner.
+    Reminder { due_at_ns: i64, body: String },
 }
 
 /// Why the owner has no such target.

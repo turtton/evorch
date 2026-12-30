@@ -223,6 +223,8 @@ pub(crate) struct Shared {
     pub(crate) admission_registration_hook: Mutex<Option<admission::RegistrationHook>>,
     #[cfg(any(test, feature = "test-support"))]
     registration_check_hook: Mutex<Option<RegistrationCheckHook>>,
+    #[cfg(any(test, feature = "test-support"))]
+    wake_capture_for_test: Mutex<Option<(bool, usize)>>,
     spawn_intents: Mutex<HashMap<RunId, cancellation::SpawnIntent>>,
     #[cfg(test)]
     execution_hooks: cancellation::TestHooks,
@@ -1049,6 +1051,8 @@ impl AgentRuntime {
                 admission_registration_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "test-support"))]
                 registration_check_hook: Mutex::new(None),
+                #[cfg(any(test, feature = "test-support"))]
+                wake_capture_for_test: Mutex::new(None),
                 spawn_intents: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 execution_hooks: Default::default(),
@@ -1534,6 +1538,8 @@ impl AgentRuntime {
                 admission_registration_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "test-support"))]
                 registration_check_hook: Mutex::new(None),
+                #[cfg(any(test, feature = "test-support"))]
+                wake_capture_for_test: Mutex::new(None),
                 spawn_intents: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 execution_hooks: Default::default(),
@@ -1864,6 +1870,31 @@ impl AgentRuntime {
             .registration_check_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Whether a root that starts now records its wake sources, and how many it keeps.
+    pub(crate) fn wake_capture(&self) -> (bool, usize) {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(seam) = *self
+            .shared
+            .wake_capture_for_test
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return seam;
+        }
+        (true, crate::wake::WAKE_ID_CAP)
+    }
+
+    /// Turns the wake record off, or bounds it lower, for roots that start from now on: the
+    /// control run of a comparison, and overflow tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_wake_capture_for_test(&self, enabled: bool, cap: usize) {
+        *self
+            .shared
+            .wake_capture_for_test
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((enabled, cap));
     }
 
     #[cfg(any(test, feature = "test-support"))]

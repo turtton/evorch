@@ -164,6 +164,7 @@ impl LoopState {
             }
             let text = format_agent_message(&queued.message);
             self.context.push_generated_user(&text);
+            self.wake.note_message(&queued);
             self.present_input(presented_inputs::message_source(&queued), &text);
             self.observe_parent_input(&queued.message.sender_run_id);
             if let Some(notice) = queued.completion_notice() {

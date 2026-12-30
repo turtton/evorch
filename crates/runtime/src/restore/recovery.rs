@@ -110,6 +110,7 @@ impl RestoredState {
                     || !has_outcome_notice(&restored.messages, call))
             {
                 restored.turn_completed = false;
+                restored.saved_turn_completed = false;
                 restored.messages.push(Message {
                     role: Role::User,
                     content: vec![ContentBlock::Text {

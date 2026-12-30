@@ -236,14 +236,16 @@ impl crate::agent_loop::LoopState {
     /// A turn that ended without a blocking question pending ended this root's
     /// work period: mark unfinished tasks. A change reaches the model only through
     /// `plan_read`, never as a request of its own.
-    pub(crate) fn reconcile_finished_turn(&self) {
+    /// Returns whether the period ended, that is, no blocking question is pending.
+    pub(crate) fn reconcile_finished_turn(&self) -> bool {
         let Some(runtime) = self.runtime() else {
-            return;
+            return false;
         };
         if runtime.has_pending_user_questions(self.caller_run_id()) {
-            return;
+            return false;
         }
         self.reconcile_root_plan();
+        true
     }
     pub(crate) fn reconcile_root_plan(&self) {
         if self.run_config().purpose.setup_binding().is_some() {

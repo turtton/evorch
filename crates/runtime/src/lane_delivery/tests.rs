@@ -33,6 +33,7 @@ mod stalled;
 mod stop_before_ack;
 mod typed_refs;
 mod unreadable_report;
+mod wake;
 
 fn observe_gate(f: &Fixture, run: RunId) -> impl FnOnce(&Fixture, &str) {
     use crate::compaction::sdk_stopped::RECORD;

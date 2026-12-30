@@ -540,6 +540,65 @@ async fn a_lead_supplement_continues_a_finished_lane_root_with_a_completed_turn_
     assert_eq!(lane.receipts(&id), 1);
 }
 
+// Given: the same, where the supplement makes the continued root ask the user in its first turn
+// When: the lead sends it
+// Then: the input is received through the finished root's own receipt step, and the question
+//       stores nothing about what woke the root: a lead's instruction is not a wake source, and
+//       the saved turn was complete with nothing blocking
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_asked_on_a_lead_supplement_names_no_wake_source() {
+    let lane = finished_lane().await;
+    end_with_completed_turn(&lane);
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE [ask-one-question]");
+    let before = lane.lane_requests();
+    lane.gate.arm(FinishedLaneBoundary::FinishedLaneRestored);
+
+    let drive = lane.spawn_drive();
+    lane.gate
+        .reached(FinishedLaneBoundary::FinishedLaneRestored)
+        .await;
+    assert_eq!(lane.receipts(&id), 0);
+    let mut events = lane.rig.bus.subscribe();
+    lane.gate
+        .release(FinishedLaneBoundary::FinishedLaneRestored);
+    assert_eq!(
+        drive.await.unwrap(),
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    assert_eq!(lane.receipts(&id), 1);
+
+    let requests = requests_with(&lane.rig, LANE_TOKEN);
+    assert_eq!(requests.len(), before + 2, "the call and its result");
+    let texts = claude_agent_sdk_support::continuity::host_first_input_texts(&requests[before]);
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    let db = storage::Database::open(&storage::StorageConfig {
+        db_path: lane.rig.dir.path().join("sdk-e2e.db"),
+        ..Default::default()
+    })
+    .unwrap();
+    let questions = db.user_questions_for_run(&lane.root.to_string()).unwrap();
+    let [question] = questions.as_slice() else {
+        panic!("one question: {questions:?}");
+    };
+    let result = requests[before + 1]
+        .tool_results
+        .last()
+        .expect("the call's result");
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(
+        serde_json::from_str::<Value>(&result.text).unwrap(),
+        json!({"group_id": question.group_id, "questions": [{
+            "question_id": question.id, "status": "pending", "blocking": false,
+            "delivery": "Your lane lead will answer or route this question to the user."
+        }]})
+    );
+    let refs = db.question_group_refs(&question.group_id).unwrap();
+    assert_eq!((refs.refs, refs.skipped, refs.beyond), (vec![], 0, false));
+    let summary = db.question_wake_summary(&question.group_id).unwrap();
+    assert_eq!((summary.value, summary.skipped), (None, 0));
+}
+
 // Given: a finished lane root
 // When: the lead revises the brief and sends nothing else
 // Then: the root is continued and the revision arrives once

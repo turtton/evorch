@@ -396,6 +396,7 @@ impl crate::agent_loop::LoopState {
         }
         drop(observed.lease);
         self.context = candidate;
+        self.wake.note_reminder(&r.id);
         self.publish_message_count();
         // The receipt also created the series' next row (revision 1) in the same commit.
         if let Some(Ok(range)) = r.series_aggregate(now)
