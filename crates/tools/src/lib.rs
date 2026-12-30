@@ -24,6 +24,7 @@ mod path_args;
 #[cfg(test)]
 mod physical_window_tests;
 pub mod post_edit;
+pub mod remote_route;
 pub mod result;
 pub mod sanitize;
 pub(crate) mod schema;
@@ -45,6 +46,7 @@ pub use network_guard::{
     NetworkGuard, NetworkGuardError,
 };
 pub use origin::{ContentOrigin, derive_content_origin};
+pub use remote_route::{RemoteResult, RemoteRoute, Route};
 pub use result::{CutOffTold, Progress, RuntimeOnly, ToolImage, ToolResult, ToolVideo};
 pub use sanitize::escape_control_markers;
 pub use search::{

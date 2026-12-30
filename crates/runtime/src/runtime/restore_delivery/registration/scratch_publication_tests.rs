@@ -66,6 +66,7 @@ async fn restored_publication_invalidates_unused_scratch_observation() {
                         cache_observation: None,
                         reasoning_pin: None,
                         sdk_unsent_basis: false,
+                        cloud_interruptions: None,
                         sdk_wake: Default::default(),
                         sdk_safe_stop: None,
                         previous_end_cause: None,

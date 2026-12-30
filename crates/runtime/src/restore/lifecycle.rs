@@ -49,7 +49,7 @@ mod tests {
                 ],
             },
         ];
-        assert!(uncertain_calls(&wave, std::slice::from_ref(&receipt), &[]).is_empty());
+        assert!(uncertain_calls(&wave, std::slice::from_ref(&receipt), &[], None).is_empty());
         assert!(
             ensure_verified_on_recovery(&wave, std::slice::from_ref(&receipt), &[], "run").is_ok()
         );
@@ -57,7 +57,7 @@ mod tests {
         let mut unsafe_dispatch = wave.clone();
         unsafe_dispatch[1].content[0] = result("shell", reason.result(true));
         assert_eq!(
-            uncertain_calls(&unsafe_dispatch, std::slice::from_ref(&receipt), &[])[0].call_id,
+            uncertain_calls(&unsafe_dispatch, std::slice::from_ref(&receipt), &[], None)[0].call_id,
             "shell"
         );
         assert!(
@@ -69,7 +69,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(uncertain_calls(&wave, &[], &[])[0].call_id, "shell");
+        assert_eq!(uncertain_calls(&wave, &[], &[], None)[0].call_id, "shell");
         assert!(ensure_verified_on_recovery(&wave, &[], &[], "run").is_err());
         for duplicate in [false, true] {
             let mut malformed = wave.clone();
@@ -78,7 +78,7 @@ mod tests {
                 malformed[1].content.extend([sibling.clone(), sibling]);
             }
             assert_eq!(
-                uncertain_calls(&malformed, std::slice::from_ref(&receipt), &[]).len(),
+                uncertain_calls(&malformed, std::slice::from_ref(&receipt), &[], None).len(),
                 1
             );
             assert!(
@@ -90,10 +90,41 @@ mod tests {
             let mut ordinary = wave.clone();
             ordinary[1].content[0] = result("shell", general);
             assert_eq!(
-                uncertain_calls(&ordinary, std::slice::from_ref(&receipt), &[])[0].call_id,
+                uncertain_calls(&ordinary, std::slice::from_ref(&receipt), &[], None)[0].call_id,
                 "shell"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cloud_text_is_uncertain_only_for_an_environment_call_of_the_ledger() {
+        let ledger = std::collections::HashSet::from(["a".to_owned(), "b".to_owned()]);
+        let messages = [
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    call("a", "shell"),
+                    call("b", "skill_load"),
+                    call("c", "shell"),
+                ],
+            },
+            Message {
+                role: Role::User,
+                content: ["a", "b", "c"]
+                    .map(|id| result(id, crate::cloud_exec::ENVIRONMENT_INTERRUPTED))
+                    .to_vec(),
+            },
+        ];
+        let uncertain = |cloud| {
+            uncertain_calls(&messages, &[], &[], cloud)
+                .into_iter()
+                .map(|call| call.call_id)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(uncertain(Some(&ledger)), ["a"]);
+        assert_eq!(uncertain(None), Vec::<String>::new());
     }
 
     #[test]
@@ -690,9 +721,10 @@ pub(super) fn uncertain_calls(
     messages: &[Message],
     receipts: &[LifecycleReceipt],
     joins: &[ShutdownDispatchJoin],
+    cloud: Option<&std::collections::HashSet<String>>,
 ) -> Vec<InterruptedToolCall> {
     let verified = verified(messages, receipts, joins);
-    cancelled_tool_calls(messages)
+    cancelled_tool_calls(messages, cloud)
         .into_iter()
         .filter(|call| !verified.contains(call.call_id.as_str()))
         .collect()
