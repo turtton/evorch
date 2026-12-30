@@ -13,6 +13,7 @@ mod instructions;
 mod legacy_notice;
 mod nudge;
 mod recovery;
+mod wake;
 struct Host {
     thread: String,
     target: LaneDeliveryTarget,
@@ -157,6 +158,8 @@ impl Fixture {
         }
     }
     fn report(&self, index: usize, status: event_bus::LaneStatus, revision: u32) {
+        let failure_episode =
+            matches!(status, event_bus::LaneStatus::Failed).then(|| format!("episode-{revision}"));
         let report = self
             .store
             .handle()
@@ -172,7 +175,7 @@ impl Fixture {
                     artifact_revision: Some(event_bus::lane::ArtifactRevision::CommitSha(format!(
                         "{revision:040x}"
                     ))),
-                    failure_episode: None,
+                    failure_episode,
                     needs_human: false,
                     question_refs: vec![],
                     reason_code: None,

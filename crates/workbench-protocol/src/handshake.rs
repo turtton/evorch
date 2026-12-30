@@ -194,7 +194,9 @@ impl ProtocolVersion {
     /// `QuestionGroupInfo::superseded_by`/`replaces`; an earlier peer cannot decode them (it denies unknown fields).
     /// Version 80 raises the bounds of a question view's group title and body to 4,096 bytes, which
     /// an earlier peer refuses (its bound is 2,048 bytes).
-    pub const CURRENT: Self = Self(80);
+    /// Version 81 adds `QuestionRefOrigin::{wake, lead_and_wake}`, the `reminder` claim and resolution, and
+    /// `QuestionGroupContextView::wake`; an earlier peer cannot decode them.
+    pub const CURRENT: Self = Self(81);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

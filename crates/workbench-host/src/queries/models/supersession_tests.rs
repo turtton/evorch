@@ -118,6 +118,7 @@ impl Conversation {
                     caller_run: run.into(),
                     refs: Vec::new(),
                     supersedes: supersedes.map(Into::into),
+                    wake: None,
                 }),
             )
             .unwrap();

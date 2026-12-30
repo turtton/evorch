@@ -59,6 +59,12 @@ pub(crate) fn check(
                 Err(RefTargetMiss::OutOfScope)
             }
         }
+        RefTargetKey::Reminder { id } => crate::repo::reminders::get(conn, owner_thread_id, id)?
+            .map(|reminder| RefTargetFacts::Reminder {
+                due_at_ns: reminder.due_at_ns,
+                body: reminder.body,
+            })
+            .ok_or(RefTargetMiss::Absent),
     })
 }
 

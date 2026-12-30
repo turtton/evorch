@@ -413,8 +413,23 @@ fn a_question_that_no_longer_fits_the_new_leads_page_slot_refuses_the_whole_move
             QuestionRefOrigin::Lead,
         )],
         supersedes: None,
+        wake: None,
     }));
     assert_eq!(with, without);
+    let woken = move_at_the_page_limit(Some(AskExtras {
+        asking_thread: "thread".into(),
+        caller_run: "run".into(),
+        refs: vec![],
+        supersedes: None,
+        wake: Some(crate::question_refs::WakeAttachment {
+            refs: vec![crate::question_refs::WakeRef::Reminder {
+                id: "reminder".into(),
+            }],
+            total: 1,
+            ..Default::default()
+        }),
+    }));
+    assert_eq!(woken, without);
 }
 
 /// The page the new lead reads, as JSON.
@@ -471,7 +486,10 @@ fn move_at_the_page_limit(extras: Option<AskExtras>) -> String {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(refs, i64::from(extras.is_some()));
+    let stored = extras.as_ref().map_or(0, |extras| {
+        extras.refs.len() + extras.wake.as_ref().map_or(0, |wake| wake.refs.len())
+    });
+    assert_eq!(refs, stored as i64);
     f.control_state();
     f.refused(err(LaneManagementError::QuestionExceedsPageBytes), |f| {
         f.try_move("too-long", 1, "target", None, false)

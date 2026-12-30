@@ -4,7 +4,7 @@ use event_bus::{AgentRunPhase, AnswerOrigin, Event, ToolEvent, UserQuestion};
 use storage::{
     StorageError,
     lane_delivery::{LaneQuestionCreated, QuestionCapacityBlocked},
-    question_refs::{AskExtras, AskRef, QuestionRefOrigin},
+    question_refs::{AskExtras, AskRef, QuestionRefOrigin, WakeAttachment},
 };
 
 pub(crate) use event_bus::QuestionPrompt;
@@ -16,6 +16,9 @@ mod tests;
 #[cfg(test)]
 #[path = "questions/ask_group_tests.rs"]
 mod ask_group_tests;
+#[cfg(test)]
+#[path = "questions/ask_wake_tests.rs"]
+mod ask_wake_tests;
 mod continuation;
 pub(super) mod delivery;
 mod forwarding;
@@ -293,8 +296,9 @@ impl AgentRuntime {
         caller: &crate::conversation_plan::Caller<'_>,
         group_title: String,
         prompts: Vec<QuestionPrompt>,
-        refs: Vec<AskRef>,
+        refs: Vec<(AskRef, QuestionRefOrigin)>,
         supersedes: Option<String>,
+        wake: Option<WakeAttachment>,
     ) -> Result<LaneQuestionCreated<Vec<UserQuestion>>, String> {
         let _retention_admission = self.retention_run_admission(caller.run);
         let binding = routing::LaneQuestionBindingSource::lane_question_binding(self);
@@ -302,15 +306,41 @@ impl AgentRuntime {
             let extras = AskExtras {
                 asking_thread: thread.into(),
                 caller_run: caller.run.to_string(),
-                refs: refs
-                    .into_iter()
-                    .map(|named| (named, QuestionRefOrigin::Lead))
-                    .collect(),
+                refs,
                 supersedes,
+                wake,
             };
             self.commit_questions(caller.run, group_title, prompts, binding, Some(extras))
         })?;
         Ok(self.publish_questions(caller.run, committed))
+    }
+
+    /// [`Self::request_user_questions`] with what woke the asking root. The sources are the
+    /// host's own observations and grant nothing, so no plan authority is taken; a group with
+    /// references or a replaced group goes through [`Self::request_user_question_group`].
+    pub(crate) fn request_user_questions_with_wake(
+        &self,
+        run: RunId,
+        group_title: String,
+        prompts: Vec<QuestionPrompt>,
+        wake: WakeAttachment,
+    ) -> Result<LaneQuestionCreated<Vec<UserQuestion>>, String> {
+        // The sources are stored against the asking thread; without one there is no group to
+        // attach them to.
+        let Some(asking_thread) = self.goal_thread(run) else {
+            return self.request_user_questions(run, group_title, prompts);
+        };
+        let _retention_admission = self.retention_run_admission(run);
+        let extras = AskExtras {
+            asking_thread,
+            caller_run: run.to_string(),
+            refs: Vec::new(),
+            supersedes: None,
+            wake: Some(wake),
+        };
+        let binding = routing::LaneQuestionBindingSource::lane_question_binding(self);
+        let committed = self.commit_questions(run, group_title, prompts, binding, Some(extras))?;
+        Ok(self.publish_questions(run, committed))
     }
 
     fn request_questions_with_binding(
@@ -1076,6 +1106,44 @@ impl AgentRuntime {
             .wait_questions
             .insert(run, questions.clone());
         Ok(questions)
+    }
+    /// Whether the saved history of a restored run leaves a blocking question open, or cannot
+    /// prove that it does not: an unreadable row or an incomplete group counts as open. Unlike
+    /// [`Self::user_answers`], which hides those, it changes no cache and no delivery.
+    pub(crate) fn restored_questions_open(
+        &self,
+        run: RunId,
+        history: &[providers::Message],
+    ) -> bool {
+        let Some(store) = self.shared.run_store.get() else {
+            return false;
+        };
+        let read = store
+            .with_database(|db| db.user_questions_with_order_for_run_lenient(&run.to_string()));
+        let Ok(read) = read else {
+            return true;
+        };
+        if read.skipped > 0 {
+            return true;
+        }
+        let questions: Vec<_> = read
+            .value
+            .into_iter()
+            .map(|(_, question)| question)
+            .collect();
+        let stored = questions.len();
+        let mut whole = crate::run_store::whole_groups_only(questions);
+        if whole.len() != stored {
+            return true;
+        }
+        whole.retain(|question| question.blocking);
+        let Ok(visible) = self.filter_handoff_questions(run, whole) else {
+            return true;
+        };
+        visible.iter().any(|question| {
+            question.is_pending()
+                || (question.answer.is_some() && !Self::answer_is_in_history(history, question))
+        })
     }
     pub(crate) fn has_pending_user_questions(&self, run: RunId) -> bool {
         self.user_answers(run)

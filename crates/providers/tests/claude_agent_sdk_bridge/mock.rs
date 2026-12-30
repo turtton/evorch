@@ -1675,6 +1675,15 @@ fn plan_reply(request: &Recorded) -> Reply {
         {
             return Reply::Tools(calls);
         }
+        // `[ask-one-question]`: one non-blocking `ask_user`, for an input that reaches the model as
+        // text escaped into JSON, where the JSON of `[call-tool:..]` does not parse.
+        if unquoted.contains("[ask-one-question]") {
+            let question = json!({"heading": "Scope", "body": "Which scope?", "blocking": false});
+            return Reply::Tools(vec![(
+                "ask_user".to_owned(),
+                json!({"title": "choose", "questions": [question]}),
+            )]);
+        }
         if let Some((name, input)) = marker("call-tool") {
             return Reply::Tools(vec![(name, input)]);
         }

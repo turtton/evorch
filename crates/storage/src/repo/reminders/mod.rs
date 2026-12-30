@@ -98,15 +98,20 @@ fn series(r: &Row<'_>, project: &str, thread: &str) -> Option<ReminderSeries> {
     })
 }
 
+pub(crate) fn get_sql() -> String {
+    format!(
+        "SELECT {COLUMNS} FROM {FROM} WHERE r.id=?1 AND r.thread_id=?2 AND r.thread_id NOT IN (SELECT thread_id FROM thread_tombstones)"
+    )
+}
+
 pub(crate) fn get(
     conn: &Connection,
     thread: &str,
     id: &str,
 ) -> Result<Option<Reminder>, StorageError> {
-    Ok(conn.query_row(
-        &format!("SELECT {COLUMNS} FROM {FROM} WHERE r.id=?1 AND r.thread_id=?2 AND r.thread_id NOT IN (SELECT thread_id FROM thread_tombstones)"),
-        params![id, thread], row,
-    ).optional()?)
+    Ok(conn
+        .query_row(&get_sql(), params![id, thread], row)
+        .optional()?)
 }
 
 pub(crate) fn has_undelivered(conn: &Connection, thread: &str) -> Result<bool, StorageError> {

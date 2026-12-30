@@ -42,6 +42,8 @@ struct Model {
     /// request carries the marker takes them, one per model call.
     unstarted: Mutex<Vec<(String, VecDeque<ContentBlock>)>>,
     queued: Mutex<HashMap<String, VecDeque<ContentBlock>>>,
+    /// (run, needle, call): the first request of the run that holds the needle gets the call.
+    on_sight: Mutex<Vec<(String, String, ContentBlock)>>,
     /// Every message each run was sent, serialized, in request order.
     texts: Mutex<HashMap<String, Vec<String>>>,
 }
@@ -67,6 +69,13 @@ impl AgentModel for Model {
                 self.queued.lock().unwrap().insert(run, calls);
             }
         }
+        let sighted = {
+            let mut on_sight = self.on_sight.lock().unwrap();
+            on_sight
+                .iter()
+                .position(|(run, needle, _)| *run == invocation.run_id && sent.contains(needle))
+                .map(|at| on_sight.remove(at).2)
+        };
         self.texts
             .lock()
             .unwrap()
@@ -83,7 +92,7 @@ impl AgentModel for Model {
                 reason: "injected failure".into(),
             });
         }
-        let scripted = self.scripted.lock().unwrap().remove(&invocation.run_id);
+        let scripted = sighted.or_else(|| self.scripted.lock().unwrap().remove(&invocation.run_id));
         let scripted = scripted.or_else(|| {
             let mut queued = self.queued.lock().unwrap();
             queued

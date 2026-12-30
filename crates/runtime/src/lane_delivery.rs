@@ -2960,6 +2960,13 @@ impl crate::agent_loop::LoopState {
         self.context = candidate;
         for (notice, entry) in missing.iter().zip(&shown) {
             self.present_input(presented::notice_source(notice, entry), &entry.text);
+            if matches!(
+                notice.kind,
+                LaneNotificationKind::Ready { .. } | LaneNotificationKind::Failed { .. }
+            ) {
+                self.wake
+                    .note_lane_report(&notice.lane_id, notice.report_seq);
+            }
         }
         if missing
             .iter()

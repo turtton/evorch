@@ -1,5 +1,5 @@
 //! Transactional lane source writes. No runtime scheduling policy lives here.
-use crate::question_refs::{AskExtras, SupersedeRejection};
+use crate::question_refs::{AskExtras, QuestionRefOrigin, SupersedeRejection};
 use crate::repo::question_refs;
 use crate::{StorageError, lane_delivery::*};
 use event_bus::{AnswerOrigin, UserQuestion};
@@ -463,6 +463,7 @@ pub(crate) fn create_questions(
         if extras.caller_run != requester.run_id || extras.asking_thread != requester.thread_id {
             return Err(conflict("requester_mismatch"));
         }
+        question_refs::check_wake(extras)?;
     }
     user_questions::validate_group(&questions)?;
     let mut ids = std::collections::HashSet::with_capacity(questions.len());
@@ -503,15 +504,19 @@ pub(crate) fn create_questions(
     let mut refs = Vec::new();
     if !new_group {
         let stored = question_refs::group_refs(&tx, &questions[0].group_id)?;
+        // What woke the conversation is the first creation's observation, so a replay is
+        // compared by what it names; whether a named ref had also woken it may differ.
+        let explicit = stored
+            .refs
+            .iter()
+            .filter(|stored| stored.origin != QuestionRefOrigin::Wake);
         if stored.skipped != 0
             || stored.beyond
-            || stored.refs.len() != named.len()
+            || explicit.clone().count() != named.len()
             || !named
                 .iter()
-                .zip(&stored.refs)
-                .all(|((named, origin), stored)| {
-                    *origin == stored.origin && question_refs::names_same(named, &stored.target)
-                })
+                .zip(explicit)
+                .all(|((named, _), stored)| question_refs::names_same(named, &stored.target))
         {
             return Err(conflict("question_id_reused"));
         }
@@ -562,6 +567,9 @@ pub(crate) fn create_questions(
         }
     }
     question_refs::insert(&tx, &questions[0].id, &refs)?;
+    if new_group && let Some(wake) = extras.and_then(|extras| extras.wake.as_ref()) {
+        question_refs::insert_wake(&tx, &questions[0].id, refs.len(), wake)?;
+    }
     if let QuestionResponder::Lead { thread_id } = &responder
         && !created.is_empty()
     {

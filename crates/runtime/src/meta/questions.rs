@@ -1,9 +1,9 @@
 use super::{DispatchResult, EmptyArgs, error, parse, serialize};
-use crate::{AgentRuntime, agent_loop::LoopState};
+use crate::{AgentRuntime, agent_loop::LoopState, wake::ExplicitKey};
 use event_bus::lane::LaneArtifactRef;
 use serde::Deserialize;
 use storage::pull_requests::PullRequestKey;
-use storage::question_refs::{AskRef, MAX_QUESTION_REFS, SupersedeRejection};
+use storage::question_refs::{AskRef, MAX_QUESTION_REFS, QuestionRefOrigin, SupersedeRejection};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -228,8 +228,22 @@ pub(super) fn ask_user(
         Ok(parsed) => parsed,
         Err(e) => return error(e),
     };
+    // What woke this root since its last turn end is stored beside the group. It changes
+    // neither the tool's result nor anything the model sees.
+    let keys: Vec<_> = refs.iter().map(ExplicitKey::of).collect();
+    let (also_woke, wake) = state.wake.attach(&keys);
     let created = if refs.is_empty() && args.supersedes.is_none() {
-        runtime.request_user_questions(state.caller_run_id(), args.title, args.questions)
+        match wake {
+            Some(wake) => runtime.request_user_questions_with_wake(
+                state.caller_run_id(),
+                args.title,
+                args.questions,
+                wake,
+            ),
+            None => {
+                runtime.request_user_questions(state.caller_run_id(), args.title, args.questions)
+            }
+        }
     } else if !crate::conversation_plan::conversation_root(state) {
         Err("refs and supersedes are available only to a conversation or lane root".into())
     } else if args.supersedes.is_some() && state.run_config().lane_scope.is_some() {
@@ -245,8 +259,19 @@ pub(super) fn ask_user(
             },
             args.title,
             args.questions,
-            refs,
+            refs.into_iter()
+                .zip(also_woke)
+                .map(|(named, woke)| {
+                    let origin = if woke {
+                        QuestionRefOrigin::LeadAndWake
+                    } else {
+                        QuestionRefOrigin::Lead
+                    };
+                    (named, origin)
+                })
+                .collect(),
             args.supersedes,
+            wake,
         )
     };
     match created {

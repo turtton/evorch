@@ -114,6 +114,7 @@ mod thread_start;
 pub mod thread_title;
 pub mod tool_descriptions;
 mod tool_input_secret;
+mod wake;
 
 pub use compose::{
     ComposedRuntime, CompositionError, InitialProviderSelection, ModelIdentity, ModelSource,

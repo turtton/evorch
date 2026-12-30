@@ -1,11 +1,14 @@
 //! What a question group itself refers to. Every target is checked again at each read: a stored
 //! reference says where to look and permits nothing.
-use storage::question_refs::{QuestionRefOrigin, QuestionRefTarget};
+use storage::question_refs::{
+    MAX_QUESTION_REFS, MAX_WAKE_REFS, QuestionRefOrigin, QuestionRefTarget, StoredQuestionRef,
+    WakeSummary,
+};
 use workbench_protocol::ids::RunId;
 use workbench_protocol::limits::MAX_TITLE_BYTES;
 use workbench_protocol::namespaces::execution::plan::PlanTaskStatus;
 use workbench_protocol::wire::{Sequence, UnixMillis};
-use workbench_protocol::{QuestionRefClaim, QuestionRefView};
+use workbench_protocol::{QuestionRefClaim, QuestionRefView, QuestionWakeView};
 
 use super::*;
 use crate::areas::lanes::report_status;
@@ -20,6 +23,7 @@ pub(crate) struct QuestionRefs {
         usize,
     )>,
     pub(crate) unreadable: u32,
+    pub(crate) wake: Option<QuestionWakeView>,
 }
 
 impl QuestionRefs {
@@ -61,8 +65,15 @@ impl RefRead<'_> {
         let mut read = QuestionRefs {
             refs: Vec::new(),
             unreadable: u32::try_from(stored.skipped).unwrap_or(u32::MAX),
+            wake: None,
         };
+        let (mut named, mut woke) = (0, 0);
         for reference in stored.refs {
+            if !placed(&reference, &mut named, &mut woke) {
+                tracing::warn!("a stored question reference has no place in its group");
+                read.unreadable += 1;
+                continue;
+            }
             let Some(claim) = claim(&reference.target).filter(|claim| claim.check().is_ok()) else {
                 tracing::warn!("a stored question reference cannot be shown");
                 read.unreadable += 1;
@@ -94,12 +105,21 @@ impl RefRead<'_> {
                 QuestionRefTarget::Run { run_id } => {
                     self.asked(db, asking, &RefTarget::Run { run_id })?
                 }
+                QuestionRefTarget::Reminder { id } => {
+                    self.asked(db, asking, &RefTarget::Reminder { id })?
+                }
             };
             let origin = match reference.origin {
                 QuestionRefOrigin::Lead => workbench_protocol::QuestionRefOrigin::Lead,
+                QuestionRefOrigin::Wake => workbench_protocol::QuestionRefOrigin::Wake,
+                QuestionRefOrigin::LeadAndWake => {
+                    workbench_protocol::QuestionRefOrigin::LeadAndWake
+                }
             };
             read.refs.push((claim, origin, entry));
         }
+        let summary = db.question_wake_summary(group_id)?;
+        read.count_wake(summary.value, summary.skipped > 0, stored.beyond);
         Ok(read)
     }
 
@@ -147,6 +167,82 @@ impl RefRead<'_> {
     }
 }
 
+impl QuestionRefs {
+    /// The wake counts of the group, checked against the references that are shown. Counts that
+    /// cannot be read or do not fit them are replaced by a lower bound that says so, and counted
+    /// as one unreadable reference; a list is never presented as complete when it is not.
+    fn count_wake(&mut self, stored: Option<WakeSummary>, unreadable: bool, beyond: bool) {
+        use workbench_protocol::QuestionRefOrigin as Origin;
+        let shown = self
+            .refs
+            .iter()
+            .filter(|(_, origin, _)| *origin != Origin::Lead)
+            .count();
+        let shown = u32::try_from(shown).unwrap_or(u32::MAX);
+        // With every row shown the counts have to add up exactly as they were written; with
+        // rows missing they only have to cover what is shown.
+        let complete = self.unreadable == 0 && !beyond;
+        let fitting = stored.filter(|summary| {
+            let listed = shown.checked_add(summary.omitted);
+            if complete {
+                listed.and_then(|n| n.checked_add(u32::from(summary.overflow)))
+                    == Some(summary.total)
+            } else {
+                listed.is_some_and(|n| n <= summary.total)
+            }
+        });
+        if let Some(summary) = fitting {
+            self.wake = Some(QuestionWakeView {
+                omitted: summary.omitted,
+                total: summary.total,
+                overflow: summary.overflow,
+                incomplete: summary.incomplete,
+            });
+        } else if stored.is_some() || unreadable || shown > 0 {
+            tracing::warn!("the wake counts of a question group cannot be shown");
+            self.unreadable = self.unreadable.saturating_add(1);
+            self.wake = Some(QuestionWakeView {
+                omitted: 0,
+                total: shown,
+                overflow: true,
+                incomplete: stored.is_some_and(|summary| summary.incomplete),
+            });
+        }
+    }
+}
+
+/// Whether a stored row can be shown where it is: its origin carries its kind, and its list has
+/// room for it. `named` and `woke` count the rows that took a place.
+fn placed(reference: &StoredQuestionRef, named: &mut usize, woke: &mut usize) -> bool {
+    use QuestionRefTarget as Target;
+    let (count, limit, carried) = match reference.origin {
+        QuestionRefOrigin::Lead => (
+            named,
+            MAX_QUESTION_REFS,
+            !matches!(reference.target, Target::Reminder { .. }),
+        ),
+        QuestionRefOrigin::LeadAndWake => (
+            named,
+            MAX_QUESTION_REFS,
+            matches!(
+                reference.target,
+                Target::LaneReport { .. } | Target::Run { .. }
+            ),
+        ),
+        QuestionRefOrigin::Wake => (
+            woke,
+            MAX_WAKE_REFS,
+            matches!(
+                reference.target,
+                Target::LaneReport { .. } | Target::Run { .. } | Target::Reminder { .. }
+            ),
+        ),
+    };
+    let placed = carried && *count < limit;
+    *count += usize::from(placed);
+    placed
+}
+
 /// The stored target as it is told; `None` when the wire has no form for it.
 fn claim(target: &QuestionRefTarget) -> Option<QuestionRefClaim> {
     Some(match target {
@@ -165,6 +261,7 @@ fn claim(target: &QuestionRefTarget) -> Option<QuestionRefClaim> {
         QuestionRefTarget::Run { run_id } => QuestionRefClaim::Run {
             run: RunId::new(run_id.as_str()).ok()?,
         },
+        QuestionRefTarget::Reminder { id } => QuestionRefClaim::Reminder { id: id.clone() },
     })
 }
 
@@ -196,6 +293,15 @@ pub(super) fn named_target(
             Some(thread) => Pending::Done(RefResolution::Run { thread }),
             None => unavailable(RefUnavailableReason::Unreadable),
         },
+        Ok(RefTargetFacts::Reminder { due_at_ns, body }) => {
+            Pending::Done(RefResolution::Reminder {
+                due_at: UnixMillis((due_at_ns.max(0) / 1_000_000) as u64),
+                summary: protected_text(
+                    body.lines().next().unwrap_or_default(),
+                    MAX_REF_LABEL_BYTES,
+                ),
+            })
+        }
         _ => unavailable(RefUnavailableReason::NotFound),
     })
 }

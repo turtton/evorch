@@ -771,3 +771,135 @@ fn collect_texts(value: &Value, out: &mut Vec<String>) {
         _ => {}
     }
 }
+
+/// Waits until `run` ends a turn after the model was asked something `seen` recognizes. A root
+/// also waits while its child runs, so a phase does not say that its turn is over.
+async fn turn_end_after(
+    events: &mut event_bus::EventReceiver,
+    run: runtime::RunId,
+    seen: impl Fn() -> bool,
+) {
+    use event_bus::{EventKind, LifecycleEvent};
+    loop {
+        let event = events.recv().await.expect("the bus stays open");
+        if let EventKind::Lifecycle(LifecycleEvent::TurnCompleted { run_id, .. }) = &event.kind
+            && run_id == &run.to_string()
+            && seen()
+        {
+            return;
+        }
+    }
+}
+
+/// Every content block of the given type that `request` carries.
+fn blocks_of<'a>(request: &'a Recorded, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+    request.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(move |block| block["type"] == kind)
+}
+
+// Given: a chat root whose child sends it a message that makes it ask the user
+// When: the message is injected, the question is stored with what woke the root, and an ordinary
+//       turn follows
+// Then: the model reads the message once and the result `ask_user` has always had; the catalog
+//       is unchanged, every call has one result and the follow-up reuses the previous input
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_that_stores_its_wake_source_keeps_the_wire_prefix() {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat_as(
+        runtime::Role::Orchestrator,
+        "sdk-wake",
+        "CACHE-WAKE opening",
+    );
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    // The brackets are escaped so that only the delivered message, not the call, names them.
+    let prompt = format!(
+        r#"go [call-tool:send:{{"run_id":"{run}","message":"CHILD-NOTE \u005bask-one-question\u005d"}}]"#
+    );
+    let calls =
+        json!([{"name": "delegate", "input": {"target": {"role": "worker"}, "prompt": prompt}}]);
+    let of_root = || {
+        let mut requests = rig.mock.requests();
+        requests.retain(|r| {
+            r.body["messages"]
+                .to_string()
+                .contains("CACHE-WAKE opening")
+        });
+        requests
+    };
+    rig.runtime
+        .send_message(run, format!("delegate it [call-many:{calls}]"))
+        .unwrap();
+    let asked = |request: &Recorded| {
+        request
+            .tool_results
+            .last()
+            .is_some_and(|result| result.text.contains("group_id"))
+    };
+    turn_end_after(&mut events, run, || of_root().iter().any(asked)).await;
+    let before = of_root().len();
+    rig.runtime
+        .send_message(run, "an ordinary turn".into())
+        .unwrap();
+    turn_end_after(&mut events, run, || of_root().len() > before).await;
+
+    let requests = of_root();
+    let (answered, next) = (&requests[before - 1], &requests[before]);
+    assert_eq!(broken_continuation(answered, next), None);
+    for pair in requests.windows(2) {
+        assert_eq!(tools_of(&pair[0]), tools_of(&pair[1]));
+    }
+    let notes = blocks_of(next, "text")
+        .filter_map(|block| block["text"].as_str())
+        .map(|text| text.matches("CHILD-NOTE [ask-one-question]").count())
+        .sum::<usize>();
+    assert_eq!(notes, 1);
+    let ids = |kind, key: &str| {
+        let mut ids: Vec<String> = blocks_of(next, kind)
+            .map(|block| block[key].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let calls = ids("tool_use", "id");
+    assert_eq!(calls, ids("tool_result", "tool_use_id"));
+    assert_eq!(calls.len(), 2, "one delegate and one ask_user: {calls:?}");
+
+    let db = storage::Database::open(&storage::StorageConfig {
+        db_path: rig.dir.path().join("sdk-e2e.db"),
+        ..Default::default()
+    })
+    .unwrap();
+    let questions = db.user_questions_for_run(&run.to_string()).unwrap();
+    let [question] = questions.as_slice() else {
+        panic!("one question: {questions:?}");
+    };
+    let result = answered.tool_results.last().expect("the call's result");
+    assert_eq!(
+        serde_json::from_str::<Value>(&result.text).unwrap(),
+        json!({"group_id": question.group_id, "questions": [{
+            "question_id": question.id, "status": "pending", "blocking": false,
+            "delivery": "The user can answer at a turn boundary."
+        }]})
+    );
+    let refs = db.question_group_refs(&question.group_id).unwrap();
+    let [woke] = refs.refs.as_slice() else {
+        panic!("one wake ref: {refs:?}");
+    };
+    assert_eq!(woke.origin, storage::question_refs::QuestionRefOrigin::Wake);
+    assert!(matches!(
+        woke.target,
+        storage::question_refs::QuestionRefTarget::Run { .. }
+    ));
+    let summary = db.question_wake_summary(&question.group_id).unwrap();
+    let summary = summary.value.expect("a wake summary");
+    assert_eq!((summary.total, summary.incomplete), (1, false));
+
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+}

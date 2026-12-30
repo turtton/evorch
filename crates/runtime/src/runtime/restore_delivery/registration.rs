@@ -338,6 +338,8 @@ mod review_tests {
                         checkpoints: vec![],
                         trigger: None,
                         turn_completed: true,
+                        saved_turn_completed: true,
+                        saved_run_id: None,
                         idle_turn_observed: false,
                         sdk_finished: None,
                         allowed_directories: Default::default(),
@@ -426,6 +428,8 @@ mod provenance_tests {
             trigger: has_new_input
                 .then(|| crate::mailbox::QueuedMessage::explicit(message.clone())),
             turn_completed: true,
+            saved_turn_completed: true,
+            saved_run_id: None,
             idle_turn_observed: false,
             sdk_finished: None,
             allowed_directories: Default::default(),

@@ -210,6 +210,7 @@ fn fixture_for_runtime(
         answered_questions: Default::default(),
         resumed: false,
         completed_turn_end: None,
+        wake: Default::default(),
         sdk_finished: None,
         sdk_wake: Default::default(),
         sdk_safe_stop: None,

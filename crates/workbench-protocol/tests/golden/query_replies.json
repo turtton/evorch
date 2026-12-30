@@ -408,6 +408,41 @@
               "state": "run",
               "thread": "thread-2"
             }
+          },
+          {
+            "claim": {
+              "kind": "run",
+              "run": "run-9"
+            },
+            "origin": "lead_and_wake",
+            "resolution": {
+              "state": "run",
+              "thread": "thread-2"
+            }
+          },
+          {
+            "claim": {
+              "kind": "lane_report",
+              "lane_id": "lane-2",
+              "seq": "1"
+            },
+            "origin": "wake",
+            "resolution": {
+              "reason": "not_found",
+              "state": "unavailable"
+            }
+          },
+          {
+            "claim": {
+              "id": "reminder-1",
+              "kind": "reminder"
+            },
+            "origin": "wake",
+            "resolution": {
+              "due_at": "1700000000000",
+              "state": "reminder",
+              "summary": "Check the deployment"
+            }
           }
         ],
         "reports": [
@@ -501,7 +536,13 @@
           }
         ],
         "unreadable_refs": 1,
-        "unreadable_reports": 2
+        "unreadable_reports": 2,
+        "wake": {
+          "incomplete": true,
+          "omitted": 3,
+          "overflow": true,
+          "total": 6
+        }
       },
       "type": "group_context"
     },

@@ -6,13 +6,95 @@ use rusqlite::{Connection, params};
 use crate::entity::SecretGuard;
 use crate::lenient::{Lenient, Skipped};
 use crate::question_refs::{
-    AskRef, MAX_QUESTION_REFS, QuestionGroupRefs, QuestionRefOrigin, QuestionRefRejection,
-    QuestionRefTarget, StoredQuestionRef, SupersessionRow,
+    AskExtras, AskRef, MAX_GROUP_REF_ROWS, MAX_QUESTION_REFS, MAX_WAKE_ID_BYTES, MAX_WAKE_REFS,
+    QuestionGroupRefs, QuestionRefOrigin, QuestionRefRejection, QuestionRefTarget,
+    StoredQuestionRef, SupersessionRow, WakeAttachment, WakeRef, WakeSummary, canonical_run_id,
 };
 use crate::ref_targets::{RefTargetFacts, RefTargetKey, RefTargetMiss};
 use crate::{StorageError, repo::ref_targets};
 
 type CheckedRef = (QuestionRefOrigin, QuestionRefTarget);
+
+/// Checks that the wake attachment and the explicit origins of `extras` agree. The wake
+/// sources are observations of the host, not claims of the model, so their targets are not
+/// checked here.
+pub(super) fn check_wake(extras: &AskExtras) -> Result<(), StorageError> {
+    if wake_is_consistent(extras) {
+        Ok(())
+    } else {
+        Err(StorageError::Serialization("wake attachment".into()))
+    }
+}
+
+fn wake_is_consistent(extras: &AskExtras) -> bool {
+    let mut named_and_woke = 0_u32;
+    for (named, origin) in &extras.refs {
+        match origin {
+            QuestionRefOrigin::Lead => {}
+            QuestionRefOrigin::Wake => return false,
+            QuestionRefOrigin::LeadAndWake => {
+                if !matches!(named, AskRef::LaneReport { .. } | AskRef::Run { .. }) {
+                    return false;
+                }
+                named_and_woke += 1;
+            }
+        }
+    }
+    let Some(wake) = &extras.wake else {
+        return named_and_woke == 0;
+    };
+    let id = |id: &str| {
+        (1..=MAX_WAKE_ID_BYTES).contains(&id.len())
+            && id.bytes().all(|byte| byte.is_ascii_graphic())
+    };
+    let storable = |source: &WakeRef| match source {
+        WakeRef::LaneReport { lane_id, seq } => id(lane_id) && *seq >= 1,
+        WakeRef::Run { run_id } => canonical_run_id(run_id),
+        WakeRef::Reminder { id: reminder } => id(reminder),
+    };
+    let counted = u32::try_from(wake.refs.len())
+        .ok()
+        .and_then(|listed| named_and_woke.checked_add(listed))
+        .and_then(|sum| sum.checked_add(wake.omitted))
+        .and_then(|sum| sum.checked_add(u32::from(wake.overflow)));
+    wake.refs.len() <= MAX_WAKE_REFS
+        && wake.refs.iter().all(storable)
+        && counted == Some(wake.total)
+}
+
+/// Stores the wake sources after the explicit references, and the counts of the group.
+pub(super) fn insert_wake(
+    conn: &Connection,
+    first_question_id: &str,
+    start: usize,
+    wake: &WakeAttachment,
+) -> Result<(), StorageError> {
+    for (offset, source) in wake.refs.iter().enumerate() {
+        let target = match source.clone() {
+            WakeRef::LaneReport { lane_id, seq } => QuestionRefTarget::LaneReport { lane_id, seq },
+            WakeRef::Run { run_id } => QuestionRefTarget::Run { run_id },
+            WakeRef::Reminder { id } => QuestionRefTarget::Reminder { id },
+        };
+        insert_row(
+            conn,
+            first_question_id,
+            start + offset,
+            QuestionRefOrigin::Wake,
+            &target,
+        )?;
+    }
+    conn.execute(
+        "INSERT INTO user_question_wake(first_question_id,omitted,total,overflow,incomplete) VALUES (?1,?2,?3,?4,?5)",
+        params![
+            first_question_id,
+            wake.omitted,
+            wake.total,
+            wake.overflow,
+            wake.incomplete
+        ],
+    )?;
+    Ok(())
+}
 
 /// Checks every named ref against what `asking_thread` may refer to and returns what to store.
 /// One refusal refuses them all.
@@ -150,17 +232,28 @@ pub(super) fn insert(
     refs: &[CheckedRef],
 ) -> Result<(), StorageError> {
     for (position, (origin, target)) in refs.iter().enumerate() {
-        conn.execute(
-            "INSERT INTO user_question_refs(first_question_id,position,kind,target,origin) VALUES (?1,?2,?3,?4,?5)",
-            params![
-                first_question_id,
-                position as i64,
-                target.kind(),
-                target.encode()?,
-                origin.as_str()
-            ],
-        )?;
+        insert_row(conn, first_question_id, position, *origin, target)?;
     }
+    Ok(())
+}
+
+fn insert_row(
+    conn: &Connection,
+    first_question_id: &str,
+    position: usize,
+    origin: QuestionRefOrigin,
+    target: &QuestionRefTarget,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO user_question_refs(first_question_id,position,kind,target,origin) VALUES (?1,?2,?3,?4,?5)",
+        params![
+            first_question_id,
+            position as i64,
+            target.kind(),
+            target.encode()?,
+            origin.as_str()
+        ],
+    )?;
     Ok(())
 }
 
@@ -201,10 +294,10 @@ pub(crate) fn group_refs(
         return Ok(found);
     };
     let mut statement = conn.prepare_cached(GROUP_REFS_SQL)?;
-    let mut rows = statement.query(params![format!("{prefix}0"), MAX_QUESTION_REFS as i64 + 1])?;
+    let mut rows = statement.query(params![format!("{prefix}0"), MAX_GROUP_REF_ROWS as i64 + 1])?;
     let mut read = 0;
     while let Some(row) = rows.next()? {
-        if read == MAX_QUESTION_REFS {
+        if read == MAX_GROUP_REF_ROWS {
             found.beyond = true;
             break;
         }
@@ -226,6 +319,35 @@ fn stored(row: &rusqlite::Row<'_>) -> Result<StoredQuestionRef, StorageError> {
         position: row.get(0)?,
         origin: QuestionRefOrigin::parse(&origin)?,
         target: QuestionRefTarget::decode(&kind, &target)?,
+    })
+}
+
+pub(crate) const WAKE_SUMMARY_SQL: &str = "SELECT omitted,total,overflow,incomplete \
+     FROM user_question_wake WHERE first_question_id=?1";
+
+pub(crate) fn wake_summary(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Lenient<Option<WakeSummary>>, StorageError> {
+    let mut skipped = Skipped::default();
+    let Some(prefix) = UserQuestion::group_id_prefix(group_id) else {
+        return Ok(skipped.finish(None));
+    };
+    let mut statement = conn.prepare_cached(WAKE_SUMMARY_SQL)?;
+    let mut rows = statement.query([format!("{prefix}0")])?;
+    let summary = match rows.next()? {
+        Some(row) => skipped.row(summary(row))?,
+        None => None,
+    };
+    Ok(skipped.finish(summary))
+}
+
+fn summary(row: &rusqlite::Row<'_>) -> Result<WakeSummary, StorageError> {
+    Ok(WakeSummary {
+        omitted: row.get(0)?,
+        total: row.get(1)?,
+        overflow: row.get(2)?,
+        incomplete: row.get(3)?,
     })
 }
 

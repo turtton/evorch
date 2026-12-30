@@ -19,6 +19,9 @@ use workbench_protocol::{
     ErrorCode, QuestionRefClaim, QuestionRefOrigin, QuestionRefView, RefResolution,
 };
 
+#[path = "question_wake.rs"]
+mod question_wake;
+
 fn everything(thread: Option<&str>) -> workbench_protocol::queries::PendingQuery {
     workbench_protocol::queries::PendingQuery {
         thread: thread.map(|thread| ThreadId::new(thread).unwrap()),
@@ -36,6 +39,7 @@ fn resolved(refs: &[QuestionRefView]) -> Vec<String> {
             RefResolution::LaneReport { summary, .. } => summary.clone(),
             RefResolution::PlanTask { title, .. } => title.clone(),
             RefResolution::Run { thread } => format!("run of {thread}"),
+            RefResolution::Reminder { summary, .. } => summary.clone(),
             RefResolution::Unavailable { reason } => format!("{reason:?}"),
         })
         .collect()
@@ -474,8 +478,9 @@ async fn a_broken_reference_or_link_record_stays_its_own() {
     assert_eq!(resolved(&view.refs), ["Unreadable", "implement"]);
     assert_eq!(view.unreadable_refs, 1);
 
-    // Only the first eight rows are read, whatever is stored past them.
-    for position in 3..10 {
+    // Only the first sixteen rows are read, whatever is stored past them, and only eight of
+    // the asker's own are shown.
+    for position in 3..18 {
         let target = match position {
             4 => "{\"run_id\":5}".to_owned(),
             _ => format!("{{\"run_id\":\"run-{position}\"}}"),
@@ -495,8 +500,8 @@ async fn a_broken_reference_or_link_record_stays_its_own() {
             _ => None,
         })
         .collect();
-    assert_eq!(runs, ["run-3", "run-5", "run-6", "run-7"]);
-    assert_eq!((view.refs.len(), view.unreadable_refs), (6, 2));
+    assert_eq!(runs, ["run-3", "run-5", "run-6", "run-7", "run-8"]);
+    assert_eq!((view.refs.len(), view.unreadable_refs), (7, 9));
     core.listed(LEAD);
     let answered = core.answer_from_host(LEAD, &core.stored_group(&group));
     assert!(matches!(answered, ReplyResult::Success(_)), "{answered:?}");

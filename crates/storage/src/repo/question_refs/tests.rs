@@ -218,6 +218,7 @@ impl Fixture {
                     .map(|named| (named, QuestionRefOrigin::Lead))
                     .collect(),
                 supersedes: supersedes.map(Into::into),
+                wake: None,
             }),
         )
     }
@@ -305,6 +306,8 @@ fn rejected(result: Result<CreatedGroup, StorageError>) -> SupersedeRejection {
         other => panic!("expected a refused replacement, got {other:?}"),
     }
 }
+
+mod wake;
 
 #[test]
 fn a_replacement_closes_the_old_group_and_stores_the_new_one_with_its_refs() {
@@ -410,6 +413,9 @@ fn every_lookup_is_a_search() {
     let live = crate::repo::lanes::LIVE;
     for (table, sql) in [
         ("user_question_refs", super::GROUP_REFS_SQL.to_owned()),
+        ("user_question_wake", super::WAKE_SUMMARY_SQL.to_owned()),
+        // The plan names the alias of `reminders`.
+        ("r", crate::repo::reminders::get_sql()),
         (
             "user_question_supersessions",
             super::SUPERSESSIONS_SQL.to_owned(),
@@ -772,6 +778,7 @@ fn a_lane_routed_group_is_never_replaced() {
             caller_run: "run-1".into(),
             refs: vec![],
             supersedes: Some(routed[0].group_id.clone()),
+            wake: None,
         }),
     );
     assert!(matches!(
@@ -874,6 +881,7 @@ fn a_lane_group_over_capacity_stores_only_its_diagnostic() {
                     QuestionRefOrigin::Lead,
                 )],
                 supersedes: None,
+                wake: None,
             }),
         )
         .unwrap();
@@ -943,14 +951,14 @@ fn an_unreadable_ref_fails_alone_and_reads_stop_at_the_cap() {
     insert(1, healthy, "someone");
     assert_eq!(read(), (vec![0, 2], 1, false));
 
-    for position in 0..10 {
+    for position in 0..18 {
         insert(position, healthy, "lead");
     }
     insert(1, r#"{"run_id":1}"#, "lead");
-    let capped = (vec![0, 2, 3, 4, 5, 6, 7], 1, true);
+    let capped = (std::iter::once(0).chain(2..16).collect::<Vec<_>>(), 1, true);
     assert_eq!(read(), capped);
-    // The ninth row and later are never decoded.
-    insert(9, r#"{"run_id":1}"#, "lead");
+    // The seventeenth row and later are never decoded.
+    insert(16, r#"{"run_id":1}"#, "lead");
     assert_eq!(read(), capped);
 
     f.sql()

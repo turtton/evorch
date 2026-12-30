@@ -292,6 +292,8 @@ pub(crate) struct LoopState {
     answered_questions: std::collections::HashSet<String>,
     pub(crate) resumed: bool,
     pub(crate) completed_turn_end: Option<usize>,
+    /// What woke this root since its last real turn end; `ask_user` attaches it.
+    pub(crate) wake: crate::wake::WakeRecord,
     /// A finished SDK root run that its user continued: the loop summarizes its history into a
     /// new SDK session before its first request.
     pub(crate) sdk_finished: Option<crate::sdk_finished::FinishedPlan>,
@@ -465,6 +467,7 @@ impl LoopState {
             answered_questions: Default::default(),
             resumed: false,
             completed_turn_end: None,
+            wake: Default::default(),
             sdk_finished: None,
             sdk_wake: Default::default(),
             sdk_safe_stop: None,
@@ -682,6 +685,14 @@ pub(crate) async fn run_agent(
     let cache_snapshot = restored
         .as_ref()
         .and_then(|restored| restored.cache_observation.clone());
+    // What a saved record of this very run says, for the wake record of a root: whether its
+    // turn was complete and how long its history was.
+    let restored_same_run = match &restored {
+        Some(state) if state.saved_run_id.as_deref() == Some(task.run_id.to_string().as_str()) => {
+            Some((state.saved_turn_completed, state.messages.len()))
+        }
+        _ => None,
+    };
     // `Some` for a restored run (whose record may be absent), `None` for a new one.
     // (A function path, not a closure: the closures of this function number its lint baseline sites.)
     let saved_reasoning_pin = restored
@@ -837,6 +848,7 @@ pub(crate) async fn run_agent(
     state.project_rule_injections = project_rule_injections;
     state.plan_notice = plan_notice;
     state.plan_reminder = plan_reminder;
+    state.start_wake_record(restored_same_run);
     // The run's own host prompt: already in a restored context (and committed
     // there when the same run resumed), or appended by setup below.
     if let Some(prompt_id) = state.task.initial_prompt_id.clone() {
@@ -2871,7 +2883,11 @@ impl LoopState {
         // TurnCompleted are published. The new state reaches the model only with
         // its next request, after the next input.
         if completed_turn {
-            self.reconcile_finished_turn();
+            let reconciled = self.reconcile_finished_turn();
+            // A restored wait replays a turn end that already happened, so it ends no period.
+            if crate::wake::period_ends(matches!(wait, InputWait::Turn), reconciled) {
+                self.wake.end_period();
+            }
         }
         let turn_end = self.persist_turn_boundary();
         let completed_turn = (completed_turn

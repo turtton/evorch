@@ -1869,6 +1869,7 @@ impl Projection {
             // Filled once the artifact files were checked.
             refs: Vec::new(),
             unreadable_refs: 0,
+            wake: None,
         };
         let mut refs = Vec::new();
         let mut group = QuestionRefs::default();

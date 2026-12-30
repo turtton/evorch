@@ -8,8 +8,14 @@ use crate::lenient::Lenient;
 use crate::pull_requests::PullRequestKey;
 use crate::{Database, StorageError};
 
-/// The most references one group may name; also the most a read looks at.
+/// The most references a group names explicitly.
 pub const MAX_QUESTION_REFS: usize = 8;
+/// The most wake sources stored with a group beside its explicit references.
+pub const MAX_WAKE_REFS: usize = 8;
+/// The most reference rows of one group that a read decodes.
+pub const MAX_GROUP_REF_ROWS: usize = MAX_QUESTION_REFS + MAX_WAKE_REFS;
+/// The longest lane or reminder ID a wake source may carry, in bytes.
+pub const MAX_WAKE_ID_BYTES: usize = 128;
 
 /// A reference as the caller names it, before it is checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +65,10 @@ pub enum QuestionRefTarget {
     Run {
         run_id: String,
     },
+    /// A delivered reminder; only ever a wake source.
+    Reminder {
+        id: String,
+    },
 }
 
 impl QuestionRefTarget {
@@ -70,6 +80,7 @@ impl QuestionRefTarget {
             Self::PullRequest { .. } => "pull_request",
             Self::PlanTask { .. } => "plan_task",
             Self::Run { .. } => "run",
+            Self::Reminder { .. } => "reminder",
         }
     }
 
@@ -119,6 +130,11 @@ impl QuestionRefTarget {
         struct Run {
             run_id: String,
         }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reminder {
+            id: String,
+        }
         Ok(match kind {
             "lane_report" => {
                 let LaneReport { lane_id, seq } = body(target)?;
@@ -148,6 +164,10 @@ impl QuestionRefTarget {
                 let Run { run_id } = body(target)?;
                 Self::Run { run_id }
             }
+            "reminder" => {
+                let Reminder { id } = body(target)?;
+                Self::Reminder { id }
+            }
             _ => {
                 return Err(StorageError::Serialization(
                     "unknown question reference kind".into(),
@@ -162,18 +182,26 @@ impl QuestionRefTarget {
 pub enum QuestionRefOrigin {
     /// Named by the agent that asked.
     Lead,
+    /// Woke the asking conversation in this work period.
+    Wake,
+    /// Named by the agent, and also a wake source of this work period.
+    LeadAndWake,
 }
 
 impl QuestionRefOrigin {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Lead => "lead",
+            Self::Wake => "wake",
+            Self::LeadAndWake => "lead_and_wake",
         }
     }
 
     pub(crate) fn parse(text: &str) -> Result<Self, StorageError> {
         match text {
             "lead" => Ok(Self::Lead),
+            "wake" => Ok(Self::Wake),
+            "lead_and_wake" => Ok(Self::LeadAndWake),
             _ => Err(StorageError::Serialization(
                 "unknown question reference origin".into(),
             )),
@@ -192,7 +220,7 @@ pub struct StoredQuestionRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuestionGroupRefs {
     pub refs: Vec<StoredQuestionRef>,
-    /// Rows among the first [`MAX_QUESTION_REFS`] that did not decode.
+    /// Rows among the first [`MAX_GROUP_REF_ROWS`] that did not decode.
     pub skipped: usize,
     /// More rows are stored than are ever read.
     pub beyond: bool,
@@ -208,6 +236,66 @@ pub struct AskExtras {
     pub refs: Vec<(AskRef, QuestionRefOrigin)>,
     /// The group this one replaces.
     pub supersedes: Option<String>,
+    /// What woke the asking conversation; the host records it, it grants nothing.
+    pub wake: Option<WakeAttachment>,
+}
+
+/// One source that woke a conversation, as the host observed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeRef {
+    LaneReport { lane_id: String, seq: u64 },
+    Run { run_id: String },
+    Reminder { id: String },
+}
+
+/// The wake sources of the work period a group is asked in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WakeAttachment {
+    /// The sources no explicit reference names, in first-seen order.
+    pub refs: Vec<WakeRef>,
+    /// Sources recorded but not listed in `refs`.
+    pub omitted: u32,
+    /// Every distinct source seen; a lower bound when `overflow` or `incomplete`.
+    pub total: u32,
+    pub overflow: bool,
+    /// Sources from before a restart in this work period are missing.
+    pub incomplete: bool,
+}
+
+/// The stored counts of a group's wake sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeSummary {
+    pub omitted: u32,
+    pub total: u32,
+    pub overflow: bool,
+    pub incomplete: bool,
+}
+
+/// Whether `text` is the canonical spelling of a run ID: `run-` followed by the decimal form of
+/// a sequential ID, or by 26 lowercase Crockford digits of a larger one. Mirrors
+/// `runtime::RunId`, which this crate cannot depend on.
+#[must_use]
+pub fn canonical_run_id(text: &str) -> bool {
+    const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let Some(body) = text.strip_prefix("run-") else {
+        return false;
+    };
+    if body.len() == 26 {
+        let mut value = 0_u128;
+        for (index, byte) in body.bytes().enumerate() {
+            let Some(digit) = CROCKFORD.iter().position(|candidate| *candidate == byte) else {
+                return false;
+            };
+            // 26 digits of 5 bits are 130 bits, so the first one is at most 7.
+            if index == 0 && digit > 7 {
+                return false;
+            }
+            value = (value << 5) | digit as u128;
+        }
+        return value > u128::from(u64::MAX);
+    }
+    body.parse::<u64>()
+        .is_ok_and(|value| value.to_string() == body)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +350,18 @@ impl Database {
     /// SQLite access fails.
     pub fn question_group_refs(&self, group_id: &str) -> Result<QuestionGroupRefs, StorageError> {
         crate::repo::question_refs::group_refs(&self.conn, group_id)
+    }
+
+    /// The wake counts stored with `group_id`. An unreadable row is counted as skipped and
+    /// gives `None`.
+    ///
+    /// # Errors
+    /// SQLite access fails.
+    pub fn question_wake_summary(
+        &self,
+        group_id: &str,
+    ) -> Result<Lenient<Option<WakeSummary>>, StorageError> {
+        crate::repo::question_refs::wake_summary(&self.conn, group_id)
     }
 
     /// Every replacement recorded for `thread_id`, without the rows that do not decode.

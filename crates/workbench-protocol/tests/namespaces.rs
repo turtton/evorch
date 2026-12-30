@@ -589,9 +589,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // a version 79 client refuses an earlier core at the handshake.
 // Version 80 raised the bounds of a question view's group title and body, which a version 79 peer refuses, so a
 // version 80 client refuses an earlier core at the handshake.
+// Version 81 added the wake references and counts of a question group, which an earlier peer cannot decode, so a
+// version 81 client refuses an earlier core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(80));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(81));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),

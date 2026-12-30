@@ -46,6 +46,7 @@ pub(crate) fn create_group(
         if extras.caller_run != requester.run_id {
             return Err(invalid("question batch requester mismatch"));
         }
+        question_refs::check_wake(extras)?;
         refs = question_refs::check(&tx, &extras.asking_thread, &extras.refs)?;
         if let Some(group_id) = &extras.supersedes {
             replaced = superseded_members(&tx, extras, group_id)?;
@@ -66,6 +67,9 @@ pub(crate) fn create_group(
         question_refs::insert_supersession(&tx, old, requester, &extras.asking_thread, at_ns)?;
     }
     question_refs::insert(&tx, &requester.id, &refs)?;
+    if let Some(wake) = extras.and_then(|extras| extras.wake.as_ref()) {
+        question_refs::insert_wake(&tx, &requester.id, refs.len(), wake)?;
+    }
     let replaced = replaced
         .iter()
         .map(|old| get(&tx, &old.id)?.ok_or_else(|| invalid("replaced question disappeared")))

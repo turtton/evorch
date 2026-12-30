@@ -8,7 +8,10 @@ use workbench_protocol::limits::{
 use workbench_protocol::namespaces::QuestionsReply;
 use workbench_protocol::namespaces::lanes::{MAX_LANE_REPORT_REF_BYTES, MAX_LANE_REPORT_REFS};
 use workbench_protocol::views::{QuestionContextReport, QuestionGroupContextView, QuestionView};
-use workbench_protocol::{MAX_QUESTION_REFS, MAX_REF_LABEL_BYTES, QuestionRefView, ReportRefView};
+use workbench_protocol::{
+    MAX_QUESTION_REFS, MAX_REF_LABEL_BYTES, MAX_WAKE_REFS, QuestionRefOrigin, QuestionRefView,
+    QuestionWakeView, ReportRefView,
+};
 
 const ARTIFACT: &str = "artifact-0123456789abcdef0123456789abcdef";
 
@@ -161,19 +164,111 @@ fn a_malformed_claim_is_refused_even_when_nothing_resolved() {
     }
 }
 
+/// A context of `refs` with wake counts of `omitted` of `total`.
+fn woken(refs: Vec<Value>, unreadable: u32, omitted: u32, total: u32) -> QuestionGroupContextView {
+    let mut view = context(refs, unreadable);
+    view.wake = Some(serde_json::from_value(json!({"omitted": omitted, "total": total})).unwrap());
+    view
+}
+
+fn from_origin(origin: &str, claim: &Value, resolution: &Value) -> Value {
+    json!({"claim": claim, "origin": origin, "resolution": resolution})
+}
+
+fn reminder() -> (Value, Value) {
+    (
+        json!({"kind": "reminder", "id": "rem-1"}),
+        json!({"state": "reminder", "due_at": "1700000000000", "summary": "check the build"}),
+    )
+}
+
 #[test]
-fn shown_and_unreadable_references_stay_within_one_group() {
+fn named_and_wake_references_each_stay_within_their_limit() {
     let [report, ..] = matching();
-    let one = reference(&report.0, &report.1);
-    let holds = |shown: usize, unreadable: u32| {
-        context(vec![one.clone(); shown], unreadable)
+    let lead = vec![reference(&report.0, &report.1); MAX_QUESTION_REFS];
+    let woke = vec![from_origin("wake", &report.0, &report.1); MAX_WAKE_REFS];
+    let full: Vec<Value> = lead.iter().chain(&woke).cloned().collect();
+    let fits = |refs: Vec<Value>, unreadable| woken(refs, unreadable, 3, 30).validate().is_ok();
+
+    assert!(fits(full.clone(), 1));
+    assert!(!fits(full.clone(), 2));
+    let mut ninth = lead.clone();
+    ninth.push(from_origin("lead_and_wake", &report.0, &report.1));
+    assert!(!fits(ninth, 0));
+    let mut ninth = woke.clone();
+    ninth.push(woke[0].clone());
+    assert!(!fits(ninth, 0));
+    assert!(context(lead.clone(), 3).validate().is_ok());
+}
+
+#[test]
+fn an_origin_carries_only_its_kinds() {
+    let cases = matching();
+    let carried = |origin: &str, claim: &Value, resolution: &Value| {
+        woken(vec![from_origin(origin, claim, resolution)], 0, 0, 1)
             .validate()
             .is_ok()
     };
-    assert!(holds(MAX_QUESTION_REFS, 0));
-    assert!(holds(5, 3));
-    assert!(!holds(MAX_QUESTION_REFS + 1, 0));
-    assert!(!holds(6, 3));
+    for (claim, resolution) in &cases {
+        let kind = claim["kind"].as_str().unwrap();
+        let wakes = matches!(kind, "lane_report" | "run");
+        assert!(carried("lead", claim, resolution), "{kind}");
+        assert_eq!(carried("wake", claim, resolution), wakes, "{kind}");
+        assert_eq!(carried("lead_and_wake", claim, resolution), wakes, "{kind}");
+    }
+    let (claim, resolution) = reminder();
+    assert!(carried("wake", &claim, &resolution));
+    assert!(!carried("lead", &claim, &resolution));
+    assert!(!carried("lead_and_wake", &claim, &resolution));
+    assert!(!carried("wake", &claim, &run()));
+    assert!(!valid(
+        json!({"claim": {"kind": "run", "run": "run-1"}, "origin": "lead",
+        "resolution": resolution})
+    ));
+    let report: ReportRefView = serde_json::from_value(
+        json!({"claim": {"kind": "artifact", "id": ARTIFACT}, "resolution": reminder().1}),
+    )
+    .unwrap();
+    assert!(report.validate().is_err());
+}
+
+#[test]
+fn wake_references_come_with_counts_that_cover_them() {
+    let (claim, resolution) = reminder();
+    let woke = from_origin("wake", &claim, &resolution);
+    let [report, ..] = matching();
+    let both = from_origin("lead_and_wake", &report.0, &report.1);
+    let refs = vec![woke.clone(), both];
+    assert!(context(refs.clone(), 0).validate().is_err());
+    assert!(woken(refs.clone(), 0, 1, 3).validate().is_ok());
+    assert!(woken(refs.clone(), 0, 1, 2).validate().is_err());
+    assert!(
+        woken(refs.clone(), 0, u32::MAX, u32::MAX)
+            .validate()
+            .is_err()
+    );
+    // Only a lower bound is required: rows that cannot be shown account for the rest.
+    assert!(woken(refs.clone(), 1, 0, 100).validate().is_ok());
+
+    // What the core replaces unreadable counts with.
+    let mut fallback = context(refs.clone(), 1);
+    fallback.wake = Some(QuestionWakeView {
+        omitted: 0,
+        total: 2,
+        overflow: true,
+        incomplete: false,
+    });
+    fallback.validate().unwrap();
+    let written = serde_json::to_value(&fallback).unwrap();
+    assert_eq!(
+        written["wake"],
+        json!({"omitted": 0, "total": 2, "overflow": true})
+    );
+    assert_eq!(
+        serde_json::from_value::<QuestionGroupContextView>(written).unwrap(),
+        fallback
+    );
+    assert_eq!(fallback.refs[0].origin, QuestionRefOrigin::Wake);
 }
 
 #[test]
@@ -278,12 +373,28 @@ fn the_largest_context_with_group_and_report_references_fits_one_frame() {
     .unwrap();
     for group_ref in group_refs {
         let group_ref: QuestionRefView = serde_json::from_value(group_ref).unwrap();
+        // The largest a wake reference can be: a lane report.
+        let wake_ref: QuestionRefView = serde_json::from_value(from_origin(
+            "wake",
+            &json!({"kind": "lane_report", "lane_id": "l".repeat(128),
+                "seq": u64::MAX.to_string()}),
+            &report_resolution,
+        ))
+        .unwrap();
+        let mut refs = vec![group_ref; MAX_QUESTION_REFS];
+        refs.extend(vec![wake_ref; MAX_WAKE_REFS]);
         let reply = QuestionsReply::GroupContext(QuestionGroupContextView {
             group: serde_json::from_value(id.clone().into()).unwrap(),
             reports: vec![report.clone(); MAX_QUESTION_CONTEXT_REPORTS],
             unreadable_reports: u32::MAX,
-            refs: vec![group_ref; MAX_QUESTION_REFS],
-            unreadable_refs: 0,
+            refs,
+            unreadable_refs: 1,
+            wake: Some(QuestionWakeView {
+                omitted: u32::MAX - 16,
+                total: u32::MAX,
+                overflow: true,
+                incomplete: true,
+            }),
         });
         reply.validate(&WireLimits::default()).unwrap();
         let size = serde_json::to_vec(&reply).unwrap().len();

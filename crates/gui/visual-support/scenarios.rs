@@ -997,6 +997,7 @@ impl Built {
                         unreadable_reports: 0,
                         refs: Vec::new(),
                         unreadable_refs: 0,
+                        wake: None,
                     };
                     self.shared
                         .lock()

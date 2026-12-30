@@ -474,3 +474,57 @@ async fn the_registry_observes_only_the_two_displayed_causes_for_as_long_as_the_
         (AgentRunPhase::Waiting, None)
     );
 }
+
+// Given: a root with a wake record of an incomplete period
+// When: it waits for a turn end it only replays, then for a real one
+// Then: the replayed end keeps the record, and the real one starts it anew
+#[tokio::test]
+async fn only_a_real_turn_end_starts_the_wake_record_anew() {
+    let (_cancel, cancel_rx) = watch::channel(RunInterrupt::None);
+    let (_runtime, mut state) = fixture(cancel_rx);
+    state.transition(AgentRunPhase::Running, None).unwrap();
+    let (_inbox, inbox_rx) = mpsc::channel(1);
+    state.channels.inbox_rx = inbox_rx.into();
+    let mailbox = state.task.mailbox.clone();
+    state.wake = crate::wake::WakeRecord::start(true, crate::wake::WAKE_ID_CAP, true);
+    state.wake.note_reminder("before");
+    let sources = |state: &LoopState| {
+        let attached = state.wake.attach(&[]).1.unwrap();
+        (attached.refs, attached.incomplete)
+    };
+    let woke = |run: &str| storage::question_refs::WakeRef::Run { run_id: run.into() };
+    let before = storage::question_refs::WakeRef::Reminder {
+        id: "before".into(),
+    };
+
+    for (observed, sender) in [(false, "run-97"), (true, "run-98")] {
+        let message = AgentMessage {
+            message_id: format!("wake-{sender}"),
+            sender_run_id: sender.into(),
+            ..wake_message(&state)
+        };
+        {
+            let waiting =
+                state.wait_for_input_boundary_as(true, InputWait::RestoredTurn { observed });
+            tokio::pin!(waiting);
+            assert!(poll!(&mut waiting).is_pending());
+            mailbox.try_push(message).unwrap();
+            assert!(waiting.await);
+        }
+        assert!(sources(&state).1);
+    }
+    assert_eq!(
+        sources(&state),
+        (vec![before, woke("run-97"), woke("run-98")], true)
+    );
+
+    let message = wake_message(&state);
+    {
+        let waiting = state.wait_for_input_boundary(true);
+        tokio::pin!(waiting);
+        assert!(poll!(&mut waiting).is_pending());
+        mailbox.try_push(message).unwrap();
+        assert!(waiting.await);
+    }
+    assert_eq!(sources(&state), (vec![woke("run-99")], false));
+}

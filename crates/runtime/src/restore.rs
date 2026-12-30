@@ -59,6 +59,11 @@ pub(crate) struct RestoredState {
     pub(crate) responses_replay: crate::ResponsesReplayState,
     pub(crate) trigger: Option<crate::mailbox::QueuedMessage>,
     pub(crate) turn_completed: bool,
+    /// Whether the saved record proved its last turn complete. Unlike `turn_completed`, no
+    /// scheduling override changes it.
+    pub(crate) saved_turn_completed: bool,
+    /// The run the saved record belongs to; a restore under another ID is a new run.
+    pub(crate) saved_run_id: Option<String>,
     /// Only graph recovery can attest that the parent already saw this idle turn.
     pub(crate) idle_turn_observed: bool,
     /// Set for a finished SDK root run continued in place by a message of its user: what its
@@ -212,6 +217,8 @@ impl RestoredState {
             responses_replay,
             trigger: None,
             turn_completed,
+            saved_turn_completed: turn_completed,
+            saved_run_id: Some(record.run_id.clone()),
             idle_turn_observed: false,
             sdk_finished: None,
             allowed_directories: Box::new(descriptor.allowed_directories),
