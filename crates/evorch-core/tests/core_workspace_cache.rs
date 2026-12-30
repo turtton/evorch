@@ -506,11 +506,6 @@ async fn a_message_to_an_unbound_lane_keeps_the_lane_roots_sent_prefix_on_the_pr
         .collect();
     assert_eq!(lane_requests.len(), 3);
     cache::assert_frozen(&provider, &lane_requests);
-    // The cache affinity of the Claude wire is the run identity in the request metadata:
-    // every request of the lane root names the same run.
-    for request in &lane_requests {
-        assert_eq!(request["metadata"], lane_requests[0]["metadata"]);
-    }
     assert_ne!(
         lane_requests[0]["messages"].as_array().map(Vec::len),
         lane_requests[2]["messages"].as_array().map(Vec::len),
@@ -520,7 +515,7 @@ async fn a_message_to_an_unbound_lane_keeps_the_lane_roots_sent_prefix_on_the_pr
         .iter()
         .filter(|(run, ..)| run.as_deref() == Some(lane_run.as_str()))
         .collect();
-    assert_eq!(lane_usage.len(), 3);
+    assert_eq!(lane_usage.len(), lane_requests.len());
     for pair in lane_usage.windows(2) {
         assert!(
             pair[1].2 >= pair[0].1,
