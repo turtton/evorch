@@ -63,6 +63,7 @@ async fn a_core_over_what_an_earlier_discord_build_left_restores_its_threads_and
         // earlier layout. The new core then migrates it on its own start; the test calls no
         // migration.
         db.execute_batch(concat!(
+            include_str!("../../../../storage/undo/undo_v129.sql"),
             include_str!("../../../../storage/undo/undo_v128.sql"),
             include_str!("../../../../storage/undo/undo_v127.sql"),
             include_str!("../../../../storage/undo/undo_v126.sql"),
@@ -172,7 +173,7 @@ async fn a_core_over_what_an_earlier_discord_build_left_restores_its_threads_and
     // and the notice nobody delivered is still pending, with no receipt.
     let db = sql(&core.config_dir);
     let count = |q: &str| db.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap();
-    assert_eq!(count("PRAGMA user_version"), 128);
+    assert_eq!(count("PRAGMA user_version"), 129);
     #[allow(clippy::type_complexity)]
     let (initialized, incomplete, cursor, upper, before, floor): (
         i64,

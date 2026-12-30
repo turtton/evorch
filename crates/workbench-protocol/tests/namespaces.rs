@@ -583,6 +583,8 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // client gets the rejection and never a frame it cannot decode.
 // Version 77 added `ReportRefView`, `RefResolution` and `unreadable_refs`, which a version 76 peer cannot decode, so a
 // version 77 client refuses an earlier core at the handshake.
+// Version 78 added `DiffTotalsView` on `SnapshotView` and `PullRequestCardView`, which an earlier peer cannot decode,
+// so a version 78 client refuses an earlier core at the handshake.
 // Version 80 added the question references and supersession links, which a version 79 or earlier peer cannot decode, so
 // a version 80 client refuses an earlier core at the handshake.
 #[test]

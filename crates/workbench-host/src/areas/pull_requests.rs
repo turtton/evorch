@@ -43,11 +43,11 @@ use workbench_protocol::{
     ids::{OperationId, RunId, ThreadId},
     namespaces::pull_requests::{
         AUTO_FIX_LIMIT, AutoFixView, CandidateState, CandidateView, CheckView, ChecksVerdict,
-        FactsView, FetchFailureView, HeadAttribution, LinkDetail, LinkOrigin, LinkSource,
-        LinkSummary, LinkView, MAX_LINKS, MAX_MESSAGE_BYTES, MAX_OPERATIONS, NoticeMode,
-        NoticePhase, NoticeView, PullRequestChange, PullRequestOperationView, PullRequestRef,
-        PullRequestState, PullRequestsCommand, PullRequestsEvent, ReviewDecision, SnapshotView,
-        ThreadPullRequest,
+        DiffTotalsView, FactsView, FetchFailureView, HeadAttribution, LinkDetail, LinkOrigin,
+        LinkSource, LinkSummary, LinkView, MAX_LINKS, MAX_MESSAGE_BYTES, MAX_OPERATIONS,
+        NoticeMode, NoticePhase, NoticeView, PullRequestChange, PullRequestOperationView,
+        PullRequestRef, PullRequestState, PullRequestsCommand, PullRequestsEvent, ReviewDecision,
+        SnapshotView, ThreadPullRequest,
     },
     operation::{OperationState, OperationView},
     wire::{Revision, Sequence, UnixMillis},
@@ -1044,6 +1044,22 @@ impl ThreadRead {
     }
 }
 
+/// Stored diff totals on the wire.
+pub(crate) fn diff_totals_view(totals: &stored::DiffTotals) -> DiffTotalsView {
+    match *totals {
+        stored::DiffTotals::Counts {
+            changed_files,
+            additions,
+            deletions,
+        } => DiffTotalsView::Counts {
+            changed_files,
+            additions,
+            deletions,
+        },
+        stored::DiffTotals::Unreadable => DiffTotalsView::Unreadable {},
+    }
+}
+
 fn snapshot_view(snapshot: &stored::PullRequestSnapshot) -> SnapshotView {
     SnapshotView {
         facts: snapshot.facts.as_ref().map(|facts| FactsView {
@@ -1079,6 +1095,7 @@ fn snapshot_view(snapshot: &stored::PullRequestSnapshot) -> SnapshotView {
             .body
             .as_ref()
             .map(|body| body.as_str().to_owned()),
+        diff_totals: snapshot.display.diff_totals.as_ref().map(diff_totals_view),
         fetched_at: snapshot.fetched_at_ns.map(millis),
         last_failure: snapshot
             .last_attempt
@@ -1222,6 +1239,7 @@ mod body_tests {
                 stored::PullRequestDisplay {
                     title: None,
                     body: stored::DisplayBody::from_untrusted(raw),
+                    diff_totals: None,
                 },
                 2,
             )
@@ -1344,6 +1362,7 @@ mod links_tests {
                 stored::PullRequestDisplay {
                     title: None,
                     body: None,
+                    diff_totals: None,
                 },
                 2,
             )
@@ -1390,6 +1409,50 @@ mod links_tests {
 #[cfg(test)]
 mod source_tests {
     use super::*;
+
+    // Given: stored diff totals that were fetched, that cannot be read, or that were never
+    //        fetched
+    // When: the snapshot is put on the wire
+    // Then: the counts, the unreadable state and nothing at all are sent
+    #[test]
+    fn stored_diff_totals_are_projected_onto_the_snapshot_view() {
+        let sent = |diff_totals| {
+            let view = snapshot_view(&stored::PullRequestSnapshot {
+                key: stored::PullRequestKey::github("o/r", 1).unwrap(),
+                facts: None,
+                display: stored::PullRequestDisplay {
+                    title: None,
+                    body: None,
+                    diff_totals,
+                },
+                fetched_at_ns: None,
+                success_seq: 0,
+                fetch_seq: 0,
+                last_attempt: None,
+                consecutive_failures: 0,
+            });
+            serde_json::to_value(view)
+                .unwrap()
+                .get("diff_totals")
+                .cloned()
+        };
+
+        assert_eq!(
+            sent(Some(stored::DiffTotals::Counts {
+                changed_files: 12,
+                additions: 340,
+                deletions: 56,
+            })),
+            Some(serde_json::json!({
+                "state": "counts", "changed_files": 12, "additions": 340, "deletions": 56
+            }))
+        );
+        assert_eq!(
+            sent(Some(stored::DiffTotals::Unreadable)),
+            Some(serde_json::json!({"state": "unreadable"}))
+        );
+        assert_eq!(sent(None), None);
+    }
 
     fn link(origin: stored::LinkOrigin, source: Option<(&str, &str)>) -> stored::PullRequestLink {
         stored::PullRequestLink {

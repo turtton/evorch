@@ -461,3 +461,45 @@ fn assistive_technology_steps_the_height() {
     harness.run_steps(3);
     assert_eq!(description_height(&harness), 120.0);
 }
+
+// Given: a pull request with diff totals, with totals that could not be read, and without any
+// When: the drawer is drawn
+// Then: the totals are on the header row, or the row says they could not be read, or neither is
+// drawn; the title is drawn each time
+#[test]
+fn the_drawer_shows_the_diff_totals_on_its_header_row() {
+    const TOTALS: &str = "12 files +340 \u{2212}56";
+    const UNREADABLE: &str = "Diff totals could not be read";
+    for totals in [
+        Some(DiffTotalsView::Counts {
+            changed_files: 12,
+            additions: 340,
+            deletions: 56,
+        }),
+        Some(DiffTotalsView::Unreadable {}),
+        None,
+    ] {
+        let shown = changed_snapshot(|snapshot| snapshot.diff_totals = totals);
+        let harness = band_of(shown, None, true, egui::vec2(900.0, 700.0));
+        let number = harness.get_by_label("#7").rect();
+        harness.get_by_label("Fix the redirect");
+        let on_the_header_row = |label: &str| {
+            let rect = harness.get_by_label(label).rect();
+            assert!(
+                (rect.center().y - number.center().y).abs() < 1.0,
+                "{rect:?} {number:?}"
+            );
+        };
+        match totals {
+            Some(DiffTotalsView::Counts { .. }) => on_the_header_row(TOTALS),
+            Some(DiffTotalsView::Unreadable {}) => {
+                on_the_header_row(UNREADABLE);
+                assert!(harness.query_by_label_contains(" files +").is_none());
+            }
+            None => {
+                assert!(harness.query_by_label_contains(" files +").is_none());
+                assert!(harness.query_by_label(UNREADABLE).is_none());
+            }
+        }
+    }
+}

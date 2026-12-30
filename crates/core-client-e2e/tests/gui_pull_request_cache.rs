@@ -44,9 +44,10 @@ use workbench_protocol::events::{Subscribe, SubscriptionScope, UiEvent};
 use workbench_protocol::ids::{OperationId, ProjectId, SessionId, SubmissionId, ThreadId};
 use workbench_protocol::namespaces::ConversationCommand;
 use workbench_protocol::namespaces::pull_requests::{
-    ChangeAutoFixDestination, LinkPullRequest, PullRequestOperationView, PullRequestsCommand,
-    PullRequestsEvent, PullRequestsQuery, PullRequestsReply, RefreshPullRequest,
-    RequestManualNotice, ResetAutoFixBudget, SetAutoFix, ThreadPullRequest, UnlinkPullRequest,
+    ChangeAutoFixDestination, DiffTotalsView, LinkPullRequest, PullRequestOperationView,
+    PullRequestsCommand, PullRequestsEvent, PullRequestsQuery, PullRequestsReply,
+    RefreshPullRequest, RequestManualNotice, ResetAutoFixBudget, SetAutoFix, ThreadPullRequest,
+    UnlinkPullRequest,
 };
 use workbench_protocol::operation::OperationState;
 use workbench_protocol::queries::{Query, QueryReply};
@@ -59,6 +60,8 @@ use workspace_state::{
 const THREAD: &str = "t1";
 const MARKER: &str = "[harness-notice kind=pr_checks_failed";
 const BODY_MARKER: &str = "BODY-ONLY-FOR-THE-WINDOW-5d2f";
+/// Diff totals that are easy to find: changed files, additions, deletions.
+const TOTAL_MARKERS: [u32; 3] = [918_273_645, 827_364_519, 736_451_928];
 
 struct Unisolated;
 impl runtime::SandboxFactory for Unisolated {
@@ -130,6 +133,11 @@ fn failing(head: &str) -> FetchedPullRequest {
             body: DisplayBody::from_untrusted(&format!(
                 "{BODY_MARKER}\n\n- a description for the card"
             )),
+            diff_totals: Some(DiffTotals::Counts {
+                changed_files: TOTAL_MARKERS[0],
+                additions: TOTAL_MARKERS[1],
+                deletions: TOTAL_MARKERS[2],
+            }),
         },
         fetched_at_ns: 1,
         facts: PullRequestFacts {
@@ -859,6 +867,19 @@ auto_fix_enabled = {auto}
             .is_some_and(|body| body.contains(BODY_MARKER)),
         "the window was given the description, so its absence from the wire is not for want of one"
     );
+    assert_eq!(
+        linked
+            .focus
+            .as_ref()
+            .and_then(|focus| focus.snapshot.as_ref())
+            .and_then(|snapshot| snapshot.diff_totals),
+        Some(DiffTotalsView::Counts {
+            changed_files: TOTAL_MARKERS[0],
+            additions: TOTAL_MARKERS[1],
+            deletions: TOTAL_MARKERS[2],
+        }),
+        "the window was given the totals, so their absence from the wire is not for want of them"
+    );
     let unlink = PullRequestsCommand::UnlinkPullRequest(UnlinkPullRequest {
         operation_id: op("unlink"),
         thread: thread(),
@@ -906,6 +927,14 @@ auto_fix_enabled = {auto}
             .all(|request| !request.to_string().contains(BODY_MARKER)),
         "a description is for the window only: it is on no wire to the provider"
     );
+    for total in TOTAL_MARKERS.map(|total| total.to_string()) {
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.to_string().contains(&total)),
+            "diff totals are for the window only: {total} is on a wire to the provider"
+        );
+    }
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
         assert!(pair[1].to_string().len() > pair[0].to_string().len());
