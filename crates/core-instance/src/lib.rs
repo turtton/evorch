@@ -91,31 +91,122 @@ pub enum InstanceError {
     #[error(transparent)]
     Io(#[from] io::Error),
 }
+const UNSAFE_PATH: &str = "unsafe core IPC path";
+/// A refusal that is not about a filesystem path (an inherited descriptor, a ticket, a record).
 fn unsafe_path() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, "unsafe core IPC path")
+    io::Error::new(io::ErrorKind::PermissionDenied, UNSAFE_PATH)
+}
+/// A refused path, naming the failed `check` and what was `observed` (empty, or starting with a
+/// space). Diagnostic text only: the caller has already decided.
+fn rejected_path(check: &str, path: &Path, observed: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{UNSAFE_PATH} (check={check} path={path:?}{observed})"),
+    )
+}
+/// The names of the checks that failed, joined by `,`; `None` when all passed.
+#[cfg(unix)]
+fn failed_checks(checks: &[(&str, bool)]) -> Option<String> {
+    let failed: Vec<_> = checks
+        .iter()
+        .filter_map(|&(name, failed)| failed.then_some(name))
+        .collect();
+    (!failed.is_empty()).then(|| failed.join(","))
 }
 #[cfg(unix)]
-fn check_meta(m: &fs::Metadata, directory: bool) -> io::Result<()> {
-    if m.uid() != rustix::process::geteuid().as_raw()
-        || m.file_type().is_symlink()
-        || (directory && !m.is_dir())
-        || m.mode() & 0o7777 != if directory { 0o700 } else { 0o600 }
-    {
-        return Err(unsafe_path());
+fn type_name(file_type: fs::FileType) -> &'static str {
+    if file_type.is_symlink() {
+        "symlink"
+    } else if file_type.is_dir() {
+        "directory"
+    } else if file_type.is_file() {
+        "file"
+    } else if file_type.is_socket() {
+        "socket"
+    } else if file_type.is_fifo() {
+        "fifo"
+    } else {
+        "other"
     }
-    Ok(())
+}
+/// A private object: owned by `owner`, not a symlink, exactly 0700 (directory) or 0600.
+#[cfg(unix)]
+fn check_private(path: &Path, m: &fs::Metadata, directory: bool, owner: u32) -> io::Result<()> {
+    let mode = if directory { 0o700 } else { 0o600 };
+    let symlink = m.file_type().is_symlink();
+    let Some(failed) = failed_checks(&[
+        ("owner", m.uid() != owner),
+        ("symlink", symlink),
+        ("not-a-directory", directory && !m.is_dir()),
+        ("mode", m.mode() & 0o7777 != mode),
+    ]) else {
+        return Ok(());
+    };
+    Err(rejected_path(
+        &failed,
+        path,
+        format_args!(
+            " expected_uid={owner} actual_uid={} type={} symlink={symlink} \
+             expected_mode={mode:04o} actual_mode={:04o}",
+            m.uid(),
+            type_name(m.file_type()),
+            m.mode() & 0o7777,
+        ),
+    ))
+}
+/// A directory owned by `owner` that neither its group nor others can write.
+#[cfg(unix)]
+fn check_unshared_directory(path: &Path, m: &fs::Metadata, owner: u32) -> io::Result<()> {
+    let Some(failed) = failed_checks(&[
+        ("not-a-directory", !m.is_dir()),
+        ("owner", m.uid() != owner),
+        ("group-or-other-writable", m.mode() & 0o022 != 0),
+    ]) else {
+        return Ok(());
+    };
+    Err(rejected_path(
+        &failed,
+        path,
+        format_args!(
+            " expected_uid={owner} actual_uid={} type={} \
+             expected_mode=no-group-or-other-write actual_mode={:04o}",
+            m.uid(),
+            type_name(m.file_type()),
+            m.mode() & 0o7777,
+        ),
+    ))
+}
+#[cfg(unix)]
+fn check_meta(path: &Path, m: &fs::Metadata, directory: bool) -> io::Result<()> {
+    check_private(path, m, directory, rustix::process::geteuid().as_raw())
 }
 #[cfg(unix)]
 fn check(path: &Path, directory: bool) -> io::Result<()> {
-    check_meta(&fs::symlink_metadata(path)?, directory)
+    check_meta(path, &fs::symlink_metadata(path)?, directory)
 }
 #[cfg(unix)]
 fn regular(file: &File, path: &Path) -> io::Result<()> {
     let m = file.metadata()?;
-    check_meta(&m, false)?;
+    check_meta(path, &m, false)?;
     let p = fs::symlink_metadata(path)?;
-    if !m.is_file() || m.nlink() != 1 || m.dev() != p.dev() || m.ino() != p.ino() {
-        return Err(unsafe_path());
+    if let Some(failed) = failed_checks(&[
+        ("not-a-regular-file", !m.is_file()),
+        ("link-count", m.nlink() != 1),
+        ("replaced", m.dev() != p.dev() || m.ino() != p.ino()),
+    ]) {
+        return Err(rejected_path(
+            &failed,
+            path,
+            format_args!(
+                " type={} expected_links=1 actual_links={} open_dev_ino={}:{} path_dev_ino={}:{}",
+                type_name(m.file_type()),
+                m.nlink(),
+                m.dev(),
+                m.ino(),
+                p.dev(),
+                p.ino(),
+            ),
+        ));
     }
     Ok(())
 }
@@ -269,21 +360,39 @@ impl ConfigIdentity {
         }
         #[cfg(windows)]
         if windows::pipe_identity(&r.socket) != Some(self.identity.as_str()) {
-            return Err(unsafe_path());
+            return Err(rejected_path(
+                "record-pipe-of-another-config",
+                &r.socket,
+                format_args!(" expected_identity={}", self.identity),
+            ));
         }
         #[cfg(unix)]
         {
             let expected = format!("{}.sock", &self.identity[..32]);
             let directory = format!("evorch-core-{}", rustix::process::geteuid().as_raw());
-            if !r.socket.is_absolute()
-                || r.socket.file_name() != Some(std::ffi::OsStr::new(&expected))
-                || r.socket.parent().and_then(Path::file_name)
-                    != Some(std::ffi::OsStr::new(&directory))
-                || r.socket
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err(unsafe_path());
+            if let Some(failed) = failed_checks(&[
+                ("record-socket-not-absolute", !r.socket.is_absolute()),
+                (
+                    "record-socket-name",
+                    r.socket.file_name() != Some(std::ffi::OsStr::new(&expected)),
+                ),
+                (
+                    "record-socket-parent-name",
+                    r.socket.parent().and_then(Path::file_name)
+                        != Some(std::ffi::OsStr::new(&directory)),
+                ),
+                (
+                    "record-socket-parent-dir-component",
+                    r.socket
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir)),
+                ),
+            ]) {
+                return Err(rejected_path(
+                    &failed,
+                    &r.socket,
+                    format_args!(" expected_name={expected} expected_parent_name={directory}"),
+                ));
             }
         }
         Ok(Some(r))
@@ -292,17 +401,27 @@ impl ConfigIdentity {
 /// Refuse symlinked/untrusted socket directories even for a saved endpoint.
 #[cfg(unix)]
 pub fn validate_endpoint_path(path: &Path) -> io::Result<()> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(unsafe_path());
+    if let Some(failed) = failed_checks(&[
+        ("not-absolute", !path.is_absolute()),
+        (
+            "parent-dir-component",
+            path.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+        ),
+    ]) {
+        return Err(rejected_path(&failed, path, ""));
     }
-    let parent = path.parent().ok_or_else(unsafe_path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| rejected_path("no-parent", path, ""))?;
     check(parent, true)?;
-    if fs::canonicalize(parent)? != parent {
-        return Err(unsafe_path());
+    let canonical = fs::canonicalize(parent)?;
+    if canonical != parent {
+        return Err(rejected_path(
+            "parent-not-canonical",
+            path,
+            format_args!(" given_parent={parent:?} canonical_parent={canonical:?}"),
+        ));
     }
     Ok(())
 }
@@ -310,8 +429,13 @@ pub fn validate_endpoint_path(path: &Path) -> io::Result<()> {
 pub fn validate_socket(path: &Path) -> io::Result<()> {
     validate_endpoint_path(path)?;
     check(path, false)?;
-    if !fs::symlink_metadata(path)?.file_type().is_socket() {
-        return Err(unsafe_path());
+    let file_type = fs::symlink_metadata(path)?.file_type();
+    if !file_type.is_socket() {
+        return Err(rejected_path(
+            "not-a-socket",
+            path,
+            format_args!(" type={}", type_name(file_type)),
+        ));
     }
     Ok(())
 }
@@ -529,7 +653,7 @@ impl Instance {
         let parent = socket
             .parent()
             .and_then(Path::parent)
-            .ok_or_else(unsafe_path)?;
+            .ok_or_else(|| rejected_path("no-grandparent", &socket, ""))?;
         Self::acquire(launch, parent)
     }
     #[cfg(unix)]
@@ -607,9 +731,7 @@ pub struct MaintenanceGuard {
 fn existing_config(config: &Path) -> io::Result<PathBuf> {
     let config = fs::canonicalize(config)?;
     let m = fs::metadata(&config)?;
-    if !m.is_dir() || m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o022 != 0 {
-        return Err(unsafe_path());
-    }
+    check_unshared_directory(&config, &m, rustix::process::geteuid().as_raw())?;
     Ok(config)
 }
 
@@ -821,6 +943,241 @@ mod tests {
         drop(inherited);
     }
 
+    /// A canonical 0700 directory to build refused paths in.
+    #[cfg(unix)]
+    fn private_root() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        (dir, root)
+    }
+
+    #[cfg(unix)]
+    fn make_dir(path: &Path, mode: u32) {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn make_file(path: &Path, mode: u32) {
+        fs::write(path, b"").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[track_caller]
+    fn assert_refused<T, E: std::fmt::Display>(
+        result: Result<T, E>,
+        check: &str,
+        path: &Path,
+        observed: &str,
+    ) {
+        let text = result.err().expect("the path is refused").to_string();
+        let head = format!("unsafe core IPC path (check={check} path={path:?}");
+        assert!(text.starts_with(&head), "{text}");
+        assert!(text.contains(observed), "{observed} is not in: {text}");
+    }
+
+    // Given: one object for each way a private path can be wrong
+    // When: it is checked
+    // Then: the refusal names that check, the path, and the expected and actual values
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_private_path_says_which_check_failed_and_what_it_saw() {
+        let (_dir, root) = private_root();
+        let uid = rustix::process::geteuid().as_raw();
+
+        let open = root.join("open");
+        make_dir(&open, 0o755);
+        assert_refused(
+            check(&open, true),
+            "mode",
+            &open,
+            "expected_mode=0700 actual_mode=0755",
+        );
+        let wide = root.join("wide");
+        make_file(&wide, 0o644);
+        assert_refused(
+            check(&wide, false),
+            "mode",
+            &wide,
+            "type=file symlink=false expected_mode=0600 actual_mode=0644",
+        );
+        let file = root.join("file");
+        make_file(&file, 0o700);
+        assert_refused(check(&file, true), "not-a-directory", &file, "type=file");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&open, &link).unwrap();
+        assert_refused(
+            check(&link, true),
+            "symlink,not-a-directory,mode",
+            &link,
+            "type=symlink symlink=true",
+        );
+        let other = uid.wrapping_add(1);
+        let metadata = fs::symlink_metadata(&root).unwrap();
+        let owners = format!("expected_uid={other} actual_uid={uid}");
+        assert_refused(
+            check_private(&root, &metadata, true, other),
+            "owner",
+            &root,
+            &owners,
+        );
+        assert_refused(
+            check_unshared_directory(&root, &metadata, other),
+            "owner",
+            &root,
+            &owners,
+        );
+
+        let shared = root.join("shared");
+        make_dir(&shared, 0o770);
+        assert_refused(
+            MaintenanceGuard::inspect(&shared),
+            "group-or-other-writable",
+            &shared,
+            "actual_mode=0770",
+        );
+        assert_refused(
+            MaintenanceGuard::inspect(&file),
+            "not-a-directory",
+            &file,
+            "type=file",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_lock_or_record_file_says_how_it_is_not_the_one_opened() {
+        let (_dir, root) = private_root();
+        let first = root.join("first");
+        make_file(&first, 0o600);
+        let second = root.join("second");
+        make_file(&second, 0o600);
+        let opened = File::open(&first).unwrap();
+        assert_refused(
+            regular(&opened, &second),
+            "replaced",
+            &second,
+            "path_dev_ino=",
+        );
+
+        fs::hard_link(&first, root.join("again")).unwrap();
+        assert_refused(
+            regular(&opened, &first),
+            "link-count",
+            &first,
+            "expected_links=1 actual_links=2",
+        );
+
+        let directory = root.join("directory");
+        make_dir(&directory, 0o600);
+        assert_refused(
+            regular(&File::open(&directory).unwrap(), &directory),
+            "not-a-regular-file,link-count",
+            &directory,
+            "type=directory",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_endpoint_says_which_part_of_the_path_is_wrong() {
+        let (_dir, root) = private_root();
+        for (path, check) in [
+            ("relative/s", "not-absolute"),
+            ("/a/../s", "parent-dir-component"),
+            ("/", "no-parent"),
+        ] {
+            let path = Path::new(path);
+            assert_refused(validate_endpoint_path(path), check, path, "");
+        }
+
+        let real = root.join("real");
+        make_dir(&real, 0o700);
+        make_dir(&real.join("sub"), 0o700);
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let path = link.join("sub/s");
+        assert_refused(
+            validate_endpoint_path(&path),
+            "parent-not-canonical",
+            &path,
+            &format!(
+                "given_parent={:?} canonical_parent={:?}",
+                link.join("sub"),
+                real.join("sub")
+            ),
+        );
+
+        let file = real.join("s");
+        make_file(&file, 0o600);
+        assert_refused(validate_socket(&file), "not-a-socket", &file, "type=file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_workspace_or_endpoint_record_says_why() {
+        let (_dir, root) = private_root();
+        let relative = Path::new("leaf");
+        assert_refused(
+            prepare_support_workspace(relative),
+            "no-grandparent",
+            relative,
+            "",
+        );
+
+        let real = root.join("real");
+        make_dir(&real, 0o700);
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let through = link.join("real/id/support-workspace");
+        assert_refused(
+            prepare_support_workspace(&through),
+            "not-canonical",
+            &link.join("real/id"),
+            &format!("canonical={:?}", real.join("id")),
+        );
+        let used = real.join("id/support-workspace");
+        prepare_support_workspace(&used).unwrap();
+        make_file(&used.join("left"), 0o600);
+        assert_refused(prepare_support_workspace(&used), "not-empty", &used, "");
+
+        let config = ConfigIdentity::new(&root.join("config")).unwrap();
+        let socket = root.join("other.sock");
+        let record = EndpointRecord {
+            identity: config.identity().to_owned(),
+            socket: socket.clone(),
+            epoch: 1,
+        };
+        make_file(&config.record_path(), 0o600);
+        fs::write(config.record_path(), serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_refused(
+            config.read_record(),
+            "record-socket-name,record-socket-parent-name",
+            &socket,
+            "expected_name=",
+        );
+    }
+
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    #[test]
+    fn a_refused_restart_receipt_says_how_large_it_is() {
+        let (_dir, root) = private_root();
+        let config = ConfigIdentity::new(&root.join("config")).unwrap();
+        make_file(&config.restart_receipt_path(), 0o600);
+        let length = handoff::receipt::RECEIPT_LIMIT + 1;
+        fs::write(config.restart_receipt_path(), vec![b'x'; length]).unwrap();
+        // The reader opens the file through the directory it verified, so only its name is
+        // the same on every platform.
+        let text = config.read_restart_receipt().unwrap_err().to_string();
+        assert!(
+            text.starts_with("unsafe core IPC path (check=receipt-too-large path="),
+            "{text}"
+        );
+        assert!(text.contains(&format!("actual={length}")), "{text}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_symlinked_lock_file_is_refused() {
@@ -839,8 +1196,12 @@ mod tests {
 /// This also recreates a removed leaf without changing its identity.
 #[cfg(unix)]
 pub fn prepare_support_workspace(path: &Path) -> io::Result<()> {
-    let directory = path.parent().ok_or_else(unsafe_path)?;
-    let private = directory.parent().ok_or_else(unsafe_path)?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| rejected_path("no-parent", path, ""))?;
+    let private = directory
+        .parent()
+        .ok_or_else(|| rejected_path("no-grandparent", path, ""))?;
     check(private, true)?;
     for root in [directory, path] {
         match fs::DirBuilder::new().mode(0o700).create(root) {
@@ -849,12 +1210,17 @@ pub fn prepare_support_workspace(path: &Path) -> io::Result<()> {
             Err(e) => return Err(e),
         }
         check(root, true)?;
-        if fs::canonicalize(root)? != root {
-            return Err(unsafe_path());
+        let canonical = fs::canonicalize(root)?;
+        if canonical != root {
+            return Err(rejected_path(
+                "not-canonical",
+                root,
+                format_args!(" canonical={canonical:?}"),
+            ));
         }
     }
     if fs::read_dir(path)?.next().is_some() {
-        return Err(unsafe_path());
+        return Err(rejected_path("not-empty", path, ""));
     }
     Ok(())
 }
