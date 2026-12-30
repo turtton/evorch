@@ -229,13 +229,6 @@ fn resolve_appendices(
             .map(|(c, b)| ("worker", c, &b.binding))
             .chain(
                 agents
-                    .orchestrator
-                    .categories
-                    .iter()
-                    .map(|(c, b)| ("orchestrator", c, b)),
-            )
-            .chain(
-                agents
                     .reviewer
                     .categories
                     .iter()
@@ -252,6 +245,15 @@ fn resolve_appendices(
         {
             binding_preset_refs(
                 &format!("{prefix}.{role}.categories.{category}"),
+                &binding.models,
+                &binding.family_presets,
+                binding.preset.as_deref(),
+                &mut references,
+            );
+        }
+        for (category, binding) in &agents.orchestrator.categories {
+            binding_preset_refs(
+                &format!("{prefix}.orchestrator.categories.{category}"),
                 &binding.models,
                 &binding.family_presets,
                 binding.preset.as_deref(),
