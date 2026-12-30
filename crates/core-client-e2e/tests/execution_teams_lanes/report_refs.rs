@@ -96,6 +96,7 @@ fn fetched(number: u64, head: &str) -> FetchedPullRequest {
         display: PullRequestDisplay {
             title: DisplayTitle::from_untrusted("Add refs"),
             body: None,
+            diff_totals: None,
         },
         fetched_at_ns: 1,
         facts: PullRequestFacts {

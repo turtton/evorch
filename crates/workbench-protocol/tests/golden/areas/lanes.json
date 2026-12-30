@@ -104,6 +104,12 @@
                 "card": {
                   "base_branch": "main",
                   "checks": "pending",
+                  "diff_totals": {
+                    "additions": 340,
+                    "changed_files": 12,
+                    "deletions": 56,
+                    "state": "counts"
+                  },
                   "fetch_failed": true,
                   "head_branch": "feature",
                   "link_revision": "2",

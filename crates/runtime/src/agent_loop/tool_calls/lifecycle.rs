@@ -15,6 +15,8 @@ pub(super) struct PendingCall {
     pub(super) input: Value,
     pub(super) shell_poll: Option<Value>,
     pub(super) original_call_digest: Option<String>,
+    /// The call of a cloud run that executes in its environment.
+    pub(super) environment: bool,
 }
 
 pub(super) struct JoinedToolTask {

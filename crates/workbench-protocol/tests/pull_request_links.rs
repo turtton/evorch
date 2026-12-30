@@ -6,6 +6,7 @@ mod common;
 use common::*;
 
 use common::areas::pull_requests::thread_view as sample_thread_view;
+use serde_json::json;
 use workbench_protocol::framing::encode_frame;
 use workbench_protocol::ids::RunId;
 use workbench_protocol::limits::*;
@@ -54,6 +55,11 @@ fn worst_view() -> ThreadPullRequest {
     let snapshot = focus.snapshot.as_mut().unwrap();
     snapshot.title = Some(quotes(MAX_LABEL_BYTES));
     snapshot.body = Some("\"".repeat(MAX_BODY_BYTES));
+    snapshot.diff_totals = Some(DiffTotalsView::Counts {
+        changed_files: u32::MAX,
+        additions: u32::MAX,
+        deletions: u32::MAX,
+    });
     let facts = snapshot.facts.as_mut().unwrap();
     facts.base_branch = quotes(MAX_LABEL_BYTES);
     facts.head_branch = quotes(MAX_LABEL_BYTES);
@@ -183,4 +189,39 @@ fn only_an_automatic_link_names_its_call_and_in_a_plain_alphabet() {
             ..
         })
     ));
+}
+
+#[test]
+fn diff_totals_round_trip_and_refuse_unknown_fields_in_either_state() {
+    let sample = sample_thread_view().focus.unwrap().snapshot.unwrap();
+    let base = serde_json::to_value(&sample).unwrap();
+    let with = |totals: serde_json::Value| {
+        let mut wire = base.clone();
+        wire["diff_totals"] = totals;
+        serde_json::from_value::<SnapshotView>(wire)
+    };
+    let counts = json!({"state": "counts", "changed_files": 12, "additions": 340, "deletions": 56});
+    for totals in [counts.clone(), json!({"state": "unreadable"})] {
+        let parsed = with(totals.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["diff_totals"],
+            totals
+        );
+    }
+
+    let mut absent = base.clone();
+    absent.as_object_mut().unwrap().remove("diff_totals");
+    let parsed: SnapshotView = serde_json::from_value(absent.clone()).unwrap();
+    assert_eq!(parsed.diff_totals, None);
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), absent);
+
+    let mut extra = counts;
+    extra["files"] = json!(["a.rs"]);
+    for refused in [
+        json!({"state": "unreadable", "additions": 123}),
+        extra,
+        json!({"state": "unknown"}),
+    ] {
+        assert!(with(refused.clone()).is_err(), "{refused}");
+    }
 }

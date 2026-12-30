@@ -126,42 +126,58 @@ impl ToolExecutor {
             .workspace_boundary
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(root) = boundary.as_ref() else {
-            return Ok(());
-        };
-        let Some(original) = result
-            .detail
-            .as_ref()
-            .and_then(|detail| detail.get("output_artifact"))
-            .and_then(|artifact| artifact.get("path"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-        else {
-            return Ok(());
-        };
-        let source = Path::new(&original).canonicalize().map_err(io_error)?;
-        let shared = crate::output::output_root()
-            .map_err(io_error)?
-            .canonicalize()
-            .map_err(io_error)?;
-        if !source.starts_with(&shared) {
-            return Err(ToolError::InvalidArgs {
-                detail: "output artifact is outside the tool output store".into(),
-            });
-        }
-        let destination = publish_artifact(&shared, &source, root)?;
-        let path = destination.to_string_lossy().into_owned();
-        result.content = result.content.replace(&original, &path);
-        if let Some(artifact) = result
-            .detail
-            .as_mut()
-            .and_then(|detail| detail.get_mut("output_artifact"))
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            artifact.insert("path".into(), serde_json::Value::String(path));
-        }
-        Ok(())
+        isolate_output_artifact_at(boundary.as_deref(), result)
     }
+
+    /// The workspace boundary as it is now, for work that outlives the borrow.
+    pub(super) fn workspace_boundary_root(&self) -> Option<PathBuf> {
+        self.workspace_boundary
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Publish a result's output artifact inside `root`, when there is a workspace boundary.
+pub(super) fn isolate_output_artifact_at(
+    root: Option<&Path>,
+    result: &mut ToolResult,
+) -> Result<(), ToolError> {
+    let Some(root) = root else {
+        return Ok(());
+    };
+    let Some(original) = result
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.get("output_artifact"))
+        .and_then(|artifact| artifact.get("path"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    let source = Path::new(&original).canonicalize().map_err(io_error)?;
+    let shared = crate::output::output_root()
+        .map_err(io_error)?
+        .canonicalize()
+        .map_err(io_error)?;
+    if !source.starts_with(&shared) {
+        return Err(ToolError::InvalidArgs {
+            detail: "output artifact is outside the tool output store".into(),
+        });
+    }
+    let destination = publish_artifact(&shared, &source, root)?;
+    let path = destination.to_string_lossy().into_owned();
+    result.content = result.content.replace(&original, &path);
+    if let Some(artifact) = result
+        .detail
+        .as_mut()
+        .and_then(|detail| detail.get_mut("output_artifact"))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        artifact.insert("path".into(), serde_json::Value::String(path));
+    }
+    Ok(())
 }
 
 impl ToolExecutor {

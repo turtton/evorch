@@ -17,6 +17,7 @@ use crate::error::ToolError;
 use crate::network_guard::{DestinationChecks, NetworkGuardError};
 use crate::origin::derive_content_origin;
 use crate::post_edit::{PostEditHook, PostEditInput, PostEditOutcome};
+use crate::remote_route::{RemoteRoute, Route};
 use crate::result::{RetryInterruption, ToolResult};
 use crate::sanitize::{escape_control_markers, escape_control_markers_in_value};
 use crate::schema;
@@ -30,6 +31,11 @@ mod browser_observation_tests;
 #[cfg(test)]
 mod fd_binding_tests;
 mod prepared;
+mod remote;
+#[cfg(test)]
+mod remote_post_tests;
+#[cfg(test)]
+mod remote_route_tests;
 mod specs;
 mod workspace_boundary;
 pub use prepared::{PreparedToolCall, ValidatedToolCall};
@@ -224,6 +230,9 @@ pub struct ToolExecutor {
     browser_execution: Option<Arc<browser::agent::observation::ExecutionStamp>>,
     browser_provider: Option<Arc<dyn browser::agent::PageProvider>>,
     host_tools: Vec<Arc<dyn Tool>>,
+    /// Set on a run-local fork whose calls may run elsewhere: see
+    /// [`ToolExecutor::with_remote_route`].
+    remote: Option<Arc<dyn RemoteRoute>>,
 }
 
 #[derive(Default)]
@@ -270,6 +279,7 @@ impl ToolExecutor {
             browser_execution: None,
             browser_provider: None,
             host_tools: Vec::new(),
+            remote: None,
         }
     }
 
@@ -389,6 +399,7 @@ impl ToolExecutor {
                     .load(std::sync::atomic::Ordering::SeqCst),
             ),
             host_tools: self.host_tools.clone(),
+            remote: self.remote.clone(),
         };
         for tool in additions {
             if fork.tools.contains_key(tool.name()) {
@@ -554,10 +565,9 @@ impl ToolExecutor {
         }
     }
 
-    /// Resolve relative file arguments against this run's workspace, never global cwd.
-    /// Optional fields set to a null the schema rejects are read as omitted first,
-    /// unless the tool opts out through [`Tool::reads_null_as_omitted`].
-    fn scoped_args(&self, name: &str, mut args: serde_json::Value) -> serde_json::Value {
+    /// Optional fields set to a null the schema rejects are read as omitted, unless the
+    /// tool opts out through [`Tool::reads_null_as_omitted`].
+    fn normalize_args(&self, name: &str, mut args: serde_json::Value) -> serde_json::Value {
         if name == "edit" {
             canonicalize_edit_names(&mut args);
         }
@@ -566,6 +576,13 @@ impl ToolExecutor {
         {
             schema::strip_null_optionals(&registered.schema, &mut args);
         }
+        args
+    }
+
+    /// Resolve relative file arguments against this run's workspace, never global cwd,
+    /// after [`Self::normalize_args`].
+    fn scoped_args(&self, name: &str, args: serde_json::Value) -> serde_json::Value {
+        let mut args = self.normalize_args(name, args);
         let root = self
             .default_cwd
             .read()
@@ -1150,7 +1167,13 @@ impl ToolExecutor {
         // 別名の衝突は境界判定・審査より前に拒否する。ToolStarted には受け取った入力を残す。
         let mut args = args;
         let alias_error = crate::path_args::canonicalize_path_aliases(tool_name, &mut args).err();
-        let args = self.scoped_args(tool_name, args);
+        // Decided before any local path scoping or boundary check: the paths of a call that
+        // runs elsewhere name nothing here.
+        let route = self.route(tool_name, &registered.tool.permissions(), ctx);
+        let args = match route {
+            Route::Core => self.scoped_args(tool_name, args),
+            Route::Remote | Route::Refused(_) => self.normalize_args(tool_name, args),
+        };
         let started = ToolEvent::ToolStarted {
             tool_name: tool_name.to_string(),
             call_id: call_id.to_string(),
@@ -1180,8 +1203,13 @@ impl ToolExecutor {
             return Err(error);
         }
 
-        if let Err(error) =
-            self.validate_workspace_args(tool_name, &args, registered.tool.permissions())
+        if let Route::Refused(reason) = &route {
+            return self.deny(ctx, tool_name, call_id, reason);
+        }
+
+        if route == Route::Core
+            && let Err(error) =
+                self.validate_workspace_args(tool_name, &args, registered.tool.permissions())
         {
             if let ToolError::ExecutionDenied { reason, .. } = &error {
                 return self.deny(ctx, tool_name, call_id, reason);
@@ -1198,6 +1226,12 @@ impl ToolExecutor {
                 self.policy.mode(),
             )
         });
+        if route == Route::Remote {
+            if remote::action(action) == Action::Deny {
+                return self.deny(ctx, tool_name, call_id, "policy により拒否されました");
+            }
+            return self.execute_remote(ctx, tool_name, call_id, args).await;
+        }
         let mut file_scope = crate::file_scope::FileScope::Unrestricted;
         if action != Action::Deny {
             match self.enforce_file_boundary(ctx, tool_name, &args).await {
@@ -1353,11 +1387,7 @@ impl ToolExecutor {
                 if crate::output::artifact_path(&result) != artifact_path.as_deref()
                     && self.isolate_output_artifact(&mut result).is_err()
                 {
-                    result.content = "[Tool output omitted]".into();
-                    result.detail = None;
-                    result.runtime_only = None;
-                    result.note_agent_omission(true);
-                    result.redact_for_agent();
+                    omit_output(&mut result);
                 }
                 let persisted = self.completed_event(ctx, tool_name, call_id, Ok(&result), false);
                 if live.kind == persisted.kind {
@@ -1395,39 +1425,14 @@ impl ToolExecutor {
         result: Result<&ToolResult, &ToolError>,
         live: bool,
     ) -> Event {
-        let completed = ToolEvent::ToolCompleted {
-            tool_name: tool_name.to_string(),
-            call_id: call_id.to_string(),
-            is_error: result.map_or(true, |result| result.is_error),
-            output: Some(match result {
-                Ok(result) if live => escape_control_markers(&result.delivery_content()),
-                Ok(result) => result.delivery_content().into_owned(),
-                Err(error) => escape_control_markers(&error.to_string()),
-            }),
-            detail: result
-                .ok()
-                .and_then(|result| result.detail.clone())
-                .map(|detail| {
-                    if live {
-                        escape_control_markers_in_value(detail)
-                    } else {
-                        detail
-                    }
-                }),
-            run_id: Some(ctx.run_id.clone()),
-            parent_call_id: ctx.parent_call_id.clone(),
-        };
-        debug_assert!(
-            matches!(
-                &completed,
-                ToolEvent::ToolCompleted {
-                    run_id: Some(_),
-                    ..
-                }
-            ),
-            "ToolCompleted には ctx の run_id が stamp 済みであること"
-        );
-        Event::new(completed)
+        completed_event_of(
+            &ctx.run_id,
+            ctx.parent_call_id.as_deref(),
+            tool_name,
+            call_id,
+            result,
+            live,
+        )
     }
 
     fn deny<T>(
@@ -1456,6 +1461,59 @@ impl ToolExecutor {
             }));
         }
     }
+}
+
+/// A free function so that a blocking task can build the event without the executor.
+fn completed_event_of(
+    run_id: &str,
+    parent_call_id: Option<&str>,
+    tool_name: &str,
+    call_id: &str,
+    result: Result<&ToolResult, &ToolError>,
+    live: bool,
+) -> Event {
+    let completed = ToolEvent::ToolCompleted {
+        tool_name: tool_name.to_string(),
+        call_id: call_id.to_string(),
+        is_error: result.map_or(true, |result| result.is_error),
+        output: Some(match result {
+            Ok(result) if live => escape_control_markers(&result.delivery_content()),
+            Ok(result) => result.delivery_content().into_owned(),
+            Err(error) => escape_control_markers(&error.to_string()),
+        }),
+        detail: result
+            .ok()
+            .and_then(|result| result.detail.clone())
+            .map(|detail| {
+                if live {
+                    escape_control_markers_in_value(detail)
+                } else {
+                    detail
+                }
+            }),
+        run_id: Some(run_id.to_owned()),
+        parent_call_id: parent_call_id.map(str::to_owned),
+    };
+    debug_assert!(
+        matches!(
+            &completed,
+            ToolEvent::ToolCompleted {
+                run_id: Some(_),
+                ..
+            }
+        ),
+        "ToolCompleted には ctx の run_id が stamp 済みであること"
+    );
+    Event::new(completed)
+}
+
+/// What is left of a result whose output artifact cannot be published.
+fn omit_output(result: &mut ToolResult) {
+    result.content = "[Tool output omitted]".into();
+    result.detail = None;
+    result.runtime_only = None;
+    result.note_agent_omission(true);
+    result.redact_for_agent();
 }
 
 fn escape_completed(result: &mut ToolResult, keep_whole: bool) {

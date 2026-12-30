@@ -953,6 +953,38 @@ fn is_invisible_format(ch: char) -> bool {
     )
 }
 
+/// The size of a pull request's change as GitHub counted it at a successful fetch, for
+/// display only: never part of [`PullRequestFacts`], a review or an agent input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffTotals {
+    /// All three totals of one fetch.
+    Counts {
+        changed_files: u32,
+        additions: u32,
+        deletions: u32,
+    },
+    /// The stored values cannot be read. Only the stored-value reader produces it; it is
+    /// never written.
+    Unreadable,
+}
+
+impl DiffTotals {
+    /// All three or none: `None` unless every total is present and fits `u32`.
+    #[must_use]
+    pub fn from_parts(
+        changed_files: Option<i64>,
+        additions: Option<i64>,
+        deletions: Option<i64>,
+    ) -> Option<Self> {
+        let count = |value: Option<i64>| u32::try_from(value?).ok();
+        Some(Self::Counts {
+            changed_files: count(changed_files)?,
+            additions: count(additions)?,
+            deletions: count(deletions)?,
+        })
+    }
+}
+
 /// What a snapshot keeps for a display only. Stored with the facts of the same fetch (the
 /// same sequence adopts both), but not part of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -961,6 +993,8 @@ pub struct PullRequestDisplay {
     pub title: Option<DisplayTitle>,
     /// The description (Markdown); `None` when the fetch gave none that could be kept.
     pub body: Option<DisplayBody>,
+    /// The size of the change; `None` when no fetch gave all three totals.
+    pub diff_totals: Option<DiffTotals>,
 }
 
 /// A failed fetch.

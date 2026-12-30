@@ -52,6 +52,9 @@ fn pr() -> Value {
         "headRepository": {"id": "R_1", "name": "evorch"},
         "headRepositoryOwner": {"id": "U_1", "login": "turtton"},
         "reviewDecision": "REVIEW_REQUIRED",
+        "changedFiles": 12,
+        "additions": 340,
+        "deletions": 56,
         "statusCheckRollup": [
             run_check("build", "COMPLETED", "SUCCESS"),
             {
@@ -92,7 +95,7 @@ fn the_command_is_a_fixed_argument_vector_that_names_github_com() {
             "github.com/turtton/evorch",
             "--json",
             "number,title,body,url,state,baseRefName,headRefName,headRefOid,headRepository,\
-             headRepositoryOwner,reviewDecision,statusCheckRollup",
+             headRepositoryOwner,reviewDecision,statusCheckRollup,changedFiles,additions,deletions",
         ]
     );
     for name in ["GH_HOST", "GH_REPO", "GH_DEBUG", "GH_FORCE_TTY"] {
@@ -127,6 +130,10 @@ fn only_structured_fields_are_requested() {
     // The title and the description body are the text fields asked for, for display only;
     // every other text field (and the author, labels, ...) stays out.
     assert!(fields.contains(&"title") && fields.contains(&"body"));
+    // The three diff totals are the only counts, for display only as well.
+    for total in ["changedFiles", "additions", "deletions"] {
+        assert!(fields.contains(&total), "{total}");
+    }
     for forbidden in [
         "comments",
         "reviews",
@@ -140,9 +147,6 @@ fn only_structured_fields_are_requested() {
         "mergedBy",
         "closingIssuesReferences",
         "statusCheckRollupWithCountByState",
-        "changedFiles",
-        "additions",
-        "deletions",
         "projectItems",
         "reactionGroups",
         "milestone",
@@ -203,6 +207,61 @@ async fn the_title_is_kept_for_display_apart_from_the_facts() {
         fetched.display.title.as_ref().map(DisplayTitle::as_str),
         Some("feat(gui): show the title")
     );
+}
+
+// Given: gh's answer with the three diff totals / When: fetched / Then: they are kept for
+// display, apart from the facts
+#[tokio::test]
+async fn the_diff_totals_are_kept_for_display_apart_from_the_facts() {
+    let fetched = fetch_json(&pr()).await.unwrap();
+    let mut without = pr();
+    for total in ["changedFiles", "additions", "deletions"] {
+        without.as_object_mut().unwrap().remove(total);
+    }
+    let without = fetch_json(&without).await.unwrap();
+
+    assert_eq!(
+        fetched.display.diff_totals,
+        Some(DiffTotals::Counts {
+            changed_files: 12,
+            additions: 340,
+            deletions: 56,
+        })
+    );
+    assert_eq!(without.display.diff_totals, None);
+    assert_eq!(fetched.facts, without.facts);
+}
+
+// Given: one of the totals missing or not a count / When: fetched / Then: the fetch succeeds
+// with the same facts and title, and no totals at all
+#[tokio::test]
+async fn a_missing_or_unusable_total_drops_only_the_totals() {
+    let whole = fetch_json(&pr()).await.unwrap();
+    for total in ["changedFiles", "additions", "deletions"] {
+        for bad in [
+            None,
+            Some(json!(null)),
+            Some(json!(-1)),
+            Some(json!(1.5)),
+            Some(json!("12")),
+            Some(json!(4_294_967_296_u64)),
+            Some(json!({"count": 12})),
+        ] {
+            let mut value = pr();
+            match &bad {
+                Some(bad) => value[total] = bad.clone(),
+                None => {
+                    value.as_object_mut().unwrap().remove(total);
+                }
+            }
+
+            let fetched = fetch_json(&value).await.unwrap();
+
+            assert_eq!(fetched.display.diff_totals, None, "{total}: {bad:?}");
+            assert_eq!(fetched.display.title, whole.display.title);
+            assert_eq!(fetched.facts, whole.facts);
+        }
+    }
 }
 
 // Given: titles that are prompt injection, multi-line, full of control characters, carrying a

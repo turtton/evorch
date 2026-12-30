@@ -187,6 +187,8 @@ impl ProtocolVersion {
     /// before its final answer and an earlier client cannot decode.
     /// Version 77 adds `ReportRefView` (`LaneReportView::artifact_refs`, `QuestionContextReport::refs`) with
     /// `RefResolution`, and `unreadable_refs`; an earlier peer cannot decode them (it denies unknown fields).
+    /// Version 78 adds `SnapshotView::diff_totals` and `PullRequestCardView::diff_totals` (`DiffTotalsView`),
+    /// which an earlier peer cannot decode (it denies unknown fields).
     /// Version 78 raises the bounds of a question view's group title and body to 4,096 bytes, which
     /// an earlier peer refuses (its bound is 2,048 bytes).
     pub const CURRENT: Self = Self(78);

@@ -583,6 +583,8 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // client gets the rejection and never a frame it cannot decode.
 // Version 77 added `ReportRefView`, `RefResolution` and `unreadable_refs`, which a version 76 peer cannot decode, so a
 // version 77 client refuses an earlier core at the handshake.
+// Version 78 added `DiffTotalsView` on `SnapshotView` and `PullRequestCardView`, which an earlier peer cannot decode,
+// so a version 78 client refuses an earlier core at the handshake.
 // Version 78 raised the bounds of a question view's group title and body, which a version 77 peer refuses, so a
 // version 78 client refuses a version 77 core at the handshake.
 #[test]
@@ -666,6 +668,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(74),
         ProtocolVersion(75),
         ProtocolVersion(76),
+        ProtocolVersion(77),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

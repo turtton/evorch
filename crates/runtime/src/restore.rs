@@ -85,6 +85,8 @@ pub(crate) struct RestoredState {
     /// (see [`SdkUnsentFirst`]) and admission consumed it. Never saved, never carried by a fork,
     /// a new run or a restore at start.
     pub(crate) sdk_unsent_basis: bool,
+    /// The saved cloud ledger; a loop takes it over only for the run it belongs to.
+    pub(crate) cloud_interruptions: Option<crate::cloud_exec::CloudInterruptionLedger>,
     /// Who woke this restore, and the safe point its consumed restart intent proves for it, when
     /// both let a completed tool batch be summarized ([`crate::sdk_entry`]). Never saved.
     pub(crate) sdk_wake: crate::sdk_entry::Wake,
@@ -222,6 +224,7 @@ impl RestoredState {
             cache_observation: descriptor.cache_observation,
             reasoning_pin: descriptor.reasoning_pin,
             sdk_unsent_basis: false,
+            cloud_interruptions: descriptor.cloud_interruptions,
             sdk_wake: Default::default(),
             sdk_safe_stop: None,
             previous_end_cause: descriptor
@@ -425,6 +428,9 @@ pub struct RunRestoreDescriptor {
     /// Skills handed to the escalation reviewer; restore reads them again by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loaded_skills: Vec<crate::escalation_review::LoadedSkillRef>,
+    /// The ids of a cloud run's tool calls (ADR 0056 §10). A local run has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_interruptions: Option<crate::cloud_exec::CloudInterruptionLedger>,
 }
 
 impl RunRestoreDescriptor {
@@ -510,6 +516,7 @@ pub(crate) fn persist_tools_waiting(
         &state.context.messages,
         &state.context.provenance.lifecycle_receipts,
         &state.context.provenance.shutdown_dispatch_joins,
+        state.cloud_call_ids().as_ref(),
     )
     .is_empty()
     {
@@ -857,6 +864,7 @@ fn write_snapshot_gated(
         &context.messages[..end],
         &context.provenance.lifecycle_receipts,
         &context.provenance.shutdown_dispatch_joins,
+        state.cloud_call_ids().as_ref(),
     ) {
         if !interrupted_tool_calls
             .iter()
@@ -979,6 +987,10 @@ fn write_snapshot_gated(
         plan_notice: state.plan_notice,
         plan_reminder: state.plan_reminder.clone(),
         loaded_skills: state.review_skill_refs(),
+        cloud_interruptions: state
+            .cloud_interruptions
+            .as_ref()
+            .and_then(|ledger| ledger.ledger(&state.task.run_id.to_string())),
         cache_observation: Some(if end == context.messages.len() {
             state
                 .cache_candidate
@@ -1230,7 +1242,26 @@ fn tool_may_have_side_effects(executor: &tools::ToolExecutor, name: &str) -> boo
 
 // Runtime interruption produces a protocol-complete error result, but cannot
 // establish whether a process or delegate had already performed its effects.
-fn cancelled_tool_calls(messages: &[providers::Message]) -> Vec<InterruptedToolCall> {
+fn cancelled_tool_calls(
+    messages: &[providers::Message],
+    cloud: Option<&std::collections::HashSet<String>>,
+) -> Vec<InterruptedToolCall> {
+    // Only an environment call of a cloud run's own ledger is told the fixed cloud text;
+    // the same words from any other call are an ordinary error.
+    let environment: std::collections::HashSet<&str> = cloud.map_or_else(Default::default, |ids| {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                providers::ContentBlock::ToolUse { id, name, .. }
+                    if ids.contains(id) && crate::cloud_exec::is_environment_tool(name) =>
+                {
+                    Some(id.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    });
     let cancelled: std::collections::HashSet<&str> = messages
         .iter()
         .flat_map(|message| {
@@ -1244,6 +1275,8 @@ fn cancelled_tool_calls(messages: &[providers::Message]) -> Vec<InterruptedToolC
                         providers::ToolResultContent::Text { text }
                             if matches!(text.as_str(), "cancelled" | "stopped" | "wait cancelled")
                                 || text.lines().next().is_some_and(crate::quiesce::LifecycleInterrupt::matches_result)
+                                || (text == crate::cloud_exec::ENVIRONMENT_INTERRUPTED
+                                    && environment.contains(tool_call_id.as_str()))
                     )
                 }) =>
                 {
@@ -1277,6 +1310,29 @@ mod tests {
             );
         }
         assert!(super::tool_may_have_side_effects(&executor, "mystery_tool"));
+    }
+
+    /// What a core without the cloud ledger wrote for a run with interrupted calls.
+    const DESCRIPTOR_WITHOUT_LEDGER: &str = r#"{"thread_id":"thread","lane_scope":null,"spawn_credits":{"wait_events":[],"spawned":[],"observed":[],"unobserved":0,"uncollected_lane_open_count":0,"uncollected_lane_ids":[]},"harness_notice_pending":false,"boundary_pending":false,"continuity":{"inherited_note":null,"sources":[]},"pending_reference_id":null,"role":"Worker","name":null,"parent_run_id":null,"interactive":true,"keep_alive":false,"implementation_worker":false,"category":null,"load_skills":[],"model_preference":null,"restorable":true,"non_restorable_reason":null,"interrupted_tool_calls":[{"call_id":"A","tool_name":"read","result_observed":true,"may_have_side_effects":false},{"call_id":"B","tool_name":"shell","result_observed":false,"may_have_side_effects":true}],"outcome_notices_persisted":false,"durable_task_id":null,"selected_model":null,"tool_names":[],"project_root":null,"pending_escalation":null,"completed_turn_end":null,"plan_notice":"pending"}"#;
+
+    const INTENT_WITHOUT_LEDGER: &str = r#"{"version":1,"run_id":"run-1","incarnation":"incarnation","parent_run_id":null,"role":"Worker","wait":{"kind":"safe_point"},"initial_input":null,"inputs":[],"active":true,"replay_secret_detected":false,"resume_requested":false,"stop_reason":null,"checkpoint":null,"snapshot":null,"tool_intent":[{"call_id":"A","tool_name":"read","result_observed":true,"may_have_side_effects":false},{"call_id":"B","tool_name":"shell","result_observed":false,"may_have_side_effects":true}],"provider_input":null,"boundary_pending":false,"responses_replay":{"floor":0,"binding":{"mode":"unbound"}},"compactions":[],"route_pins":[]}"#;
+
+    #[test]
+    fn a_record_without_a_cloud_ledger_is_read_and_written_byte_for_byte() {
+        let descriptor: super::RunRestoreDescriptor =
+            serde_json::from_str(DESCRIPTOR_WITHOUT_LEDGER).unwrap();
+        assert_eq!(descriptor.interrupted_tool_calls.len(), 2);
+        assert_eq!(
+            serde_json::to_string(&descriptor).unwrap(),
+            DESCRIPTOR_WITHOUT_LEDGER
+        );
+        let intent: crate::quiesce::ResumeIntent =
+            serde_json::from_str(INTENT_WITHOUT_LEDGER).unwrap();
+        assert_eq!(intent.tool_intent, descriptor.interrupted_tool_calls);
+        assert_eq!(
+            serde_json::to_string(&intent).unwrap(),
+            INTENT_WITHOUT_LEDGER
+        );
     }
 
     #[test]

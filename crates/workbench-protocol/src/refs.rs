@@ -3,7 +3,9 @@ use crate::{
     namespaces::{
         artifacts::ArtifactMetadata,
         lanes::{LaneReportRefView, MAX_LANE_REPORT_REFS},
-        pull_requests::{ChecksVerdict, PullRequestRef, PullRequestState, ReviewDecision},
+        pull_requests::{
+            ChecksVerdict, DiffTotalsView, PullRequestRef, PullRequestState, ReviewDecision,
+        },
     },
     validation::{ValidationError, check_count, check_line},
     wire::Revision,
@@ -70,6 +72,9 @@ pub struct PullRequestCardView {
     /// The last attempt to fetch failed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fetch_failed: bool,
+    /// Diff totals for display only (ADR 0043).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_totals: Option<DiffTotalsView>,
 }
 
 impl PullRequestCardView {

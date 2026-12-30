@@ -6,7 +6,7 @@ use rusqlite::{Connection, Row, params};
 use super::{LINK_COLUMNS, check_id, lifecycle, link_from_row, snapshots, soft};
 use crate::StorageError;
 use crate::pull_requests::{
-    DisplayTitle, LinkFocusRead, LinkSummaryRow, PullRequestCheck, PullRequestState,
+    DiffTotals, DisplayTitle, LinkFocusRead, LinkSummaryRow, PullRequestCheck, PullRequestState,
     ThreadLinksView,
 };
 
@@ -147,6 +147,9 @@ pub(crate) fn read(
             let link_revision = links[index].link.link_revision;
             let mut unreadable = false;
             let snapshot = decode_soft(snapshots::get(&tx, &key), &mut unreadable)?.flatten();
+            unreadable |= snapshot
+                .as_ref()
+                .is_some_and(|read| read.display.diff_totals == Some(DiffTotals::Unreadable));
             let auto_fix = decode_soft(
                 crate::repo::pull_request_auto_fix::state(&tx, &key),
                 &mut unreadable,

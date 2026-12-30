@@ -4,6 +4,9 @@
 // 一体の状態機械であり、分割すると遷移・注入・wake の相互関係が追えなくなる。
 
 mod budget;
+mod cloud;
+#[cfg(all(test, unix))]
+mod cloud_tests;
 #[cfg(test)]
 mod continuity_tests;
 #[cfg(test)]
@@ -380,6 +383,10 @@ pub(crate) struct LoopState {
     /// staging that launches on it (or until the compaction ends without staging, which gives it
     /// back).
     pub(crate) restart_place: Option<crate::RestartPlace>,
+    /// The call ids of a cloud run: restored with it, or made when it is routed.
+    pub(crate) cloud_interruptions: Option<Arc<crate::cloud_exec::CloudInterruptions>>,
+    /// Whether this execution sends its environment tools to a cloud environment.
+    cloud_routed: bool,
 }
 
 impl LoopState {
@@ -507,6 +514,8 @@ impl LoopState {
             project_rule_injections: Default::default(),
             allowed_skill_origins: Default::default(),
             restart_place: None,
+            cloud_interruptions: None,
+            cloud_routed: false,
         }
     }
 }
@@ -621,6 +630,11 @@ pub(crate) async fn run_agent(
         .as_ref()
         .map(|restored| restored.project_rule_injections.clone())
         .unwrap_or_default();
+    // Not a closure: the dylint baseline tells this function's closures apart by their order.
+    let cloud_ledger = match &restored {
+        Some(restored) => restored.cloud_interruptions.clone(),
+        None => None,
+    };
     let history_only = task.start == RunStart::Resume;
     let prompt_after_recovery_waits = !history_only
         && !recovery_waits.is_empty()
@@ -819,6 +833,7 @@ pub(crate) async fn run_agent(
     state.boundary_context_deferred = boundary_context_deferred;
     state.told_directories = told_directories;
     state.allowed_instructions = allowed_instructions;
+    state.load_cloud_ledger(cloud_ledger);
     state.project_rule_injections = project_rule_injections;
     state.plan_notice = plan_notice;
     state.plan_reminder = plan_reminder;
@@ -1052,12 +1067,18 @@ pub(crate) async fn run_agent(
         }
         // Every canonical execution, including restored/no-sandbox paths, hands
         // its own incarnation to the executor. This changes no provider schema.
+        let Ok(cloud_route) = state.prepare_cloud_route().await else {
+            return;
+        };
         match state
             .shared
             .executor
             .fork_with_run_tools(std::iter::empty())
         {
-            Ok(executor) => {
+            Ok(mut executor) => {
+                if let Some(route) = cloud_route {
+                    executor = executor.with_remote_route(route);
+                }
                 // This is the run-local fork of the base or rebuilt executor.
                 // The canonical project above came from the run binding, not cwd.
                 let cpu = state.runtime().and_then(|runtime| {
@@ -2422,6 +2443,8 @@ impl LoopState {
                     | ContentBlock::ToolResult { .. } => None,
                 })
                 .collect();
+            // A cloud run judges and keeps the ids of every call, run or not.
+            let response_ids = self.cloud_response_ids(&tool_uses);
             // The pair's calls are not run: they are answered by the CLI's results, not dispatched.
             if rejection.is_some() {
                 tool_uses.clear();
@@ -2451,6 +2474,10 @@ impl LoopState {
                     );
                     return;
                 }
+            }
+            if let Some(reason) = self.cloud_refusal(&response_ids) {
+                self.finish_error(reason);
+                return;
             }
             if !self.guard_identical_calls(&tool_uses) {
                 return;
@@ -2511,6 +2538,7 @@ impl LoopState {
                 self.context.push_sdk_rejection(view.result_messages());
                 self.verification_reject_batch();
             }
+            self.issue_cloud_ids(&response_ids);
             if let Some(profile) = sdk_answered {
                 self.note_sdk_response_adopted(profile);
             }
@@ -2553,22 +2581,33 @@ impl LoopState {
                 compaction::estimator::estimate_tokens(&self.context.visible_messages()),
             );
             self.publish_message_count();
-            if has_tool_uses && let Err(error) = crate::restore::persist_tool_intent(self) {
-                let cause = EndCause::from_snapshot(&error, self.intent_activity_failed.get());
-                self.finish_persistence_error("Cannot record tool intent before execution", cause);
-                return;
+            if has_tool_uses {
+                match crate::restore::persist_tool_intent(self) {
+                    Ok(saved) => self.arm_cloud_calls(&saved, &tool_uses),
+                    Err(error) => {
+                        let cause =
+                            EndCause::from_snapshot(&error, self.intent_activity_failed.get());
+                        self.finish_persistence_error(
+                            "Cannot record tool intent before execution",
+                            cause,
+                        );
+                        return;
+                    }
+                }
             }
             self.activity(event_bus::RunActivity::Tools);
             if let Some(cause) = self.intent_activity_failed.get().cloned() {
                 self.finish_persistence_error("durable intent persistence failed", cause);
                 return;
             }
-            if rejection.is_none()
-                && !self
+            if rejection.is_none() {
+                let proceed = self
                     .execute_tools(tool_uses, &invocation, invocation_model.as_ref())
-                    .await
-            {
-                return;
+                    .await;
+                self.expire_cloud_calls();
+                if !proceed {
+                    return;
+                }
             }
             // The pair has no tools to apply: its round goes straight to the save below.
             if rejection.is_none()

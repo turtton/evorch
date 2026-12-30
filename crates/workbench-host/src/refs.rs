@@ -217,6 +217,8 @@ fn card(link: &PullRequestLink, snapshot: Option<&PullRequestSnapshot>) -> PullR
         fetch_failed: snapshot
             .and_then(|snapshot| snapshot.last_attempt.as_ref())
             .is_some_and(|attempt| attempt.failure.is_some()),
+        // Not filled yet: the lane chips show the totals in a later change.
+        diff_totals: None,
     }
 }
 
