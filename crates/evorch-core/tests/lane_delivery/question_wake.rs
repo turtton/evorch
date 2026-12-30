@@ -36,9 +36,11 @@ async fn ask_after_reports(world: &mut World, input: Value) -> String {
         .insert(root.to_string(), reports.collect());
     world.core.script(root, first, "report");
     world.core.returned(&format!("wake-{}", REPORTS - 1)).await;
+    // Every report has its reference line, which names its commit; a detail line with the summary
+    // may not fit the delivery page.
     world.core.model.on_sight.lock().unwrap().push((
         lead.to_string(),
-        format!("wake report #{};", REPORTS - 1),
+        format!("{:040x}", REPORTS - 1),
         tool("ask-woken", "ask_user", input),
     ));
     let ReplyPayload::Command(_) = world.core.request(
@@ -55,7 +57,10 @@ async fn ask_after_reports(world: &mut World, input: Value) -> String {
         panic!("expected a command reply");
     };
     world.core.drive(LEAD).await;
-    group_of(&world.core.returned("ask-woken").await)
+    let group = group_of(&world.core.returned("ask-woken").await);
+    // The woken turn ends here, so what is asked next belongs to a period nothing woke.
+    world.core.phase(&[lead], AgentRunPhase::Waiting).await;
+    group
 }
 
 fn origins(view: &QuestionGroupContextView) -> Vec<QuestionRefOrigin> {
