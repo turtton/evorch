@@ -484,19 +484,55 @@ async fn a_message_to_an_unbound_lane_keeps_the_lane_roots_sent_prefix_on_the_pr
         "an individual message to the lane",
     );
     assert_eq!(accepted, lane.root_run_id);
-    cache::through(&mut h.receiver, lane.root_run_id, AgentRunPhase::Waiting).await;
+    let request_runs = [lead.to_string(), lane.root_run_id.to_string()];
+    let mut running = [false; 2];
+    let mut waiting = [false; 2];
+    while !waiting.into_iter().all(|reached| reached) {
+        let event = h.receiver.recv().await.unwrap();
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to,
+            ..
+        }) = &event.kind
+            && let Some(index) = request_runs.iter().position(|expected| expected == run_id)
+        {
+            match *to {
+                AgentRunPhase::Running => running[index] = true,
+                AgentRunPhase::Waiting if running[index] => waiting[index] = true,
+                AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped => {
+                    panic!("run {run_id} ended before returning to Waiting: {event:?}");
+                }
+                _ => {}
+            }
+        }
+    }
     provider.enqueue(vec![cache::answer(), cache::answer()]);
     core.runtime
         .send_message(lane.root_run_id, "and a next turn".into())
         .unwrap();
     cache::through(&mut h.receiver, lane.root_run_id, AgentRunPhase::Waiting).await;
-    let lane_run = lane.root_run_id.to_string();
+    let (provider_events, lagged) = provider_events.drain_pending_snapshot_counting_lag();
+    assert_eq!(lagged, 0, "provider event receiver must not lag");
     let mut completions = Vec::new();
-    completed(&mut provider_events, &mut completions, &lane_run, 3).await;
+    for event in provider_events {
+        match event.kind {
+            event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+                run_id,
+                input_tokens,
+                cache_read_tokens,
+                ..
+            }) => completions.push((run_id, input_tokens, cache_read_tokens)),
+            event_bus::EventKind::Diagnostic(d) => {
+                assert_ne!(d.code, "CacheRegression", "{d:?}");
+            }
+            _ => {}
+        }
+    }
 
     // Every request that carries the lane's brief belongs to the lane root: its own turns.
-    let lane_requests: Vec<_> = provider
-        .requests()
+    let all_requests = provider.requests();
+    let total_requests = all_requests.len();
+    let lane_requests: Vec<_> = all_requests
         .into_iter()
         .filter(|request| {
             request["messages"]
@@ -506,6 +542,11 @@ async fn a_message_to_an_unbound_lane_keeps_the_lane_roots_sent_prefix_on_the_pr
         .collect();
     assert_eq!(lane_requests.len(), 3);
     cache::assert_frozen(&provider, &lane_requests);
+    assert_eq!(
+        completions.len(),
+        total_requests,
+        "every recorded provider request must have one RequestCompleted event"
+    );
     assert_ne!(
         lane_requests[0]["messages"].as_array().map(Vec::len),
         lane_requests[2]["messages"].as_array().map(Vec::len),
@@ -513,9 +554,13 @@ async fn a_message_to_an_unbound_lane_keeps_the_lane_roots_sent_prefix_on_the_pr
     );
     let lane_usage: Vec<_> = completions
         .iter()
-        .filter(|(run, ..)| run.as_deref() == Some(lane_run.as_str()))
+        .filter(|(run, ..)| run.as_deref() == Some(request_runs[1].as_str()))
         .collect();
-    assert_eq!(lane_usage.len(), lane_requests.len());
+    assert_eq!(
+        lane_usage.len(),
+        lane_requests.len(),
+        "each request with the lane brief must complete under the lane root run ID"
+    );
     for pair in lane_usage.windows(2) {
         assert!(
             pair[1].2 >= pair[0].1,
