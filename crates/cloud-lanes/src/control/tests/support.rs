@@ -19,7 +19,8 @@ use cloud::{
 use config::{CloudAtCap, CloudProviderKind};
 use rusqlite::Connection;
 use storage::cloud_ledger::{
-    Epoch, NewCloudStart, ProviderTag, StartKey, StartKindTag, StartOutcomeTag, StartRecord,
+    CloudIncarnationState, Epoch, NewCloudStart, ProviderTag, StartKey, StartKindTag,
+    StartOutcomeTag, StartRecord,
 };
 use storage::{Storage, StorageConfig, StorageHandle};
 use tokio::sync::oneshot;
@@ -538,6 +539,11 @@ impl Fixture {
         }
     }
 
+    /// The epoch of the fixture's own restore; an actor spawned later supersedes it.
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
     pub fn db_path(&self) -> PathBuf {
         self.dir.path().join("cloud.db")
     }
@@ -745,6 +751,41 @@ impl Fixture {
         for (_, definition) in &triggers {
             conn.execute_batch(definition).unwrap();
         }
+    }
+
+    /// The operation ID of the only destroy recorded for the lane.
+    pub fn destroy_op(&self, lane: u32) -> u64 {
+        self.sql()
+            .query_row(
+                "SELECT op_id FROM cloud_destroy_ops WHERE thread_id=?1",
+                [thread(lane)],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The recorded outcomes of the destroys of the lane.
+    pub fn destroy_outcomes(&self, lane: u32) -> Vec<String> {
+        self.sql()
+            .prepare(
+                "SELECT outcome FROM cloud_destroy_outcomes JOIN cloud_destroy_ops USING (op_id) \
+                 WHERE thread_id=?1 ORDER BY outcome",
+            )
+            .unwrap()
+            .query_map([thread(lane)], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// What the ledger alone says about the first incarnation of the lane.
+    pub fn ledger_state(&self, lane: u32) -> CloudIncarnationState {
+        self.store.cloud_incarnation_state(thread(lane), 1).unwrap()
+    }
+
+    /// Removes every row of `table`, as a lost tail of the database would.
+    pub fn lose(&self, table: &str) {
+        self.plant(table, &format!("DELETE FROM {table}"));
     }
 
     /// The close of the lane requests the destroy of its environment.

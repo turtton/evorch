@@ -248,6 +248,10 @@ impl Actor {
             };
             return Ok((thread, project, env, None));
         };
+        // Before busy: an ended lane stays ended while its destroy is in flight.
+        if matches!(entry.state, Ownership::Ended(_)) {
+            return Err(ControlRefusal::Ended);
+        }
         if self.busy().contains(&entry.env) {
             return Err(ControlRefusal::Busy);
         }
@@ -284,7 +288,7 @@ impl Actor {
         self.outbox.extend(decisions);
     }
 
-    fn may_send(&self) -> Result<(), ControlRefusal> {
+    pub(super) fn may_send(&self) -> Result<(), ControlRefusal> {
         if *self.stop.borrow() {
             return Err(ControlRefusal::Stopped);
         }
@@ -379,6 +383,7 @@ impl Actor {
                 env: start.env.clone(),
                 project: Some(start.project.clone()),
                 state: Ownership::Unestablished,
+                created: Ownership::Unestablished,
             },
         );
         start.incarnation = Some(incarnation);

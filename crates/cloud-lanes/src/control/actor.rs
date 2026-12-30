@@ -7,7 +7,8 @@
 //!
 //! It restores the ledger and applies one complete list before it sends any change. Every
 //! decision of the cap is delivered before the next message is handled, and each lane has at
-//! most one request waiting, one slot reserved or one call in flight.
+//! most one request waiting, one slot reserved or one call in flight. It destroys the
+//! environment of a lane it sees closed.
 //!
 //! # Caller contract
 //! Two actors of one database must not run at once: the storage fences only the writes of an
@@ -20,14 +21,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cloud::{CloudError, CloudProvider, EnvState, EnvironmentId, EnvironmentInfo, EnvironmentName};
 use config::CloudProviderKind;
 use storage::cloud_ledger::{
-    CloudBindingRead, EndCause, EnvEndRefusal, Epoch, LedgerNames, NewEnvEnd, ProviderTag,
-    StartKey, WakeAbsentRefusal,
+    CloudBindingRead, DestroyOutcomeTag, EndCause, EnvEndRefusal, Epoch, LedgerNames, NewEnvEnd,
+    ProviderTag, StartKey, WakeAbsentRefusal,
 };
 use storage::{StorageError, StorageHandle};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{self, JoinError, JoinSet};
 
-use super::classify::{create_result, sleep_result, wake_result};
+use super::classify::{create_result, destroy_result, sleep_result, wake_result};
 use super::observe::{ListContext, plan_list};
 use super::ownership::{EndedBy, Ownership, OwnershipTable, derive};
 use super::{Condition, NoOpCause, OpResult};
@@ -37,8 +38,12 @@ use crate::cap::{
 };
 use crate::ledger::{HumanWaiver, LedgerIssue, apply_restore, plan_restore, record_waiver};
 
+mod destroy;
 mod start;
 
+#[cfg(test)]
+pub(super) use destroy::DESTROY_OP;
+use destroy::{AutoDestroy, CloseSeen, DestroyFlight, HeldDestroy};
 #[cfg(test)]
 pub(super) use start::START_OP;
 use start::{Flight, Start, StartReply, refusal_of};
@@ -197,6 +202,9 @@ pub struct CloudControl {
     /// Not sent through the mailbox, so that a full mailbox does not delay it.
     stop: watch::Sender<bool>,
     done: watch::Receiver<bool>,
+    /// How many destroys were answered and handled.
+    #[cfg(test)]
+    destroys_done: watch::Receiver<u64>,
 }
 
 impl CloudControl {
@@ -206,6 +214,8 @@ impl CloudControl {
         let (mailbox, requests) = mpsc::channel(deps.mailbox.max(1));
         let (stop, stopping) = watch::channel(false);
         let (finished, done) = watch::channel(false);
+        #[cfg(test)]
+        let (destroyed, destroys_done) = watch::channel(0);
         let kind = deps.provider.kind();
         let actor = Actor {
             store: deps.store,
@@ -233,12 +243,20 @@ impl CloudControl {
             sleeps: BTreeMap::new(),
             starts: BTreeMap::new(),
             list: None,
+            closes: BTreeMap::new(),
+            auto: BTreeMap::new(),
+            destroys: BTreeMap::new(),
+            held_destroys: VecDeque::new(),
+            #[cfg(test)]
+            destroys_done: destroyed,
         };
         tokio::spawn(actor.run(requests, stopping, finished));
         Self {
             mailbox,
             stop,
             done,
+            #[cfg(test)]
+            destroys_done,
         }
     }
 
@@ -279,8 +297,8 @@ impl CloudControl {
         self.call(|reply| Message::Waive { by, id, reply }).await
     }
 
-    /// Retries the writes held back, reads the closes of lanes and applies one list. A failed
-    /// list is shown as [`Condition::ListFailed`].
+    /// Retries the writes held back, reads the closes of lanes, sends the destroys that are
+    /// due and applies one list. A failed list is shown as [`Condition::ListFailed`].
     ///
     /// # Errors
     /// The actor is halted or stopped, or the bindings cannot be read.
@@ -300,6 +318,16 @@ impl CloudControl {
         self.stop.send_replace(true);
         // An actor that is gone already dropped the sender.
         let _ = self.done.clone().wait_for(|done| *done).await;
+    }
+
+    /// Waits until the answers of `count` destroys were handled.
+    #[cfg(test)]
+    pub(super) async fn destroys_settled(&self, count: u64) {
+        let mut destroys = self.destroys_done.clone();
+        destroys
+            .wait_for(|done| *done >= count)
+            .await
+            .expect("the actor is gone");
     }
 
     /// Whether the actor ran to its end, rather than panicking on the way.
@@ -328,6 +356,7 @@ enum Answer {
     Create(Result<EnvironmentInfo, CloudError>),
     Wake(Result<(), CloudError>),
     Sleep(Result<(), CloudError>),
+    Destroy(Result<(), CloudError>),
     List(Result<Vec<EnvironmentInfo>, CloudError>),
 }
 
@@ -410,6 +439,14 @@ struct Actor {
     sleeps: BTreeMap<task::Id, Sleep>,
     starts: BTreeMap<task::Id, Flight>,
     list: Option<ListFlight>,
+    /// The closed lanes the actor knows of.
+    closes: BTreeMap<ThreadKey, CloseSeen>,
+    /// The incarnations of lanes closed while running whose destroy is not recorded yet.
+    auto: BTreeMap<(ThreadKey, u32), AutoDestroy>,
+    destroys: BTreeMap<task::Id, DestroyFlight>,
+    held_destroys: VecDeque<HeldDestroy>,
+    #[cfg(test)]
+    destroys_done: watch::Sender<u64>,
 }
 
 impl Actor {
@@ -420,7 +457,7 @@ impl Actor {
         finished: watch::Sender<bool>,
     ) {
         self.restore().await;
-        self.settle().await;
+        self.advance().await;
         loop {
             tokio::select! {
                 biased;
@@ -436,7 +473,7 @@ impl Actor {
                     None => break,
                 },
             }
-            self.settle().await;
+            self.advance().await;
         }
         requests.close();
         self.abandon(ControlRefusal::Stopped).await;
@@ -468,6 +505,11 @@ impl Actor {
         };
         self.owned = derive(self.kind, &restore.ledger, &bindings, &records);
         self.names = records.names;
+        self.closes = bindings
+            .iter()
+            .filter_map(closed_lane)
+            .map(|thread| (thread, CloseSeen::AtRestore))
+            .collect();
         let over: Vec<_> = self
             .owned
             .incarnations
@@ -529,6 +571,12 @@ impl Actor {
                 _ => OpResult::Unknown,
             };
             self.started(flight, result).await;
+        } else if let Some(flight) = self.destroys.remove(&task) {
+            let result = match answer {
+                Some(Answer::Destroy(answer)) => destroy_result(answer.as_ref().map(|&()| ())),
+                _ => DestroyOutcomeTag::Unknown,
+            };
+            self.destroyed(flight, result).await;
         } else if let Some(sleep) = self.sleeps.remove(&task) {
             let answer = match answer {
                 Some(Answer::Sleep(answer)) => Some(answer),
@@ -577,6 +625,10 @@ impl Actor {
         let thread = ThreadKey(thread_id);
         self.lane_binding(&thread).await?;
         let (incarnation, entry) = self.latest(&thread).ok_or(ControlRefusal::NotOpened)?;
+        // Before busy: an ended lane stays ended while its destroy is in flight.
+        if matches!(entry.state, Ownership::Ended(_)) {
+            return Err(ControlRefusal::Ended);
+        }
         let queued = || self.waiting.values().any(|start| start.env == entry.env);
         if self.busy().contains(&entry.env) || queued() {
             return Err(ControlRefusal::Busy);
@@ -655,6 +707,13 @@ impl Actor {
                 return;
             }
         }
+        for held in std::mem::take(&mut self.held_destroys) {
+            self.write_destroy(held).await;
+            if let Gate::Halted(cause) = self.gate {
+                let _ = reply.send(Err(ControlRefusal::Halted(cause)));
+                return;
+            }
+        }
         let bindings = match blocking(&self.store, StorageHandle::cloud_bindings).await {
             Ok(bindings) => bindings,
             Err(error) => {
@@ -663,13 +722,12 @@ impl Actor {
                 return;
             }
         };
-        let closed = bindings.into_iter().filter_map(|binding| match binding {
-            CloudBindingRead::Bound(binding) if binding.destroy.is_some() => {
-                Some(ThreadKey(binding.thread_id))
-            }
-            CloudBindingRead::Bound(_) | CloudBindingRead::Unreadable { .. } => None,
-        });
-        self.retire_closed(closed.collect());
+        self.retire_closed(bindings.iter().filter_map(closed_lane).collect());
+        self.destroy_closed(true).await;
+        if let Gate::Halted(cause) = self.gate {
+            let _ = reply.send(Err(ControlRefusal::Halted(cause)));
+            return;
+        }
         self.send_list(Some(reply));
     }
 
@@ -677,6 +735,13 @@ impl Actor {
     fn send_list(&mut self, reply: Option<Reply<()>>) {
         if let Some(flight) = &mut self.list {
             flight.waiting.extend(reply);
+            return;
+        }
+        // Nothing is asked of the provider by a halted actor.
+        if let Gate::Halted(cause) = self.gate {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(ControlRefusal::Halted(cause)));
+            }
             return;
         }
         // The stop may have arrived while the bindings were read.
@@ -865,6 +930,7 @@ impl Actor {
                 if created {
                     let shown = Ownership::of_create(Some(result.outcome()));
                     entry.state = entry.state.with(shown);
+                    entry.created = entry.created.with(shown);
                 }
                 if matches!(result, OpResult::Effect { state } if state != EnvState::Asleep) {
                     let attribution = entry
@@ -958,6 +1024,7 @@ impl Actor {
     /// cleared, and each batch copies the whole book.
     fn retire_closed(&mut self, threads: Vec<ThreadKey>) {
         for thread in &threads {
+            self.note_close(thread);
             let incarnations: Vec<u32> = self
                 .owned
                 .incarnations
@@ -1020,6 +1087,8 @@ impl Actor {
     /// arrives from now on is used, nothing is recorded and nothing more is sent.
     async fn abandon(&mut self, refusal: ControlRefusal) {
         self.tasks.shutdown().await;
+        // Nothing is recorded about a destroy whose answer was not read.
+        self.destroys.clear();
         for sleep in std::mem::take(&mut self.sleeps).into_values() {
             let _ = sleep.reply.send(Ok(OpResult::Unknown));
         }
@@ -1051,6 +1120,8 @@ impl Actor {
             self.release(reservation);
         }
         self.pending.clear();
+        self.held_destroys.clear();
+        self.auto.clear();
         #[cfg(debug_assertions)]
         self.check_invariants();
     }
@@ -1068,7 +1139,15 @@ impl Actor {
         let sleeping = self.sleeps.values().map(|sleep| &sleep.env);
         let starting = self.starts.values().map(|flight| &flight.start.env);
         let held = self.pending.iter().map(|held| &held.env);
-        sleeping.chain(starting).chain(held).cloned().collect()
+        let destroying = self.destroys.values().map(|flight| &flight.env);
+        let held_destroys = self.held_destroys.iter().map(|held| &held.env);
+        sleeping
+            .chain(starting)
+            .chain(held)
+            .chain(destroying)
+            .chain(held_destroys)
+            .cloned()
+            .collect()
     }
 
     fn snapshot(&self) -> ControlSnapshot {
@@ -1079,6 +1158,7 @@ impl Actor {
             incarnation: held.incarnation,
             env: held.env.clone(),
         }));
+        conditions.extend(self.destroy_conditions());
         ControlSnapshot {
             gate: self.gate,
             cap: self.book.snapshot(),
@@ -1108,6 +1188,17 @@ impl Actor {
         if withdrawn {
             let decisions = self.book.reevaluate(&*self.limits);
             self.outbox.extend(decisions);
+        }
+    }
+
+    /// Delivers the decisions of the cap and sends the destroys that are due, until neither
+    /// changes anything.
+    async fn advance(&mut self) {
+        loop {
+            self.settle().await;
+            if !self.destroy_closed(false).await {
+                break;
+            }
         }
     }
 
@@ -1154,7 +1245,10 @@ impl Actor {
         assert!(self.outbox.is_empty());
         assert_eq!(
             self.tasks.len(),
-            self.sleeps.len() + self.starts.len() + usize::from(self.list.is_some())
+            self.sleeps.len()
+                + self.starts.len()
+                + self.destroys.len()
+                + usize::from(self.list.is_some())
         );
     }
 }
@@ -1178,6 +1272,16 @@ fn restore_halt(error: &StorageError) -> HaltCause {
         HaltCause::StorageClosed
     } else {
         HaltCause::Storage
+    }
+}
+
+/// The thread of a binding whose lane was closed.
+fn closed_lane(binding: &CloudBindingRead) -> Option<ThreadKey> {
+    match binding {
+        CloudBindingRead::Bound(binding) if binding.destroy.is_some() => {
+            Some(ThreadKey(binding.thread_id.clone()))
+        }
+        CloudBindingRead::Bound(_) | CloudBindingRead::Unreadable { .. } => None,
     }
 }
 

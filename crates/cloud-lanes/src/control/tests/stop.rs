@@ -176,6 +176,7 @@ async fn a_stop_before_the_list_is_sent_sends_none() {
     stopping.await;
     assert_eq!(reconciling.await, Err(ControlRefusal::Stopped));
     assert_eq!(fixture.provider.count(Op::List), lists);
+    assert_eq!(fixture.provider.count(Op::Destroy), 0);
     assert!(control.ended_cleanly());
 }
 

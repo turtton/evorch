@@ -29,7 +29,8 @@ pub struct ListContext<'a> {
     pub names: &'a LedgerNames,
 }
 
-/// The environment of an incarnation that its lane owned and the list does not have.
+/// The environment of an incarnation that its lane owned, or created before it was closed,
+/// and the list does not have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AbsentEnvironment {
     pub thread: ThreadKey,
@@ -98,11 +99,11 @@ pub fn plan_list(context: &ListContext<'_>, listed: &[EnvironmentInfo]) -> ListP
         });
     }
 
-    let owned = context
-        .owned
-        .incarnations
-        .iter()
-        .filter(|(_, entry)| entry.state == Ownership::Owned);
+    // A close does not take away what the lane created: it can still be found gone.
+    let owned = context.owned.incarnations.iter().filter(|(_, entry)| {
+        entry.state == Ownership::Owned
+            || (entry.state == Ownership::Closed && entry.created == Ownership::Owned)
+    });
     let mut absent: BTreeSet<RunKey> = context
         .running
         .keys()

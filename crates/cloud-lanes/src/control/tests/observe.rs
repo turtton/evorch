@@ -80,6 +80,7 @@ fn a_list_applies_only_where_nothing_changed() {
                     env: env(&format!("env-{lane}")),
                     project: Some(ProjectKey(format!("project-{lane}"))),
                     state,
+                    created: state,
                 };
                 ((ThreadKey(lane.into()), 1), entry)
             })
@@ -143,4 +144,41 @@ fn a_list_applies_only_where_nothing_changed() {
             unattributed: vec![key("env-foreign"), opaque("Bad_ID")],
         }
     );
+}
+
+// D-3c-4
+// Given: two closed lanes whose environments are missing, only one of them known to have been
+// created
+// When: a list is read
+// Then: only that one ends
+#[test]
+fn a_closed_lane_ends_only_what_it_created() {
+    let owned = OwnershipTable {
+        incarnations: [("made", Ownership::Owned), ("maybe", Ownership::Unproven)]
+            .into_iter()
+            .map(|(lane, created)| {
+                let entry = LaneEnvironment {
+                    env: env(&format!("env-{lane}")),
+                    project: None,
+                    state: Ownership::Closed,
+                    created,
+                };
+                ((ThreadKey(lane.into()), 1), entry)
+            })
+            .collect(),
+        ..OwnershipTable::default()
+    };
+    let (changed, busy, running) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
+    let names = LedgerNames::default();
+    let context = ListContext {
+        provider: CloudProviderKind::Local,
+        seq: SEQ,
+        changed: &changed,
+        busy: &busy,
+        running: &running,
+        owned: &owned,
+        names: &names,
+    };
+
+    assert_eq!(plan_list(&context, &[]).ended, [absent("made")]);
 }

@@ -9,7 +9,7 @@ use storage::cloud_ledger::{ProviderTag, StartKindTag};
 use super::support::*;
 use crate::cap::{StartKind, StartState};
 use crate::control::actor::{CloudControl, ControlRefusal, Gate, HaltCause, WakeStep};
-use crate::control::ownership::Ownership;
+use crate::control::ownership::{EndedBy, Ownership};
 use crate::control::{Condition, NoOpCause, OpResult};
 
 /// A bound lane whose first open picks `env-1` and creates it asleep.
@@ -34,12 +34,22 @@ async fn assert_create_kept(fixture: &Fixture, control: &CloudControl) {
     assert!(idle(&control.snapshot().await.unwrap()));
 }
 
+/// Requests are refused as closed, and the destroy of the environment is recorded.
 async fn assert_closed(control: &CloudControl) {
     let closed = ControlRefusal::Closed;
     assert_eq!(control.wake(thread(1)).await, Err(closed));
     assert_eq!(control.sleep(thread(1)).await, Err(closed));
     let snapshot = control.snapshot().await.unwrap();
-    assert_eq!(state(&snapshot, 1), Ownership::Closed);
+    assert_eq!(state(&snapshot, 1), DESTROYED);
+}
+
+const DESTROYED: Ownership = Ownership::Ended(EndedBy::DestroyRecorded);
+
+/// The one destroy of the closed lane was answered.
+async fn assert_destroyed(fixture: &Fixture, control: &CloudControl) {
+    control.destroys_settled(1).await;
+    assert_eq!(fixture.provider.count(Op::Destroy), 1);
+    assert_eq!(fixture.destroy_outcomes(1), ["confirmed"]);
 }
 
 async fn stopped(control: &CloudControl) {
@@ -136,6 +146,7 @@ async fn a_close_after_the_create_stops_the_wake() {
     );
     assert_create_kept(&fixture, &control).await;
     assert_closed(&control).await;
+    assert_destroyed(&fixture, &control).await;
 }
 
 // S20 (v)
@@ -265,7 +276,8 @@ async fn an_open_of_an_owned_lane_only_wakes() {
 // S20 (viii), CA-1
 // Given: a create in flight whose environment is awake
 // When: the lane is closed and reconciled before the create is answered
-// Then: the create is recorded and counted, and the lane stays closed
+// Then: the create is recorded and counted, the lane stays closed and the environment is
+// destroyed, which frees its slot
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_create_does_not_reopen_a_closed_lane() {
     let fixture = unopened_awake();
@@ -277,17 +289,25 @@ async fn a_late_create_does_not_reopen_a_closed_lane() {
     fixture.close_lane(1);
     control.reconcile().await.unwrap();
     assert_eq!(fixture.retired.calls(), [(name(1), 1)]);
+    let destroy = fixture.provider.hold(Op::Destroy, At::BeforeInner);
     held.release.send(()).unwrap();
 
     assert_eq!(
         open.await.unwrap(),
         opened(Some(AWAKE), WakeStep::NotSent(ControlRefusal::Closed))
     );
+    destroy.entered.await.unwrap();
     assert!(counted(&control.snapshot().await.unwrap(), 1));
     assert_create_kept(&fixture, &control).await;
     assert_closed(&control).await;
     assert_eq!(fixture.provider.count(Op::Sleep), 0);
     assert_eq!(fixture.retired.calls(), [(name(1), 1)]);
+
+    destroy.release.send(()).unwrap();
+    assert_destroyed(&fixture, &control).await;
+    let snapshot = control.snapshot().await.unwrap();
+    assert!(!counted(&snapshot, 1));
+    assert_eq!(state(&snapshot, 1), DESTROYED);
 }
 
 // S20 (ix), CA-1
@@ -318,6 +338,7 @@ async fn a_recorded_outcome_does_not_reopen_a_closed_lane() {
     assert_create_kept(&fixture, &control).await;
     assert_closed(&control).await;
     assert_eq!(fixture.provider.count(Op::Sleep), 0);
+    assert_destroyed(&fixture, &control).await;
 }
 
 // S20 (x), CA-2

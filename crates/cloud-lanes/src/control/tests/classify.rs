@@ -5,10 +5,10 @@ use cloud::{
     UploadReject,
 };
 use sandbox::CredentialError;
-use storage::cloud_ledger::StartOutcomeTag;
+use storage::cloud_ledger::{DestroyOutcomeTag, StartOutcomeTag};
 
 use crate::cap::Evidence;
-use crate::control::classify::{create_result, sleep_result, wake_result};
+use crate::control::classify::{create_result, destroy_result, sleep_result, wake_result};
 use crate::control::{NoOpCause, OpResult};
 
 fn provider_failure(status: Option<u16>) -> CloudError {
@@ -18,10 +18,11 @@ fn provider_failure(status: Option<u16>) -> CloudError {
     }
 }
 
-// S4
+// S4 and the destroy table of U3b-3c
 // Given: every error of a provider and its successes
-// When: the answer of a create, a wake and a sleep is classified
-// Then: each has one result, and only what proves no effect is a no-op
+// When: the answer of a create, a wake, a sleep and a destroy is classified
+// Then: each has one result, only what proves no effect is a no-op and only a success
+// confirms a destroy
 #[test]
 fn every_provider_result_has_one_class() {
     let op = Op::Create;
@@ -81,7 +82,15 @@ fn every_provider_result_has_one_class() {
         assert_eq!(create_result(Err(error)), *expected, "{error:?}");
         assert_eq!(wake_result(Err(error)), *expected, "{error:?}");
         assert_eq!(sleep_result(Err(error)), *expected, "{error:?}");
+        let destroyed = match (error, expected) {
+            (CloudError::NotFound { .. }, _) => DestroyOutcomeTag::NotFound,
+            (CloudError::NotConfirmed { .. }, _) => DestroyOutcomeTag::NotConfirmed,
+            (_, OpResult::NoOp(_)) => DestroyOutcomeTag::NotSent,
+            _ => DestroyOutcomeTag::Unknown,
+        };
+        assert_eq!(destroy_result(Err(error)), destroyed, "{error:?}");
     }
+    assert_eq!(destroy_result(Ok(())), DestroyOutcomeTag::Confirmed);
 
     for state in [
         EnvState::Awake,
