@@ -174,6 +174,9 @@ pub struct SettingsFeature {
     status: String,
     stale: bool,
     snapshot_in_flight: bool,
+    /// Why the last read of the snapshot failed. It is not asked for again until the person
+    /// retries or something else makes the snapshot stale.
+    snapshot_error: Option<String>,
     /// The provider form while one is open, and the save it is waiting on.
     form: Option<ProviderForm>,
     provider_saving: Option<PendingProviderSave>,
@@ -259,6 +262,7 @@ impl Default for SettingsFeature {
             status: String::new(),
             stale: true,
             snapshot_in_flight: false,
+            snapshot_error: None,
             form: None,
             provider_saving: None,
             limit_edit: None,
@@ -949,6 +953,18 @@ impl SettingsFeature {
         operation_id
     }
 
+    /// The failed read of the snapshot, with the button that asks for it again.
+    fn snapshot_failure(&mut self, ui: &mut egui::Ui) {
+        let Some(error) = &self.snapshot_error else {
+            return;
+        };
+        ui.colored_label(palette().WARNING_FG, error);
+        if ui.button("Retry reading settings").clicked() {
+            self.stale = true;
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn reload_models(&mut self, ctx: &mut FeatureContext<'_>) {
         let operation_id = new_operation();
         self.send(
@@ -992,6 +1008,7 @@ impl Feature for SettingsFeature {
         }
         self.snapshot = None;
         self.snapshot_in_flight = false;
+        self.snapshot_error = None;
         self.stale = true;
         self.read_models.clear();
         self.account_reset();
@@ -1078,10 +1095,7 @@ impl Feature for SettingsFeature {
                         self.snapshot_arrived(*snapshot, after_save);
                     }
                     Ok(_) => {}
-                    Err(error) => {
-                        self.status = error.message;
-                        self.stale = true;
-                    }
+                    Err(error) => self.snapshot_error = Some(error.message),
                 }
             }
             (Pending::FeatureView, FeatureReply::Query(result)) => self.features_reply(result),
@@ -1244,6 +1258,7 @@ impl Feature for SettingsFeature {
         if shown && self.stale && !self.snapshot_in_flight {
             self.stale = false;
             self.snapshot_in_flight = true;
+            self.snapshot_error = None;
             let after_save = self.waiting_for_saved_write();
             let tag = self.tag(Pending::Snapshot { after_save });
             ctx.query(tag, Query::Settings(SettingsQuery::GetSettingsSnapshot {}));
