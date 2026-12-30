@@ -187,9 +187,9 @@ impl ProtocolVersion {
     /// before its final answer and an earlier client cannot decode.
     /// Version 77 adds `ReportRefView` (`LaneReportView::artifact_refs`, `QuestionContextReport::refs`) with
     /// `RefResolution`, and `unreadable_refs`; an earlier peer cannot decode them (it denies unknown fields).
-    /// Version 79 adds `SnapshotView::diff_totals` and `PullRequestCardView::diff_totals` (`DiffTotalsView`),
+    /// Version 78 adds `SnapshotView::diff_totals` and `PullRequestCardView::diff_totals` (`DiffTotalsView`),
     /// which an earlier peer cannot decode (it denies unknown fields).
-    pub const CURRENT: Self = Self(79);
+    pub const CURRENT: Self = Self(78);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
