@@ -5,6 +5,7 @@ mod id_token_contract;
 mod keys;
 mod login_flow;
 mod loopback_server;
+mod move_flow;
 mod refresh_flow;
 mod signout_flow;
 mod support;
