@@ -99,6 +99,10 @@ impl LoopState {
         }
         let tracked = crate::runtime::user_inbox::tracked_prompt_id(&input).map(String::from);
         let (text, trusted_user, prompt_id, _, update) = input;
+        // New input of the user restores the non-human recovery allowance; a notice does not.
+        if trusted_user && prompt_id.is_some() {
+            self.sdk_unattended_boundary = false;
+        }
         self.adopt_model_preference(update);
         self.accept_input_identity(trusted_user, prompt_id);
         let raw_start = self.context.messages.len();

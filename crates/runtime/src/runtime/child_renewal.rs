@@ -554,7 +554,12 @@ impl AgentRuntime {
             SdkProject::IfResolved,
         ) {
             Err(SdkRefusal::SessionGone(BLOCKED)) if descriptor.parent_run_id.is_some() => {
-                if providers::provider::claude_agent_sdk::run_end_pending(&record.run_id) {
+                if descriptor.sdk_unattended_boundary {
+                    Err(crate::sdk_entry::unattended_refusal(
+                        &record.run_id,
+                        crate::sdk_entry::UnattendedEntry::ParentSend,
+                    ))
+                } else if providers::provider::claude_agent_sdk::run_end_pending(&record.run_id) {
                     Err(RELEASING.into())
                 } else {
                     Ok(())

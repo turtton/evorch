@@ -289,6 +289,86 @@ pub(crate) fn prove_completion(
     .then(|| conversation_len(saved))
 }
 
+/// The tool batch with which a run ended its own turn by calling `finish`, as raw indices of
+/// the history: the assistant message that holds the calls, and the end of the final text the
+/// host added for the finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FinishBatch {
+    pub(crate) batch_at: usize,
+    pub(crate) end: usize,
+}
+
+/// Whether the history ends in a whole tool batch closed by a successful `finish`: the last
+/// message is the assistant's one text, every call of the last assistant message before it has
+/// exactly one result and nothing but those results stands between them, and exactly one
+/// `finish` of them succeeded, with that very text as its result.
+#[must_use]
+pub(crate) fn finish_batch(saved: &[Message]) -> Option<FinishBatch> {
+    let (last, before) = saved.split_last()?;
+    let [ContentBlock::Text { text }] = last.content.as_slice() else {
+        return None;
+    };
+    if last.role != Role::Assistant {
+        return None;
+    }
+    let batch_at = before
+        .iter()
+        .rposition(|message| message.role == Role::Assistant)?;
+    let mut calls = std::collections::HashMap::new();
+    for block in &before[batch_at].content {
+        if let ContentBlock::ToolUse { id, name, input } = block
+            && calls.insert(id.as_str(), (name.as_str(), input)).is_some()
+        {
+            return None;
+        }
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    let mut results = std::collections::HashMap::new();
+    for message in &before[batch_at + 1..] {
+        if message.role != Role::User || message.content.is_empty() {
+            return None;
+        }
+        for block in &message.content {
+            let ContentBlock::ToolResult {
+                tool_call_id,
+                is_error,
+                ..
+            } = block
+            else {
+                return None;
+            };
+            if !calls.contains_key(tool_call_id.as_str())
+                || results.insert(tool_call_id.as_str(), *is_error).is_some()
+            {
+                return None;
+            }
+        }
+    }
+    if results.len() != calls.len() {
+        return None;
+    }
+    let mut finished = calls
+        .iter()
+        .filter(|(id, (name, _))| *name == "finish" && results.get(*id) == Some(&false));
+    let (_, (_, input)) = finished.next()?;
+    (finished.next().is_none()
+        && input.get("result").and_then(serde_json::Value::as_str) == Some(text.as_str()))
+    .then_some(FinishBatch {
+        batch_at,
+        end: saved.len(),
+    })
+}
+
+/// The host's proof, from the history alone, that a run saved as Done ended its turn with its
+/// own `finish`: the position (messages, System excluded) the turn ended at. Done alone proves
+/// nothing, and a saved record's `completed_turn_end` is not set by a `finish`.
+#[must_use]
+pub(crate) fn prove_finish_end(saved: &[Message], terminal_phase: &str) -> Option<usize> {
+    (terminal_phase == "Done" && finish_batch(saved).is_some()).then(|| conversation_len(saved))
+}
+
 /// Whether a proof of completion (`completed`, messages without System) still names, in
 /// `messages`, the end of a turn: the history has that many messages, and the last of them is an
 /// assistant message that calls no tool.

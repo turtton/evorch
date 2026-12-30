@@ -6,6 +6,7 @@
 //! stop there is a window of milliseconds), so it is covered by unit tests of the runtime and of
 //! the SDK client.
 use super::*;
+use claude_agent_sdk_support::no_boundary::allowance_used;
 
 /// A run on the SDK backend whose last step called `read`, held for approval when the core is
 /// asked to stop.
@@ -1909,4 +1910,75 @@ async fn after_a_core_restart_a_refused_completed_batch_has_no_grant_and_no_rest
     stop_continue::assert_an_existing_refusal(&reason, &seen, &restarted, sent_before);
     assert_eq!(restarted.rig.executed.count(), 1, "{call} ran once");
     restarted.rig.settle().await;
+}
+
+// Given: a run stopped after a finished tool batch, restarted cold and continued by one summary
+//        whose new turn makes a call
+// When: the core stops after that call's batch too, before its turn completed, and restarts again
+// Then: the second restart's summary is not refused either: it replaces the history once more,
+//       the allowance stays used until the turn completes, and the next request reuses its input
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_cold_restart_before_any_completed_turn_is_summarized_again() {
+    let held = held().await;
+    let hold = held.rig.executed.hold_at(2);
+    let first = restart(held, How::Cold, Catalog::Same, Changes::default()).await;
+    assert!(first.refusal.is_none(), "refused: {:?}", first.refusal);
+    // B's call is the second the host runs: its turn has not completed.
+    hold.reached().await;
+    let run = first.run;
+    assert!(allowance_used(&first.rig, run));
+    let first_session = binding_of(&first.rig.copy_of(run).unwrap())["session_id"].clone();
+    let Restarted {
+        rig,
+        process,
+        _keep,
+        ..
+    } = first;
+    drop(_keep);
+    let last = rig.mock.requests().last().unwrap().clone();
+    let sent_before = rig.mock.requests().len();
+    let after = rig.executed.hold_at(3);
+    let stopped_build = core_instance::handoff::running_elf_identity().unwrap();
+    let cold = Cold {
+        record: Some(StopRecord {
+            id: "sdk-cold-boot-again",
+            epoch: 2,
+            old_build: &stopped_build,
+            excluded: &[],
+        }),
+        old: Some(&process.runtime),
+        ..Cold::default()
+    };
+
+    // The stop waits for its safe point inside the call, which is then let finish.
+    let mut again = cold_boot_of(rig, run, last, Value::Null, cold, || hold.release()).await;
+    assert!(again.refusal.is_none(), "refused: {:?}", again.refusal);
+    after.reached().await;
+
+    assert!(allowance_used(&again.rig, run));
+    assert_eq!(stored_checkpoints(again.rig.dir.path(), run).len(), 2);
+    let binding = binding_of(&again.rig.copy_of(run).unwrap());
+    assert_ne!(binding["session_id"], first_session, "a new session");
+    let transition = &binding["transition"];
+    assert_eq!(transition["method"], "host_summary");
+    assert_eq!(transition["checkpoint"], format!("ckpt-{run}-1"));
+    assert_eq!(
+        transition["reasons"],
+        json!([How::Cold.reason(), "completed_batch", "compaction"])
+    );
+    after.release();
+    until_phase(&mut again.events, run, AgentRunPhase::Waiting).await;
+    assert!(!allowance_used(&again.rig, run), "the turn completed");
+    let requests = again.rig.mock.requests();
+    assert_eq!(requests.len(), sent_before + 2, "B and the step after it");
+    let (b, continued) = (&requests[sent_before], &requests[sent_before + 1]);
+    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+    assert_eq!(host_continuity_broken(b, continued), None);
+    assert!(
+        reuses_previous_input(b, continued),
+        "reused {} of {} input bytes",
+        continued.cached_bytes,
+        b.prompt_bytes
+    );
+    finish(again).await;
 }

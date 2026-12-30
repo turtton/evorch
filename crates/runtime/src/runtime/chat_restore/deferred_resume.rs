@@ -91,6 +91,11 @@ impl ResumeFence {
         matches!(self.source, ResumeFenceSource::Deferred)
     }
 
+    /// The user's Continue with an empty composer, deferred or not.
+    pub(super) fn confirms_stop(&self) -> bool {
+        self.observation.confirms_stop
+    }
+
     /// The user's own Continue with an empty composer, not a resume that was deferred.
     pub(super) fn confirms_explicitly(&self) -> bool {
         self.observation.confirms_stop && !self.is_deferred()
@@ -334,7 +339,7 @@ impl AgentRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ChatContinuation, wake_of};
+    use super::super::{ChatContinuation, user_origin, wake_of};
     use super::*;
     use crate::ModelPreferenceUpdate::Keep;
     use crate::sdk_entry::Wake;
@@ -392,6 +397,51 @@ mod tests {
         );
         assert_eq!(classify(&ChatContinuation::Wake), [false; 5]);
         assert_eq!(classify(&retained), [false; 5]);
+    }
+
+    // Given: every kind of continuation with each resume fence
+    // When: the restore asks whether the run's user started it, for the recovery allowance
+    // Then: a message, a retained wait's wake with or without input and a Continue, deferred or
+    //       not, are the user's; a runtime wake and a resume with no mark are not
+    #[test]
+    fn the_allowance_counts_every_way_its_user_starts_a_run() {
+        let observed = |confirms| ResumeFence::observed(observation(confirms));
+        let deferred = |confirms| ResumeFence {
+            source: ResumeFenceSource::Deferred,
+            observation: observation(confirms),
+            valid: Arc::new(AtomicBool::new(true)),
+        };
+        let fences = [
+            None,
+            Some(observed(false)),
+            Some(observed(true)),
+            Some(deferred(false)),
+            Some(deferred(true)),
+        ];
+        let retained = |input| ChatContinuation::Retained {
+            incarnation: "incarnation".into(),
+            archive_revision: 1,
+            input,
+        };
+        let classify = |continuation: &ChatContinuation| {
+            fences
+                .iter()
+                .map(|fence| user_origin(continuation, fence.as_ref()))
+                .collect::<Vec<_>>()
+        };
+
+        for by_user in [
+            ChatContinuation::Followup("go on".into(), Keep),
+            retained(Some(("go on".into(), Keep))),
+            retained(None),
+        ] {
+            assert_eq!(classify(&by_user), [true; 5]);
+        }
+        assert_eq!(
+            classify(&ChatContinuation::Resume),
+            [false, false, true, false, true]
+        );
+        assert_eq!(classify(&ChatContinuation::Wake), [false; 5]);
     }
 
     fn production_sources(dir: &Path, out: &mut Vec<PathBuf>) {

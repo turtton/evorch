@@ -3,6 +3,7 @@
 //! durably, before the host writes anything for the input.
 
 use super::*;
+use crate::sdk_entry::{SPENT_LANE, UnattendedEntry};
 use crate::sdk_finished::{
     self as finished, Basis, ContinueInput, FinishedPlan, LaneAccept, RedoPlan,
 };
@@ -37,6 +38,13 @@ impl AgentRuntime {
             run_id: record.run_id.clone(),
             reason: RunRestoreFailure::UnsupportedConfig(reason),
         };
+        // A spent non-human allowance refuses before anything of the message is recorded.
+        if descriptor.sdk_unattended_boundary {
+            return Err(refuse(crate::sdk_entry::unattended_refusal(
+                run,
+                UnattendedEntry::ParentSend,
+            )));
+        }
         if let Err(refusal) = confirm_stopped(run) {
             tracing::info!(
                 run,
@@ -85,6 +93,14 @@ impl AgentRuntime {
             run_id: record.run_id.clone(),
             reason: RunRestoreFailure::UnsupportedConfig(reason),
         };
+        // A spent non-human allowance refuses a lane input before it is reserved or received.
+        if basis == Basis::Lane && descriptor.sdk_unattended_boundary {
+            crate::lane_delivery::note_lane_wake_refusal(run, SPENT_LANE);
+            return Err(refuse(crate::sdk_entry::unattended_refusal(
+                run,
+                UnattendedEntry::Lane,
+            )));
+        }
         let saved: Vec<providers::Message> = serde_json::from_str(&record.messages_json)
             .map_err(|_| refuse(finished::inconsistent("its saved history cannot be read")))?;
         if unanswered_first {

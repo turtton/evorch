@@ -24,7 +24,7 @@ struct Asked {
 }
 
 /// A model that says where a continuation goes by `decide`, and remembers what it was asked.
-struct RoutingStub {
+pub(super) struct RoutingStub {
     decide: Decide,
     asked: std::sync::Mutex<Vec<Asked>>,
     /// The pins the model reports for every run, for its snapshot.
@@ -78,7 +78,7 @@ impl RoutingStub {
     }
 }
 
-fn fixture_with(
+pub(super) fn fixture_with(
     decide: impl Fn(&crate::AgentInvocationContext, &[crate::RoutePinRecord]) -> bool
     + Send
     + Sync
@@ -103,7 +103,7 @@ fn pin(chain: &str, position: usize, model: &str) -> crate::RoutePinRecord {
 }
 
 /// The pins a run saves once the SDK backend has answered in its history.
-fn sdk_answered() -> Vec<crate::RoutePinRecord> {
+pub(super) fn sdk_answered() -> Vec<crate::RoutePinRecord> {
     vec![
         pin("@backend", 0, "agent-sdk"),
         pin("@first-sdk-end", 2, ""),
@@ -111,7 +111,7 @@ fn sdk_answered() -> Vec<crate::RoutePinRecord> {
 }
 
 /// Rewrites the saved route pins of `run`, as another backend's run would have saved them.
-fn save_pins(fixture: &Fixture, run: RunId, pins: Vec<crate::RoutePinRecord>) {
+pub(super) fn save_pins(fixture: &Fixture, run: RunId, pins: Vec<crate::RoutePinRecord>) {
     let store = fixture.runtime.shared.run_store.get().unwrap();
     let mut record = store.restore_record(run).unwrap().unwrap();
     let mut descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json).unwrap();
@@ -621,7 +621,10 @@ async fn an_unanswered_sdk_child_stays_continuable() {
 }
 
 /// The saved record of `run` and its descriptor.
-fn saved(fixture: &Fixture, run: RunId) -> (storage::RunContextRecord, RunRestoreDescriptor) {
+pub(super) fn saved(
+    fixture: &Fixture,
+    run: RunId,
+) -> (storage::RunContextRecord, RunRestoreDescriptor) {
     let store = fixture.runtime.shared.run_store.get().unwrap();
     let record = store.restore_record(run).unwrap().unwrap();
     let descriptor = serde_json::from_str(&record.config_json).unwrap();

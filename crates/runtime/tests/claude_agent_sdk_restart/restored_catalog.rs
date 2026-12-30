@@ -10,7 +10,9 @@
 //! received, the MCP server's own listings, the saved record and the host's own tools, not on
 //! the runtime's verdicts.
 use super::*;
-use claude_agent_sdk_support::no_boundary::{stored_checkpoints, stored_messages};
+use claude_agent_sdk_support::no_boundary::{
+    allowance_used, stored, stored_checkpoints, stored_messages,
+};
 
 const BUILD_A: &str = "restored-build-a";
 const BUILD_B: &str = "restored-build-b";
@@ -1492,5 +1494,101 @@ async fn evidence_reaches_a_record_only_for_the_session_that_was_sent_the_catalo
             serde_json::json!({"marker": 2})
         ),
         sdk::EvidenceAttached::NotWanted
+    );
+}
+
+// Given: a chat of build A, a successor under the same build whose `read` has another schema, and
+//        a saved record that says a host summary without the user's input already continued it
+//        (a synthetic record: the refusal path, not the use of the allowance, is under test)
+// When: a runtime wake restores it and a host notice arrives, then its user sends a message
+// Then: the notice's summary is refused before anything is committed or sent, the received notice
+//       stays in the history and the allowance stays used; the user's message continues the run
+//       from one summary, gives the allowance back and the next turn reuses its input
+#[tokio::test(flavor = "multi_thread")]
+async fn a_used_allowance_refuses_a_wakes_summary_and_the_users_message_gets_one() {
+    const NOTICE_MARK: &str = "NOTICE-ALLOWANCE-E5";
+    let old = old_core(true, "sdk-restored-allowance").await;
+    let run = old.run;
+    retire(&old).await;
+    let mut record = stored(&old.rig, run);
+    let mut config: Value = serde_json::from_str(&record.config_json).unwrap();
+    config["sdk_unattended_boundary"] = json!(true);
+    record.config_json = config.to_string();
+    old.rig
+        .db
+        .as_ref()
+        .unwrap()
+        .handle()
+        .upsert_run_context(&record)
+        .unwrap();
+    let next = old.rig.next_process(true);
+    next.runtime.set_running_build_for_fixture(BUILD_A).unwrap();
+    let sent = old.rig.mock.requests().len();
+    let executed = old.rig.executed.count();
+    let checkpoints = stored_checkpoints(&old.rig, run).len();
+
+    let mut events = next.bus.subscribe();
+    next.runtime
+        .wake_chat(run, run_config())
+        .expect("the wake restores the chat");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let mut reasons = next.bus.subscribe();
+    next.runtime
+        .deliver_notice(run, NOTICE_MARK)
+        .expect("the waiting run takes the notice");
+    let reason = loop {
+        let event = reasons.recv().await.expect("the bus stays open");
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to: AgentRunPhase::Error,
+            reason,
+            ..
+        }) = &event.kind
+            && *run_id == run.to_string()
+        {
+            break reason.clone().unwrap_or_default();
+        }
+    };
+    sdk::wait_retired().await;
+
+    assert!(
+        reason.contains("a host summary already continued it once without its user's input"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("A message of its user, or Continue, continues it."),
+        "{reason}"
+    );
+    assert_eq!(old.rig.mock.requests().len(), sent, "nothing was sent");
+    assert_eq!(old.rig.executed.count(), executed);
+    assert_eq!(stored_checkpoints(&old.rig, run).len(), checkpoints);
+    let saved = stored_messages(&old.rig, run);
+    assert_eq!(
+        json!(saved).to_string().matches(NOTICE_MARK).count(),
+        1,
+        "the received notice stays"
+    );
+    assert!(allowance_used(&old.rig, run));
+
+    let mut events = next.bus.subscribe();
+    continue_on(&next.runtime, run, AFTER).expect("the user's message continues the chat");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let requests = old.rig.mock.requests();
+    assert_eq!(requests.len(), sent + 1, "one summary's first request");
+    let b = &requests[sent];
+    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+    assert_eq!(stored_checkpoints(&old.rig, run).len(), checkpoints + 1);
+    let binding = binding_of(&old.rig.copy_of(run).unwrap());
+    assert_eq!(binding["transition"]["method"], "host_summary");
+    assert!(!allowance_used(&old.rig, run));
+
+    turn(&next, &mut events, run, NEXT).await;
+    let after = old.rig.mock.requests().pop().unwrap();
+    assert_eq!(host_continuity_broken(b, &after), None);
+    assert!(
+        reuses_previous_input(b, &after),
+        "reused {} of {} input bytes",
+        after.cached_bytes,
+        b.prompt_bytes
     );
 }

@@ -427,6 +427,8 @@ impl LoopState {
         };
         if let Some(kind) = self.interrupted() {
             self.finish_interrupted(kind);
+        } else if let crate::compaction::CompactionError::UnattendedSpent(reason) = error {
+            self.finish_error(reason);
         } else {
             self.finish_error(format!(
                 "{} cannot continue on the Claude Agent SDK backend after its restart: the summary that replaces its {what} was refused ({error}).{} Its history stays recorded on the host and no tool was run again.",
@@ -523,7 +525,10 @@ impl LoopState {
             return false;
         }
         let (shown, reason) = match error {
-            crate::compaction::CompactionError::Finished(reason) => (reason.clone(), reason),
+            crate::compaction::CompactionError::Finished(reason)
+            | crate::compaction::CompactionError::UnattendedSpent(reason) => {
+                (reason.clone(), reason)
+            }
             other if self.task.parent.is_some() => {
                 let shown = other.to_string();
                 let reason = finished::refused_child_summary(
@@ -689,6 +694,8 @@ impl LoopState {
         };
         if let Some(kind) = self.interrupted() {
             self.finish_interrupted(kind);
+        } else if let crate::compaction::CompactionError::UnattendedSpent(reason) = error {
+            self.finish_error(reason);
         } else {
             self.finish_error(format!(
                 "{} cannot continue on the Claude Agent SDK backend after its restart: the summary of its sealed tool wait was refused ({error}).{} Its tool results stay recorded on the host and no tool was run again.",

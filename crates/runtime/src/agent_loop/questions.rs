@@ -3,6 +3,7 @@ use event_bus::UserQuestion;
 use providers::{ContentBlock, Role};
 
 use super::{LoopState, presented_inputs};
+use crate::AgentRuntime;
 
 /// Computed from one durable snapshot. In particular, an answer arriving after
 /// the last model request is work to consume, not permission to finish.
@@ -99,6 +100,7 @@ impl LoopState {
                 } else {
                     self.context.push_user(&message);
                 }
+                self.restore_allowance_for_answer(&runtime, &question);
                 match &question.answer_origin {
                     Some(event_bus::AnswerOrigin::ParentAgent { answered_by_run_id }) => {
                         self.observe_parent_input(answered_by_run_id);
@@ -118,6 +120,30 @@ impl LoopState {
         Ok(received)
     }
 
+    /// The user's direct answer, new to the history, restores the non-human recovery allowance.
+    /// A lane question its lead routed to the user does not, and neither does one whose route
+    /// cannot be read.
+    fn restore_allowance_for_answer(&mut self, runtime: &AgentRuntime, question: &UserQuestion) {
+        let host = event_bus::AnswerOrigin::Host {
+            channel: Default::default(),
+        };
+        if !self.sdk_unattended_boundary || question.answer_origin.as_ref() != Some(&host) {
+            return;
+        }
+        let Some(store) = runtime.shared.run_store.get() else {
+            return;
+        };
+        match store.handle.lane_question_routing(question.id.clone()) {
+            Ok(route) if !route.as_ref().is_some_and(|route| route.routed_by_lead) => {
+                self.sdk_unattended_boundary = false;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(run = %self.task.run_id, %error, "the answered question's route cannot be read; the recovery allowance stays used");
+            }
+        }
+    }
+
     fn has_user_answer(&self, question: &UserQuestion) -> bool {
         self.answered_questions.contains(&question.id)
             || answer_in_history(&self.context.messages, question)
@@ -127,6 +153,9 @@ impl LoopState {
 fn answer_in_history(messages: &[providers::Message], question: &UserQuestion) -> bool {
     crate::AgentRuntime::answer_is_in_history(messages, question)
 }
+
+#[cfg(test)]
+mod allowance_tests;
 
 #[cfg(test)]
 mod tests {

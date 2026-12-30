@@ -140,6 +140,8 @@ mod tests {
             cloud_interruptions: None,
             sdk_wake: Default::default(),
             sdk_safe_stop: None,
+            sdk_unattended_boundary: false,
+            sdk_user_origin: false,
             previous_end_cause: None,
         };
         assert_eq!(restored_floor(&restored).unwrap(), Some(1000));

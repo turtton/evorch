@@ -96,6 +96,12 @@ pub(crate) struct RestoredState {
     /// both let a completed tool batch be summarized ([`crate::sdk_entry`]). Never saved.
     pub(crate) sdk_wake: crate::sdk_entry::Wake,
     pub(crate) sdk_safe_stop: Option<crate::checkpoint::CheckpointBoundary>,
+    /// The saved non-human recovery allowance, used up (see
+    /// [`RunRestoreDescriptor::sdk_unattended_boundary`]).
+    pub(crate) sdk_unattended_boundary: bool,
+    /// Whether what restores the run now was started by its user, so that a summary it brings
+    /// neither needs nor uses the allowance. Never saved.
+    pub(crate) sdk_user_origin: bool,
     /// The saved cause of the record's Error end, or of an earlier one its checkpoints carry.
     /// Only the run that owns the record takes it over ([`crate::end_cause::inherited`]).
     pub(crate) previous_end_cause: Option<crate::end_cause::SavedEndCause>,
@@ -234,6 +240,8 @@ impl RestoredState {
             cloud_interruptions: descriptor.cloud_interruptions,
             sdk_wake: Default::default(),
             sdk_safe_stop: None,
+            sdk_unattended_boundary: descriptor.sdk_unattended_boundary,
+            sdk_user_origin: false,
             previous_end_cause: descriptor
                 .end_cause
                 .map(|cause| crate::end_cause::SavedEndCause {
@@ -402,6 +410,11 @@ pub struct RunRestoreDescriptor {
     /// Raw history boundary of a normal final response; Length/ContentFilter are unfinished.
     #[serde(default)]
     pub completed_turn_end: Option<usize>,
+    /// A host summary that the run's user did not start (ADR 0048) has continued this run, and
+    /// no proven completed turn or new input of its user has restored the allowance since. A
+    /// record without it holds none used, which does not prove that none was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sdk_unattended_boundary: bool,
     /// Role chain pins at the last snapshot; restore seeds them back (ADR 0030).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route_pins: Vec<crate::RoutePinRecord>,
@@ -818,6 +831,17 @@ fn write_snapshot_with_context(
     write_snapshot_gated(state, context, terminal_phase, end, settled, adoption, None)
 }
 
+/// Whether the history ends in the run's own successful `finish`, called after what its latest
+/// checkpoint covers.
+fn finished_since_summary(context: &crate::AgentContext, terminal_phase: &str) -> bool {
+    use crate::sdk_finished::{finish_batch, prove_finish_end};
+    context.latest_checkpoint().is_some_and(|checkpoint| {
+        prove_finish_end(&context.messages, terminal_phase).is_some()
+            && finish_batch(&context.messages)
+                .is_some_and(|batch| batch.batch_at >= checkpoint.range.1)
+    })
+}
+
 /// [`write_snapshot_with_context`] whose writer asks `gate` right before the last durable
 /// step. A refusal leaves the stored snapshot untouched.
 fn write_snapshot_gated(
@@ -980,6 +1004,9 @@ fn write_snapshot_gated(
         completed_turn_end: state
             .completed_turn_end
             .filter(|completed| *completed == end),
+        // A `finish` records no completed turn, so its own proof restores the allowance here.
+        sdk_unattended_boundary: state.sdk_unattended_boundary
+            && !(end == context.messages.len() && finished_since_summary(context, terminal_phase)),
         route_pins: {
             // Whatever model is current now, it saves what the run itself knows.
             state.sync_first_sdk_ends();
@@ -1340,6 +1367,25 @@ mod tests {
             serde_json::to_string(&intent).unwrap(),
             INTENT_WITHOUT_LEDGER
         );
+    }
+
+    // Given: a record saved before the non-human recovery allowance existed
+    // When: it is read, written again, and read after the allowance was used up
+    // Then: it holds none used and is written byte for byte, and a used one is written and read
+    #[test]
+    fn a_record_without_a_used_recovery_allowance_is_read_and_written_byte_for_byte() {
+        let mut descriptor: super::RunRestoreDescriptor =
+            serde_json::from_str(DESCRIPTOR_WITHOUT_LEDGER).unwrap();
+        assert!(!descriptor.sdk_unattended_boundary);
+        assert_eq!(
+            serde_json::to_string(&descriptor).unwrap(),
+            DESCRIPTOR_WITHOUT_LEDGER
+        );
+        descriptor.sdk_unattended_boundary = true;
+        let used = serde_json::to_string(&descriptor).unwrap();
+        assert!(used.contains(r#""sdk_unattended_boundary":true"#), "{used}");
+        let read: super::RunRestoreDescriptor = serde_json::from_str(&used).unwrap();
+        assert!(read.sdk_unattended_boundary);
     }
 
     #[test]
