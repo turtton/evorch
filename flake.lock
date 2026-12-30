@@ -191,16 +191,16 @@
         "nixpkgs": "nixpkgs_2"
       },
       "locked": {
-        "lastModified": 1798331430,
-        "narHash": "sha256-Kq+mTsxyAy9pr4DSSYdJEXBlrOPimEUGr5/Q6t3E9Jg=",
+        "lastModified": 1798587874,
+        "narHash": "sha256-aLt3D63IbJjYUtE+mnhGqpG/Fy9WSrmEODuEa7dufxc=",
         "owner": "turtton",
         "repo": "cargo",
-        "rev": "5b490eb18dc4adfce592af2d3a2f7d362056281b",
+        "rev": "c9e3051837f7fde308a9d6937fb5f9d3b4715334",
         "type": "github"
       },
       "original": {
         "owner": "turtton",
-        "ref": "v0.103.0-9-turtton.9",
+        "ref": "v0.103.0-9-turtton.10",
         "repo": "cargo",
         "type": "github"
       }
