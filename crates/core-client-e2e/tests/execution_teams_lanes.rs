@@ -1270,6 +1270,25 @@ impl Desktop {
         .await;
     }
 
+    /// The row of the Lanes tab titled `label`. Decisions, the dock's right column, may name the
+    /// same lane once its attention is read.
+    fn lane_row(&self, label: &str) -> Option<egui::Rect> {
+        let decisions = self
+            .harness
+            .query_by_label("Decisions tab")
+            .map_or(f32::INFINITY, |tab| tab.rect().left() - 30.0);
+        self.harness
+            .query_all_by_label(label)
+            .map(|node| node.rect())
+            .find(|rect| rect.left() < decisions)
+    }
+
+    async fn click_lane(&mut self, label: &str) {
+        self.drawn(|d| d.lane_row(label).is_some()).await;
+        self.press(|d| d.lane_row(label).expect("the lane's row").center())
+            .await;
+    }
+
     async fn click_button(&mut self, label: &str) {
         self.press(|d| {
             d.harness
@@ -1750,7 +1769,7 @@ async fn lane_operations_on_the_screen_reach_the_ledger_and_survive_a_thread_swi
 
     // The operator stops the lead: the open lane shows its notices held, and the refusal of a
     // resume while the stop stands comes back to the screen. Continuing frees them.
-    desktop.click(OBJECTIVE).await;
+    desktop.click_lane(OBJECTIVE).await;
     desktop.until(|d| d.shows_part("Questions → ")).await;
     world
         .boot
@@ -2154,7 +2173,7 @@ async fn pending_lane_attention_read_and_shown_leaves_the_provider_input_and_sav
     desktop.until(|d| d.shows(OBJECTIVE)).await;
     // The lead is stopped, so a report is held and the roots stay idle (a static fixture: no
     // delivery is scheduled that could add a request of its own).
-    desktop.click(OBJECTIVE).await;
+    desktop.click_lane(OBJECTIVE).await;
     desktop.until(|d| d.shows_part("Questions → ")).await;
     world
         .boot
@@ -2235,14 +2254,14 @@ async fn pending_lane_attention_read_and_shown_leaves_the_provider_input_and_sav
         .await;
     desktop.select(LEAD);
     desktop.until(|d| d.shows(OBJECTIVE)).await;
-    desktop.click(OBJECTIVE).await;
+    desktop.click_lane(OBJECTIVE).await;
     desktop
         .until(|d| d.shows_part("Ready (awaiting close)"))
         .await;
     let mut second = world.restarted_desktop().await;
     second.select(LEAD);
     second.until(|d| d.shows(OBJECTIVE)).await;
-    second.click(OBJECTIVE).await;
+    second.click_lane(OBJECTIVE).await;
     second
         .until(|d| d.shows_part("Ready (awaiting close)"))
         .await;

@@ -769,7 +769,7 @@ async fn a_lane_card_shows_another_lanes_picture_and_opens_only_the_selected_thr
     // Tall enough for the opened lane under the list in its half of the column.
     desktop.harness.set_size(egui::vec2(1024.0, 1600.0));
     desktop.drawn(|d| d.shows(OBJECTIVE)).await;
-    desktop.click(OBJECTIVE).await;
+    desktop.click_lane(OBJECTIVE).await;
     desktop
         .drawn(|d| d.shows("Preview of shot.png") && d.shows("page.html"))
         .await;

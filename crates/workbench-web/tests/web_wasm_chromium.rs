@@ -2676,10 +2676,16 @@ async fn check_a_leads_decisions(points: &decisions::LeadPoints) {
     until_painted_replies(&page, &[("lane", 1)]).await;
     save(&page, &format!("decisions-evidence-{width}x{height}.png")).await;
 
-    for point in [points.lead_row, points.option, points.send] {
-        next_frame(&page).await;
-        tap(&page, point.0, point.1).await;
-    }
+    next_frame(&page).await;
+    tap(&page, points.lead_row.0, points.lead_row.1).await;
+    next_frame(&page).await;
+    save(&page, &format!("decisions-question-{width}x{height}.png")).await;
+    tap(&page, points.option.0, points.option.1).await;
+    next_frame(&page).await;
+    save(&page, &format!("decisions-answer-{width}x{height}.png")).await;
+    tap(&page, points.send.0, points.send.1).await;
+    next_frame(&page).await;
+    save(&page, &format!("decisions-sent-{width}x{height}.png")).await;
     fixture
         .until_http("the lead's question is answered", |http| {
             !posted_commands(http).is_empty()
