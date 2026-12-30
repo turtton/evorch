@@ -150,8 +150,18 @@ impl Inner {
             save.provider = super::with_empty_account_named(save.provider, &name);
         }
         self.check_rename_keeps_the_sign_in(&save).await?;
-        if let Some(login_id) = &sign_in {
-            self.check_sign_in(&save, login_id).await?;
+        let checked = match &sign_in {
+            Some(login_id) => Some(self.check_sign_in(&save, login_id).await?),
+            None => None,
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.after_check_sign_in.lock().unwrap().take() {
+            hook();
+        }
+        // Where the core picked the account of the sign-in, the provider names that one,
+        // whatever the form held.
+        if let Some(account) = checked.as_ref().and_then(|c| c.account.as_deref()) {
+            save.provider = super::with_codex_account(save.provider, account);
         }
         let saved = if save.api_key.is_some() || save.management_key.is_some() {
             self.save_provider_with_keys(save).await?
@@ -166,8 +176,8 @@ impl Inner {
             .await?
             .map_err(Failure::from)?
         };
-        let message = match &sign_in {
-            Some(login_id) => self.keep_sign_in(login_id, &name).await,
+        let message = match sign_in.as_ref().zip(checked) {
+            Some((login_id, checked)) => self.keep_sign_in(login_id, &name, checked).await,
             None => None,
         };
         Ok((expected, saved, message))

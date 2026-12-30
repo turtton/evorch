@@ -529,7 +529,7 @@ impl StartLogin {
         if !draft.is_draft_sign_in_kind() {
             return Err(ValidationError::OutOfRange {
                 field: "draft",
-                reason: "only a Claude subscription provider can be signed in before it is saved",
+                reason: "only a Claude subscription or Codex provider can be signed in before it is saved",
             });
         }
         Ok(())

@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use sandbox::CredentialStore;
 use workbench_protocol::{ids::OperationId, namespaces::auth::LoginMethod};
 
 use crate::areas::AreaTasks;
@@ -52,6 +53,16 @@ pub trait HeldSignIn: Send {
     /// # Errors
     /// Why not; the provider is then saved without a usable sign-in.
     fn commit(self: Box<Self>, name: &str) -> Result<(), KeepRefusal>;
+
+    /// The key and the store a kind that holds its credential itself is asked for models with.
+    fn draft_credential(&self) -> Option<(String, Arc<dyn CredentialStore>)> {
+        None
+    }
+
+    /// The keychain account a save of this sign-in writes, for a kind where the core picks it.
+    fn target_account(&self) -> Option<&str> {
+        None
+    }
 }
 
 struct Entry {
@@ -105,23 +116,52 @@ impl DraftSignIns {
             })
         };
         drop(displaced);
+        if !self.spawn_expiry(login_id.clone(), expires_at) {
+            self.discard(&login_id);
+            return false;
+        }
+        true
+    }
+
+    /// [`Self::hold`] for a login that orders its own cancel: the cancel mark is neither read nor
+    /// consumed. Returns whether the sign-in is kept, and the one it displaced, for the caller to
+    /// drop.
+    pub fn hold_unmarked(
+        self: &Arc<Self>,
+        login_id: OperationId,
+        held: Box<dyn HeldSignIn>,
+    ) -> (bool, Option<Box<dyn HeldSignIn>>) {
+        let expires_at = tokio::time::Instant::now() + self.lifetime;
+        let displaced = self.lock().held.replace(Entry {
+            login_id: login_id.clone(),
+            held,
+            expires_at,
+        });
+        let kept = self.spawn_expiry(login_id.clone(), expires_at);
+        if !kept {
+            self.discard_if_held(&login_id);
+        }
+        (kept, displaced.map(|entry| entry.held))
+    }
+
+    /// Drops the sign-in `login_id` when its time is up or the host stops. `false` when that
+    /// cannot be arranged.
+    fn spawn_expiry(
+        self: &Arc<Self>,
+        login_id: OperationId,
+        expires_at: tokio::time::Instant,
+    ) -> bool {
         let keeper = Arc::clone(self);
-        let timer_id = login_id.clone();
-        let spawned = self
-            .tasks
+        self.tasks
             .spawn("draft-sign-in-expiry", move |mut stop| async move {
                 tokio::select! {
                     () = tokio::time::sleep_until(expires_at) => {}
                     () = stop.stopped() => {}
                 }
-                keeper.discard_if_held(&timer_id);
+                keeper.discard_if_held(&login_id);
                 Ok(())
-            });
-        if spawned.is_err() {
-            self.discard(&login_id);
-            return false;
-        }
-        true
+            })
+            .is_ok()
     }
 
     fn expired(entry: &Entry) -> bool {
@@ -167,6 +207,26 @@ impl DraftSignIns {
             return (!Self::expired(&entry)).then_some(entry.held);
         }
         None
+    }
+
+    /// [`Self::take`], only when `fits` accepts what is held: otherwise it stays.
+    pub fn take_if(
+        &self,
+        login_id: &OperationId,
+        fits: impl FnOnce(&dyn HeldSignIn) -> bool,
+    ) -> Option<Box<dyn HeldSignIn>> {
+        let mut state = self.lock();
+        let entry = state
+            .held
+            .as_ref()
+            .filter(|entry| entry.login_id == *login_id)?;
+        let expired = Self::expired(entry);
+        if !expired && !fits(entry.held.as_ref()) {
+            return None;
+        }
+        let entry = state.held.take()?;
+        drop(state);
+        (!expired).then_some(entry.held)
     }
 
     /// Drops the held sign-in `login_id`, and if none is held yet makes the one that is about to
@@ -285,6 +345,44 @@ mod tests {
         assert!(drafts.models(&id("login-1")).is_none());
         assert!(drafts.take(&id("login-1")).is_none());
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(!drafts.is_held());
+    }
+
+    // Given: a Claude sign-in cancelled while it was being finished
+    // When: a sign-in that orders its own cancel is kept, then the cancelled one arrives
+    // Then: the mark is still there for it, and what was displaced is the caller's to drop
+    #[tokio::test(start_paused = true)]
+    async fn an_unmarked_hold_leaves_the_cancel_mark_and_gives_back_what_it_displaced() {
+        let (drafts, dropped) = (drafts(), Arc::new(AtomicUsize::new(0)));
+        assert!(drafts.hold(id("claude-1"), fake(&dropped)));
+        drafts.discard(&id("claude-2"));
+
+        let (kept, displaced) = drafts.hold_unmarked(id("codex-1"), fake(&dropped));
+        assert!(kept);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        drop(displaced);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+        assert!(!drafts.hold(id("claude-2"), fake(&dropped)));
+        assert!(drafts.models(&id("codex-1")).is_some());
+    }
+
+    // Given: a kept sign-in
+    // When: taken only if it fits
+    // Then: one that does not fit stays, one that does is taken, an expired one is neither
+    #[tokio::test(start_paused = true)]
+    async fn a_conditional_take_leaves_what_does_not_fit() {
+        let (drafts, dropped) = (drafts(), Arc::new(AtomicUsize::new(0)));
+        assert!(drafts.hold(id("login-1"), fake(&dropped)));
+        assert!(drafts.take_if(&id("login-1"), |_| false).is_none());
+        assert!(drafts.take_if(&id("login-2"), |_| true).is_none());
+        assert!(drafts.is_held());
+        assert!(drafts.take_if(&id("login-1"), |_| true).is_some());
+        assert!(!drafts.is_held());
+
+        assert!(drafts.hold(id("login-3"), fake(&dropped)));
+        tokio::time::advance(DRAFT_LIFETIME).await;
+        assert!(drafts.take_if(&id("login-3"), |_| true).is_none());
         assert!(!drafts.is_held());
     }
 

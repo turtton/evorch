@@ -826,16 +826,22 @@ impl ProviderInput {
         )
     }
 
-    /// Whether a sign-in can be made for this input before it is saved (an Add form), and kept
-    /// for `save_provider`. Only a Claude subscription provider, so far.
-    pub const fn is_draft_sign_in_kind(&self) -> bool {
-        matches!(
-            self,
+    /// The sign-in that can be made for this input before it is saved (an Add form) and kept for
+    /// `save_provider`: a Claude subscription provider or a Codex provider.
+    pub const fn draft_sign_in_method(&self) -> Option<super::auth::LoginMethod> {
+        match self {
             Self::Subscription {
                 kind: SubscriptionKind::AnthropicSubscription,
                 ..
-            }
-        )
+            } => Some(super::auth::LoginMethod::ClaudeAgentSdk),
+            Self::Codex { .. } => Some(super::auth::LoginMethod::Codex),
+            _ => None,
+        }
+    }
+
+    /// Whether [`Self::draft_sign_in_method`] names a sign-in.
+    pub const fn is_draft_sign_in_kind(&self) -> bool {
+        self.draft_sign_in_method().is_some()
     }
 
     /// `auto_account`: the keychain account may be empty, for the core to pick one when a key
@@ -917,7 +923,9 @@ impl ProviderInput {
             }
         };
         check_line("name", name, MAX_NAME_BYTES, false)?;
-        check_line("base_url", base_url, MAX_VALUE_BYTES, false)?;
+        // A Codex provider always goes to its fixed endpoint: its address may be empty.
+        let address_optional = matches!(self, Self::Codex { .. });
+        check_line("base_url", base_url, MAX_VALUE_BYTES, address_optional)?;
         check_line("default_model", default_model, MAX_NAME_BYTES, true)?;
         check_count("models", models.len(), MAX_MODELS)?;
         for model in models {
@@ -961,9 +969,11 @@ pub struct SaveProvider {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management_key: Option<super::auth::SecretValue>,
     /// The sign-in of the form, kept by `start_login` with a `draft`: it becomes this provider's
-    /// (the managed profile is bound to the account the sign-in showed) in the same save. Only
-    /// for a new provider of a kind that [`ProviderInput::is_draft_sign_in_kind`] names, and
-    /// not together with a key. The keychain account may be empty: the core writes the name.
+    /// in the same save. Only for a new provider of a kind that
+    /// [`ProviderInput::is_draft_sign_in_kind`] names, and not together with a key. For a Claude
+    /// subscription provider the managed profile is bound to the account the sign-in showed, and
+    /// the keychain account may be empty: the core writes the name. For a Codex provider the core
+    /// writes the sign-in under a keychain account of its own, which replaces the given one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<OperationId>,
 }
