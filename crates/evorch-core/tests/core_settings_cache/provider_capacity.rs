@@ -185,17 +185,27 @@ impl Setup {
         cache::through(&mut self.harness.receiver, run, AgentRunPhase::Waiting).await;
     }
 
-    async fn completions(&mut self, expected: usize) -> Vec<event_bus::Event> {
-        let mut completions = Vec::new();
-        while completions.len() < expected {
-            let event = self.provider_events.recv().await.unwrap();
-            if matches!(
-                event.kind,
-                EventKind::Provider(event_bus::ProviderEvent::RequestCompleted { .. })
-            ) {
-                completions.push(event);
-            }
-        }
+    fn completions(&mut self, expected: usize) -> Vec<event_bus::Event> {
+        // `turn_done` observes the completed turn before this snapshot. Count all completion
+        // events independently of run ID, so a bad run ID reaches the assertion below rather
+        // than stalling an event-drain condition. The snapshot also fails immediately if one is
+        // missing instead of waiting forever.
+        let (events, lagged) = self.provider_events.drain_pending_snapshot_counting_lag();
+        assert_eq!(lagged, 0, "provider event receiver lagged");
+        let completions: Vec<_> = events
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    EventKind::Provider(event_bus::ProviderEvent::RequestCompleted { .. })
+                )
+            })
+            .collect();
+        assert_eq!(
+            completions.len(),
+            expected,
+            "every recorded provider request must have one RequestCompleted event"
+        );
         completions
     }
 
@@ -346,13 +356,21 @@ async fn a_follow_up_that_waits_for_its_slot_keeps_the_sent_prefix_and_the_cache
         );
     }
     assert_eq!(tool_results(&requests[5]).len(), 3);
-    for request in &requests[1..] {
-        assert_eq!(
-            request["metadata"], requests[0]["metadata"],
-            "session identity"
-        );
-    }
-    let completions = setup.completions(6).await;
+    let completions = setup.completions(6);
+    let completion_run_ids: Vec<_> = completions
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(event_bus::ProviderEvent::RequestCompleted { run_id, .. }) => {
+                Some(run_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completion_run_ids,
+        vec![Some(run.to_string()); 6],
+        "every provider request in this session must complete under its run ID"
+    );
     cache::assert_usage_reuse(&completions, 6);
     assert_eq!(setup.capacity.in_use("fixture"), 0);
     setup.provider.assert_drained();
@@ -492,7 +510,7 @@ async fn a_new_run_that_starts_on_the_next_member_sends_that_members_input_and_k
             .iter()
             .all(|request| tool_names(request) == tool_names(chosen))
     );
-    let completions = setup.completions(5).await;
+    let completions = setup.completions(5);
     let run_id = run.to_string();
     let of_run: Vec<_> = completions
         .into_iter()
