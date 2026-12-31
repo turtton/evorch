@@ -1,8 +1,7 @@
-//! Desktop feature of the `lanes` area: the lanes the selected thread leads,
-//! one lane opened for its detail, and the human operations on a lane: set its
-//! policy, detach it, reattach it, deliver again the notices held for its
-//! lead, and end it by a person's decision (close it as done, unverified, or
-//! discard it; see `close`).
+//! Desktop feature of the `lanes` area: the board of the lanes the selected thread leads
+//! (see `board_view`), and the human operations on a lane: set its policy, detach it,
+//! reattach it, deliver again the notices held for its lead, and end it by a person's
+//! decision (close it as done, unverified, or discard it; see `close`).
 //!
 //! The lane ledger is the truth. Lists and details are read from the core; an
 //! event only names a lane that changed and the reads are repeated, so a late
@@ -19,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 mod board;
+mod board_view;
 mod card;
 mod close;
 mod details;
@@ -33,24 +33,15 @@ pub use card::{CardChoice, CardPlace, LaneCardView, LaneRefs, lane_body};
 pub use details::{DetailHolder, DetailView};
 pub use move_lane::{LaneObserved, management_refusal_text};
 
-use super::layout::{
-    ListWindow, Tail, TailAction, after_reserving, content_height, following, list_area,
-    list_height, list_of_height, list_tail, reveal_once, row_pitch,
-};
+use super::layout::ListWindow;
 use super::{
-    Availability, Feature, FeatureContext, FeatureError, FeatureId, FeatureReply, Navigation,
-    Visibility,
+    Availability, Feature, FeatureContext, FeatureError, FeatureId, FeatureReply, Visibility,
 };
 use crate::core_client::tool_activity::Clock;
 use crate::panes::lane_widgets::{
-    MEANING, STALE_NOTICE, already_closed_notice, closed_notice, not_recorded, policy_badge,
-    policy_word, report_unreadable_badge, status_badge,
+    STALE_NOTICE, already_closed_notice, closed_notice, not_recorded,
 };
-use crate::theme::icons;
-use crate::theme::text::{h3, medium, muted};
-use crate::theme::tokens::{ROW_DENSE, SP_1, palette};
-use crate::theme::widgets::{accessible, empty_state, ghost, icon_text, soft_frame, surface_frame};
-use egui::{Align, Layout};
+use crate::theme::widgets::empty_state;
 use workbench_protocol::{
     commands::{Command, CommandResult},
     conversation::ConversationEvent,
@@ -62,16 +53,12 @@ use workbench_protocol::{
     lane_management::{
         LaneCloseRecordKind, LaneFamilyRevision, LaneManagementAction, LaneManagementOperationId,
         LaneManagementPolicy, LaneManagementRequest, LaneManagementState, ManageLane,
-        ManagedLanePolicy,
     },
     namespaces::{
         ExecutionEvent, ExecutionQuery, ExecutionReply, LanesCommand, LanesEvent, LanesQuery,
         LanesReply, LanesResult, QuestionsEvent,
         execution::{RunDetailsQuery, RunScope},
-        lanes::{
-            LaneDetail, LaneStartState, LaneSummary, ListLanes, ResumeLaneDeliveries,
-            UnreadableLanes,
-        },
+        lanes::{LaneDetail, LaneSummary, ListLanes, ResumeLaneDeliveries, UnreadableLanes},
         pull_requests::PullRequestsEvent,
     },
     queries::{PageRequest, Query, QueryReply},
@@ -88,9 +75,6 @@ enum Pending {
     List {
         thread: ThreadId,
         append: bool,
-    },
-    Detail {
-        lane: LaneId,
     },
     /// The lead's root runs, for the tab (`card: false`) or the lane card.
     LeadRoot {
@@ -375,8 +359,8 @@ pub struct LanesFeature {
     /// The lane details held open (see [`details`]).
     details: details::Details,
     clock: Clock,
-    opened: Option<LaneId>,
-    detail: Option<LaneDetail>,
+    /// What this window keeps of the board it draws.
+    view: board_view::BoardUi,
     /// The tab lead's latest root run, as the core last listed it.
     lead_root: LeadRoot,
     /// Lanes opened from this thread that no lead manages now, as the core lists them. A
@@ -405,18 +389,15 @@ pub struct LanesFeature {
     status: String,
     list_stale: bool,
     detached_stale: bool,
-    detail_stale: bool,
     more_requested: bool,
     detached_more_requested: bool,
-    /// How many of the lanes held each list shows, and why the last read of each failed.
-    managed_window: ListWindow,
-    /// Counts the lanes the person opened, so that each opening scrolls its detail into view once.
-    reveal_serial: u64,
+    /// How many of the detached lanes held the fold shows.
     detached_window: ListWindow,
+    /// Why the last read of each list failed.
     list_failure: Option<String>,
     detached_failure: Option<String>,
-    /// The lanes the core named as unreadable in its last reply of each list (#2002): absent
-    /// when every lane read, so a later clean reply removes the line.
+    /// The lanes the core named as unreadable in the pages of each list read since its first
+    /// page (#2002): absent when every lane read, so a later clean refresh removes the line.
     list_unreadable: Option<UnreadableLanes>,
     detached_unreadable: Option<UnreadableLanes>,
     /// Every lane the core listed or announced, by its thread.
@@ -554,15 +535,13 @@ impl LanesFeature {
         self.thread = thread;
         self.lanes.clear();
         self.next_cursor = None;
-        self.opened = None;
-        self.detail = None;
+        self.view.follow_thread();
         self.lead_root = LeadRoot::default();
         self.lead_root.follow(self.thread.clone());
         self.detached.clear();
         self.detached_next = None;
         self.detached_pages = 0;
         self.detached_target_pages = 0;
-        self.managed_window.reset();
         self.detached_window.reset();
         self.list_failure = None;
         self.detached_failure = None;
@@ -765,7 +744,7 @@ impl LanesFeature {
     fn refresh_after_command(&mut self) {
         self.list_stale = true;
         self.detached_stale = true;
-        self.detail_stale = self.opened.is_some();
+        self.details.refresh_all();
         self.lead_root.invalidate();
     }
 
@@ -1078,13 +1057,6 @@ impl LanesFeature {
                 ctx.query(tag, list_query(thread.clone(), true, cursor));
             }
         }
-        if self.detail_stale {
-            self.detail_stale = false;
-            if let Some(lane) = self.opened.clone() {
-                let tag = self.tag(Pending::Detail { lane: lane.clone() });
-                ctx.query(tag, Query::Lanes(LanesQuery::GetLane { lane_id: lane }));
-            }
-        }
         if let Some((lead, cursor)) = self.lead_root.due() {
             let tag = self.tag(Pending::LeadRoot {
                 thread: lead.clone(),
@@ -1150,248 +1122,6 @@ impl LanesFeature {
             },
             state.family_revision,
         );
-    }
-
-    fn draw_detached_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &mut FeatureContext<'_>,
-        detached: LaneSummary,
-    ) {
-        let lane = detached.lane_id;
-        ui.push_id(("detached", lane.as_str()), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Detached: {}", detached.objective_preview));
-                if detached.latest_report_unreadable {
-                    report_unreadable_badge(ui);
-                }
-                if self.reattach.is_none()
-                    && ui
-                        .add(ghost("Reattach"))
-                        .on_hover_text("Make this thread the lane's lead again")
-                        .clicked()
-                {
-                    self.move_notice = None;
-                    self.reattach = Some(Reattach {
-                        lane: lane.clone(),
-                        state: None,
-                        name: detached.objective_preview.clone(),
-                    });
-                    let tag = self.tag(Pending::Management { lane: lane.clone() });
-                    ctx.query(
-                        tag,
-                        Query::Lanes(LanesQuery::GetLaneManagement {
-                            lane_id: lane.clone(),
-                        }),
-                    );
-                    self.lead_root.root = None;
-                    self.lead_root.invalidate();
-                }
-            });
-        });
-    }
-
-    fn draw_lane_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &mut FeatureContext<'_>,
-        lane: &LaneSummary,
-    ) {
-        ui.push_id(lane.lane_id.as_str(), |ui| {
-            soft_frame(palette().SURFACE).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let managed = lane.policy != LaneManagementPolicy::Detached;
-                let mut opened = false;
-                let mut detach = false;
-                let mut close_choice = None;
-                // The three actions keep the right edge; a long objective wraps in the
-                // space they leave instead of pushing them out of the row.
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                        if managed {
-                            if action_icon(
-                                ui,
-                                icons::X_CIRCLE,
-                                CloseChoice::Discard.menu_label(),
-                                &format!("{} — {MEANING}", CloseChoice::Discard.menu_label()),
-                            )
-                            .clicked()
-                            {
-                                close_choice = Some(CloseChoice::Discard);
-                            }
-                            if action_icon(
-                                ui,
-                                icons::CHECK_CIRCLE,
-                                CloseChoice::Complete.menu_label(),
-                                &format!("{} — {MEANING}", CloseChoice::Complete.menu_label()),
-                            )
-                            .clicked()
-                            {
-                                close_choice = Some(CloseChoice::Complete);
-                            }
-                            detach =
-                                action_icon(ui, icons::LINK_BREAK, "Detach lane", "Detach lane")
-                                    .clicked();
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                            opened = ui.add(ghost(medium(&lane.objective_preview))).clicked();
-                        });
-                    });
-                });
-                if opened {
-                    self.opened = Some(lane.lane_id.clone());
-                    self.reveal_serial += 1;
-                    self.detail = None;
-                    self.detail_stale = true;
-                }
-                if detach {
-                    self.manage(
-                        ctx,
-                        Pending::Command("Detach lane"),
-                        &lane.lane_id,
-                        lane.management_revision,
-                        LaneManagementAction::Detach,
-                        None,
-                    );
-                }
-                if let Some(choice) = close_choice {
-                    self.open_close(lane.lane_id.clone(), choice, lane.objective_preview.clone());
-                }
-                // The badges keep their text on one line: a narrow tab moves them to the
-                // next row instead of breaking a word into letters.
-                let mut set_policy = None;
-                ui.horizontal_wrapped(|ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    if managed {
-                        // The selection is the core's policy; a click only asks to change it.
-                        for (shown, name, target) in [
-                            (
-                                "All reports",
-                                "Report milestones (attached)",
-                                ManagedLanePolicy::Attached,
-                            ),
-                            (
-                                "Summary",
-                                "Report completion only (summary)",
-                                ManagedLanePolicy::Summary,
-                            ),
-                        ] {
-                            let selected = policy_is(lane.policy, target);
-                            if policy_choice(ui, shown, name, selected).clicked() && !selected {
-                                set_policy = Some(target);
-                            }
-                        }
-                    } else {
-                        policy_badge(ui, policy_word(lane.policy));
-                    }
-                    ui.label(muted(start_label(lane.start)));
-                    if let Some(status) = lane.latest_report_status {
-                        status_badge(ui, status);
-                    } else if lane.latest_report_unreadable {
-                        report_unreadable_badge(ui);
-                    }
-                    if let Some(current) = &lane.current_close {
-                        close::badge(ui, current);
-                    }
-                });
-                if let Some(policy) = set_policy {
-                    self.manage(
-                        ctx,
-                        Pending::Command("Lane policy"),
-                        &lane.lane_id,
-                        lane.management_revision,
-                        LaneManagementAction::SetPolicy { policy },
-                        None,
-                    );
-                }
-            });
-        });
-    }
-
-    fn draw_detail(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        let Some(detail) = self.detail.clone() else {
-            return;
-        };
-        let Some(lead) = self.thread.clone() else {
-            return;
-        };
-        let project = ctx
-            .cache()
-            .threads
-            .get(detail.summary.thread_id.as_str())
-            .map(|thread| thread.project.clone());
-        let root = self
-            .lead_root
-            .root
-            .clone()
-            .filter(|_| detail.summary.lead_thread_id.as_ref() == Some(&lead));
-        let mut choice = None;
-        let mut open = false;
-        let mut asked = Vec::new();
-        let lead_project = ctx
-            .cache()
-            .threads
-            .get(lead.as_str())
-            .map(|thread| thread.project.clone());
-        let top = ui.cursor().min;
-        reveal_once(
-            ui,
-            "lanes-detail",
-            self.reveal_serial,
-            egui::Rect::from_min_size(top, egui::vec2(1.0, ui.spacing().interact_size.y)),
-        );
-        surface_frame(palette().SURFACE_RAISED).show(ui, |ui| {
-            let objective = detail.summary.objective_preview.trim();
-            ui.add(
-                egui::Label::new(h3(if objective.is_empty() {
-                    "Lane"
-                } else {
-                    objective
-                }))
-                .sense(egui::Sense::hover()),
-            )
-            .on_hover_text(format!(
-                "{} · management revision {} · brief revision {} · generation {}",
-                detail.summary.lane_id.as_str(),
-                detail.summary.management_revision.0,
-                detail.summary.brief_revision.0,
-                detail.summary.generation.0
-            ));
-            let view = LaneCardView {
-                lead: &lead,
-                summary: &detail.summary,
-                detail: Some(&detail),
-                can_resume: root.is_some(),
-                status: "",
-            };
-            let refs = LaneRefs {
-                cache: ctx.cache(),
-                selected: lead_project.as_ref().map(|project| (project, &lead)),
-                asked: &mut asked,
-            };
-            choice = lane_body(ui, &view, CardPlace::LanesTab, refs);
-            open = project.is_some() && ui.add(ghost("Open lane")).clicked();
-        });
-        ctx.card_candidates(asked);
-        if let (Some(CardChoice::ResumeNotifications), Some(root)) = (choice, root) {
-            self.command(
-                ctx,
-                "Resume notifications",
-                Command::Lanes(LanesCommand::ResumeLaneDeliveries(ResumeLaneDeliveries {
-                    lane_id: detail.summary.lane_id.clone(),
-                    expected_management_revision: detail.summary.management_revision,
-                    lead_thread_id: lead,
-                    expected_lead_root_run_id: root,
-                })),
-            );
-        }
-        if let (true, Some(project)) = (open, project) {
-            ctx.navigate(Navigation::SelectThread {
-                project,
-                thread: detail.summary.thread_id.clone(),
-            });
-        }
     }
 
     fn remember(&mut self, lanes: &[LaneSummary]) {
@@ -1548,41 +1278,6 @@ fn roots_query(thread: ThreadId, cursor: Option<PageCursor>) -> Query {
             ..PageRequest::default()
         },
     }))
-}
-
-/// An icon-only row action named `label` for assistive technology, with `hover` as its tooltip.
-fn action_icon(ui: &mut egui::Ui, icon: &str, label: &str, hover: &str) -> egui::Response {
-    let side = ROW_DENSE - SP_1;
-    let response = ui.add(ghost(icon_text(icon)).min_size(egui::vec2(side, side)));
-    accessible(&response, label);
-    response.on_hover_text(hover)
-}
-
-/// One side of the report-policy choice: `shown` is painted, `name` is what assistive
-/// technology reads, together with whether it is the selected one.
-fn policy_choice(ui: &mut egui::Ui, shown: &str, name: &str, selected: bool) -> egui::Response {
-    let response = ui.add(egui::Button::selectable(selected, shown));
-    let enabled = response.enabled();
-    response
-        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, name));
-    response.on_hover_text("Who receives this lane's reports")
-}
-
-fn policy_is(policy: LaneManagementPolicy, target: ManagedLanePolicy) -> bool {
-    matches!(
-        (policy, target),
-        (LaneManagementPolicy::Attached, ManagedLanePolicy::Attached)
-            | (LaneManagementPolicy::Summary, ManagedLanePolicy::Summary)
-    )
-}
-
-fn start_label(start: LaneStartState) -> &'static str {
-    match start {
-        LaneStartState::NotStarted => "not started",
-        LaneStartState::StartBlocked => "start blocked",
-        LaneStartState::OperatorStopped => "stopped (can resume)",
-        LaneStartState::Started => "started",
-    }
 }
 
 fn failure(label: &str, error: &FeatureError) -> String {
@@ -1862,7 +1557,7 @@ impl LanesFeature {
                     self.managed_pages = 1;
                 }
                 self.next_cursor = page.next_cursor;
-                self.list_unreadable = page.unreadable_lanes;
+                note_unreadable(&mut self.list_unreadable, page.unreadable_lanes, append);
                 self.board_list_applied(!append, rows);
                 // Pages loaded before a refresh are read again, one at a time.
                 if self.managed_pages < self.managed_target_pages && self.next_cursor.is_some() {
@@ -1891,19 +1586,11 @@ impl LanesFeature {
                     self.detached_pages = 1;
                 }
                 self.detached_next = page.next_cursor;
-                self.detached_unreadable = page.unreadable_lanes;
+                note_unreadable(&mut self.detached_unreadable, page.unreadable_lanes, append);
                 // Pages the user had loaded before a refresh are read again, one at a time.
                 if self.detached_pages < self.detached_target_pages && self.detached_next.is_some()
                 {
                     self.detached_more_requested = true;
-                }
-            }
-            (
-                Pending::Detail { lane },
-                FeatureReply::Query(Ok(QueryReply::Lanes(LanesReply::Lane(detail)))),
-            ) => {
-                if self.opened.as_ref() == Some(&lane) {
-                    self.detail = Some(*detail);
                 }
             }
             (
@@ -1970,14 +1657,12 @@ impl Feature for LanesFeature {
         self.forget_reads();
         self.lanes.clear();
         self.next_cursor = None;
-        self.detail = None;
         self.lead_root = LeadRoot::default();
         self.lead_root.follow(self.thread.clone());
         self.detached.clear();
         self.detached_next = None;
         self.detached_pages = 0;
         self.detached_target_pages = 0;
-        self.managed_window.reset();
         self.detached_window.reset();
         self.list_failure = None;
         self.detached_failure = None;
@@ -1987,7 +1672,6 @@ impl Feature for LanesFeature {
         self.detached_more_requested = false;
         self.list_stale = self.thread.is_some();
         self.detached_stale = self.thread.is_some();
-        self.detail_stale = self.opened.is_some();
         self.directory.clear();
         self.missing.clear();
         self.unreadable.clear();
@@ -2069,9 +1753,6 @@ impl Feature for LanesFeature {
         // A detached lane has no lead: it is told apart only by asking the core again.
         if self.thread.is_some() && (ours || lane.lead_thread_id.is_none()) {
             self.detached_stale = true;
-        }
-        if self.opened.as_ref() == Some(&lane.lane_id) {
-            self.detail_stale = true;
         }
         if let Some(dialog) = &mut self.close
             && dialog.lane == lane.lane_id
@@ -2161,124 +1842,33 @@ impl Feature for LanesFeature {
                 "Select a lead thread to see the lanes it manages.",
                 None,
             );
-            self.draw_close(ui, ctx);
-            self.draw_move_dialog(ui, ctx);
-            return;
-        }
-        if !self.status.is_empty() {
-            ui.label(&self.status);
-        }
-        for (warning, what) in [
-            (&self.list_unreadable, "lanes"),
-            (&self.detached_unreadable, "detached lanes"),
-        ] {
-            if let Some(warning) = warning {
-                ui.label(
-                    egui::RichText::new(unreadable_line(what, warning)).color(palette().WARNING_FG),
-                );
-            }
-        }
-        // A failed first read says why in the status above; the list has no end to hold the
-        // button that reads it again, so it is here, and no empty-list claim is made.
-        if self.lanes.is_empty() {
-            if self.list_failure.is_some() {
-                if ui.button("Retry loading lanes").clicked() {
-                    self.list_failure = None;
-                    self.list_stale = true;
-                }
-            } else if self.list_unreadable.is_none() {
-                ui.label(muted("This thread manages no lanes."));
-            }
-        }
-        if self.detached.is_empty()
-            && self.detached_failure.is_some()
-            && ui.button("Retry loading detached lanes").clicked()
-        {
-            self.detached_failure = None;
-            self.detached_stale = true;
-        }
-        let detail_here = self.detail.is_some();
-        let follows: &[&str] = if detail_here { &["lanes-detail"] } else { &[] };
-        // Each list scrolls in its own area, which takes what the pane has left once the
-        // detail below it has its own height. Two lists share that: the shorter one keeps
-        // what it needs, up to half, and the other takes the rest.
-        if !self.lanes.is_empty() {
-            let mut height = list_height(ui, follows);
-            if !self.detached.is_empty() {
-                let wanted = content_height(ui, "lanes-detached").unwrap_or(f32::INFINITY);
-                let reserved = wanted.min(height / 2.0) + ui.spacing().item_spacing.y;
-                height = after_reserving(height, reserved);
-            }
-            let pitch = row_pitch(ui, 3);
-            let mut window = std::mem::take(&mut self.managed_window);
-            let shown = window.visible(self.lanes.len(), pitch);
-            let list_failure = self.list_failure.clone();
-            let tail = Tail {
-                unshown: shown < self.lanes.len(),
-                more: self.next_cursor.is_some() && self.list_failure.is_none(),
-                reading: self.list_reading(),
-                failure: list_failure.as_deref(),
-                finished: true,
-                end_note: None,
-                retry: "Retry loading lanes",
-            };
-            let mut action = TailAction::None;
-            let lanes = self.lanes[..shown].to_vec();
-            list_of_height(ui, "lanes-managed", height, Some(&mut window), |ui| {
-                for lane in &lanes {
-                    self.draw_lane_row(ui, ctx, lane);
-                }
-                action = list_tail(ui, &tail);
-            });
-            match action {
-                TailAction::Reveal => window.reveal(pitch),
-                TailAction::Next => self.more_requested = true,
-                TailAction::Retry => {
-                    self.list_failure = None;
-                    self.list_stale = true;
-                }
-                TailAction::None => {}
-            }
-            self.managed_window = window;
-        }
-        if !self.detached.is_empty() {
-            let pitch = row_pitch(ui, 1);
-            let mut window = std::mem::take(&mut self.detached_window);
-            let shown = window.visible(self.detached.len(), pitch);
-            let detached_failure = self.detached_failure.clone();
-            let tail = Tail {
-                unshown: shown < self.detached.len(),
-                more: self.detached_next.is_some() && self.detached_failure.is_none(),
-                reading: self.detached_reading(),
-                failure: detached_failure.as_deref(),
-                finished: true,
-                end_note: None,
-                retry: "Retry loading detached lanes",
-            };
-            let mut action = TailAction::None;
-            let detached = self.detached[..shown].to_vec();
-            list_area(ui, "lanes-detached", follows, Some(&mut window), |ui| {
-                for lane in detached {
-                    self.draw_detached_row(ui, ctx, lane);
-                }
-                action = list_tail(ui, &tail);
-            });
-            match action {
-                TailAction::Reveal => window.reveal(pitch),
-                TailAction::Next => self.detached_more_requested = true,
-                TailAction::Retry => {
-                    self.detached_failure = None;
-                    self.detached_stale = true;
-                }
-                TailAction::None => {}
-            }
-            self.detached_window = window;
-        }
-        if detail_here {
-            following(ui, "lanes-detail", |ui| self.draw_detail(ui, ctx));
+        } else {
+            self.draw_board(ui, ctx);
         }
         self.draw_close(ui, ctx);
         self.draw_move_dialog(ui, ctx);
+    }
+}
+
+/// Merges what a page left out into what the pages before it did: every id once, and the
+/// largest count of the unnamed ones, never a sum. The first page of a list starts anew.
+fn note_unreadable(
+    held: &mut Option<UnreadableLanes>,
+    page: Option<UnreadableLanes>,
+    append: bool,
+) {
+    match (held.as_mut(), page) {
+        (_, page) if !append => *held = page,
+        (Some(held), Some(page)) => {
+            for lane in page.lane_ids {
+                if !held.lane_ids.contains(&lane) {
+                    held.lane_ids.push(lane);
+                }
+            }
+            held.omitted = held.omitted.max(page.omitted);
+        }
+        (None, page) => *held = page,
+        (Some(_), None) => {}
     }
 }
 

@@ -31,6 +31,8 @@ use crate::theme::widgets::{accessible, ghost};
 
 /// The most a chip's thumbnail takes, in logical points.
 pub(super) const CHIP_THUMB: egui::Vec2 = vec2(160.0, 90.0);
+/// The most a picture opened in place takes.
+const IN_PLACE_MAX: egui::Vec2 = vec2(960.0, 540.0);
 
 const PAGE: &str = "text/html";
 const PAGE_ELSEWHERE: &str = "Picture shown in its own conversation";
@@ -55,19 +57,21 @@ impl CardCandidate {
 
 /// One row for each of `refs`, then how many stored references could not be shown.
 /// `selected` is the conversation the window has selected: only its artifacts have Open and a
-/// picture of a page.
+/// picture of a page. With `in_place`, a press on an image opens it in its row, and it stays
+/// open while `in_place` names it.
 pub(super) fn report_refs(
     ui: &mut Ui,
     cache: &Cache,
     refs: &[ReportRefView],
     unreadable: u32,
     selected: Option<(&ProjectId, &ThreadId)>,
+    mut in_place: Option<&mut Vec<ArtifactRef>>,
     out: &mut Vec<CardCandidate>,
 ) {
     for (at, item) in refs.iter().enumerate() {
         ui.push_id(("report-ref", at), |ui| match &item.resolution {
             Some(RefResolution::Artifact { metadata }) => {
-                artifact(ui, cache, metadata, selected, out);
+                artifact(ui, cache, metadata, selected, in_place.as_deref_mut(), out);
             }
             Some(RefResolution::PullRequest { card }) => pull_request(ui, card),
             // A report reference never resolves to these; the wire refuses it.
@@ -176,7 +180,9 @@ fn question_ref(
     out: &mut Vec<CardCandidate>,
 ) {
     match &item.resolution {
-        RefResolution::Artifact { metadata } => artifact(ui, cache, metadata, selected, out),
+        RefResolution::Artifact { metadata } => {
+            artifact(ui, cache, metadata, selected, None, out);
+        }
         RefResolution::PullRequest { card } => pull_request(ui, card),
         RefResolution::LaneReport {
             lane_thread,
@@ -279,6 +285,7 @@ fn artifact(
     cache: &Cache,
     metadata: &ArtifactMetadata,
     selected: Option<(&ProjectId, &ThreadId)>,
+    in_place: Option<&mut Vec<ArtifactRef>>,
     out: &mut Vec<CardCandidate>,
 ) {
     // The Web's connection carries no data, so it has no picture of any kind.
@@ -310,7 +317,22 @@ fn artifact(
     }
     if MediaType::from_mime(&metadata.media_type).is_some() {
         let candidate = CardCandidate::Image(reference.clone());
-        thumbnail(ui, cache, metadata, candidate, out);
+        let shown = thumbnail(ui, cache, metadata, candidate, out);
+        let Some(open) = in_place else {
+            return;
+        };
+        if shown.is_some_and(|shown| shown.interact(Sense::click()).clicked()) {
+            match open.iter().position(|held| held == reference) {
+                Some(at) => {
+                    open.remove(at);
+                }
+                None => open.push(reference.clone()),
+            }
+            ui.ctx().request_repaint();
+        }
+        if open.contains(reference) {
+            picture_in_place(ui, cache, metadata, open, out);
+        }
     } else if page && own {
         let candidate = CardCandidate::Page(reference.clone());
         thumbnail(ui, cache, metadata, candidate, out);
@@ -319,20 +341,56 @@ fn artifact(
     }
 }
 
+/// The picture of an image at the width of its row, within [`IN_PLACE_MAX`]. It is the picture
+/// the chip already asks for: nothing else is read.
+fn picture_in_place(
+    ui: &mut Ui,
+    cache: &Cache,
+    metadata: &ArtifactMetadata,
+    open: &mut Vec<ArtifactRef>,
+    out: &mut Vec<CardCandidate>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add(Label::new(metadata.title.as_str()).wrap());
+        ui.label(muted(metadata.media_type.as_str()));
+        let close = ui.add(ghost("Close"));
+        accessible(&close, &format!("Close {}", metadata.title));
+        if close.clicked() {
+            open.retain(|held| held != &metadata.reference);
+            ui.ctx().request_repaint();
+        }
+    });
+    let CardView::Picture(texture) = cache.card_snapshots.view(ui.ctx(), &metadata.reference)
+    else {
+        return;
+    };
+    let natural = texture.resolution_vec2();
+    let width = ui.available_width().min(IN_PLACE_MAX.x);
+    let scale = (width / natural.x.max(1.0)).min(IN_PLACE_MAX.y / natural.y.max(1.0));
+    let (rect, response) = ui.allocate_exact_size(natural * scale, Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    out.push(CardCandidate::Image(metadata.reference.clone()));
+    paint_contained(ui, rect, &texture, Color32::WHITE);
+    let name = format!("{} shown in place", metadata.title);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &name));
+}
+
 /// A place of one size for every state of the picture, so that nothing moves when it arrives.
-/// Only a place in view asks for its picture.
+/// Only a place in view asks for its picture; its response is returned while it is.
 fn thumbnail(
     ui: &mut Ui,
     cache: &Cache,
     metadata: &ArtifactMetadata,
     candidate: CardCandidate,
     out: &mut Vec<CardCandidate>,
-) {
+) -> Option<egui::Response> {
     let width = ui.available_width().min(CHIP_THUMB.x);
     let size = vec2(width, width * CHIP_THUMB.y / CHIP_THUMB.x);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     if !ui.is_rect_visible(rect) {
-        return;
+        return None;
     }
     out.push(candidate);
     ui.painter()
@@ -360,6 +418,7 @@ fn thumbnail(
         Some(words) => format!("{words} ({})", metadata.title),
     };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &name));
+    Some(response)
 }
 
 fn media_icon(media_type: &str) -> &'static str {

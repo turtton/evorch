@@ -2628,6 +2628,10 @@ impl CoreClientScreen {
         if frame.open_discord_pane {
             effects.push(shell::Effect::Open(shell::CoreTab::Discord));
         }
+        effects.extend(frame.open_decision.take().map(shell::Effect::OpenDecision));
+        if frame.open_plan {
+            effects.push(shell::Effect::Open(shell::CoreTab::Plan));
+        }
         if !frame.lanes.is_empty()
             || !frame.pull_requests.is_empty()
             || !frame.report_problem.is_empty()
@@ -3228,11 +3232,9 @@ fn apply_effect(
             shell::Effect::Open(tab @ (shell::CoreTab::Diff | shell::CoreTab::Terminal)) => {
                 shell::open_local(dock, tab);
             }
-            shell::Effect::Open(shell::CoreTab::Discord) => shell::focus_beside(
-                dock,
-                shell::CoreTab::Discord,
-                shell::CoreTab::Feature(features::FeatureId::Lanes),
-            ),
+            shell::Effect::Open(shell::CoreTab::Discord) => {
+                shell::focus_beside(dock, shell::CoreTab::Discord, shell::CoreTab::Notifications)
+            }
             shell::Effect::Open(tab @ shell::CoreTab::File(_)) => shell::focus_beside(
                 dock,
                 tab,
@@ -3532,6 +3534,8 @@ mod navigation_tests {
             lanes: Vec::new(),
             pull_requests: Vec::new(),
             open_discord_pane: false,
+            open_decision: None,
+            open_plan: false,
             report_problem: Vec::new(),
             settings: Vec::new(),
             actions: vec![],

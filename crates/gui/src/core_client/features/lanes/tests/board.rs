@@ -7,7 +7,11 @@ use crate::core_client::features::{FeatureFrame, FeatureView, Features, Selectio
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use web_time::Instant;
-use workbench_protocol::namespaces::{ExecutionEvent, QuestionsEvent};
+use workbench_protocol::namespaces::{
+    ExecutionEvent, QuestionsEvent,
+    pull_requests::{PullRequestChange, PullRequestRef, PullRequestsEvent},
+};
+use workbench_protocol::wire::Sequence;
 
 /// A read the board asked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +52,16 @@ impl Sent {
             .find(|(_, read)| read == wanted)
             .unwrap_or_else(|| panic!("{wanted:?} was not asked for: {:?}", self.0))
             .0
+    }
+
+    fn without_details(&self) -> Sent {
+        Sent(
+            self.0
+                .iter()
+                .filter(|(_, read)| !matches!(read, Read::Detail(_)))
+                .cloned()
+                .collect(),
+        )
     }
 
     fn trees(&self) -> Vec<Read> {
@@ -415,7 +429,7 @@ fn the_header_is_the_leads_plan_and_each_row_is_its_lane_threads_progress() {
     rig.reply(sent.tag(&attention(None)), attention_reply(vec![], 0, None));
     assert_eq!(rig.shown().reads(), []);
     let view = rig.view();
-    let HeaderView::Plan { summary, stale } = view.header else {
+    let HeaderView::Plan { summary, stale, .. } = view.header else {
         panic!("{:?}", view.header);
     };
     assert!(!stale);
@@ -1611,4 +1625,148 @@ fn attention_counts_as_listed_only_from_the_first_page_of_the_lead() {
     rig.selection.thread = Some(thread_id("other"));
     rig.pass(false, true);
     assert!(!listed(&rig));
+}
+
+// ---- The lane details the board holds open ---------------------------------------------------
+
+impl Rig {
+    /// One pass in which the board is drawn with `lanes` expanded.
+    fn expanded(&mut self, lanes: &[&str]) -> Sent {
+        let lanes: Vec<LaneId> = lanes.iter().map(|lane| lane_id(lane)).collect();
+        self.feature.hold_details(DetailHolder::Board, &lanes);
+        self.pass(true, false)
+    }
+}
+
+/// The tags of the lane details `sent` asked for, with the lanes.
+fn details_of(sent: &Sent) -> Vec<(u64, String)> {
+    sent.0
+        .iter()
+        .filter_map(|(tag, read)| match read {
+            Read::Detail(lane) => Some((*tag, lane.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn pull_request_changed(thread: &str) -> UiEvent {
+    UiEvent::PullRequests(PullRequestsEvent::PullRequestChanged {
+        thread: thread_id(thread),
+        pull_request: PullRequestRef {
+            provider: "github".into(),
+            host: "github.com".into(),
+            repository: "o/r".into(),
+            number: 1,
+        },
+        change: PullRequestChange::FactsChanged,
+        link_revision: Revision(2),
+        transition_seq: Sequence(1),
+        notifications: Vec::new(),
+    })
+}
+
+// Given: the board over two lanes of the lead, one of them expanded
+// When: the lane changes, its thread's pull request changes and the tick passes, each more than
+//       once while a read is in flight
+// Then: the lane is read once on expanding and once after each batch of changes, and the other
+//       lane is never read
+#[test]
+fn an_expanded_lane_is_read_once_and_once_more_after_what_changed_it() {
+    let mut rig = loaded(&[("a", 1), ("b", 1)]);
+    let first = rig.expanded(&["a"]);
+    let [(tag, lane)] = &details_of(&first)[..] else {
+        panic!("one detail: {:?}", first.0);
+    };
+    assert_eq!(lane, "a");
+    assert_eq!(details_of(&rig.expanded(&["a"])), []);
+    rig.reply(*tag, detail_reply("a", 1, 1));
+    rig.answer(&first.without_details(), &[("a", 1), ("b", 1)]);
+    assert_eq!(details_of(&rig.expanded(&["a"])), []);
+
+    for change in [
+        pull_request_changed("thread-a"),
+        lane_event(row("a", 1)),
+        pull_request_changed("thread-a"),
+    ] {
+        rig.event(change);
+    }
+    let sent = rig.expanded(&["a"]);
+    let [(tag, _)] = details_of(&sent)[..] else {
+        panic!("one detail: {:?}", sent.0);
+    };
+    rig.reply(tag, detail_reply("a", 1, 2));
+    rig.answer(&sent.without_details(), &[("a", 1), ("b", 1)]);
+
+    rig.advance(BOARD_TICK);
+    let tick = rig.expanded(&["a"]);
+    assert_eq!(details_of(&tick).len(), 1, "{:?}", tick.0);
+}
+
+// Given: a detail read in flight for an expanded lane
+// When: the row is collapsed, the lead is switched, or the connection is reset, and the answer
+//       arrives afterwards
+// Then: nothing of it is kept
+#[test]
+fn a_late_detail_after_the_row_is_gone_is_not_kept() {
+    for leave in ["collapse", "switch", "reset"] {
+        let mut rig = loaded(&[("a", 1)]);
+        let first = rig.expanded(&["a"]);
+        let [(tag, _)] = details_of(&first)[..] else {
+            panic!("{leave}: {:?}", first.0);
+        };
+        match leave {
+            "collapse" => {
+                rig.expanded(&[]);
+            }
+            "switch" => {
+                rig.selection.thread = Some(thread_id("other"));
+                rig.shown();
+            }
+            _ => rig.feature.reset(),
+        }
+        rig.reply(tag, detail_reply("a", 1, 1));
+        assert!(
+            rig.feature
+                .detail(&lane_id("a"))
+                .is_none_or(|held| held.detail.is_none()),
+            "{leave}"
+        );
+    }
+}
+
+// Given: a lane the board has no row for
+// When: it is held as expanded
+// Then: nothing is asked about it
+#[test]
+fn a_lane_without_a_row_is_not_asked_about() {
+    let mut rig = loaded(&[("a", 1)]);
+    assert_eq!(details_of(&rig.expanded(&["gone"])), []);
+}
+
+// Given: the detail of an expanded lane being read
+// When: the lane reports again at the same management revision before the answer arrives
+// Then: that answer is dropped, one more read is made, and the first report is never held
+#[test]
+fn a_report_that_changes_during_a_board_read_is_read_again() {
+    let mut rig = loaded(&[("a", 1)]);
+    let first = rig.expanded(&["a"]);
+    let [(tag, _)] = details_of(&first)[..] else {
+        panic!("{:?}", first.0);
+    };
+    rig.event(lane_event(row("a", 1)));
+    rig.reply(tag, detail_reply("a", 1, 1));
+    assert!(
+        rig.feature
+            .detail(&lane_id("a"))
+            .is_some_and(|held| held.detail.is_none() && held.stale)
+    );
+    let again = rig.expanded(&["a"]);
+    let [(tag, _)] = details_of(&again)[..] else {
+        panic!("one detail: {:?}", again.0);
+    };
+    rig.reply(tag, detail_reply("a", 1, 2));
+    let held = rig.feature.detail(&lane_id("a")).unwrap();
+    assert!(!held.stale);
+    let seq = held.detail.unwrap().latest_report.as_ref().unwrap().seq.0;
+    assert_eq!(seq, 2);
 }

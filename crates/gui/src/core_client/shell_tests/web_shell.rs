@@ -159,13 +159,12 @@ fn the_web_dock_starts_without_the_panes_the_web_does_not_offer() {
     assert_eq!(projects, [CoreTab::Projects]);
     assert_eq!(
         bottom_left,
-        [
-            CoreTab::Notifications,
-            CoreTab::Feature(FeatureId::Lanes),
-            CoreTab::Feature(FeatureId::Memory),
-        ]
+        [CoreTab::Notifications, CoreTab::Feature(FeatureId::Memory),]
     );
-    assert_eq!(centre, [CoreTab::Conversation]);
+    assert_eq!(
+        centre,
+        [CoreTab::Conversation, CoreTab::Feature(FeatureId::Lanes)]
+    );
     assert_eq!(
         right_top,
         [

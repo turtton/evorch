@@ -23,7 +23,7 @@ fn is_open(screen: &Screen, tab: CoreTab) -> bool {
 // Given: the default layout
 // When: the right-hand bottom leaf is read, and the View tab is focused
 // Then: Artifacts, Pull requests and Browser are there in that order with Artifacts in front,
-//       the conversation's leaf holds the Conversation alone, and Browser comes to the front
+//       the conversation's leaf holds the Conversation and Lanes, and Browser comes to the front
 //       of the right-hand leaf, not the conversation's
 #[test]
 fn the_browser_is_a_tab_of_the_right_hand_bottom_leaf() {
@@ -34,7 +34,10 @@ fn the_browser_is_a_tab_of_the_right_hand_bottom_leaf() {
         dock.leaf(path.node_path()).unwrap().tabs.clone()
     };
     assert_eq!(leaf_of(BROWSER), [ARTIFACTS, PULL_REQUESTS, BROWSER]);
-    assert_eq!(leaf_of(CoreTab::Conversation), [CoreTab::Conversation]);
+    assert_eq!(
+        leaf_of(CoreTab::Conversation),
+        [CoreTab::Conversation, CoreTab::Feature(FeatureId::Lanes)]
+    );
     assert_eq!(screen.front_of_leaf(BROWSER), ARTIFACTS);
 
     shell::focus(&mut screen.harness.state_mut().dock, BROWSER);

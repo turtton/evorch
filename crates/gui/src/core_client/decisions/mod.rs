@@ -16,6 +16,8 @@ use workbench_protocol::{
 };
 
 use classify::{is_open, pending_approvals};
+/// The lanes board reads a lane's attention as Decisions does.
+pub(in crate::core_client) use entries::{LaneEntries, lane_entries};
 
 use crate::core_client::cache::Cache;
 use crate::core_client::conversation::ConversationPane;
@@ -31,7 +33,6 @@ const MAX_REPORT_LANES: usize = 4;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     /// The first thing a lane has for the person, or why there is none to show.
-    #[cfg_attr(not(test), allow(dead_code))] // the lanes board (F2) asks for it
     Lane(LaneId),
     Group(QuestionGroupId),
 }

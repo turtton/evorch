@@ -352,6 +352,7 @@ pub(super) fn evidence(
             &report.artifact_refs,
             report.unreadable_refs,
             project.map(|project| (project, lead)),
+            None,
             &mut chips,
         );
     });

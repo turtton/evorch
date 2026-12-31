@@ -746,6 +746,7 @@ fn context_lines(
                                 &report.refs,
                                 report.unreadable_refs,
                                 view.selected,
+                                None,
                                 &mut chips,
                             );
                         });

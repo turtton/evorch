@@ -35,7 +35,7 @@ fn chips(
             move |ui, asked: &mut Vec<CardCandidate>| {
                 asked.clear();
                 let selected = selected.as_ref().map(|(project, thread)| (project, thread));
-                report_refs(ui, &cache, &refs, unreadable, selected, asked);
+                report_refs(ui, &cache, &refs, unreadable, selected, None, asked);
             },
             Vec::new(),
         );

@@ -3,7 +3,8 @@
 //! an answer for a lane or lead no longer shown is dropped.
 use super::*;
 use crate::core_client::features::execution::tests::{
-    Screen, answer, asked, command_of, ok_command, query_of, query_reply, screen, tool_committed,
+    Screen, answer, asked as requested, command_of, ok_command, query_of, query_reply, screen,
+    tool_committed,
 };
 use crate::core_client::features::{FeatureAction, FeatureRequest};
 use crate::panes::lane_widgets::{
@@ -12,6 +13,59 @@ use crate::panes::lane_widgets::{
 use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
+use workbench_protocol::lane_management::ManagedLanePolicy;
+
+/// The reply to a read only the board makes: a plan of nothing, and nothing that waits for
+/// the person.
+fn board_reply(action: &FeatureAction) -> Option<FeatureReply> {
+    let zeros = json!({"pending": 0, "in_progress": 0, "completed": 0, "blocked": 0,
+        "interrupted": 0});
+    let progress = json!({"node_count": 0, "leaf_count": 0, "leaf_counts": zeros,
+        "weighted_ppm": zeros});
+    let FeatureRequest::Query(query) = &action.request else {
+        return None;
+    };
+    Some(match query {
+        Query::Lanes(LanesQuery::ListLeadAttention(_)) => query_reply(
+            json!({"type": "lanes", "payload": {"type": "lead_attention",
+            "payload": {"groups": []}}}),
+        ),
+        Query::Execution(ExecutionQuery::GetConversationPlan(q)) => query_reply(
+            json!({"type": "execution", "payload": {"type": "conversation_plan", "payload": {
+            "thread": q.thread, "plan_id": null, "revision": "0", "progress": progress,
+            "updated_at_unix_ms": null, "lane_leaves": 0}}}),
+        ),
+        Query::Execution(ExecutionQuery::ReadConversationPlanTree(_)) => query_reply(
+            json!({"type": "execution", "payload": {"type": "conversation_plan_tree",
+            "payload": {"plan_id": null, "revision": "0", "progress": progress,
+            "nodes": [], "next_cursor": null}}}),
+        ),
+        _ => return None,
+    })
+}
+
+/// What the screen asked for, with the board's own reads answered by [`board_reply`].
+fn asked(screen: &mut egui_kittest::Harness<'_, Screen>) -> Vec<FeatureAction> {
+    let mut rest = Vec::new();
+    loop {
+        let actions = requested(screen);
+        if actions.is_empty() {
+            return rest;
+        }
+        for action in actions {
+            match board_reply(&action) {
+                Some(reply) => screen.state_mut().feature.reply(action.tag, reply),
+                None => rest.push(action),
+            }
+        }
+    }
+}
+
+/// Opens the board's fold of detached lanes, titled `title`.
+fn unfold(screen: &mut egui_kittest::Harness<'_, Screen>, title: &str) {
+    screen.get_by_label(title).click();
+    screen.run_steps(2);
+}
 
 fn summary(id: &str, policy: &str, revision: u64) -> Value {
     json!({"lane_id": id, "thread_id": format!("thread-{id}"), "lead_thread_id": "lead",
@@ -106,8 +160,22 @@ fn a_lane_is_listed_from_the_ledger_and_its_operations_name_the_revision_shown()
     screen.get_by_label("objective l1");
     screen.get_by_label("objective l2");
 
-    // A row says its policy as the selected side; the other side is the choice. A row of a
-    // managed lane has no `lane · attached` badge: the selection already says it.
+    // A collapsed row says its policy as a pill. An expanded one offers the choice, the
+    // policy held as the selected side.
+    screen.get_by_label("lane · attached");
+    screen.get_by_label("lane · summary");
+    for (id, policy, revision) in [("l1", "attached", 3), ("l2", "summary", 5)] {
+        screen
+            .get_by_role_and_label(Role::Button, &format!("objective {id}"))
+            .click();
+        let read = asked(&mut screen);
+        let detail = query_reply(
+            json!({"type": "lanes", "payload": {"type": "lane", "payload": {
+            "summary": summary(id, policy, revision),
+            "delivery": {"held": false, "pending_count": 0}, "attention": []}}}),
+        );
+        answer(&mut screen, read[0].tag, detail);
+    }
     let selected = |screen: &egui_kittest::Harness<'static, Screen>, name: &str| -> Vec<bool> {
         screen
             .get_all_by_label(name)
@@ -122,7 +190,6 @@ fn a_lane_is_listed_from_the_ledger_and_its_operations_name_the_revision_shown()
         selected(&screen, "Report completion only (summary)"),
         [false, true]
     );
-    assert!(screen.query_by_label("lane · attached").is_none());
 
     // Choosing the policy a lane already has sends nothing.
     screen
@@ -197,6 +264,12 @@ fn a_long_objective_wraps_beside_the_row_actions_in_a_narrow_pane() {
     let title = screen
         .get_by_role_and_label(Role::Button, objective.trim())
         .rect();
+    screen
+        .get_by_role_and_label(Role::Button, objective.trim())
+        .click();
+    let read = asked(&mut screen);
+    answer(&mut screen, read[0].tag, detail("l1", false, 3));
+    screen.run_steps(4);
     let choices: Vec<egui::Rect> = [
         "Report milestones (attached)",
         "Report completion only (summary)",
@@ -228,12 +301,14 @@ fn a_long_objective_wraps_beside_the_row_actions_in_a_narrow_pane() {
     assert!(!choices[0].intersects(choices[1]));
 }
 
-// Given: a lane whose latest Report asks for a person and whose Ready answers the current brief
-// When: each detail is drawn
-// Then: the Report is its number and words with a `Needs you` badge, the Ready of the current
-//       brief has no warning line, and its note is on the Ready badge's hover
+// Given: a lane whose latest Report asks for a person and whose Ready answers the current
+//        brief, with nothing of the lane waiting for the person
+// When: its row is expanded
+// Then: the Report is its number and words with a note that it asks for a person and nothing
+//       says `Needs you`, the Ready of the current brief has no warning line, and its note is on
+//       the Ready badge's hover
 #[test]
-fn a_report_that_needs_a_person_has_a_badge_and_a_current_ready_has_no_warning_line() {
+fn a_report_that_needs_a_person_has_a_note_and_a_current_ready_has_no_warning_line() {
     let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
     let first = asked(&mut screen);
     answer(
@@ -263,7 +338,8 @@ fn a_report_that_needs_a_person_has_a_badge_and_a_current_ready_has_no_warning_l
     answer(&mut screen, detail_ask[0].tag, current);
     screen.run();
     screen.get_by_label("#4 done");
-    screen.get_by_label("Needs you");
+    screen.get_by_label("Report asks for a person");
+    assert!(screen.query_by_label_contains("Needs you").is_none());
     screen.get_by_label("Review: approved");
     assert!(
         screen
@@ -377,6 +453,7 @@ fn a_detach_then_a_reattach_waits_for_the_family_and_the_lead_root_run() {
         lanes(vec![summary("l1", "detached", 4)]),
     );
 
+    unfold(&mut screen, "Detached lanes · 1");
     screen.get_by_label("Reattach").click();
     let asks = asked(&mut screen);
     let state_tag = tag_of(&asks, |q| {
@@ -428,6 +505,7 @@ fn a_detached_lane_is_found_again_after_switching_threads_and_after_a_reconnect(
         tag_of(&first, is_detached_list),
         lanes(vec![summary("l1", "detached", 4)]),
     );
+    unfold(&mut screen, "Detached lanes · 1");
     screen.get_by_label("Detached: objective l1");
 
     // Another thread shows none of it, and the lead shows it again once it is selected.
@@ -477,6 +555,7 @@ fn detached_lanes_past_the_first_page_are_loaded_with_the_cursor_and_can_be_reat
         tag_of(&first, is_detached_list),
         lanes_then(vec![summary("l1", "detached", 4)], "page-2"),
     );
+    unfold(&mut screen, "Detached lanes · 1 shown");
     screen.get_by_label("Detached: objective l1");
     assert!(screen.query_by_label("Detached: objective l51").is_none());
 
@@ -549,6 +628,7 @@ fn a_reattach_to_another_lead_from_another_client_refreshes_the_detached_rows_an
             tag_of(&first, is_detached_list),
             lanes(vec![summary("l1", "detached", 4)]),
         );
+        unfold(&mut screen, "Detached lanes · 1");
         screen.get_by_label("Detached: objective l1");
 
         screen.state_mut().feature.event(&moved_to_b(also_for));
@@ -2232,6 +2312,7 @@ fn an_opened_lane_is_in_view_in_a_pane_with_both_lists() {
         ),
     );
     screen.run();
+    unfold(&mut screen, "Detached lanes · 10");
     screen
         .get_by_role_and_label(Role::Button, "objective m0")
         .click();
@@ -2531,6 +2612,7 @@ fn a_detached_lane_whose_report_cannot_be_read_is_badged_and_the_others_are_not(
             summary("l5", "detached", 4),
         ]),
     );
+    unfold(&mut screen, "Detached lanes · 3");
     screen.get_by_label("Detached: objective l3");
     screen.get_by_label("Detached: objective l4");
     screen.get_by_label("Detached: objective l5");
@@ -2615,6 +2697,7 @@ fn the_detached_list_has_its_own_warning_line() {
         tag_of(&first, is_detached_list),
         lanes_with_warning(vec![summary("l1", "detached", 4)], &["lane-7"], 0),
     );
+    unfold(&mut screen, "Detached lanes · 1 shown");
     screen.get_by_label("Detached: objective l1");
     screen.get_by_label("Some detached lanes could not be read and are not listed: lane-7.");
     screen.get_by_label("This thread manages no lanes.");

@@ -146,15 +146,6 @@ pub(super) fn list_height(ui: &egui::Ui, follows: &[&'static str]) -> f32 {
         .min(left.max(MIN_LIST_HEIGHT))
 }
 
-/// What a list gets from `left` once `reserved` is kept for what follows it, never less than
-/// [`MIN_LIST_HEIGHT`] and never more than `left`, except that a pane shorter than the
-/// least height scrolls.
-pub(super) fn after_reserving(left: f32, reserved: f32) -> f32 {
-    (left - reserved)
-        .max(MIN_LIST_HEIGHT)
-        .min(left.max(MIN_LIST_HEIGHT))
-}
-
 /// Set by [`list_tail`] while the list it ends continues: rows held and not shown, a next
 /// page, or a read on its way. [`list_of_height`] reads it for the list it just drew.
 #[derive(Clone, Copy, Default)]

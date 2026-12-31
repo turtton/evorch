@@ -924,7 +924,7 @@ fn notifications_tab_lists_the_pending_question_and_approval() {
     assert_ne!(front_of_conversation_leaf(&screen), CoreTab::Conversation);
     let harness = &screen.harness;
     harness.get_by_label("Notifications tab");
-    harness.get_by_label("Lanes tab");
+    harness.get_by_label("Lanes board tab");
     // The read features keep the legacy panels' titles.
     harness.get_by_label("Memory tab");
     harness.get_by_label("Problems tab");

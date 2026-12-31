@@ -19,6 +19,7 @@ use crate::core_client::features::{FeatureContext, FeatureReply};
 /// Who keeps a lane's detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DetailHolder {
+    Board,
     Decisions,
 }
 
@@ -62,6 +63,13 @@ impl Details {
     /// Read the lane again, without doubting what is held.
     pub(super) fn refresh(&mut self, lane: &LaneId) {
         if let Some(held) = self.slots.get_mut(lane) {
+            held.slot.dirty = true;
+        }
+    }
+
+    /// Read every held lane again: a command of this window may have changed it.
+    pub(super) fn refresh_all(&mut self) {
+        for held in self.slots.values_mut() {
             held.slot.dirty = true;
         }
     }
@@ -142,14 +150,20 @@ impl LanesFeature {
                 held.slot.dirty = true;
             }
             if shown && held.slot.dirty && held.slot.in_flight.is_none() {
-                wanted.push(lane.clone());
+                let drawn_by = |holder| held.holders.contains(&holder) && visible.contains(&holder);
+                wanted.push((
+                    lane.clone(),
+                    drawn_by(DetailHolder::Board),
+                    drawn_by(DetailHolder::Decisions),
+                ));
             }
         }
         if ctx.reads_held() {
             return;
         }
-        for lane in wanted {
-            if !self.detail_member(&lane) {
+        for (lane, board, decisions) in wanted {
+            // Each screen reads by its own knowledge of the lane: its row, or its group.
+            if !(board && self.row_member(&lane) || decisions && self.attention_member(&lane)) {
                 continue;
             }
             let tag = self.tag(Pending::HeldDetail { lane: lane.clone() });

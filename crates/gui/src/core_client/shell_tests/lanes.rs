@@ -30,6 +30,15 @@ fn held_detail() -> serde_json::Value {
         "attention": []})
 }
 
+/// A plan of one milestone, not yet done.
+fn plan_progress() -> serde_json::Value {
+    let zeros = json!({"pending": 0, "in_progress": 0, "completed": 0, "blocked": 0,
+        "interrupted": 0});
+    let mut counts = zeros.clone();
+    counts["pending"] = json!(1);
+    json!({"node_count": 1, "leaf_count": 1, "leaf_counts": counts, "weighted_ppm": zeros})
+}
+
 /// Answers a lanes query; the lane is listed as `detail` summarizes it.
 fn answer_lanes(query: &Query, detail: &serde_json::Value) -> QueryReply {
     let summary = detail["summary"].clone();
@@ -67,6 +76,17 @@ fn answer_lanes(query: &Query, detail: &serde_json::Value) -> QueryReply {
                     "phase": "running", "revision": "1"},
                 "name": "run-1", "lifecycle": "active", "source": "live", "child_count": 0,
                 "revision": "1"}], "snapshot_revision": "1"}}})),
+        Query::Lanes(LanesQuery::ListLeadAttention(_)) => {
+            lanes_reply(json!({"type": "lead_attention", "payload": {"groups": []}}))
+        }
+        Query::Execution(ExecutionQuery::GetConversationPlan(q)) => view(json!({
+            "type": "execution", "payload": {"type": "conversation_plan", "payload": {
+            "thread": q.thread, "plan_id": "plan-1", "revision": "1",
+            "progress": plan_progress(), "updated_at_unix_ms": null, "lane_leaves": 1}}})),
+        Query::Execution(ExecutionQuery::ReadConversationPlanTree(_)) => view(json!({
+            "type": "execution", "payload": {"type": "conversation_plan_tree", "payload": {
+            "plan_id": "plan-1", "revision": "1", "progress": plan_progress(),
+            "nodes": [], "next_cursor": null}}})),
         other => panic!("the lanes test does not answer {other:?}"),
     }
 }
@@ -452,9 +472,9 @@ fn a_discard_from_a_lane_threads_menu_is_cancelled_or_sent_with_its_reason() {
 }
 
 // Given: thr-1, the lead of lane-4, selected
-// When: the Lanes tab is brought forward, the lane is opened, and its policy is changed
-// Then: the tab lists the lane in English with its badges and the operations the embedded
-//       workbench offers, opens its detail card, and the policy change names the listed
+// When: the Lanes tab is brought forward, the lane is expanded, and its policy is changed
+// Then: the board lists the lane in English with its badges and the operations the embedded
+//       workbench offers, expands its detail in place, and the policy change names the listed
 //       revision
 #[test]
 fn the_lanes_tab_lists_a_leads_lanes_in_english_and_opens_one() {
@@ -467,18 +487,14 @@ fn the_lanes_tab_lists_a_leads_lanes_in_english_and_opens_one() {
     screen.settle_lanes();
     for label in [
         "Cover the redirect with tests",
-        "started",
         "working",
-        "Report milestones (attached)",
-        "Report completion only (summary)",
+        "lane · attached",
         "Detach lane",
         "Close by human decision…",
         "Discard…",
     ] {
         screen.harness.get_by_label(label);
     }
-    // The policy is the selected side of the choice, so the row has no badge for it.
-    assert!(screen.harness.query_by_label("lane · attached").is_none());
     assert!(
         screen
             .harness
@@ -506,7 +522,13 @@ fn the_lanes_tab_lists_a_leads_lanes_in_english_and_opens_one() {
     screen
         .harness
         .get_by_label("lane-4 · management revision 5 · brief revision 2 · generation 1");
-    screen.harness.get_by_label("lane · attached");
+    for label in [
+        "started",
+        "Report milestones (attached)",
+        "Report completion only (summary)",
+    ] {
+        screen.harness.get_by_label(label);
+    }
     screen.harness.get_by_label("Open lane");
     screen.harness.get_by_label("Resume notifications");
     // The lead's own conversation already continues it: the tab offers no Continue lead.
