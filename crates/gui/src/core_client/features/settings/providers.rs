@@ -10,6 +10,7 @@ use crate::core_client::features::auth::{Account, AccountAction, DraftForm};
 use crate::theme::text::{h3, section};
 use crate::theme::widgets::{accessible, icon_button, primary_button, soft_frame};
 use egui::{Align, Layout, Sense, vec2};
+use workbench_protocol::namespaces::auth::LoginMethod;
 use workbench_protocol::namespaces::settings::CredentialRef;
 
 pub(super) enum ProviderAction {
@@ -616,9 +617,15 @@ impl SettingsFeature {
         let show_fetch = decide(self, Operation::FetchPanel).allowed();
         let name_locked = name_locked_for.is_some_and(|view| self.auth.login_of(&view.name));
         // A provider on the Agent SDK has no keychain account to name: its card is all there is.
-        let hide_account = form.kind.draft_sign_in().is_some()
-            && (form.original.is_none()
-                || name_locked_for.is_some_and(|view| self.auth.is_sdk_profile(&view.name)));
+        // A new Codex provider that signed in has none to name either: the core picks it on save.
+        let hide_account = match form.kind.draft_sign_in() {
+            Some(LoginMethod::ClaudeAgentSdk) => {
+                form.original.is_none()
+                    || name_locked_for.is_some_and(|view| self.auth.is_sdk_profile(&view.name))
+            }
+            Some(LoginMethod::Codex) => form.original.is_none() && form.signed_in.is_some(),
+            _ => false,
+        };
         if connection_first {
             ui.label(section("CONNECTION"));
             ui.add_enabled_ui(!busy, |ui| {
@@ -636,12 +643,14 @@ impl SettingsFeature {
                     ui.add_enabled_ui(!busy, |ui| form.draw_typed_key(ui));
                 });
         } else {
-            let draft =
-                (form.original.is_none() && form.kind.draft_sign_in().is_some()).then(|| {
-                    DraftForm {
-                        serial: form.serial,
-                        input: form.sign_in_input(),
-                    }
+            let draft = form
+                .kind
+                .draft_sign_in()
+                .filter(|_| form.original.is_none())
+                .map(|method| DraftForm {
+                    serial: form.serial,
+                    method,
+                    input: form.sign_in_input(),
                 });
             let account = Account {
                 profile: profile.map(|view| view.name.as_str()),
@@ -699,7 +708,8 @@ impl SettingsFeature {
         if show_fetch {
             self.fetch_panel(ui, Some(&mut form), &|_| false, busy);
         }
-        if form.kind.draft_sign_in().is_some()
+        // Only the Claude form starts without models: a Codex one keeps the template's.
+        if form.kind.draft_sign_in() == Some(LoginMethod::ClaudeAgentSdk)
             && form.original.is_none()
             && form.signed_in.is_none()
         {

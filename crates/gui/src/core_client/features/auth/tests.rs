@@ -16,10 +16,11 @@ use egui_kittest::{
 };
 use workbench_protocol::commands::CommandReply;
 use workbench_protocol::namespaces::settings::{
-    ModelKind, ModelView, ProviderKind, ProviderView, SettingsQuery, SettingsReply,
-    SettingsRevision, SettingsSnapshot,
+    ModelKind, ModelView, ProviderKind, ProviderTemplate, ProviderView, SettingsQuery,
+    SettingsReply, SettingsRevision, SettingsSnapshot,
 };
 
+mod codex_draft;
 mod managed;
 
 const SECRET: &str = "SENTINEL-d41d8cd98f00b204";
@@ -182,6 +183,18 @@ fn revision(c: char) -> SettingsRevision {
 }
 
 fn snapshot_reply(providers: Vec<ProviderView>, saved: char) -> FeatureReply {
+    snapshot_reply_with(
+        providers,
+        saved,
+        crate::core_client::features::settings::tests::provider_templates(),
+    )
+}
+
+fn snapshot_reply_with(
+    providers: Vec<ProviderView>,
+    saved: char,
+    provider_templates: Vec<ProviderTemplate>,
+) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
         SettingsSnapshot {
             include_notices: Vec::new(),
@@ -192,7 +205,7 @@ fn snapshot_reply(providers: Vec<ProviderView>, saved: char) -> FeatureReply {
             document: "version = 3\n".into(),
             providers,
             problem: None,
-            provider_templates: crate::core_client::features::settings::tests::provider_templates(),
+            provider_templates,
         },
     )))))
 }
@@ -203,6 +216,21 @@ fn opened(
     feature: SettingsFeature,
     providers: Vec<ProviderView>,
     status: FeatureReply,
+) -> Harness<'static, Screen> {
+    opened_with(
+        feature,
+        providers,
+        status,
+        crate::core_client::features::settings::tests::provider_templates(),
+    )
+}
+
+/// [`opened`] over the given templates of new providers.
+fn opened_with(
+    feature: SettingsFeature,
+    providers: Vec<ProviderView>,
+    status: FeatureReply,
+    templates: Vec<ProviderTemplate>,
 ) -> Harness<'static, Screen> {
     let mut screen = screen(Box::new(feature), None);
     screen
@@ -225,7 +253,7 @@ fn opened(
                     answer(
                         &mut screen,
                         action.tag,
-                        snapshot_reply(providers.clone(), 'a'),
+                        snapshot_reply_with(providers.clone(), 'a', templates.clone()),
                     );
                 }
                 FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {})) => {
@@ -2007,24 +2035,6 @@ fn a_codex_provider_continues_with_chatgpt_and_links_its_usage_once_signed_in() 
         opened_urls(&screen),
         vec!["https://chatgpt.com/settings/usage".to_owned()]
     );
-}
-
-// Given: a new Codex provider that is not saved yet
-// When: its Account card is drawn
-// Then: its button is off and says the provider is to be saved first; nothing is sent
-#[test]
-fn a_new_codex_provider_is_saved_before_it_can_continue_with_chatgpt() {
-    let mut screen = loaded();
-    screen.get_by_label("Add").click();
-    screen.run();
-    screen.get_by_role_and_label(Role::Button, "Codex").click();
-    screen.run_steps(4);
-    assert!(is_disabled(&screen, "Continue with ChatGPT"));
-    screen.get_by_label("Save the provider first");
-    assert!(screen.query_by_label("Save & sign in").is_none());
-    screen.get_by_label("Continue with ChatGPT").click();
-    screen.run_steps(2);
-    assert!(sent_commands(&mut screen).is_empty());
 }
 
 /// A Codex login started from the card and waiting for the browser.

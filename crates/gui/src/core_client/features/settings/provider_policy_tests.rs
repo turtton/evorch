@@ -116,7 +116,7 @@ fn provider_form_operation_table() {
         ),
         ("unknown, no form", None, None, "---------+---"),
         ("empty", Some(&list), None, "-----+-+-++--"),
-        ("new / current", Some(&list), Some(&fresh), "++---+-+++---"),
+        ("new / current", Some(&list), Some(&fresh), "+----+-+++---"),
         (
             "new / collision",
             Some(&list),
@@ -139,7 +139,7 @@ fn provider_form_operation_table() {
             "saved / current / edited",
             Some(&list),
             Some(&edited),
-            "++-+----+--++",
+            "+--+----+--++",
         ),
         (
             "saved / stale / clean",
@@ -151,7 +151,7 @@ fn provider_form_operation_table() {
             "saved / stale / edited",
             Some(&list),
             Some(&stale_edited),
-            "+++-----+--+-",
+            "+-+-----+--+-",
         ),
         (
             "saved / no revision",

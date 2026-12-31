@@ -228,10 +228,6 @@ fn unix_now() -> u64 {
 /// The sign-in button of a Codex provider, whatever its state (Sign in with ChatGPT guidelines).
 const CONTINUE_WITH_CHATGPT: &str = "Continue with ChatGPT";
 
-/// Why the Codex button of a provider that is not saved yet is off: its sign-in needs the saved
-/// provider, and Save is the footer's own button.
-const SAVE_PROVIDER_FIRST: &str = "Save the provider first";
-
 /// What a Codex sign-in asks of the person in the browser.
 const CODEX_BROWSER_STEPS: &str =
     "In the browser, sign in, choose the workspace, and allow evorch to use your ChatGPT plan.";
@@ -252,6 +248,9 @@ const SIGNED_IN_NOT_SAVED: &str = "Signed in \u{b7} not saved yet";
 const KEPT_UNTIL_SAVE: &str = "Kept until you save. Discard drops this sign-in.";
 const SIGN_IN_BEFORE_SAVE: &str = "Sign in before you save, to list the models this account can use. Nothing is saved until you press Save.";
 const NAME_AND_ADDRESS_FIRST: &str = "Enter a name and a base URL first";
+/// The same two for a Codex form, which has no base URL and can be saved without a sign-in.
+const ADDED_ON_SAVE: &str = "The provider is added when you press Save.";
+const NAME_FIRST: &str = "Enter a name first";
 
 fn rejection_label(reason: LoginInputRejection, method: Option<LoginMethod>) -> &'static str {
     match reason {
@@ -851,28 +850,37 @@ impl AuthFeature {
                     ui.label(medium(text));
                 });
                 let again = state == DraftState::Signed;
-                let label = if again { "Sign in again" } else { "Sign in" };
+                let codex = form.method == LoginMethod::Codex;
                 let enabled = form.input.is_some()
                     && state != DraftState::Signing
                     && !self.login_active()
                     && !self.running();
-                let mut button = egui::Button::new(icons::with_icon(icons::SIGN_IN, label));
-                if !again {
-                    button = button.fill(palette().ACCENT);
-                }
-                let sign_in = ui.add_enabled(enabled, button);
-                accessible(
-                    &sign_in,
-                    if again {
-                        "Sign in again"
+                // A Codex sign-in has its one button, whatever its state.
+                let (button, name) = if codex {
+                    (
+                        egui::Button::new(CONTINUE_WITH_CHATGPT),
+                        CONTINUE_WITH_CHATGPT,
+                    )
+                } else {
+                    let (label, name) = if again {
+                        ("Sign in again", "Sign in again")
                     } else {
-                        "Sign in to Claude"
-                    },
-                );
+                        ("Sign in", "Sign in to Claude")
+                    };
+                    let mut button = egui::Button::new(icons::with_icon(icons::SIGN_IN, label));
+                    if !again {
+                        button = button.fill(palette().ACCENT);
+                    }
+                    (button, name)
+                };
+                let sign_in = ui.add_enabled(enabled, button);
+                accessible(&sign_in, name);
                 if form.input.is_none() {
-                    sign_in
-                        .clone()
-                        .on_disabled_hover_text(NAME_AND_ADDRESS_FIRST);
+                    sign_in.clone().on_disabled_hover_text(if codex {
+                        NAME_FIRST
+                    } else {
+                        NAME_AND_ADDRESS_FIRST
+                    });
                 }
                 if sign_in.clicked()
                     && let Some(input) = form.input.clone()
@@ -886,7 +894,12 @@ impl AuthFeature {
                 } else if !self.message.is_empty() {
                     ui.add(egui::Label::new(muted(self.message.as_str())).wrap());
                 } else if state == DraftState::None {
-                    ui.add(egui::Label::new(muted(SIGN_IN_BEFORE_SAVE)).wrap());
+                    let before = if codex {
+                        ADDED_ON_SAVE
+                    } else {
+                        SIGN_IN_BEFORE_SAVE
+                    };
+                    ui.add(egui::Label::new(muted(before)).wrap());
                 }
             });
         None
@@ -938,16 +951,12 @@ impl AuthFeature {
         let busy = self.held();
         let mut outcome = None;
         let Some((name, slot)) = account.profile.zip(slot) else {
-            // A provider that is not saved has no credential to ask about; a browser sign-in
-            // needs the saved provider, so it is saved first and signed in only after that
-            // worked. A Codex provider is saved with the footer's Save before its button works.
+            // No credential can be asked about here: the provider is being saved, or it is new
+            // and signs in after it is saved (a new Claude or Codex one has `draft_card`). A
+            // Codex button stays in place, off, until the saved provider can be asked about.
             if login == Some(LoginMethod::Codex) {
-                ui.horizontal_wrapped(|ui| {
-                    let sign_in = ui.add_enabled(false, egui::Button::new(CONTINUE_WITH_CHATGPT));
-                    accessible(&sign_in, CONTINUE_WITH_CHATGPT);
-                    sign_in.on_disabled_hover_text(SAVE_PROVIDER_FIRST);
-                    ui.label(muted(SAVE_PROVIDER_FIRST));
-                });
+                let sign_in = ui.add_enabled(false, egui::Button::new(CONTINUE_WITH_CHATGPT));
+                accessible(&sign_in, CONTINUE_WITH_CHATGPT);
             } else if login.is_some() {
                 let enabled = account.savable && self.can_start_login();
                 let sign_in = ui.add_enabled(
@@ -1283,6 +1292,12 @@ impl AuthFeature {
         // The core takes no cancel once it holds the code of an Agent SDK sign-in.
         let cancel = ui.add_enabled(!(sdk && completing), egui::Button::new("Cancel sign-in"));
         if cancel.clicked() {
+            // A Codex sign-in of a form is unbound from it at once: the core may already keep it
+            // (the end has not arrived), and that end must not sign the form in.
+            if matches!(target, LoginTarget::Draft(_)) && view.method == LoginMethod::Codex {
+                self.discard_draft(ctx);
+                return;
+            }
             let tag = self.tag(Pending::Command(Sent::Login(id.clone())));
             ctx.command(
                 tag,
@@ -1308,8 +1323,10 @@ pub(super) struct Account<'a> {
 pub(super) struct DraftForm {
     /// Tells the form from the ones opened before and after it.
     pub serial: u64,
+    /// The sign-in the provider of the form makes.
+    pub method: LoginMethod,
     /// What the core is told of the provider to judge the sign-in; none until the form has a name
-    /// and an address.
+    /// (and an address, for a kind that has one).
     pub input: Option<ProviderInput>,
 }
 
