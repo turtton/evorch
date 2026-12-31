@@ -1372,6 +1372,26 @@ mod tests {
         );
     }
 
+    // Given: a layout saved with the Lanes tab in the left column, where it was before it moved
+    //        beside the conversation
+    // When: it is restored
+    // Then: the tab is where the person left it
+    #[test]
+    fn a_saved_layout_keeps_lanes_where_it_was() {
+        let lanes = CoreTab::Feature(FeatureId::Lanes);
+        let memory = CoreTab::Feature(FeatureId::Memory);
+        let mut dock = shell::default_dock();
+        remove(&mut dock, lanes);
+        shell::place_beside(&mut dock, lanes, memory);
+        let layout = extract(&dock, &FileTabs::default(), &no_rects()).unwrap();
+
+        let restored = restore_dock(Some(&layout), &mut FileTabs::default());
+
+        let at = |tab| restored.find_tab(&tab).expect("the tab").node_path();
+        assert_eq!(at(lanes), at(memory));
+        assert_ne!(at(lanes), at(CoreTab::Conversation));
+    }
+
     // Given: a layout that holds the Questions tab and the Inbox, which Decisions replaced,
     //        each beside another tab and one of them in front
     // When: the file is loaded
