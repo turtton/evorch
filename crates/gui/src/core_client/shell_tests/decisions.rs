@@ -878,6 +878,68 @@ fn a_decisions_item_button_keeps_its_press_across_a_refresh_above_it() {
     );
 }
 
+#[test]
+fn a_decisions_item_button_keeps_its_press_when_rows_above_are_removed() {
+    let mut screen = decisions(vec![]);
+    announce_lane(&mut screen, "lane-2", "thr-2");
+    announce_lane(&mut screen, "lane-4", "thr-4");
+    let before = one_page(vec![
+        attention_group("lane-2", vec![blocked("lane-2", "i2", 3)]),
+        attention_group("lane-4", vec![blocked("lane-4", "i4", 3)]),
+    ]);
+    screen.serve_lanes(&before);
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Auth regression tests")
+        .click();
+    screen.serve_lanes(&before);
+
+    let button_before = screen.harness.get_by_label("Open lane").rect();
+    let press = button_before.center();
+    screen.harness.event(egui::Event::PointerMoved(press));
+    screen.harness.run_steps(1);
+    screen.harness.event(egui::Event::PointerButton {
+        pos: press,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    screen.harness.run_steps(1);
+
+    announce_lane(&mut screen, "lane-2", "thr-2");
+    let after = one_page(vec![attention_group(
+        "lane-4",
+        vec![blocked("lane-4", "i4", 3)],
+    )]);
+    let asked = screen.serve_lanes_once(&after);
+    assert!(
+        asked
+            .iter()
+            .any(|query| matches!(query, LanesQuery::ListLeadAttention(_))),
+        "the lane event should refresh Decisions attention: {asked:?}"
+    );
+    let button_after = screen.harness.get_by_label("Open lane").rect();
+    assert_ne!(button_before.top(), button_after.top());
+    screen.harness.event(egui::Event::PointerButton {
+        pos: press,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    screen.harness.run_steps(2);
+
+    assert_eq!(
+        screen
+            .harness
+            .state()
+            .selected
+            .as_ref()
+            .map(|thread| thread.as_str()),
+        Some("thr-4"),
+        "the released button should navigate to the lane whose row was pressed"
+    );
+}
+
 // Given: a lane whose group is cut off and holds only questions of the lead, and a complete
 //        listing without lane-9
 // When: a jump asks for each
