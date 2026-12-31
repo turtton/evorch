@@ -158,6 +158,10 @@ name = "discord_notice_cache"
 path = "tests/discord_notice_cache.rs"
 
 [[test]]
+name = "github_intake_product_build"
+path = "tests/github_intake_product_build.rs"
+
+[[test]]
 name = "gpt6_orchestrator_cache"
 path = "tests/gpt6_orchestrator_cache.rs"
 

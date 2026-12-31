@@ -16,6 +16,7 @@ pub mod discord_trust;
 mod editor_catalog;
 mod env;
 pub mod error;
+mod github_generation;
 mod include;
 pub mod load;
 mod main_file_identity;
@@ -62,6 +63,7 @@ pub use discord_trust::{
 };
 pub use editor_catalog::editor_catalog_json;
 pub use error::ConfigError;
+pub use github_generation::GithubGeneration;
 pub use include::{IncludeReport, legacy_step as legacy_include_step};
 pub use load::{
     LoadOptions, PROJECT_CONFIG_DIR, discord_binding_defining_files, inspect_includes,

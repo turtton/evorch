@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use config::IntakeGeneration;
+use config::{GithubGeneration, IntakeGeneration};
 use providers::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,7 +22,7 @@ use crate::discord_intake::{
     DISCORD_DELETE_MESSAGE, DISCORD_READ, DISCORD_REPLY, DISCORD_SET_MEMBER_ROLE,
     DISCORD_SUBSCRIBE, INTAKE_PROPOSE_WORK,
 };
-use crate::{AgentRuntime, Role, RunId, agent_loop::LoopState, meta};
+use crate::{AgentRuntime, IntakeKind, Role, RunId, agent_loop::LoopState, meta};
 
 /// `discord_read` returns at most this many messages per call.
 pub const READ_LIMIT_MAX: u8 = 20;
@@ -209,11 +209,16 @@ impl AgentRuntime {
     /// Whether the run saved under `run` is an intake run: a live run by its purpose, a saved
     /// one by its descriptor. Anything unreadable is not.
     pub fn is_saved_discord_intake(&self, run: &str) -> bool {
-        let Ok(id) = run.parse::<RunId>() else {
-            return false;
-        };
+        self.saved_intake_kind(run) == Some(IntakeKind::Discord)
+    }
+
+    /// The service whose intake run is saved under `run`, judged as
+    /// [`Self::is_saved_discord_intake`] does. It takes the run table and the admitting
+    /// list, so an intake authority reads [`Self::saved_intake_marker_kind`] instead.
+    pub fn saved_intake_kind(&self, run: &str) -> Option<IntakeKind> {
+        let id = run.parse::<RunId>().ok()?;
         if let Some(entry) = crate::runtime::lock_runs(&self.shared.runs).get(&id) {
-            return entry.config.purpose.discord_intake().is_some();
+            return entry.config.purpose.intake_kind();
         }
         if self
             .shared
@@ -222,23 +227,53 @@ impl AgentRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&id)
         {
-            return true;
+            return Some(IntakeKind::Discord);
         }
-        self.saved_discord_intake(id).unwrap_or(false)
+        self.saved_intake_marker_kind(id).unwrap_or(None)
     }
 
-    /// `Err` when the saved descriptor cannot be read: the caller decides what that means.
-    pub(crate) fn saved_discord_intake(&self, run: RunId) -> Result<bool, ()> {
+    /// The service the saved descriptor of `run` marks it as an intake of. It reads storage
+    /// only, never the runtime's own state.
+    ///
+    /// # Errors
+    /// The saved descriptor cannot be read: the caller decides what that means.
+    #[allow(clippy::result_unit_err)]
+    pub fn saved_intake_marker_kind(&self, run: RunId) -> Result<Option<IntakeKind>, ()> {
+        Ok(self.saved_intake_markers(run)?.0)
+    }
+
+    /// The GitHub intake generation the saved descriptor of `run` carries, read as
+    /// [`Self::saved_intake_marker_kind`] reads it.
+    ///
+    /// # Errors
+    /// The saved descriptor cannot be read.
+    #[allow(clippy::result_unit_err)]
+    pub fn saved_github_intake_marker(&self, run: RunId) -> Result<Option<GithubGeneration>, ()> {
+        Ok(self.saved_intake_markers(run)?.1)
+    }
+
+    fn saved_intake_markers(
+        &self,
+        run: RunId,
+    ) -> Result<(Option<IntakeKind>, Option<GithubGeneration>), ()> {
         let Some(store) = self.shared.run_store.get() else {
-            return Ok(false);
+            return Ok((None, None));
         };
         let Some(record) = store.restore_record(run).map_err(|_| ())? else {
-            return Ok(false);
+            return Ok((None, None));
         };
         let descriptor: Value = serde_json::from_str(&record.config_json).map_err(|_| ())?;
-        Ok(descriptor
-            .get("discord_intake")
-            .is_some_and(|value| !value.is_null()))
+        let marker = |name| descriptor.get(name).filter(|value| !value.is_null());
+        let github = marker("github_intake")
+            .map(GithubGeneration::deserialize)
+            .transpose()
+            .map_err(|_| ())?;
+        let kind = if marker("discord_intake").is_some() {
+            Some(IntakeKind::Discord)
+        } else {
+            github.map(|_| IntakeKind::Github)
+        };
+        Ok((kind, github))
     }
 }
 

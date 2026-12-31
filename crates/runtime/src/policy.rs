@@ -111,6 +111,14 @@ impl ExecutionPolicy {
                 self.escalate_to_user_on_deny = false;
                 &crate::discord_intake::INTAKE_TOOLS
             }
+            RunPurpose::GithubIntake { .. }
+                if is_root
+                    && self.role_name == Role::Orchestrator.name()
+                    && crate::github_intake::valid_config(config, Role::Orchestrator, None) =>
+            {
+                self.escalate_to_user_on_deny = false;
+                &crate::github_intake::GITHUB_INTAKE_TOOLS
+            }
             RunPurpose::General => {
                 if is_root
                     && config.lane_scope.is_none()

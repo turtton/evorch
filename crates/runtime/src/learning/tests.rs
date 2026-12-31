@@ -628,3 +628,15 @@ async fn oversized_descendant_tree_reports_omissions_and_cannot_read_omitted_run
             .is_err()
     );
 }
+
+#[test]
+fn a_github_intake_has_no_lesson_authority() {
+    let config = RunConfig {
+        learning_internal: true,
+        ..crate::github_intake::tests::github_config()
+    };
+    assert_eq!(
+        purpose(crate::RunId::new(1), &config),
+        Err("this run has no learning authority".into())
+    );
+}

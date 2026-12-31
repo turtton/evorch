@@ -222,15 +222,17 @@ impl AgentRuntime {
     /// non-internal conversation. A root that is no longer live (a closed lane) is judged
     /// by its saved state when the request runs.
     pub(crate) fn boundary_root_eligible(&self, root: RunId) -> bool {
-        match lock_runs(&self.shared.runs).get(&root) {
-            // A Discord intake conversation holds outside text under its own rules and is
-            // never learned from, live or saved.
-            Some(entry) => {
-                entry.parent.is_none()
-                    && !entry.config.learning_internal
-                    && entry.config.purpose.discord_intake().is_none()
-            }
-            None => self.saved_discord_intake(root) == Ok(false),
+        // An intake conversation holds outside text under its own rules and is never
+        // learned from, live or saved.
+        let live = lock_runs(&self.shared.runs).get(&root).map(|entry| {
+            entry.parent.is_none()
+                && !entry.config.learning_internal
+                && !entry.config.purpose.is_intake()
+        });
+        // The run table is released before the saved state is read.
+        match live {
+            Some(eligible) => eligible,
+            None => self.saved_intake_marker_kind(root) == Ok(None),
         }
     }
 

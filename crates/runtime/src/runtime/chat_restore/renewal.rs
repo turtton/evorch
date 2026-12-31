@@ -109,6 +109,11 @@ impl AgentRuntime {
             reason: RunRestoreFailure::UnsupportedConfig(reason),
         };
         let role = Role::from_name(&record.role).map_err(|_| fail("unknown saved role".into()))?;
+        // Before any check that returns early: a GitHub marker never stands beside another
+        // dedicated one.
+        if descriptor.mixes_dedicated_markers() {
+            return Err(fail(crate::github_intake::REFUSED.into()));
+        }
         let setup = self
             .verify_setup_restore(Some(descriptor), authority, role, descriptor.parent_run_id)
             .map_err(|_| fail(crate::setup::START_AGAIN.into()))?;
@@ -124,6 +129,19 @@ impl AgentRuntime {
             .ok()
             .and_then(|run| self.goal_thread(run))
             .or_else(|| descriptor.thread_id.clone());
+        let github = self
+            .verify_github_intake_restore(
+                Some(descriptor),
+                authority,
+                role,
+                descriptor.parent_run_id,
+                target_thread.as_deref(),
+            )
+            .map_err(|_| fail(crate::github_intake::REFUSED.into()))?;
+        if github {
+            self.validate_stopped_history_tree(record, "github intake root", retained_root)?;
+            return Ok(());
+        }
         let intake = self
             .verify_discord_intake_restore(
                 Some(descriptor),

@@ -11,6 +11,8 @@ mod adopt;
 mod archive;
 mod clean_stop;
 mod cleanup;
+#[cfg(test)]
+mod intake_marker_tests;
 pub use activate::CurrentRecoveryAuthority;
 pub use clean_stop::ColdComponentRejection;
 pub use cleanup::{RecoveryClaimHandle, RecoveryCleanupHandle, RecoveryCleanupState};

@@ -11,13 +11,31 @@ use crate::{Database, StorageError};
 pub struct ThreadRootStart {
     pub run_id: String,
     pub thread_id: String,
-    /// The intake generation in its text form when the root began as a Discord intake
-    /// conversation; `None` for an ordinary conversation.
+    /// `None` for an ordinary conversation. A GitHub intake conversation records `github:`
+    /// and its generation; a Discord one records its generation alone.
     pub intake_generation: Option<String>,
     pub created_at_ns: i64,
 }
 
+/// How a conversation root began, as its start record says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartKind {
+    Ordinary,
+    DiscordIntake,
+    GithubIntake,
+}
+
 impl ThreadRootStart {
+    #[must_use]
+    pub fn kind(&self) -> StartKind {
+        match &self.intake_generation {
+            None => StartKind::Ordinary,
+            Some(text) if text.starts_with("github:") => StartKind::GithubIntake,
+            Some(_) => StartKind::DiscordIntake,
+        }
+    }
+
+    /// Whether the root began as an intake conversation of any service.
     #[must_use]
     pub fn is_intake(&self) -> bool {
         self.intake_generation.is_some()
@@ -55,5 +73,29 @@ impl Database {
     ) -> Result<crate::lenient::Lenient<std::collections::HashMap<String, Vec<String>>>, StorageError>
     {
         crate::repo::thread_root_starts::starts_of_threads_lenient(&self.conn, thread_ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_kind_from_text() {
+        let kind = |text: Option<&str>| {
+            let start = ThreadRootStart {
+                run_id: "run".into(),
+                thread_id: "thread".into(),
+                intake_generation: text.map(str::to_owned),
+                created_at_ns: 0,
+            };
+            (start.kind(), start.is_intake())
+        };
+        assert_eq!(kind(None), (StartKind::Ordinary, false));
+        assert_eq!(kind(Some("github:3")), (StartKind::GithubIntake, true));
+        // Every other text an earlier build wrote is a Discord generation.
+        for text in ["i0000000000000007-1", "7"] {
+            assert_eq!(kind(Some(text)), (StartKind::DiscordIntake, true));
+        }
     }
 }

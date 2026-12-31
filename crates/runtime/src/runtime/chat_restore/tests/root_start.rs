@@ -14,7 +14,7 @@ const PROMPT_INTAKE: &str = "prompt-intake";
 const PROMPT_CHAT: &str = "prompt-chat";
 const CHAT: &str = "chat-thread";
 
-fn starts(runtime: &AgentRuntime, thread: &str) -> Vec<ThreadRootStart> {
+pub(super) fn starts(runtime: &AgentRuntime, thread: &str) -> Vec<ThreadRootStart> {
     runtime
         .with_storage_reader(|db| db.thread_root_starts(thread))
         .unwrap()
@@ -59,14 +59,14 @@ fn saved_run(fixture: &Fixture, run: RunId) -> bool {
 
 /// Admission is a switch of the test, read at every spawn; `admit` waits for a permit and says
 /// when it was entered. Its turns never finish.
-struct GateModel {
+pub(super) struct GateModel {
     admission: AtomicBool,
-    entered: Notify,
-    gate: Semaphore,
+    pub(super) entered: Notify,
+    pub(super) gate: Semaphore,
 }
 
 impl GateModel {
-    fn new(admission: bool) -> Arc<Self> {
+    pub(super) fn new(admission: bool) -> Arc<Self> {
         Arc::new(Self {
             admission: AtomicBool::new(admission),
             entered: Notify::new(),

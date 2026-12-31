@@ -63,6 +63,7 @@ pub mod discord_candidates;
 pub mod discord_delivery;
 pub mod discord_intake;
 pub mod discord_tools;
+pub mod github_intake;
 pub mod mailbox;
 pub mod mcp;
 pub mod memory;
@@ -156,8 +157,8 @@ pub use prompt::{
 };
 pub use rules::{ProjectTrust, RulesSession, RulesSettings, RulesSource};
 pub use run::{
-    AgentInspection, AgentSummary, ParseRunIdError, PromptOrigin, ReviewBasis, RunConfig,
-    RunContextUsage, RunId, RunPurpose, WaitingObservation, WorkspaceInspection,
+    AgentInspection, AgentSummary, IntakeKind, ParseRunIdError, PromptOrigin, ReviewBasis,
+    RunConfig, RunContextUsage, RunId, RunPurpose, WaitingObservation, WorkspaceInspection,
 };
 pub use run_store::{RunStore, RunStoreOpenError};
 pub use runtime::{
@@ -211,6 +212,8 @@ pub use prompt::model_preset::{FrozenModelSystem, InitialPromptSelection, ModelP
 mod codex_nullable_catalog_tests;
 #[cfg(test)]
 mod golden;
+#[cfg(test)]
+mod intake_parity_tests;
 
 #[cfg(test)]
 use config::types::provider as corpus_defaults;
