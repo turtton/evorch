@@ -1258,6 +1258,9 @@ impl LoopState {
                     {
                         verification_candidates.insert(index, candidate);
                     }
+                    // A program's calls run there too, so an interrupted one may have.
+                    let interrupt_in_environment =
+                        environment || self.makes_environment_calls(&name);
                     let metadata = lifecycle::PendingCall {
                         index,
                         id: id.clone(),
@@ -1269,7 +1272,7 @@ impl LoopState {
                         original_call_digest: provider_batch
                             .and_then(|batch| self.original_tool_use(batch, &id))
                             .and_then(|call| storage::recovery::restart::restart_digest(call).ok()),
-                        environment,
+                        environment: interrupt_in_environment,
                     };
                     let mut cancel = self.channels.cancel_rx.clone();
                     let bus = Arc::clone(&self.shared.bus);
@@ -1286,7 +1289,9 @@ impl LoopState {
                                     let reason = match interrupt.ok().and_then(|value| value.kind()) {
                                         // Dropping the call only asks the environment to
                                         // cancel it; nothing says it has stopped.
-                                        _ if environment => crate::cloud_exec::ENVIRONMENT_INTERRUPTED,
+                                        _ if interrupt_in_environment => {
+                                            crate::cloud_exec::ENVIRONMENT_INTERRUPTED
+                                        }
                                         Some(InterruptKind::Stop) => "stopped",
                                         _ => "cancelled",
                                     };
@@ -1690,7 +1695,10 @@ impl LoopState {
                             ));
                         }
                         if !child.is_error {
+                            // The paths of an environment call name nothing on this machine.
+                            let local = !self.runs_in_environment(&child.name);
                             if accounted.counts_as_read
+                                && local
                                 && let Some(path) = child.paths.first()
                             {
                                 self.budget.read(path);
@@ -1700,7 +1708,7 @@ impl LoopState {
                             } else {
                                 self.budget.mark_progress();
                             }
-                            if matches!(child.name.as_str(), "read" | "edit" | "write") {
+                            if local && matches!(child.name.as_str(), "read" | "edit" | "write") {
                                 rule_targets.extend(child.paths.iter().cloned());
                             }
                         }

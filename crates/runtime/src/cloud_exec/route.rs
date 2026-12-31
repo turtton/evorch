@@ -1,11 +1,11 @@
 //! Which calls of a cloud run go to its environment, and what comes back (ADR 0056 §10).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use remote_exec::ENVIRONMENT_TOOLS;
-use remote_exec::protocol::{CancelCause, RejectReason, WireImage, WireResult};
+use remote_exec::protocol::{CancelCause, MAX_WHOLE_TEXT, RejectReason, WireImage, WireResult};
 use remote_exec::session::recovery::InterruptionId;
 use remote_exec::session::{
     CloudTarget, DispatchJournal, NotSent, Refusal, RemoteCall, RemoteExecutionResolver,
@@ -17,7 +17,7 @@ use tools::{
     Permissions, RemoteResult, RemoteRoute, Route, ToolError, ToolExecutionContext, ToolResult,
 };
 
-use super::{CloudInterruptions, RecoveryEnvironmentSource, StoreJournal};
+use super::{CLOUD_CHILD_UNCONFIRMED, CloudInterruptions, RecoveryEnvironmentSource, StoreJournal};
 
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -29,6 +29,11 @@ const UNCONFIRMED_CANCEL: &str = "A cancel was requested; the environment has no
      call stopped, so it may still be running. It is not sent again.";
 const NO_INTERRUPTION_RECORD: &str =
     "Not sent: this call has no saved interruption record in the current batch.";
+const EARLIER_CALL_UNCONFIRMED: &str = "Not sent: an earlier cloud call of this run may still \
+     be running, so run_js starts no further cloud calls.";
+/// Has the form `run_js` reads as "the output was cut and nothing holds the rest".
+const OUTPUT_LEFT_THERE: &str =
+    "\n[Output truncated; the rest of the output stayed in the cloud environment]";
 
 /// Where calls of a cloud run are sent. The pool is the only implementation outside tests.
 #[async_trait]
@@ -114,6 +119,7 @@ impl CloudExecution {
         storage: Option<StorageHandle>,
         interruptions: Arc<CloudInterruptions>,
         confined: bool,
+        unconfirmed: Arc<Mutex<Option<String>>>,
     ) -> CloudRoute {
         CloudRoute {
             run_id,
@@ -122,6 +128,7 @@ impl CloudExecution {
             storage,
             interruptions,
             confined,
+            unconfirmed,
         }
     }
 }
@@ -144,22 +151,47 @@ pub(crate) struct CloudRoute {
     interruptions: Arc<CloudInterruptions>,
     /// A Planner that may only write its scratch, which an environment cannot enforce.
     confined: bool,
+    /// The run's `run_js_unconfirmed`: once set, no program of the run has a call sent.
+    unconfirmed: Arc<Mutex<Option<String>>>,
+}
+
+/// Marks the run when a program's call ends, or is dropped, without proof that it is not
+/// running in the environment.
+struct ChildStop {
+    unconfirmed: Arc<Mutex<Option<String>>>,
+    proven: bool,
+}
+
+impl Drop for ChildStop {
+    fn drop(&mut self) {
+        if !self.proven {
+            self.unconfirmed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert_with(|| CLOUD_CHILD_UNCONFIRMED.to_owned());
+        }
+    }
+}
+
+/// Whether the outcome shows that the call is not running.
+fn proven_stopped(outcome: &RemoteOutcome) -> bool {
+    matches!(
+        outcome,
+        RemoteOutcome::Completed { settled: true, .. }
+            | RemoteOutcome::Cancelled { settled: true, .. }
+            | RemoteOutcome::NotStarted(_)
+            | RemoteOutcome::NotSent(_)
+    )
 }
 
 #[async_trait]
 impl RemoteRoute for CloudRoute {
-    fn route(&self, tool: &str, permissions: &Permissions, child: bool) -> Route {
+    fn route(&self, tool: &str, permissions: &Permissions, _: bool) -> Route {
         if ENVIRONMENT_TOOLS.contains(&tool) {
             if self.confined {
                 return Route::Refused(format!(
                     "tools.{tool} runs in the cloud environment, which cannot enforce this \
                      Planner's scratch-only limits; it was not run"
-                ));
-            }
-            if child {
-                return Route::Refused(format!(
-                    "tools.{tool} runs in the cloud environment and cannot be called from run_js \
-                     in a cloud lane yet; call it directly"
                 ));
             }
             return Route::Remote;
@@ -186,26 +218,46 @@ impl RemoteRoute for CloudRoute {
         if ctx.run_id != self.run_id {
             return Ok(not_run("Not sent: this call belongs to another run."));
         }
-        let interruption = self
-            .interruptions
-            .take_sendable(call_id)
-            .and_then(InterruptionId::new);
+        // A call of a `run_js` program.
+        let parent = ctx.parent_call_id.as_deref();
+        let permission = match parent {
+            None => self.interruptions.take_sendable(call_id),
+            Some(parent) => {
+                // Held until the permission is taken: none is given once the mark is set.
+                let unconfirmed = self
+                    .unconfirmed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if unconfirmed.is_some() {
+                    return Ok(not_run(EARLIER_CALL_UNCONFIRMED));
+                }
+                self.interruptions.take_child_sendable(parent, call_id)
+            }
+        };
+        let interruption = permission.and_then(InterruptionId::new);
         let (Some(interruption), Some(storage)) = (interruption, self.storage.clone()) else {
             return Ok(not_run(NO_INTERRUPTION_RECORD));
         };
+        let child_stop = parent.map(|_| ChildStop {
+            unconfirmed: Arc::clone(&self.unconfirmed),
+            proven: false,
+        });
         let journal = Arc::new(StoreJournal::new(storage, interruption.clone()));
         let call = RemoteCall {
             tool: tool.to_owned(),
             args,
             run_id: self.run_id.clone(),
             call_id: call_id.to_owned(),
-            parent_call_id: None,
+            parent_call_id: parent.map(str::to_owned),
         };
         let outcome = self
             .dispatch
             .dispatch(&self.target, call, &interruption, journal)
             .await;
-        Ok(to_remote_result(tool, outcome))
+        if let Some(mut child_stop) = child_stop {
+            child_stop.proven = proven_stopped(&outcome);
+        }
+        Ok(to_remote_result(tool, outcome, parent.is_some()))
     }
 }
 
@@ -217,18 +269,18 @@ fn not_run(text: impl Into<String>) -> RemoteResult {
 }
 
 /// Words no outcome more strongly than the environment proved it.
-fn to_remote_result(tool: &str, outcome: RemoteOutcome) -> RemoteResult {
+fn to_remote_result(tool: &str, outcome: RemoteOutcome, child: bool) -> RemoteResult {
     match outcome {
         RemoteOutcome::Completed {
             result,
             settled: true,
             ..
         } => RemoteResult {
-            result: rebuild(tool, result, None),
+            result: rebuild(tool, result, None, child),
             omission_note: None,
         },
         RemoteOutcome::Completed { result, .. } => RemoteResult {
-            result: rebuild(tool, result, Some(UNCONFIRMED_STOP_NOTE)),
+            result: rebuild(tool, result, Some(UNCONFIRMED_STOP_NOTE), child),
             omission_note: Some(UNCONFIRMED_STOP_NOTE),
         },
         RemoteOutcome::Cancelled {
@@ -311,16 +363,34 @@ fn unknown_reason(reason: UnknownReason) -> &'static str {
 }
 
 /// A new result out of an untrusted one: only what is checked here is taken over.
-/// `unconfirmed` marks a result whose call has not been proven stopped.
-fn rebuild(tool: &str, wire: WireResult, unconfirmed: Option<&'static str>) -> ToolResult {
-    let mut result = ToolResult::success(wire.content);
+/// `unconfirmed` marks a result whose call has not been proven stopped. `child` is a call of a
+/// `run_js` program, which also takes over where a `read` continues and the whole text.
+fn rebuild(
+    tool: &str,
+    wire: WireResult,
+    unconfirmed: Option<&'static str>,
+    child: bool,
+) -> ToolResult {
+    let mut content = wire.content;
+    // The environment's own artifact is a file over there, which a program cannot be given.
+    let artifact = wire
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.get("output_artifact"))
+        .filter(|_| child);
+    if let Some(artifact) = artifact {
+        remove_artifact_reference(&mut content, artifact);
+    }
+    let mut result = ToolResult::success(content);
     result.is_error = wire.is_error || unconfirmed.is_some();
     // Before the core's notes, which a redacted span must not reach into.
     result.redact_for_agent();
+    let mut dropped_image = false;
     for image in wire.images {
         match checked_image(image) {
             Ok(image) => result.images.push(image),
             Err(reason) => {
+                dropped_image = true;
                 result
                     .content
                     .push_str(&format!("\n[environment image dropped: {reason}]"));
@@ -329,12 +399,66 @@ fn rebuild(tool: &str, wire: WireResult, unconfirmed: Option<&'static str>) -> T
     }
     if tool == "shell" {
         result.detail = wire.detail.as_ref().and_then(shell_detail);
+    } else if tool == "read" && child {
+        result.detail = wire.detail.as_ref().and_then(read_detail);
     }
     if let Some(note) = unconfirmed {
         result.content.push('\n');
         result.content.push_str(note);
     }
+    // Last: `run_js` cuts everything from it on.
+    if artifact.is_some() {
+        result.content.push_str(OUTPUT_LEFT_THERE);
+    }
+    // Raw: the core redacts and escapes it on a blocking thread.
+    if child
+        && unconfirmed.is_none()
+        && !dropped_image
+        && let Some(whole) = wire
+            .whole_text
+            .filter(|whole| whole.len() <= MAX_WHOLE_TEXT)
+    {
+        result.set_whole_text(whole);
+    }
     result
+}
+
+/// Cuts off the reference to `artifact` that an executor puts at the end of a preview.
+fn remove_artifact_reference(content: &mut String, artifact: &serde_json::Value) {
+    let Some(path) = artifact.get("path").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let Some(length) = tools::output::artifact_reference(content)
+        .filter(|reference| reference.contains(path))
+        .map(str::len)
+    else {
+        return;
+    };
+    content.truncate(content.len() - length);
+    if content.ends_with('\n') {
+        content.pop();
+    }
+}
+
+/// Where a `read` page is in its file, each field only with its own type. The path is not
+/// taken over: the program names the file it asked for.
+fn read_detail(detail: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut kept = serde_json::Map::new();
+    if let Some(truncated) = detail.get("truncated").and_then(serde_json::Value::as_bool) {
+        kept.insert("truncated".into(), truncated.into());
+    }
+    for key in [
+        "offset",
+        "byte_offset",
+        "bytes_returned",
+        "next_offset",
+        "next_byte_offset",
+    ] {
+        if let Some(number) = detail.get(key).and_then(serde_json::Value::as_u64) {
+            kept.insert(key.into(), number.into());
+        }
+    }
+    (!kept.is_empty()).then_some(serde_json::Value::Object(kept))
 }
 
 fn checked_image(image: WireImage) -> Result<tools::ToolImage, String> {

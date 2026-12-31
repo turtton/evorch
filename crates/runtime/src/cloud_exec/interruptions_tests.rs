@@ -92,3 +92,52 @@ fn a_saved_ledger_restores_every_id_and_no_permission() {
     assert_eq!(restored.take_sendable("a"), None);
     assert_eq!(restored.call_ids(), HashSet::from(["a".to_owned()]));
 }
+
+#[test]
+fn a_child_of_an_armed_parent_takes_its_interruption_once() {
+    let ledger = CloudInterruptions::default();
+    ledger.issue(&ids(&["js", "other"]));
+    let saved = ledger.ledger("run-1").unwrap();
+    assert_eq!(ledger.take_child_sendable("js", "js/1"), None);
+
+    ledger.arm_parents(["js", "unissued"]);
+
+    for (parent, child) in [
+        ("other", "other/1"),
+        ("unissued", "unissued/1"),
+        ("js", "other/1"),
+        ("js", "js"),
+        ("js", "js/"),
+        ("js", "js/x"),
+        ("js", "js/1/2"),
+        ("js", "js1"),
+    ] {
+        assert_eq!(ledger.take_child_sendable(parent, child), None, "{child}");
+    }
+    for child in ["js/1", "js/2"] {
+        assert_eq!(
+            ledger.take_child_sendable("js", child).as_ref(),
+            Some(&saved.calls["js"])
+        );
+        assert_eq!(ledger.take_child_sendable("js", child), None);
+    }
+    // A child is not a call of the history.
+    assert_eq!(ledger.ledger("run-1"), Some(saved));
+}
+
+#[test]
+fn a_child_permission_ends_with_its_batch_and_is_never_restored() {
+    let ledger = CloudInterruptions::default();
+    ledger.issue(&ids(&["js"]));
+    ledger.arm_parents(["js"]);
+    ledger.expire_sendable();
+    assert_eq!(ledger.take_child_sendable("js", "js/1"), None);
+
+    ledger.arm_parents(["js"]);
+    ledger.issue(&ids(&["next"]));
+    assert_eq!(ledger.take_child_sendable("js", "js/1"), None);
+
+    ledger.arm_parents(["js"]);
+    let restored = CloudInterruptions::restore(&ledger.ledger("run-1").unwrap());
+    assert_eq!(restored.take_child_sendable("js", "js/1"), None);
+}

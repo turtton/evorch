@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::diff_summary::{self, Summary, Writer};
 use crate::result::ToolResult;
 
-const READ_NOTE: &str = "\n\n[Output truncated (range limit:";
+pub(crate) const READ_NOTE: &str = "\n\n[Output truncated (range limit:";
 const ARTIFACT_NOTE: &str = "\n[Output artifact: ";
 const UNSAVED_NOTE: &str = "\n[Output truncated;";
 const GREP_NOTE: &str = "[truncated: ";
@@ -94,9 +94,7 @@ pub fn normalize(tool: &str, args: &Value, result: &ToolResult) -> Normalized {
         next = Some(json!({"tool": "read", "path": artifact}));
         truncated = true;
         text.truncate(index);
-    } else if let Some(index) = text.rfind(UNSAVED_NOTE)
-        && text.ends_with(']')
-    {
+    } else if let Some(index) = unsaved_note_start(&text) {
         truncated = true;
         text.truncate(index);
     }
@@ -155,6 +153,12 @@ pub fn normalize(tool: &str, args: &Value, result: &ToolResult) -> Normalized {
         next,
         detail,
     }
+}
+
+/// Where the note starts that says output was cut and nothing holds the rest, if `text` ends
+/// with one. From there on the text is not output.
+pub(crate) fn unsaved_note_start(text: &str) -> Option<usize> {
+    text.rfind(UNSAVED_NOTE).filter(|_| text.ends_with(']'))
 }
 
 /// Adds the fields of `extra` to `detail`, which is `null` or an object.

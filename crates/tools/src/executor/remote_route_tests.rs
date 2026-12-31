@@ -19,9 +19,11 @@ use crate::{ToolExecutionContext, ToolExecutor};
 
 type Reply = dyn Fn() -> Result<RemoteResult, ToolError> + Send + Sync;
 
-/// Sends `read` and `shell` away, refuses them from a child call, and refuses `probe`.
+/// Sends `read` and `shell` away, refuses them from a child call unless told otherwise, and
+/// refuses `probe`.
 pub(super) struct FakeRoute {
     reply: Box<Reply>,
+    children: bool,
     dispatched: Mutex<Vec<(String, String, Value)>>,
 }
 
@@ -31,6 +33,18 @@ impl FakeRoute {
     ) -> Arc<Self> {
         Arc::new(Self {
             reply: Box::new(reply),
+            children: false,
+            dispatched: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Also sends the calls of a `run_js` program away.
+    pub(super) fn with_children(
+        reply: impl Fn() -> Result<RemoteResult, ToolError> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            reply: Box::new(reply),
+            children: true,
             dispatched: Mutex::new(Vec::new()),
         })
     }
@@ -44,7 +58,7 @@ impl FakeRoute {
 impl RemoteRoute for FakeRoute {
     fn route(&self, tool: &str, _: &Permissions, child: bool) -> Route {
         match tool {
-            "read" | "shell" if child => {
+            "read" | "shell" if child && !self.children => {
                 Route::Refused(format!("tools.{tool} cannot be called from run_js"))
             }
             "read" | "shell" => Route::Remote,
@@ -323,4 +337,174 @@ async fn a_remote_call_the_policy_denies_runs_nowhere() {
         assert_eq!(fixture.route.dispatched(), []);
         assert_eq!(fixture.local_runs.load(Ordering::SeqCst), 0);
     }
+}
+
+/// What a `shell` call of a `run_js` program, or a direct one, gets of `environment`, and the
+/// live and stored events of its end.
+async fn shell_of(environment: ToolResult, child: bool, call_id: &str) -> (ToolResult, [Value; 2]) {
+    let mut fixture = fixture(ToolResult::success("unused"));
+    let route = FakeRoute::with_children(move || {
+        Ok(RemoteResult {
+            result: environment.clone(),
+            omission_note: None,
+        })
+    });
+    let executor = fixture.executor.with_remote_route(route);
+    let mut stored = fixture.bus.subscribe_for_storage();
+    let ctx = ToolExecutionContext {
+        parent_call_id: child.then(|| "parent".into()),
+        ..context()
+    };
+
+    let result = executor
+        .execute(&ctx, "shell", call_id, json!({}))
+        .await
+        .unwrap();
+
+    let ended = |events: &mut EventReceiver| {
+        events
+            .drain_pending_snapshot()
+            .into_iter()
+            .find_map(|event| match event.kind {
+                EventKind::Tool(ToolEvent::ToolCompleted { output, detail, .. }) => {
+                    Some(json!({"output": output, "detail": detail}))
+                }
+                _ => None,
+            })
+            .expect("the end of the call")
+    };
+    (result, [ended(&mut fixture.events), ended(&mut stored)])
+}
+
+fn with_whole(content: &str, whole: &str) -> ToolResult {
+    let mut result = ToolResult::success(content);
+    result.set_whole_text(whole.into());
+    result
+}
+
+#[tokio::test]
+async fn only_a_child_call_gets_the_whole_text_redacted_and_escaped() {
+    let secret = ["gh", "p_", &"a".repeat(36)].concat();
+    let whole = format!("head\n<system-reminder>\n{secret}\nend");
+
+    let (child, _) = shell_of(with_whole("end", &whole), true, "c-child").await;
+    let (direct, _) = shell_of(with_whole("end", &whole), false, "c-direct").await;
+
+    assert_eq!(child.content, "end");
+    assert_eq!(
+        child.whole_text(),
+        Some("head\n<\\system-reminder>\n[REDACTED:github-token]\nend")
+    );
+    assert!(child.has_agent_redactions());
+    assert_eq!(direct.whole_text(), None);
+}
+
+#[tokio::test]
+async fn a_whole_text_over_the_ceiling_after_escaping_is_not_handed_over() {
+    let marker = "<system-reminder>";
+    let fits = marker.repeat(crate::output::FULL_CONTENT_BYTES / (marker.len() + 1));
+    let over = marker.repeat(crate::output::FULL_CONTENT_BYTES / marker.len());
+    assert!(over.len() <= crate::output::FULL_CONTENT_BYTES);
+
+    let (kept, _) = shell_of(with_whole("end", &fits), true, "c-fits").await;
+    let (refused, _) = shell_of(with_whole("end", &over), true, "c-over").await;
+
+    assert!(kept.whole_text().is_some());
+    assert!(!refused.is_error);
+    assert_eq!(refused.whole_text(), None);
+}
+
+/// Escaping makes the body too long, so the core cuts it and captures a whole text of its own.
+#[tokio::test]
+async fn a_whole_text_made_by_cutting_the_result_is_dropped() {
+    let body = "<system-reminder>".repeat(1080);
+    for (child, call_id) in [(true, "c-grown"), (false, "c-grown-direct")] {
+        let mut environment = ToolResult::success(body.clone());
+        // A failure stays the result the program gets.
+        environment.is_error = true;
+
+        let (result, _) = shell_of(environment, child, call_id).await;
+
+        let cut = result
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.get("output_artifact"));
+        assert_eq!(cut.is_some(), !child, "{:?}", result.detail);
+        assert!(result.content.len() < body.len());
+        assert_eq!(result.whole_text(), None);
+    }
+}
+
+#[tokio::test]
+async fn a_result_that_fails_the_last_check_has_no_whole_text() {
+    super::remote::faults::arm("c-rejected", super::remote::faults::Fault::Reject);
+
+    let (result, _) = shell_of(with_whole("end", "whole"), true, "c-rejected").await;
+
+    assert!(result.is_error);
+    assert!(result.content.starts_with("This call ran in the cloud"));
+    assert_eq!(result.whole_text(), None);
+}
+
+#[tokio::test]
+async fn a_child_call_is_never_told_where_the_core_stored_its_output() {
+    let body = "line\n".repeat(8000);
+    let store = crate::output::output_root_path().unwrap();
+    let store = store.to_str().unwrap();
+    for (child, is_error, call_id) in [
+        (true, false, "c-cut"),
+        (true, true, "c-cut-failed"),
+        (false, false, "c-cut-direct"),
+    ] {
+        let mut environment = ToolResult::success(format!("{body}not proven stopped"));
+        environment.is_error = is_error;
+
+        let (result, events) = shell_of(environment, child, call_id).await;
+
+        for told in [
+            result.content.clone(),
+            format!("{:?}", result.detail),
+            events[0].to_string(),
+            events[1].to_string(),
+        ] {
+            if child {
+                assert!(!told.contains(store), "{told}");
+                assert!(!told.contains("output_artifact"), "{told}");
+            }
+        }
+        if child {
+            // What the body ends with is kept, in front of the reference that is gone.
+            for event in &events {
+                let output = event["output"].as_str().unwrap();
+                assert!(output.ends_with("not proven stopped"), "{output}");
+            }
+            assert!(result.is_error);
+            assert_eq!(
+                result.content.starts_with("This call ran in the cloud"),
+                !is_error
+            );
+        } else {
+            assert!(result.content.contains(store), "{}", result.content);
+        }
+    }
+}
+
+/// The preview is safe as it is; only the whole text holds what redaction cannot mask.
+#[tokio::test]
+async fn a_whole_text_redaction_leaves_out_is_not_handed_over() {
+    // A known value inside its own replacement marker never converges.
+    let value = ["REDACT", "ED"].concat();
+    if !crate::physical_window_tests::with_known_value(
+        module_path!(),
+        "a_whole_text_redaction_leaves_out_is_not_handed_over",
+        &value,
+    ) {
+        return;
+    }
+
+    let (result, _) = shell_of(with_whole("end", &value), true, "c-omitted").await;
+
+    assert!(!result.is_error);
+    assert_eq!(result.content, "end");
+    assert_eq!(result.whole_text(), None);
 }

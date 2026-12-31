@@ -29,6 +29,11 @@ pub use view::journal_view;
 pub(crate) const RAN_IN_CLOUD: &str = "This run ran in a cloud environment before, but its cloud \
      binding cannot be confirmed now; it is not run locally.";
 
+/// What stops a run when a call `run_js` made in the environment is not known to have
+/// ended. The call may not even have been sent.
+pub(crate) const CLOUD_CHILD_UNCONFIRMED: &str = "a call run_js made in the cloud environment may \
+     still be running; its stop was not confirmed";
+
 /// Whether an environment runs this tool in a cloud run.
 pub(crate) fn is_environment_tool(name: &str) -> bool {
     #[cfg(unix)]

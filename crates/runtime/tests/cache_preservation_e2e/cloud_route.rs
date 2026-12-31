@@ -2,20 +2,28 @@
 //! the catalog, the System text and each sent result stay as they are.
 
 use super::*;
+use remote_exec::protocol::WireResult;
+use remote_exec::session::RemoteOutcome;
 use runtime::cloud_exec::testing::{self, FixedResolver, ScriptedDispatch};
 
 const PROMPT: &str = "Read the source, then run the tests.";
 
 /// A harness that records its runs, with the writer it records into.
 fn recorded_harness(script: Vec<ScriptedResponse>, database: &str) -> (Harness, storage::Storage) {
-    let mut harness = harness_with_tools(
-        script,
-        1_000_000,
-        Arc::new(tools::Read),
-        vec![Arc::new(tools::Shell::new(Arc::new(
-            sandbox::DirectSandbox::new_unchecked(),
-        )))],
-    );
+    recording(
+        harness_with_tools(
+            script,
+            1_000_000,
+            Arc::new(tools::Read),
+            vec![Arc::new(tools::Shell::new(Arc::new(
+                sandbox::DirectSandbox::new_unchecked(),
+            )))],
+        ),
+        database,
+    )
+}
+
+fn recording(mut harness: Harness, database: &str) -> (Harness, storage::Storage) {
     let config = storage::StorageConfig {
         db_path: harness._directory.path().join(database),
         ..Default::default()
@@ -130,5 +138,113 @@ async fn remote_results_extend_the_sent_prefix_and_leave_the_catalog_as_it_was()
     let shell = tool_message(&requests[2], "shell-call").to_string();
     assert!(shell.len() < 32 * 1024, "{}", shell.len());
     assert!(shell.contains("artifact"), "{shell}");
+    verify_trace(&harness, run, &events, 0);
+}
+
+const CHILD_BODY: &str = "REMOTE-CHILD-BODY";
+
+/// A recording harness whose `run_js` program reads one file and returns the text it got.
+fn program_harness(script: Vec<ScriptedResponse>, database: &str) -> (Harness, storage::Storage) {
+    let program = r#"read -r run
+printf '%s\n' '{"type":"tool_call","id":1,"name":"read","args":{"path":"src/lib.rs"}}'
+IFS= read -r reply
+text=$(printf '%s' "$reply" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
+printf '{"type":"done","value":"%s"}\n' "$text""#;
+    let launcher = tools::tools::run_js::WorkerLauncher::injected(
+        Arc::new(sandbox::DirectSandbox::new_unchecked()),
+        "sh".into(),
+        vec!["-c".into(), program.into()],
+    );
+    recording(
+        harness_with_config(
+            script,
+            1_000_000,
+            Arc::new(tools::Read),
+            vec![Arc::new(tools::RunJs::with_launcher(launcher))],
+            None,
+            0.5,
+            |config| {
+                config.tools.run_js.enabled = true;
+                config.tools.run_js.scopes.push("worker".into());
+            },
+        ),
+        database,
+    )
+}
+
+#[tokio::test]
+async fn a_program_call_sent_to_the_environment_extends_the_sent_prefix() {
+    let (mut local, _local_store) =
+        program_harness(vec![text_response("Nothing to do.")], "local.db");
+    let run = start(&local);
+    through_phase(&mut local.receiver, run, AgentRunPhase::Done).await;
+    let local_first = chat_requests(&local)[0].clone();
+
+    let (mut harness, _store) = program_harness(
+        vec![
+            ScriptedResponse::tool_call(
+                "first",
+                MODEL,
+                0,
+                "js-call",
+                "run_js",
+                [json!({"code": "/* the worker is scripted */"}).to_string()],
+            ),
+            ScriptedResponse::tool_call(
+                "second",
+                MODEL,
+                0,
+                "read-call",
+                "read",
+                [json!({"path": "src/lib.rs"}).to_string()],
+            ),
+            text_response("Read."),
+        ],
+        "cloud.db",
+    );
+    let dispatch = ScriptedDispatch::new(|_| RemoteOutcome::Completed {
+        result: WireResult {
+            content: CHILD_BODY.into(),
+            is_error: false,
+            images: Vec::new(),
+            detail: Some(json!({"offset": 1, "byte_offset": 0, "truncated": false})),
+            whole_text: None,
+        },
+        settled: true,
+        recovered: false,
+    });
+    assert!(testing::install(
+        &harness.runtime,
+        FixedResolver::Cloud,
+        dispatch.clone()
+    ));
+
+    let run = start(&harness);
+    let events = through_phase(&mut harness.receiver, run, AgentRunPhase::Done).await;
+
+    let sent: Vec<_> = dispatch
+        .sent()
+        .into_iter()
+        .map(|call| call.call_id)
+        .collect();
+    assert_eq!(sent, ["js-call/1", "read-call"]);
+    let requests = chat_requests(&harness);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0]["tools"].to_string(),
+        local_first["tools"].to_string()
+    );
+    assert_eq!(requests[0]["messages"][0], local_first["messages"][0]);
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+        let sent = pair[0]["messages"].as_array().unwrap();
+        assert!(pair[1]["messages"].as_array().unwrap().starts_with(sent));
+    }
+    assert_eq!(
+        tool_message(&requests[1], "js-call").to_string(),
+        tool_message(&requests[2], "js-call").to_string()
+    );
+    let result = tool_message(&requests[1], "js-call").to_string();
+    assert!(result.contains(CHILD_BODY), "{result}");
     verify_trace(&harness, run, &events, 0);
 }

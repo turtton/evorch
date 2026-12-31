@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use event_bus::{Event, EventKind, ToolEvent};
 use sandbox::Action;
+use secret_guard::SecretRedactor;
+use serde_json::Value;
 
 use super::{
     ToolExecutionContext, ToolExecutor, completed_event_of, escape_completed, omit_output,
@@ -12,13 +14,21 @@ use super::{
 };
 use crate::error::ToolError;
 use crate::origin::ContentOrigin;
-use crate::output::{PREVIEW_BYTES, artifact_path, exceeds_delivery_limit, limit_result};
+use crate::output::{
+    FULL_CONTENT_BYTES, PREVIEW_BYTES, artifact_path, artifact_reference, exceeds_delivery_limit,
+    limit_result,
+};
 use crate::remote_route::{RemoteResult, RemoteRoute, Route};
-use crate::result::ToolResult;
+use crate::result::{ToolResult, redact_agent_text};
+use crate::sanitize::escape_control_markers;
 use crate::tool::Permissions;
+use crate::tools::run_js::normalize::{READ_NOTE, unsaved_note_start};
 
 const NOT_PREPARED: &str = "The cloud environment returned a result, but the core could not \
                             prepare it; the call is not sent again.";
+const NOT_WHOLE: &str = "This call ran in the cloud environment, but run_js could not get its \
+                         whole output or where it continues, so none of it is returned. It is \
+                         not sent again.";
 
 /// The approval of a remote call: the environment is the isolation, so nothing is asked,
 /// and a denial of the policy still holds.
@@ -139,9 +149,19 @@ impl PostProcessing {
         #[cfg(test)]
         faults::before_processing(&self.call_id)?;
         result.origin = ContentOrigin::RepositoryUntrusted;
+        // A call a run_js program made: it must not be handed a path of this machine.
+        let child = self.parent_call_id.is_some();
+        // Before the limit or the escaping can drop it or make another.
+        let whole = take_whole(&mut result, child);
         result = limit_result(result);
         isolate_output_artifact_at(self.root.as_deref(), &mut result)?;
-        let live = self.event(&result, true);
+        let live = if child {
+            let mut shown = result.clone();
+            remove_core_artifact(&mut shown);
+            self.event(&shown, true)
+        } else {
+            self.event(&result, true)
+        };
         let published = artifact_path(&result).map(str::to_owned);
         result = result.prepare_for_executor();
         escape_completed(&mut result, false);
@@ -155,12 +175,25 @@ impl PostProcessing {
             && isolate_output_artifact_at(self.root.as_deref(), &mut result).is_err();
         // Later preparation for the history must find nothing to do: it runs on an async
         // thread, where storing an artifact is not allowed.
-        if unpublished || !self.deliverable(&result) {
+        let omitted = unpublished || !self.deliverable(&result);
+        if omitted {
             omit_output(&mut result);
             if let Some(note) = self.omission_note {
                 result.content.push('\n');
                 result.content.push_str(note);
             }
+        }
+        // Only the core's artifact is ever in the detail of an environment's result.
+        let cut_by_core = omitted
+            || result
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.get("output_artifact").is_some());
+        if child {
+            remove_core_artifact(&mut result);
+        }
+        if let Some(only) = &mut result.runtime_only {
+            only.whole_text = None;
         }
         let persisted = self.event(&result, false);
         let oversized = matches!(
@@ -174,6 +207,9 @@ impl PostProcessing {
             let persisted = (live.kind != persisted.kind).then_some(persisted.kind);
             (live, persisted)
         };
+        if child {
+            result = for_program(result, &self.tool_name, whole, cut_by_core);
+        }
         Ok(Prepared {
             result,
             live,
@@ -207,6 +243,87 @@ impl PostProcessing {
                 .as_ref()
                 .is_none_or(|detail| detail.to_string().len() <= PREVIEW_BYTES)
     }
+}
+
+/// Takes the whole text the environment sent out of the result. It is returned for a program
+/// only if it can be handed over as it is: nothing of it left out by redaction, and within the
+/// ceiling after escaping.
+fn take_whole(result: &mut ToolResult, child: bool) -> Option<String> {
+    let whole = result.runtime_only.as_mut()?.whole_text.take()?;
+    if !child {
+        return None;
+    }
+    let safe = redact_agent_text(&SecretRedactor::from_env(), &whole);
+    result.note_agent_redactions(safe.replacements > 0);
+    if safe.omitted {
+        return None;
+    }
+    let escaped = escape_control_markers(&safe.text);
+    (escaped.len() <= FULL_CONTENT_BYTES).then_some(escaped)
+}
+
+/// Takes the artifact the core stored, and its reference, out of the result.
+fn remove_core_artifact(result: &mut ToolResult) {
+    let length = artifact_path(result).and_then(|path| {
+        artifact_reference(&result.content)
+            .filter(|reference| reference.contains(path))
+            .map(str::len)
+    });
+    if let Some(length) = length {
+        result.content.truncate(result.content.len() - length);
+        if result.content.ends_with('\n') {
+            result.content.pop();
+        }
+    }
+    if let Some(detail) = result.detail.as_mut().and_then(Value::as_object_mut) {
+        detail.remove("output_artifact");
+    }
+}
+
+/// The result a program gets. A success it could take for the whole output, or could not
+/// continue from, is a failure instead.
+fn for_program(
+    mut result: ToolResult,
+    tool: &str,
+    whole: Option<String>,
+    cut_by_core: bool,
+) -> ToolResult {
+    if !result.agent_body_omitted()
+        && let Some(whole) = whole
+    {
+        result.set_whole_text(whole);
+    }
+    if result.is_error {
+        return result;
+    }
+    let lost = cut_by_core && result.whole_text().is_none();
+    let broken_page = tool == "read" && result.images.is_empty() && !is_whole_page(&result);
+    if !lost && !broken_page {
+        return result;
+    }
+    let mut refused = ToolResult::error(NOT_WHOLE);
+    refused.origin = result.origin;
+    refused.note_agent_redactions(result.has_agent_redactions());
+    refused
+}
+
+/// Whether `run_js` gets all of this `read` page, and both positions of the next one.
+fn is_whole_page(result: &ToolResult) -> bool {
+    let Some(detail) = &result.detail else {
+        return false;
+    };
+    let Some(truncated) = detail.get("truncated").and_then(Value::as_bool) else {
+        return false;
+    };
+    let text = result.whole_text().unwrap_or(&result.content);
+    let continues = ["next_offset", "next_byte_offset"]
+        .iter()
+        .all(|key| detail.get(key).is_some_and(Value::is_u64))
+        && text.contains(READ_NOTE);
+    !result.agent_body_omitted()
+        && (!truncated || continues)
+        // Without a whole text `run_js` cuts from such a note on, footer included.
+        && (result.whole_text().is_some() || unsaved_note_start(&result.content).is_none())
 }
 
 /// Failures a test arranges for one call id.
