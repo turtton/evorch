@@ -35,10 +35,12 @@ struct Composed {
     core: BootstrappedHost,
 }
 
-async fn compose() -> Composed {
-    let project = cache::Project::new();
-    let provider = cache::Provider::new().await;
-    let config = cache::configuration(&provider);
+#[path = "planned_exec_cache/mcp.rs"]
+mod frozen;
+#[path = "renderer_support/without_artifact_tool.rs"]
+mod without_artifact_tool;
+
+fn initialize(project: &cache::Project) {
     std::fs::create_dir_all(project.root().join("user")).unwrap();
     // The host reads the project directory from the sidebar in its config dir.
     for directory in [project.root().to_path_buf(), project.root().join("user")] {
@@ -56,6 +58,29 @@ async fn compose() -> Composed {
     project.secrets.set("claude", &Secret::from(json!({
         "access_token":"fixture-mcp-token","refresh_token":"fixture-refresh","expires_at":4102444800u64
     }).to_string())).unwrap();
+}
+
+async fn compose() -> Composed {
+    let project = cache::Project::new();
+    let provider = cache::Provider::new().await;
+    initialize(&project);
+    let services = runtime::mcp::McpHostServices::from_service((*project.service).clone());
+    let (core, provider_events) = boot(&project, &provider, services, false).await;
+    Composed {
+        project,
+        provider,
+        provider_events,
+        core,
+    }
+}
+
+async fn boot(
+    project: &cache::Project,
+    provider: &cache::Provider,
+    services: runtime::mcp::McpHostServices,
+    predecessor: bool,
+) -> (BootstrappedHost, event_bus::EventReceiver) {
+    let config = cache::configuration(provider);
     let provider_bus = Arc::new(event_bus::EventBus::new(4096));
     let provider_events = provider_bus.subscribe();
     let model = workbench_host::bootstrap::models::compose_production_model(
@@ -75,6 +100,16 @@ async fn compose() -> Composed {
         },
     )
     .unwrap();
+    let model: Arc<dyn runtime::AgentModel> = if predecessor {
+        Arc::new(without_artifact_tool::WithoutArtifactTool(
+            model,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            &[runtime::artifacts::INSPECT_ARTIFACT],
+            vec![],
+        ))
+    } else {
+        model
+    };
     let core = BootstrappedHost::open_with_mcp_test_seams(
         BootstrapOptions {
             config_dir: project.root().join("user"),
@@ -85,16 +120,11 @@ async fn compose() -> Composed {
             model,
             sandbox: Arc::new(Unisolated),
         },
-        runtime::mcp::McpHostServices::from_service((*project.service).clone()),
+        services,
     )
     .await
     .unwrap();
-    Composed {
-        project,
-        provider,
-        provider_events,
-        core,
-    }
+    (core, provider_events)
 }
 
 #[tokio::test]
@@ -352,4 +382,174 @@ async fn core_mcp_cache_e2e_area_commands_change_new_runs_and_never_the_old_pref
     .unwrap();
     provider.assert_drained();
     core.shutdown().await.unwrap();
+}
+
+// Chat Completions has no wire affinity field. Check the saved provider input too.
+fn assert_affinity(core: &BootstrappedHost, run: runtime::RunId) {
+    let input = core
+        .runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == run)
+        .unwrap()
+        .provider_input
+        .unwrap();
+    assert_eq!(input.affinity_key, run.to_string());
+    let db = rusqlite::Connection::open(&core.storage_config().db_path).unwrap();
+    let affinity: String = db
+        .query_row(
+            "SELECT json_extract(payload,'$.provider_input.affinity_key')
+             FROM resume_intents WHERE run_id=?1",
+            [run.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(affinity, run.to_string());
+}
+
+async fn usage(run: runtime::RunId, events: &mut event_bus::EventReceiver) -> Vec<(u64, u64)> {
+    let mut usage = vec![];
+    while usage.len() < 2 {
+        if let event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+            input_tokens,
+            cache_read_tokens,
+            run_id: Some(id),
+            ..
+        }) = events.recv().await.unwrap().kind
+            && id == run.to_string()
+        {
+            usage.push((input_tokens, cache_read_tokens));
+        }
+    }
+    usage
+}
+
+/// Explicit continuation of a stopped run, not automatic cold adoption (which
+/// refuses snapshots with external tools). Only the old host knows the fixture.
+#[tokio::test]
+async fn manual_restore_preserves_disconnected_mcp_across_a_builtin_catalog_change() {
+    use mock_openai::cache_contract::assert_append_only;
+    use runtime::artifacts::INSPECT_ARTIFACT;
+    let project = cache::Project::without_server();
+    let provider = cache::Provider::new().await;
+    initialize(&project);
+    let config_dir = project.root().join("user");
+    let (services, prepared) = frozen::services(&config_dir);
+    let (mut old, mut events) = boot(&project, &provider, services, true).await;
+    let path = project.root().join("read.txt");
+    std::fs::write(&path, "persistent read result").unwrap();
+    provider.enqueue(vec![
+        cache::call_with("read", json!({"path":path})),
+        cache::answer(),
+    ]);
+    let mut h = cache::Harness {
+        runtime: old.runtime.clone(),
+        receiver: old.runtime.event_bus().subscribe(),
+    };
+    let authority = runtime::RunConfig {
+        conversation: true,
+        ..cache::authority()
+    };
+    let run = h
+        .runtime
+        .delegate_chat(
+            "mcp-thread",
+            runtime::Role::Worker,
+            cache::GOAL.into(),
+            authority.clone(),
+        )
+        .unwrap();
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    assert_eq!(prepared.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let before = usage(run, &mut events).await;
+    assert_affinity(&old, run);
+    cache::stop(&mut h, run).await;
+    drop(h);
+    old.shutdown().await.unwrap();
+    drop(old);
+
+    let services = runtime::mcp::McpHostServices::at_config_dir(
+        runtime::mcp::McpCredentialBackend::Unavailable(
+            runtime::mcp::SecretUnavailableReason::Unavailable,
+        ),
+        config_dir,
+    );
+    let (mut current, mut events) = boot(&project, &provider, services, false).await;
+    let mut receiver = current.runtime.event_bus().subscribe();
+    assert_eq!(current.runtime.resume_chat(run, authority).unwrap(), run);
+    cache::through(&mut receiver, run, AgentRunPhase::Waiting).await;
+    assert_eq!(provider.requests().len(), 2);
+    provider.enqueue(vec![cache::answer()]);
+    current
+        .runtime
+        .send_message(run, "After the upgrade".into())
+        .unwrap();
+    cache::through(&mut receiver, run, AgentRunPhase::Waiting).await;
+    assert_affinity(&current, run);
+    provider.enqueue(vec![cache::answer()]);
+    current
+        .runtime
+        .send_message(run, "And again".into())
+        .unwrap();
+    cache::through(&mut receiver, run, AgentRunPhase::Waiting).await;
+    assert_affinity(&current, run);
+    let after = usage(run, &mut events).await;
+    current.shutdown().await.unwrap();
+
+    let requests = provider.requests();
+    provider.assert_drained();
+    assert_eq!(requests.len(), 4);
+    assert!(requests.iter().all(|r| r.get("prompt_cache_key").is_none()));
+    frozen::assert_frozen_wire(&requests);
+    let external = cache::external_tools(&provider, &requests[0]);
+    assert_eq!(external.len(), 2);
+    for (tool, expected) in external.iter().zip(frozen::snapshot().tools) {
+        assert_eq!(tool["function"]["name"], expected.public_name);
+        assert_eq!(
+            tool["function"]["description"],
+            "Frozen disconnected evidence"
+        );
+    }
+    cache::assert_frozen(&provider, &requests[..2]);
+    cache::assert_frozen(&provider, &requests[2..]);
+    let original = &requests[1];
+    let first = &requests[2];
+    let results = |request: &serde_json::Value| {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let sent = results(original);
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("persistent read result")
+    );
+    assert_eq!(sent, results(first));
+    assert_eq!(sent, results(&requests[3]));
+    assert!(assert_append_only(provider.protocol(), original, first).is_err());
+    let mut restored = first.clone();
+    let tools = restored["tools"].as_array_mut().unwrap();
+    assert!(
+        original["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["function"]["name"] != INSPECT_ARTIFACT)
+    );
+    let count = tools.len();
+    tools.retain(|t| t["function"]["name"] != INSPECT_ARTIFACT);
+    assert_eq!(tools.len() + 1, count);
+    assert_eq!(restored["tools"], original["tools"]);
+    assert_append_only(provider.protocol(), original, &restored).unwrap();
+    assert!(before[1].1 > 0);
+    assert!(after[0].1 < before[1].0);
+    assert_eq!(after[1].1, after[0].0);
 }
