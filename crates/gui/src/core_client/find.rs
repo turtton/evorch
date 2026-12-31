@@ -716,7 +716,7 @@ pub(super) fn current_fill() -> Color32 {
 }
 
 pub(super) fn other_fill() -> Color32 {
-    palette().ACCENT.gamma_multiply(0.3)
+    palette().search_match()
 }
 
 impl Marker<'_> {

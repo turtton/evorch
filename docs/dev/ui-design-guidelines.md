@@ -35,7 +35,7 @@ The native workbench uses a dock. The Web workbench reuses its theme and permitt
 - 4 つとも暗色の `Visuals::dark()` を土台にする。`Theme::Light` 側にも同じ暗色スタイルを設定する（ライト配色は存在しない）。
 - パレットは `tokens.rs` の `Palette`（`Palette::graphite()` / `Palette::tokyo_night()` / `Palette::catppuccin_mocha()`）。描画側は `palette()` 経由で現在の値を読む。
 - **CatppuccinMocha** uses only the official Mocha colours ([palette](https://github.com/catppuccin/palette)) in the roles of the official [style guide](https://github.com/catppuccin/catppuccin/blob/main/docs/style-guide.md), or one of them at a stated opacity over Base. Its `OVERLAY` is Mantle, a secondary pane darker than the canvas, not a lighter step above `SURFACE_RAISED`: muted and red text would fall under 4.5:1 on Surface 1. Every text colour reaches 4.5:1 on every ground (`catppuccin_mocha_text_reaches_aa_on_every_ground`); keep it so when changing a colour.
-- **TokyoNight** uses `#9aa5ce` (enkia, Markdown text) for `TEXT_MUTED`, not the darker official `#737aa2`: muted and warning text must reach 4.5:1 on every ground, menus included (`tokyo_night_muted_and_warning_text_reach_aa_on_every_ground`).
+- **TokyoNight** uses `#9aa5ce` (enkia, Markdown text) for `TEXT_MUTED`, not the darker official `#737aa2`: muted, warning and error text must reach 4.5:1 on every ground, menus included, and muted text also under a search match (`tokyo_night_muted_warning_and_error_text_reach_aa_on_every_ground`). `OVERLAY` and `SEARCH_MATCH` deviate from the official palette for this.
 
 The Web UI uses the same dark presets; it does not switch to a separate light theme when the OS does.
 
@@ -257,7 +257,7 @@ Use the shared run, question, approval, and notice widgets. Keep connection and 
 | `CANVAS` | `#0a0a0a` | `#1a1b26` | `#1e1e2e` | ペイン背景（panel_fill） |
 | `SURFACE` | `#111111` | `#1f2335` | `#181825` | 面（faint_bg） |
 | `SURFACE_RAISED` | `#141414` | `#292e42` | `#313244` | 一段上の面（コード・通常ボタン・タブ active） |
-| `OVERLAY` | `#191919` | `#323850` | `#181825` | ウィンドウ・モーダルの背景 |
+| `OVERLAY` | `#191919` | `#30354e` | `#181825` | ウィンドウ・モーダルの背景 |
 | `TEXT` | `#f5f5f5` | `#c0caf5` | `#cdd6f4` | 通常文字 |
 | `TEXT_MUTED` | `#818181` | `#9aa5ce` | `#a6adc8` | 弱い文字 |
 | `BORDER` | `#191919` | `#292e42` | `#45475a` | 境界線 |
@@ -284,6 +284,7 @@ Use the shared run, question, approval, and notice widgets. Keep connection and 
 | `EXTERNAL_WORKING_FG` | `#a78bfa` | `#bb9af7` | `#cba6f7` | 外部作業の前景 |
 | `EXTERNAL_WORKING_SURFACE` | `#1f1635` | `#302c4b` | `#38324c` | 外部作業の面 |
 | `MERGED_FG` | `#a371f7` | `#bb9af7` | `#cba6f7` | マージ済み PR |
+| `SEARCH_MATCH` | `None` | `#2c3a64` | `None` | Background of a search match that is not the current one (`None`: `ACCENT` at 30%) |
 
 ### 9.2 ネイティブ: テーマ別の選択色（`style.rs` `visuals_for`）
 
