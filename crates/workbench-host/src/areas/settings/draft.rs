@@ -5,7 +5,11 @@
 //! made from the draft input with a credential that names [`DRAFT_ACCOUNT`], and the only
 //! store the composition reads is [`DraftKeyStore`], which holds the typed key: neither the
 //! keychain nor the environment is read for a draft.
+//!
+//! A Codex provider has no typed key: it signs in first, and is asked with the store that holds
+//! that sign-in in memory ([`held_codex_profile`], [`FetchCredential::Held`]).
 use sandbox::{CredentialError, CredentialStore, Secret};
+use std::sync::Arc;
 use workbench_protocol::namespaces::settings::{
     FetchProviderModels, OpenaiCompatibleKind, ProviderInput, ProviderModelCandidates,
 };
@@ -20,6 +24,8 @@ pub enum FetchCredential {
     Saved,
     /// The key typed for a provider that is not saved.
     Draft(Secret),
+    /// The in-memory store of a sign-in made for a provider that is not saved.
+    Held(Arc<dyn CredentialStore>),
 }
 
 /// A store with one readable entry, the typed key, and nothing writable.
@@ -79,6 +85,7 @@ pub(super) fn profile_of(input: &ProviderInput) -> Option<config::ProviderProfil
             (config::ProviderTypeConfig::Anthropic, base_url)
         }
         ProviderInput::Openai { base_url, .. } => (config::ProviderTypeConfig::OpenAi, base_url),
+        // Neither takes a typed key: a Codex draft is asked through [`held_codex_profile`].
         ProviderInput::Codex { .. } | ProviderInput::Subscription { .. } => return None,
     };
     let base_url = base_url.trim();
@@ -94,6 +101,21 @@ pub(super) fn profile_of(input: &ProviderInput) -> Option<config::ProviderProfil
             "type": "keyring",
             "service": "evorch",
             "account": DRAFT_ACCOUNT,
+        },
+    }))
+    .ok()
+}
+
+/// The profile a Codex draft that signed in is asked as: the fixed endpoint, with the credential
+/// under `key` of its in-memory store.
+pub(super) fn held_codex_profile(key: &str) -> Option<config::ProviderProfileConfig> {
+    serde_json::from_value(serde_json::json!({
+        "type": config::ProviderTypeConfig::OpenAiCodex.as_str(),
+        "api_protocol": "openai-codex-responses",
+        "credential": {
+            "type": "keyring",
+            "service": "evorch",
+            "account": key,
         },
     }))
     .ok()
@@ -171,6 +193,27 @@ mod tests {
                 .is_err()
         );
         assert!(store.delete(DRAFT_ACCOUNT).is_err());
+    }
+
+    #[test]
+    fn a_held_codex_profile_names_its_key_and_the_fixed_protocol() {
+        let profile = held_codex_profile("codex-draft-login-1").unwrap();
+        assert_eq!(
+            profile.provider_type,
+            config::ProviderTypeConfig::OpenAiCodex
+        );
+        assert_eq!(
+            profile.api_protocol,
+            config::ApiProtocolConfig::OpenAiCodexResponses
+        );
+        assert_eq!(profile.base_url, "");
+        assert_eq!(
+            profile.credential,
+            config::CredentialRefConfig::Keyring {
+                service: "evorch".into(),
+                account: "codex-draft-login-1".into(),
+            }
+        );
     }
 
     #[test]

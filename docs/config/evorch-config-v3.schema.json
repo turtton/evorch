@@ -12,6 +12,7 @@
           "generation": {}
         },
         "orchestrator": {
+          "categories": {},
           "generation": {}
         },
         "reviewer": {
@@ -549,8 +550,9 @@
         },
         "orchestrator": {
           "description": "Binding for the orchestrator role.",
-          "$ref": "#/$defs/RoleBindingConfig",
+          "$ref": "#/$defs/CategorizedRoleBindingConfig",
           "default": {
+            "categories": {},
             "generation": {}
           }
         },
@@ -2782,6 +2784,7 @@
               "generation": {}
             },
             "orchestrator": {
+              "categories": {},
               "generation": {}
             },
             "reviewer": {

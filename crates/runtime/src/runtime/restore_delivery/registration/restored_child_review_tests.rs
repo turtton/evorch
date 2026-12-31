@@ -127,6 +127,8 @@ fn restored_state() -> RestoredState {
         cloud_interruptions: None,
         sdk_wake: Default::default(),
         sdk_safe_stop: None,
+        sdk_unattended_boundary: false,
+        sdk_user_origin: false,
         previous_end_cause: None,
         admission_reservation: None,
         turn: None,

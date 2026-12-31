@@ -237,6 +237,7 @@ mod tests {
             "category-tool-execution",
             "category-lesson",
             "category-lesson-review",
+            "category-intake",
         ];
 
         for name in bundled_names {

@@ -1084,6 +1084,7 @@ struct Finds {
     finding: Result<Option<providers::sdk_boundary::Finding>, String>,
     questions: std::sync::Mutex<Vec<(bool, Vec<providers::sdk_boundary::BoundaryFactKind>)>>,
     destinations: std::sync::atomic::AtomicUsize,
+    places: std::sync::atomic::AtomicUsize,
     prepared: std::sync::atomic::AtomicUsize,
 }
 
@@ -1095,8 +1096,13 @@ impl Finds {
             finding,
             questions: std::sync::Mutex::default(),
             destinations: std::sync::atomic::AtomicUsize::new(0),
+            places: std::sync::atomic::AtomicUsize::new(0),
             prepared: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    fn places(&self) -> usize {
+        self.places.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn questions(&self) -> Vec<(bool, Vec<providers::sdk_boundary::BoundaryFactKind>)> {
@@ -1137,6 +1143,18 @@ impl crate::AgentModel for Finds {
         self.destinations
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(true)
+    }
+
+    async fn wait_for_restart_place(
+        &self,
+        _: &crate::AgentInvocationContext,
+        _: Role,
+        _: &[providers::ToolSpec],
+        _: &crate::MainCall,
+    ) -> Result<Option<crate::RestartPlace>, crate::RuntimeError> {
+        self.places
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(None)
     }
 
     async fn restart_summary_finding(
@@ -1309,6 +1327,95 @@ async fn a_catalog_finding_takes_the_restart_summary_path() {
         reason.contains("replaces its session started with another tool catalog was refused"),
         "{reason}"
     );
+}
+
+// Given: a restored run with its non-human allowance unused or used, restored by its user or not,
+//        with no restart, a cold restart or one a refused summary of this core kept
+// When: the restart's summary step runs, with a provider that finds something to replace
+// Then: only a used allowance with neither its user nor a restart activation refuses it: no
+//       place is asked for, nothing is prepared, the history and the allowance are as they were
+//       and the run ends with the reason; every other row goes on to the preparation
+#[tokio::test]
+async fn a_used_allowance_refuses_only_a_summary_with_no_user_and_no_activation() {
+    use providers::sdk_boundary::{BoundaryFact, RestartFact};
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Restart {
+        None,
+        Cold,
+        Held,
+    }
+    for used in [false, true] {
+        for user_origin in [false, true] {
+            for restart in [Restart::None, Restart::Cold, Restart::Held] {
+                let case = format!("used {used}, user {user_origin}, {restart:?}");
+                let model = Finds::new(Ok(Some(providers::sdk_boundary::Finding::CatalogChanged)));
+                // The store stays open here, so that a summary that goes on reaches the
+                // preparation.
+                let proves = crate::agent_loop::sdk_recovery_gate_tests::Proves::new(Ok(None));
+                let (_dir, _storage, _runtime, mut state) =
+                    crate::agent_loop::sdk_recovery_gate_tests::fixture(&proves).await;
+                state.shared.model = model.clone();
+                state.resumed = true;
+                state.sdk_unattended_boundary = used;
+                state.sdk_user_origin = user_origin;
+                let cold = BoundaryFact::Cold(RestartFact::default());
+                match restart {
+                    Restart::None => {}
+                    Restart::Cold => state.sdk_boundary.declare(cold),
+                    Restart::Held => state.sdk_boundary.declare_held(vec![cold]),
+                }
+                assert_eq!(state.sdk_boundary.has_restart(), restart != Restart::None);
+                let raw = state.context.messages.clone();
+
+                assert!(
+                    !state.summarize_unreadable_restore().await,
+                    "{case}: the summary is refused, one way or the other"
+                );
+
+                let refused = used && !user_origin && restart == Restart::None;
+                let attempted = usize::from(!refused);
+                assert_eq!(
+                    (model.places(), model.prepared()),
+                    (attempted, attempted),
+                    "{case}"
+                );
+                assert_eq!(state.sdk_unattended_boundary, used, "{case}");
+                assert_eq!(state.context.messages, raw, "{case}");
+                assert!(state.context.checkpoints().is_empty(), "{case}");
+                let Some((_, event_bus::LifecycleEvent::AgentRunStateChanged { reason, .. })) =
+                    &state.pending_terminal
+                else {
+                    panic!("{case}: the run ends with its reason");
+                };
+                let reason = reason.clone().unwrap_or_default();
+                let spent = crate::sdk_entry::unattended_refusal(
+                    &state.task.run_id.to_string(),
+                    crate::sdk_entry::UnattendedEntry::Loop { child: false },
+                );
+                assert_eq!(reason.contains(&spent), refused, "{case}: {reason}");
+            }
+        }
+    }
+}
+
+// Given: the facts that are only staged with a summary: an unactivated restore and a finished
+//        run's continuation
+// When: they are declared
+// Then: neither counts as a restart activation
+#[test]
+fn an_unactivated_or_finished_fact_is_no_restart_activation() {
+    use providers::sdk_boundary::{BoundaryFact, FinishedFact, FinishedPhase, RestartFact};
+    let mut pending = crate::sdk_boundary::PendingBoundary::default();
+    pending.declare(BoundaryFact::Unactivated {
+        restart: RestartFact::default(),
+        evidence: None,
+    });
+    pending.declare(BoundaryFact::Finished(FinishedFact {
+        phase: FinishedPhase::Error,
+        last_request_unknown: true,
+        redo: None,
+    }));
+    assert!(!pending.has_restart());
 }
 
 // Given: a restart summary refused because the old session's stop is not confirmed, and one

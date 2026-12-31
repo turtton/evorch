@@ -3495,6 +3495,7 @@ impl AgentModel for RoutedModel {
 
     fn category_configured(&self, role: Role, category: &str) -> bool {
         match role {
+            Role::Orchestrator => self.agents.orchestrator.categories.contains_key(category),
             Role::Worker => self.agents.worker.categories.contains_key(category),
             Role::Reviewer => self.agents.reviewer.categories.contains_key(category),
             Role::Advisor => self.agents.roles.advisor.categories.contains_key(category),

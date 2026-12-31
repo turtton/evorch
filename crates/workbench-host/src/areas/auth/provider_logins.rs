@@ -3,7 +3,16 @@
 //! redirect URL), Cursor polls the provider until the person finished in the
 //! browser. The token exchange and the credential store are the same code the
 //! runs use (`providers`, `routing`).
-use super::login::{BoxFuture, Callback, LoginFailure, LoginFlow, LoginStarter, SignOutReport};
+#[cfg(any(test, feature = "test-support"))]
+use super::codex_draft::RearmPause;
+use super::{
+    codex_draft::{DraftLoginGuard, HeldCodex, HeldParts, HeldStore, producers_closed},
+    draft_sign_ins::DraftSignIns,
+    login::{
+        BoxFuture, Callback, CodexDraftTarget, LoginFailure, LoginFlow, LoginStarter, SignOutReport,
+    },
+};
+use crate::areas::AreaTasks;
 use providers::{
     ProviderError,
     provider::{
@@ -16,6 +25,7 @@ use providers::{
     },
 };
 use routing::factory::{CredentialStoreCursorTokenStore, FactoryOptions};
+use runtime::producer::ProducerGate;
 use sandbox::{CredentialStore, Secret};
 use std::{
     sync::{
@@ -24,7 +34,10 @@ use std::{
     },
     time::Duration,
 };
-use workbench_protocol::namespaces::auth::{LoginInputRejection, LoginMethod};
+use workbench_protocol::{
+    ids::OperationId,
+    namespaces::auth::{LoginInputRejection, LoginMethod},
+};
 
 /// How long a blocking listener goes without looking at its stop flag.
 const LISTENER_SLICE: Duration = Duration::from_millis(100);
@@ -37,6 +50,12 @@ pub struct ProviderLogins {
     codex_auth_base_url: Option<String>,
     /// The Claude Agent SDK sign-in; without it that sign-in is not offered.
     claude_sdk: Option<Arc<super::ClaudeSdk>>,
+    /// The in-memory stores of the Codex draft logins made, to tell which are still alive.
+    #[cfg(any(test, feature = "test-support"))]
+    draft_stores: Mutex<Vec<std::sync::Weak<HeldStore>>>,
+    /// Holds a draft login between preparing its new authorize and waiting on it.
+    #[cfg(any(test, feature = "test-support"))]
+    rearm_pause: Option<Arc<RearmPause>>,
 }
 
 impl ProviderLogins {
@@ -46,7 +65,30 @@ impl ProviderLogins {
             config_dir: None,
             codex_auth_base_url: None,
             claude_sdk: None,
+            #[cfg(any(test, feature = "test-support"))]
+            draft_stores: Mutex::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rearm_pause: None,
         }
+    }
+
+    /// How many in-memory credential stores of Codex draft logins are still held by anything.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn live_draft_stores(&self) -> usize {
+        self.draft_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|store| store.strong_count() > 0)
+            .count()
+    }
+
+    /// Holds every draft login between its new authorize and its wait, on `pause`.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_rearm_pause(mut self, pause: Arc<RearmPause>) -> Self {
+        self.rearm_pause = Some(pause);
+        self
     }
 
     /// Offers the Claude Agent SDK sign-in of `sdk`.
@@ -80,9 +122,17 @@ impl ProviderLogins {
 }
 
 impl LoginStarter for ProviderLogins {
+    fn begin_codex_draft(
+        &self,
+        login_id: OperationId,
+        target: CodexDraftTarget,
+    ) -> Result<Arc<dyn LoginFlow>, LoginFailure> {
+        Ok(Arc::new(CodexFlow::begin_draft(self, login_id, target)?))
+    }
+
     fn begin_claude_sdk(
         &self,
-        login_id: workbench_protocol::ids::OperationId,
+        login_id: OperationId,
         target: super::SdkTarget,
     ) -> BoxFuture<'_, Result<Arc<dyn LoginFlow>, LoginFailure>> {
         Box::pin(async move {
@@ -230,7 +280,11 @@ fn siwc_failure(error: &SiwcError) -> LoginFailure {
 }
 
 struct CodexFlow {
-    account: Arc<SiwcAccount>,
+    /// Taken out when the sign-in of a draft is kept, or its login ends; a saved provider's login
+    /// keeps it.
+    account: Mutex<Option<Arc<SiwcAccount>>>,
+    /// Set for the login of a provider that is not saved.
+    draft: Option<CodexDraft>,
     host_id: String,
     server: Mutex<Option<Arc<LoopbackServer>>>,
     request: Mutex<Option<Arc<LoginRequest>>>,
@@ -243,6 +297,27 @@ struct CodexFlow {
     refused: Mutex<Option<Refused>>,
     /// The attempt already authorized again once; a second refusal ends it.
     retried: AtomicBool,
+}
+
+/// What the login of a draft has beside that of a saved provider.
+struct CodexDraft {
+    login_id: OperationId,
+    guard: Arc<DraftLoginGuard>,
+    /// Closed once the host starts to stop: no request of the draft is made or waited for.
+    gate: ProducerGate,
+    /// Taken out when the sign-in is kept, or the login ends.
+    parts: Mutex<Option<DraftParts>>,
+    #[cfg(any(test, feature = "test-support"))]
+    rearm_pause: Option<Arc<RearmPause>>,
+}
+
+/// What a [`HeldCodex`] is made of, beside the account.
+struct DraftParts {
+    store: Arc<HeldStore>,
+    drafts: Arc<DraftSignIns>,
+    tasks: AreaTasks,
+    real_store: Arc<dyn CredentialStore>,
+    options: FactoryOptions,
 }
 
 /// What a refused code exchange leaves for the new authorize of the same attempt.
@@ -261,6 +336,52 @@ impl CodexFlow {
         credentials: Arc<dyn CredentialStore>,
         account: &str,
     ) -> Result<Self, LoginFailure> {
+        Self::open(logins, &logins.factory_options(), credentials, account)
+    }
+
+    /// [`Self::begin`] over a store of its own in memory, for a provider that is not saved.
+    fn begin_draft(
+        logins: &ProviderLogins,
+        login_id: OperationId,
+        target: CodexDraftTarget,
+    ) -> Result<Self, LoginFailure> {
+        let store = Arc::new(HeldStore::new(login_id.as_str()));
+        let options = logins.factory_options();
+        // The key is this login's alone and in memory: no lock file is needed for it.
+        let in_memory = FactoryOptions {
+            codex_lock_dir: None,
+            ..options.clone()
+        };
+        let mut flow = Self::open(logins, &in_memory, store.clone(), store.key())?;
+        #[cfg(any(test, feature = "test-support"))]
+        logins
+            .draft_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(&store));
+        flow.draft = Some(CodexDraft {
+            login_id,
+            guard: target.guard,
+            gate: target.tasks.producer_gate(),
+            parts: Mutex::new(Some(DraftParts {
+                store,
+                drafts: target.drafts,
+                tasks: target.tasks,
+                real_store: logins.credentials.clone(),
+                options,
+            })),
+            #[cfg(any(test, feature = "test-support"))]
+            rearm_pause: logins.rearm_pause.clone(),
+        });
+        Ok(flow)
+    }
+
+    fn open(
+        logins: &ProviderLogins,
+        options: &FactoryOptions,
+        credentials: Arc<dyn CredentialStore>,
+        account: &str,
+    ) -> Result<Self, LoginFailure> {
         let dir = logins
             .config_dir
             .as_ref()
@@ -272,8 +393,7 @@ impl CodexFlow {
                 LoopbackError::PortBusy => LoginFailure::PortBusy,
                 LoopbackError::NotLoopback | LoopbackError::Io(_) => LoginFailure::Unavailable,
             })?;
-        let siwc = logins
-            .factory_options()
+        let siwc = options
             .codex_account(credentials, account)
             .map_err(|error| siwc_failure(&error))?;
         let request = tokio::runtime::Handle::current()
@@ -282,7 +402,8 @@ impl CodexFlow {
         Ok(Self {
             basis: request.basis(),
             authorize_url: Mutex::new(request.authorize_url().to_owned()),
-            account: Arc::new(siwc),
+            account: Mutex::new(Some(Arc::new(siwc))),
+            draft: None,
             host_id: host_id.as_str().to_owned(),
             server: Mutex::new(Some(Arc::new(server))),
             request: Mutex::new(Some(Arc::new(request))),
@@ -296,6 +417,67 @@ impl CodexFlow {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn account(&self) -> Option<Arc<SiwcAccount>> {
+        self.account
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether a cancel or the start of a stop ended what the draft may still do.
+    fn draft_ended(&self) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|draft| draft.guard.is_cancelled() || draft.gate.is_closed())
+    }
+
+    /// Moves what the draft holds out of the flow into a sign-in to keep or drop.
+    fn take_held(&self, draft: &CodexDraft) -> Option<(HeldCodex, Arc<DraftSignIns>)> {
+        let parts = draft
+            .parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        let siwc = self
+            .account
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        let held = HeldCodex::new(
+            HeldParts {
+                siwc,
+                store: parts.store,
+                real_store: parts.real_store,
+                options: parts.options,
+            },
+            parts.tasks,
+        );
+        Some((held, parts.drafts))
+    }
+
+    /// Keeps the sign-in for a save, unless the login was cancelled meanwhile: it is then dropped
+    /// (and revoked), outside every lock.
+    fn keep_draft(&self, draft: &CodexDraft) -> Result<(), LoginFailure> {
+        let (held, drafts) = self.take_held(draft).ok_or(LoginFailure::Unavailable)?;
+        let login_id = draft.login_id.clone();
+        let settled = draft
+            .guard
+            .settle_hold(held, |held| drafts.hold_unmarked(login_id, Box::new(held)));
+        match settled {
+            Err(cancelled) => {
+                drop(cancelled);
+                Err(LoginFailure::Unavailable)
+            }
+            Ok((kept, displaced)) => {
+                if let Some(displaced) = displaced {
+                    // Another kind's sign-in may do I/O when it is dropped.
+                    drop(tokio::task::spawn_blocking(move || drop(displaced)));
+                }
+                kept.then_some(()).ok_or(LoginFailure::Unavailable)
+            }
+        }
     }
 }
 
@@ -361,6 +543,9 @@ impl LoginFlow for CodexFlow {
 
     fn complete(&self, callback: Callback) -> BoxFuture<'_, Result<Option<u64>, LoginFailure>> {
         Box::pin(async move {
+            if self.draft_ended() {
+                return Err(LoginFailure::Unavailable);
+            }
             let shared = self
                 .request
                 .lock()
@@ -377,9 +562,30 @@ impl LoginFlow for CodexFlow {
                 (LoginCallback::Code { client_id, .. }, false) => client_id.clone(),
                 _ => None,
             };
-            match self.account.complete_login(request, parsed).await {
-                Ok(LoginOutcome::Ready { expires_at, .. }) => Ok(Some(expires_at)),
-                Ok(LoginOutcome::PlanUsageNotAllowed) => Err(LoginFailure::PlanUsageNotAllowed),
+            let account = self.account().ok_or(LoginFailure::Unavailable)?;
+            let exchange = account.complete_login(request, parsed);
+            let outcome = match &self.draft {
+                None => exchange.await,
+                Some(draft) => tokio::select! {
+                    biased;
+                    () = producers_closed(draft.gate.clone()) => return Err(LoginFailure::Unavailable),
+                    outcome = exchange => outcome,
+                },
+            };
+            match outcome {
+                Ok(LoginOutcome::Ready { expires_at, .. }) => {
+                    if let Some(draft) = &self.draft {
+                        self.keep_draft(draft)?;
+                    }
+                    Ok(Some(expires_at))
+                }
+                Ok(LoginOutcome::PlanUsageNotAllowed) => {
+                    if let Some(draft) = &self.draft {
+                        // A sign-in that cannot serve requests is not kept: dropping it revokes.
+                        drop(self.take_held(draft));
+                    }
+                    Err(LoginFailure::PlanUsageNotAllowed)
+                }
                 Err(error) => {
                     // A code the provider calls invalid is dropped; SIWC then authorizes again
                     // with the issued client id (see `retry`).
@@ -398,6 +604,9 @@ impl LoginFlow for CodexFlow {
 
     fn retry(&self) -> BoxFuture<'_, bool> {
         Box::pin(async move {
+            if self.draft_ended() {
+                return false;
+            }
             let refused = self
                 .refused
                 .lock()
@@ -413,7 +622,10 @@ impl LoginFlow for CodexFlow {
                 return false;
             };
             let redirect = server.redirect_uri();
-            let request = self.account.restart_login(
+            let Some(account) = self.account() else {
+                return false;
+            };
+            let request = account.restart_login(
                 &self.basis,
                 refused.issued_client_id.as_deref(),
                 &self.host_id,
@@ -428,12 +640,54 @@ impl LoginFlow for CodexFlow {
                 .unwrap_or_else(PoisonError::into_inner) = request.authorize_url().to_owned();
             *self.server.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(server));
             *self.request.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(request));
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(pause) = self
+                .draft
+                .as_ref()
+                .and_then(|draft| draft.rearm_pause.as_ref())
+            {
+                pause.wait().await;
+            }
             true
         })
     }
 
+    fn cancel_requested(&self) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|draft| draft.guard.is_cancelled())
+    }
+
+    fn rearm_with(&self, rearm: &mut dyn FnMut() -> bool) -> bool {
+        match &self.draft {
+            Some(draft) => draft.guard.rearm_with(rearm),
+            None => rearm(),
+        }
+    }
+
     fn release(&self) -> BoxFuture<'_, ()> {
         Box::pin(drain(&self.server))
+    }
+
+    /// A draft login that is over keeps no hold on its credential: it is queried after.
+    fn end(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Some(draft) = &self.draft else {
+                return;
+            };
+            drain(&self.server).await;
+            let account = self
+                .account
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let parts = draft
+                .parts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            drop((account, parts));
+        })
     }
 }
 

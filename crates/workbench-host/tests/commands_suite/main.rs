@@ -7,6 +7,8 @@ mod common;
 mod support;
 
 mod auth_login;
+mod codex_draft_sign_in;
+mod codex_issuer;
 mod handle_command;
 mod management_cas_parity;
 mod management_updates;

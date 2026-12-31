@@ -4,8 +4,48 @@
 //!
 //! The evidence is read before the restore writes anything and is used up by the durable write
 //! that admits the run, so that nothing runs while the intent still names it.
+//!
+//! It also holds what the non-human recovery allowance says when it refuses: a host summary
+//! that its user did not start uses the allowance up, and until a proven completed turn or new
+//! input of its user restores it, no further such summary is started
+//! ([`crate::restore::RunRestoreDescriptor::sdk_unattended_boundary`]).
 
 use crate::{checkpoint::CheckpointBoundary, quiesce::ResumeIntent};
+
+/// Which entry the spent non-human allowance refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnattendedEntry {
+    /// The run's own loop, before it prepares the summary. What it already received stays.
+    Loop { child: bool },
+    /// A parent's send to its finished child, before anything of it is recorded.
+    ParentSend,
+    /// A lead input to a finished lane root, before it is reserved or received.
+    Lane,
+}
+
+/// The lead's report of a lane input refused by the spent allowance. Within 256 bytes.
+pub(crate) const SPENT_LANE: &str = "Lane root not continued: a host summary already continued it once without its user's input and no turn has completed since, so a lead input does not start another; the user's message or Continue on the root continues it. Nothing was recorded or sent";
+
+/// The reason `run` is not continued by another host summary its user did not start.
+#[must_use]
+pub(crate) fn unattended_refusal(run: &str, entry: UnattendedEntry) -> String {
+    match entry {
+        UnattendedEntry::Loop { child } => {
+            let next = if child {
+                "Start a new child run for the remaining work."
+            } else {
+                "A message of its user, or Continue, continues it."
+            };
+            format!(
+                "{run} was not continued on the Claude Agent SDK backend: a host summary already continued it once without its user's input, and no turn has completed and no input of its user has arrived since, so this wake does not start another. Nothing was sent and no tool was run again; its history, with any input it already received, stays recorded on the host. {next}"
+            )
+        }
+        UnattendedEntry::ParentSend => format!(
+            "{run} was not continued on the Claude Agent SDK backend: a host summary already continued it once without its user's input, and no turn has completed since, so its parent's send does not start another. Nothing was sent and the message was not recorded; no tool was run again. Start a new child run for the remaining work (its history stays readable)."
+        ),
+        UnattendedEntry::Lane => SPENT_LANE.to_owned(),
+    }
+}
 
 /// Who woke a restored run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -165,6 +205,18 @@ mod tests {
         let mut without = proven;
         without.checkpoint = None;
         assert_eq!(settlement(&without, &saved, false), Settlement::Unproven);
+    }
+
+    // Given: the fixed report of a lane input refused by the spent allowance
+    // When: it is measured
+    // Then: all of it is within what the lead is shown of a report
+    #[test]
+    fn the_spent_lane_report_is_within_256_bytes() {
+        assert!(SPENT_LANE.len() <= 256, "{}", SPENT_LANE.len());
+        assert_eq!(
+            unattended_refusal("run-1", UnattendedEntry::Lane),
+            SPENT_LANE
+        );
     }
 
     // Given: every wake and every settlement

@@ -14,14 +14,21 @@
 //! waiting, and if the gate refuses at the exchange nothing is written.
 mod claude_sdk;
 mod cloud;
+mod codex_draft;
 mod discord;
 mod draft_sign_ins;
 mod login;
 mod provider_logins;
 
 pub use claude_sdk::{AdjustSignIn, ClaudeSdk};
+pub use codex_draft::CODEX_DRAFT_LOG_TARGET;
+#[cfg(any(test, feature = "test-support"))]
+pub use codex_draft::RearmPause;
+pub(crate) use codex_draft::producers_closed;
 pub use draft_sign_ins::{DRAFT_LIFETIME, DraftSignIns, HeldSignIn, KeepRefusal};
-pub use login::{BoxFuture, Callback, LoginFailure, LoginFlow, LoginStarter, SdkTarget};
+pub use login::{
+    BoxFuture, Callback, CodexDraftTarget, LoginFailure, LoginFlow, LoginStarter, SdkTarget,
+};
 pub use provider_logins::ProviderLogins;
 
 use super::{
@@ -33,6 +40,7 @@ use crate::bootstrap::BootstrapError;
 use crate::bootstrap::restart::{
     CommandAccess, HostCommandPermit, HostRestartGate, HostRestartPhase,
 };
+use codex_draft::{Before, DraftLoginGuard};
 use login::Session;
 use sandbox::{CredentialStore, Secret};
 use std::{
@@ -153,6 +161,8 @@ struct Inner {
     login_timeout: Duration,
     claude_sdk: Arc<ClaudeSdk>,
     fingerprint_key: Arc<FingerprintKey>,
+    /// Where the sign-ins of providers that are not saved are kept; set by `bind_sign_in`.
+    drafts: std::sync::OnceLock<Arc<DraftSignIns>>,
     state: Mutex<State>,
     /// Orders the cloud token operations (see `cloud.rs`). Held on a blocking thread only.
     cloud_lock: Mutex<()>,
@@ -166,6 +176,9 @@ struct State {
     /// Logins accepted whose session is not built yet (the profile is being
     /// read and the flow prepared on the operation task).
     starting: HashMap<OperationId, Start>,
+    /// The guards of the Codex draft logins, kept from before their operation is registered for
+    /// as long as it is retained.
+    codex_guards: HashMap<OperationId, Arc<DraftLoginGuard>>,
     /// What the last cloud token operation learned.
     cloud: CloudTokenState,
 }
@@ -173,6 +186,35 @@ struct State {
 struct Start {
     profile: String,
     cancelled: bool,
+}
+
+/// What a login is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginTarget {
+    Saved,
+    DraftCodex,
+    DraftClaude,
+}
+
+impl LoginTarget {
+    fn of(draft: Option<&workbench_protocol::namespaces::settings::ProviderInput>) -> Self {
+        match draft {
+            None => Self::Saved,
+            Some(draft) if draft.draft_sign_in_method() == Some(LoginMethod::Codex) => {
+                Self::DraftCodex
+            }
+            Some(_) => Self::DraftClaude,
+        }
+    }
+
+    /// Its part of the digest: the same id for another target is another request.
+    const fn tag(self) -> &'static [u8] {
+        match self {
+            Self::Saved => b"saved",
+            Self::DraftCodex => b"draft:codex",
+            Self::DraftClaude => b"draft:claude",
+        }
+    }
 }
 
 /// Shown with a finished Codex sign-out when the provider could not confirm the revocation.
@@ -548,6 +590,7 @@ impl AuthArea {
                 login_timeout: parts.login_timeout,
                 claude_sdk: parts.claude_sdk,
                 fingerprint_key: Arc::new(FingerprintKey::random()),
+                drafts: std::sync::OnceLock::new(),
                 state: Mutex::new(State {
                     operations: Operations::new(MAX_OPERATIONS),
                     status: AuthStatus {
@@ -557,6 +600,7 @@ impl AuthArea {
                     profiles,
                     sessions: HashMap::new(),
                     starting: HashMap::new(),
+                    codex_guards: HashMap::new(),
                     cloud: CloudTokenState::Unchecked,
                 }),
                 cloud_lock: Mutex::new(()),
@@ -583,13 +627,14 @@ impl AuthArea {
     }
 
     /// Lets the Claude Agent SDK sign-in make a sign-in permanent under `writer` (the lock of the
-    /// settings saves) and keep the sign-in of a provider that is not saved in `drafts`.
+    /// settings saves) and the sign-ins of providers that are not saved be kept in `drafts`.
     pub(crate) fn bind_sign_in(
         &self,
         writer: Arc<tokio::sync::Mutex<()>>,
         drafts: Arc<DraftSignIns>,
     ) {
         if let Some(inner) = &self.inner {
+            let _ = inner.drafts.set(drafts.clone());
             inner
                 .claude_sdk
                 .bind(Arc::new(claude_sdk::Shared { writer, drafts }));
@@ -1146,25 +1191,29 @@ impl Inner {
         accepted: Option<HostCommandPermit>,
         gate: HostRestartGate,
     ) -> Result<Submitted, WorkbenchError> {
-        let digest = digest_of(&[b"start_login", profile_name.as_bytes()]);
-        if let Some(view) = self.operation_view(&id) {
-            return match digest_matches(&view, profile_name) {
-                true => Ok(Submitted::Operation {
+        let target = LoginTarget::of(draft.as_deref());
+        let digest = digest_of(&[b"start_login", profile_name.as_bytes(), target.tag()]);
+        match lock(&self.state).operations.lookup(&id, &digest) {
+            Lookup::Same(view) => {
+                return Ok(Submitted::Operation {
                     view,
                     already_applied: true,
-                }),
-                false => Err(error(
+                });
+            }
+            Lookup::Conflict => {
+                return Err(error(
                     ErrorCode::Conflict,
                     "this operation id was used for a different request",
                     RetryAdvice::Never,
-                )),
-            };
+                ));
+            }
+            Lookup::New => {}
         }
         // Only memory is looked at here. The profile is read from its file, the
         // flow prepared (a loopback port bound) and the session built by the
         // operation task, which keeps the accepted permit until the login waits
         // for the person.
-        {
+        let guarded = {
             let mut state = lock(&self.state);
             let running = state.sessions.values().any(|session| {
                 session.profile == profile_name && session.phase() != LoginPhase::Settled
@@ -1176,6 +1225,16 @@ impl Inner {
                     RetryAdvice::UserActionRequired,
                 ));
             }
+            // A cancel finds the guard from the moment it finds the login. An id already being
+            // started keeps the guard it has.
+            let mut guarded = false;
+            if !state.starting.contains_key(&id) {
+                state.codex_guards.remove(&id);
+                if target == LoginTarget::DraftCodex {
+                    state.codex_guards.insert(id.clone(), Arc::default());
+                    guarded = true;
+                }
+            }
             state.starting.insert(
                 id.clone(),
                 Start {
@@ -1183,7 +1242,15 @@ impl Inner {
                     cancelled: false,
                 },
             );
-        }
+            guarded
+        };
+        // What this call added for a login that does not start.
+        let withdraw = |state: &mut State| {
+            state.starting.remove(&id);
+            if guarded {
+                state.codex_guards.remove(&id);
+            }
+        };
         let view = match self.register(
             &id,
             AuthOperationKind::Login,
@@ -1192,22 +1259,33 @@ impl Inner {
         ) {
             Ok(Ok(view)) => view,
             Ok(Err(answer)) => {
-                lock(&self.state).starting.remove(&id);
+                withdraw(&mut lock(&self.state));
                 return Ok(answer);
             }
             Err(refused) => {
-                lock(&self.state).starting.remove(&id);
+                withdraw(&mut lock(&self.state));
                 return Err(refused);
             }
         };
+        {
+            let mut state = lock(&self.state);
+            let State {
+                operations,
+                starting,
+                codex_guards,
+                ..
+            } = &mut *state;
+            codex_guards
+                .retain(|known, _| starting.contains_key(known) || operations.get(known).is_some());
+        }
         let task = self.clone();
         let (task_id, name) = (id.clone(), profile_name.to_owned());
         let spawned = self.tasks.spawn("auth-login", move |stop| {
-            task.run_login(task_id, name, draft.is_some(), gate, accepted, stop)
+            task.run_login(task_id, name, target, gate, accepted, stop)
         });
         if let Err(refused) = spawned {
             let mut state = lock(&self.state);
-            state.starting.remove(&id);
+            withdraw(&mut state);
             state.operations.forget(&id);
             return Err(error(
                 ErrorCode::Draining,
@@ -1227,7 +1305,7 @@ impl Inner {
         &self,
         id: &OperationId,
         profile_name: &str,
-        draft: bool,
+        target: LoginTarget,
     ) -> Result<Arc<Session>, Failure> {
         let by = |failure: LoginFailure| Failure {
             code: failure_code(failure),
@@ -1242,7 +1320,21 @@ impl Inner {
                 Instant::now() + self.login_timeout,
             ))
         };
-        if draft {
+        if target == LoginTarget::DraftCodex {
+            let unavailable = || by(LoginFailure::Unavailable);
+            let guard = lock(&self.state).codex_guards.get(id).cloned();
+            let draft = CodexDraftTarget {
+                drafts: self.drafts.get().cloned().ok_or_else(unavailable)?,
+                tasks: self.tasks.clone(),
+                guard: guard.ok_or_else(unavailable)?,
+            };
+            let (starter, login_id) = (self.starter.clone(), id.clone());
+            let flow = Self::blocking(move || starter.begin_codex_draft(login_id, draft))
+                .await?
+                .map_err(by)?;
+            return Ok(build(LoginMethod::Codex, flow));
+        }
+        if target == LoginTarget::DraftClaude {
             // An Add form's provider is not in the file: it is a Claude subscription provider
             // with nothing in its configuration that sets up the SDK, which is a managed one.
             let flow = self
@@ -1311,16 +1403,30 @@ impl Inner {
 
     fn cancel(&self, login_id: &OperationId) -> Result<Submitted, WorkbenchError> {
         let unknown = || error(ErrorCode::NotFound, "unknown login", RetryAdvice::Never);
-        // A draft sign-in that was kept for a save is dropped, and one that is being finished is
-        // dropped as soon as it is kept.
-        self.claude_sdk.discard_draft(login_id);
-        // The login task writes the outcome once the listener is released.
-        if let Some(session) = self.session(login_id) {
-            session.cancel();
-        } else if let Some(start) = lock(&self.state).starting.get_mut(login_id) {
-            start.cancelled = true;
+        let guard = lock(&self.state).codex_guards.get(login_id).cloned();
+        if let Some(guard) = guard {
+            let (known, kept) = guard.cancel(|before| match before {
+                Before::Open => (self.cancel_login_task(login_id), None),
+                Before::Held => (
+                    true,
+                    self.drafts.get().and_then(|drafts| {
+                        drafts.take_if(login_id, |held| held.method() == LoginMethod::Codex)
+                    }),
+                ),
+                Before::Cancelled => (true, None),
+            });
+            // Dropping the kept sign-in revokes it.
+            drop(kept);
+            if !known {
+                return Err(unknown());
+            }
         } else {
-            return Err(unknown());
+            // A draft sign-in that was kept for a save is dropped, and one that is being
+            // finished is dropped as soon as it is kept.
+            self.claude_sdk.discard_draft(login_id);
+            if !self.cancel_login_task(login_id) {
+                return Err(unknown());
+            }
         }
         let view = self.operation_view(login_id).ok_or_else(unknown)?;
         Ok(Submitted::Operation {
@@ -1329,21 +1435,59 @@ impl Inner {
         })
     }
 
+    /// Tells the login `login_id` it is cancelled; its task writes the outcome once the
+    /// listener is released. `false` for a login that is not known.
+    fn cancel_login_task(&self, login_id: &OperationId) -> bool {
+        // Judged under one hold of the lock: a login moving from `starting` to `sessions` is
+        // in one of the two.
+        let session = {
+            let mut state = lock(&self.state);
+            if let Some(session) = state.sessions.get(login_id) {
+                Some(session.clone())
+            } else if let Some(start) = state.starting.get_mut(login_id) {
+                start.cancelled = true;
+                None
+            } else {
+                return false;
+            }
+        };
+        if let Some(session) = session {
+            session.cancel();
+        }
+        true
+    }
+
+    /// A login cancelled while it was being prepared, whose preparation then failed.
+    fn finish_cancelled(&self, id: &OperationId) {
+        let view = lock(&self.state).operations.update(id, |view| {
+            view.operation.state = OperationState::Cancelled {
+                reason: CancelReason::Requested,
+            };
+        });
+        if let Some(view) = view {
+            self.publish(AuthEvent::AuthOperationCompleted { operation: view });
+        }
+    }
+
     async fn run_login(
         self: Arc<Self>,
         id: OperationId,
         profile_name: String,
-        draft: bool,
+        target: LoginTarget,
         gate: HostRestartGate,
         accepted: Option<HostCommandPermit>,
         mut stop: StopSignal,
     ) -> Result<(), BootstrapError> {
-        let prepared = self.prepare(&id, &profile_name, draft).await;
+        let prepared = self.prepare(&id, &profile_name, target).await;
         let session = match prepared {
             Ok(session) => session,
             Err(failure) => {
-                lock(&self.state).starting.remove(&id);
-                self.finish(&id, Err(failure));
+                let start = lock(&self.state).starting.remove(&id);
+                if start.is_some_and(|start| start.cancelled) {
+                    self.finish_cancelled(&id);
+                } else {
+                    self.finish(&id, Err(failure));
+                }
                 return Ok(());
             }
         };
@@ -1384,7 +1528,8 @@ impl Inner {
                 }
                 // A refused code whose provider says "authorize again" waits for the new callback.
                 Waited::Callback => {
-                    if !self.exchange(&session, &gate).await {
+                    let draft = target != LoginTarget::Saved;
+                    if !self.exchange(&session, &gate, draft).await {
                         break;
                     }
                 }
@@ -1435,9 +1580,15 @@ impl Inner {
                 result = &mut loopback => {
                     return match result {
                         Ok(callback) => {
-                            // `false`: a pasted input won; its callback is the one.
-                            let _ = session.commit_loopback(callback);
-                            Waited::Callback
+                            // Another source may have won: a pasted input, whose callback is
+                            // then the one, or a cancel, whose outcome is written here.
+                            if !session.commit_loopback(callback)
+                                && session.phase() == LoginPhase::Settled
+                            {
+                                Self::ended(session)
+                            } else {
+                                Waited::Callback
+                            }
                         }
                         Err(failure) => self.end_waiting(session, Settle::Failed(failure)),
                     };
@@ -1467,7 +1618,7 @@ impl Inner {
     /// The last section: take the gate again, exchange the callback, store the
     /// credentials, settle. A gate that refuses writes nothing. Returns `true` when the exchange
     /// failed and the flow prepared a new authorize: the login is waiting again, not settled.
-    async fn exchange(&self, session: &Arc<Session>, gate: &HostRestartGate) -> bool {
+    async fn exchange(&self, session: &Arc<Session>, gate: &HostRestartGate, draft: bool) -> bool {
         let Some(callback) = session.take_callback() else {
             if session.claim() {
                 self.settle(session, Settle::Failed(LoginFailure::Unavailable));
@@ -1491,18 +1642,25 @@ impl Inner {
             }
         };
         let result = session.flow.complete(callback).await;
-        if result.is_err() && session.flow.retry().await && session.rearm() {
-            self.publish(AuthEvent::LoginChanged {
-                login_id: session.login_id.clone(),
-            });
-            drop(permit);
-            return true;
+        if result.is_err() && session.flow.retry().await {
+            if session.flow.rearm_with(&mut || session.rearm()) {
+                self.publish(AuthEvent::LoginChanged {
+                    login_id: session.login_id.clone(),
+                });
+                drop(permit);
+                return true;
+            }
+            // The new authorize will not be waited for: its port is free before the outcome.
+            session.flow.release().await;
         }
         if session.claim() {
             self.settle(
                 session,
                 match result {
                     Ok(_) => Settle::Ready,
+                    Err(_) if session.flow.cancel_requested() => {
+                        Settle::Cancelled(CancelReason::Requested)
+                    }
                     Err(failure) => Settle::Failed(failure),
                 },
             );
@@ -1512,7 +1670,7 @@ impl Inner {
             // draft (a provider that is not saved) reads the other providers' credentials.
             if session.method == LoginMethod::ClaudeAgentSdk {
                 self.refresh_sdk_slot(&session.profile).await;
-            } else {
+            } else if !draft {
                 let _ = self.reread().await;
             }
         }
@@ -1551,6 +1709,5 @@ impl Inner {
     }
 }
 
-fn digest_matches(view: &AuthOperationView, profile: &str) -> bool {
-    view.kind == AuthOperationKind::Login && view.profile.as_deref() == Some(profile)
-}
+#[cfg(test)]
+mod codex_draft_login_tests;

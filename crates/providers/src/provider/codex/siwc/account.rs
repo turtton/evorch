@@ -174,6 +174,16 @@ pub enum LoginOutcome {
     PlanUsageNotAllowed,
 }
 
+/// Why [`SiwcAccount::move_into`] did not report success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveError {
+    /// This operation did not write the target. Nothing is said about what the target holds,
+    /// and the source is unchanged by this operation.
+    NotWritten(SiwcError),
+    /// A write of the target was attempted and its outcome is not known. The source is deleted.
+    Unconfirmed,
+}
+
 /// One credential key's SIWC state.
 pub struct SiwcAccount {
     store: Arc<dyn CredentialStore>,
@@ -328,6 +338,51 @@ impl SiwcAccount {
                 Ok(SignOutOutcome { revoke })
             }
         }
+    }
+
+    /// Moves the session of this key to the key of `target`, which must hold nothing. The stored
+    /// text is copied as it is, under the lock of this key and then the lock of the target, so a
+    /// refresh of this key is either before the move or finds nothing after it.
+    ///
+    /// Once the write of the target was attempted this key is deleted, whatever the outcome, while
+    /// its lock is still held: a holder of the same source store cannot refresh and so invalidate
+    /// what was written. Nothing is revoked.
+    ///
+    /// # Errors
+    /// [`MoveError::NotWritten`] when this operation did not write the target (no usable session,
+    /// a target that holds a value or cannot be read, or a lock), [`MoveError::Unconfirmed`] when
+    /// the write failed and may or may not have taken effect.
+    pub async fn move_into(&self, target: &SiwcAccount) -> Result<(), MoveError> {
+        let lock = self.lock().await.map_err(MoveError::NotWritten)?;
+        let raw = self.read_raw().await.map_err(MoveError::NotWritten)?;
+        self.serving(CodexRecord::parse(raw.as_ref().map(Secret::expose)))
+            .map_err(MoveError::NotWritten)?;
+        let Some(session) = raw.clone() else {
+            return Err(MoveError::NotWritten(SiwcError::ReauthRequired(
+                ReauthReason::Missing,
+            )));
+        };
+        let target_lock = target.lock().await.map_err(MoveError::NotWritten)?;
+        let store = Arc::clone(&target.store);
+        let key = target.key.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let _held = target_lock;
+            match store.get(&key) {
+                Err(_) => Err(MoveError::NotWritten(SiwcError::StoreUnavailable)),
+                Ok(Some(_)) => Err(MoveError::NotWritten(SiwcError::Superseded)),
+                Ok(None) => store
+                    .set(&key, &session)
+                    .map_err(|_| MoveError::Unconfirmed),
+            }
+        })
+        .await
+        // A task that died may have written already.
+        .unwrap_or(Err(MoveError::Unconfirmed));
+        if !matches!(written, Err(MoveError::NotWritten(_))) {
+            // The source is a store this process owns; a failed delete changes nothing above.
+            let _ = self.compare_and_write(&lock, &raw, Write::Delete).await;
+        }
+        written
     }
 
     /// Starts a sign-in whose redirect is `redirect_uri`. A stored registration is

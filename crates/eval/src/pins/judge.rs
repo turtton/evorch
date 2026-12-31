@@ -46,7 +46,7 @@ impl JudgeSnapshotV1 {
         Self {
             version: VERSION,
             source: summary.source.clone(),
-            binding: config.agents.orchestrator.clone(),
+            binding: config.agents.orchestrator.base.clone(),
             providers: config
                 .providers
                 .iter()
@@ -135,7 +135,7 @@ impl JudgeSnapshotV1 {
         }
         config.model_presets = self.model_presets.clone();
         config.routing = self.routing.clone();
-        config.agents.orchestrator = self.binding.clone();
+        config.agents.orchestrator.base = self.binding.clone();
         let summary = BindingSummary {
             source: self.source.clone(),
             binding: self.binding.clone(),
@@ -206,7 +206,7 @@ mod tests {
         assert_eq!(summary.source, "eval.judge");
         assert_eq!(applied.providers, config().providers);
         assert_eq!(applied.routing, config().routing);
-        assert_eq!(applied.agents.orchestrator, summary.binding);
+        assert_eq!(applied.agents.orchestrator.base, summary.binding);
         assert_eq!(applied.eval.repeat_target, 9);
         assert_eq!(JudgeSnapshotV1::project(&(applied, summary)), pinned);
     }

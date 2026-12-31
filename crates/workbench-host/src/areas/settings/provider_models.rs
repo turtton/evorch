@@ -5,7 +5,7 @@
 //! running core already holds (`routing::compose_provider`: the same token
 //! stores and refresh locks as the models the runs use), never from the client.
 //! The one exception is a draft ([`super::draft`]): the key typed for a provider that is
-//! not saved, used for that fetch alone.
+//! not saved, used for that fetch alone, or the sign-in held in memory for one.
 //! The network wait runs outside every lock of the settings area, under a
 //! deadline, so a provider that never answers ends as a failed operation and
 //! delays no save.
@@ -71,21 +71,45 @@ impl ModelFetch {
         credentials: Arc<dyn sandbox::CredentialStore>,
         codex_lock_dir: Option<std::path::PathBuf>,
     ) -> Self {
+        Self::composing(
+            credentials,
+            routing::factory::FactoryOptions {
+                codex_lock_dir,
+                ..routing::factory::FactoryOptions::default()
+            },
+        )
+    }
+
+    /// [`Self::production`] with options of the test's own, such as the endpoints.
+    #[cfg(feature = "test-support")]
+    pub fn with_options(
+        credentials: Arc<dyn sandbox::CredentialStore>,
+        options: routing::factory::FactoryOptions,
+    ) -> Self {
+        Self::composing(credentials, options)
+    }
+
+    fn composing(
+        credentials: Arc<dyn sandbox::CredentialStore>,
+        options: routing::factory::FactoryOptions,
+    ) -> Self {
         Self {
             fetcher: Arc::new(move |name, profile, credential| {
-                let options = routing::factory::FactoryOptions {
-                    codex_lock_dir: codex_lock_dir.clone(),
-                    ..routing::factory::FactoryOptions::default()
-                };
+                let mut options = options.clone();
                 let (credentials, draft) = match credential {
                     FetchCredential::Saved => (credentials.clone(), false),
                     FetchCredential::Draft(key) => (
                         Arc::new(DraftKeyStore(key)) as Arc<dyn sandbox::CredentialStore>,
                         true,
                     ),
+                    FetchCredential::Held(store) => {
+                        // Its key is in this process only.
+                        options.codex_lock_dir = None;
+                        (store, true)
+                    }
                 };
                 Box::pin(async move {
-                    // A draft reads no environment variable: its only credential is its key.
+                    // A draft reads no environment variable: its only credential is its own.
                     if draft {
                         fetch(
                             &name,

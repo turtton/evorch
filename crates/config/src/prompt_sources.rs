@@ -182,6 +182,7 @@ fn resolve_appendices(
         .categories
         .values()
         .map(|category| &category.binding)
+        .chain(agents.orchestrator.categories.values())
         .chain(agents.reviewer.categories.values())
         .chain(agents.roles.advisor.categories.values())
     {
@@ -244,6 +245,15 @@ fn resolve_appendices(
         {
             binding_preset_refs(
                 &format!("{prefix}.{role}.categories.{category}"),
+                &binding.models,
+                &binding.family_presets,
+                binding.preset.as_deref(),
+                &mut references,
+            );
+        }
+        for (category, binding) in &agents.orchestrator.categories {
+            binding_preset_refs(
+                &format!("{prefix}.orchestrator.categories.{category}"),
                 &binding.models,
                 &binding.family_presets,
                 binding.preset.as_deref(),

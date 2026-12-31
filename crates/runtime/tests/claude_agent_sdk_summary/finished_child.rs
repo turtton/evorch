@@ -7,7 +7,7 @@
 use super::finished_continuation::occurrences;
 use super::*;
 use claude_agent_sdk_support::finished_continuation::{assert_calls_recorded, wire_calls};
-use claude_agent_sdk_support::no_boundary::stored;
+use claude_agent_sdk_support::no_boundary::{allowance_used, stored};
 use event_bus::{AgentMessageKind, LifecycleEvent};
 use runtime::budget_tracker::{BudgetSettings, ResourceLimit};
 use runtime::{Role, RuntimeError};
@@ -71,6 +71,22 @@ async fn finished_child(
     (parent, child)
 }
 
+/// [`finished_child`], after the turn that the child's completion wakes in the parent: nothing
+/// of the pair runs afterwards, so what a test does to the store or counts at the mock does not
+/// race with that turn.
+async fn finished_child_and_idle_parent(
+    rig: &Rig,
+    events: &mut event_bus::EventReceiver,
+    tag: &str,
+    identifier: &str,
+) -> (RunId, RunId) {
+    let (parent, child) = finished_child(rig, events, tag, identifier).await;
+    until_phase(events, parent, AgentRunPhase::Running).await;
+    until_phase(events, parent, AgentRunPhase::Waiting).await;
+    sdk::wait_retired().await;
+    (parent, child)
+}
+
 /// Leaves of the finished child's SDK run dir only its launch record (the evidence that its
 /// last tree stopped): no session is there to continue. Returns the dir.
 fn drop_kept_copy(child: RunId) -> std::path::PathBuf {
@@ -121,6 +137,21 @@ fn assert_boundary(
     start: &ChildStart,
     unknown: bool,
 ) -> (Recorded, String) {
+    let observed = observe_boundary(rig, child, identifier, start, unknown);
+    let copy = rig.copy_of(child).expect("the new session's record");
+    assert_eq!(binding_of(&copy)["pending"], json!([]));
+    assert!(!copy.join("intent.json").exists(), "no mark is left");
+    observed
+}
+
+/// [`assert_boundary`] without what only holds once the run has ended.
+fn observe_boundary(
+    rig: &Rig,
+    child: RunId,
+    identifier: &str,
+    start: &ChildStart,
+    unknown: bool,
+) -> (Recorded, String) {
     let requests = requests_of(rig, identifier);
     let b = requests[start.requests].clone();
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
@@ -150,8 +181,6 @@ fn assert_boundary(
             Value::Null
         }
     );
-    assert_eq!(binding["pending"], json!([]));
-    assert!(!copy.join("intent.json").exists(), "no mark is left");
     let listed = mcp_tools(&host_tools_of_run(rig, child));
     assert!(listed.len() > 4, "the host tools and the runtime's own");
     assert_session_catalog(&copy, binding["session_id"].as_str().unwrap(), &listed, &b);
@@ -183,11 +212,38 @@ fn assert_restored_by(events: &mut event_bus::EventReceiver, child: RunId, paren
     assert_eq!(restored, [parent.to_string()]);
 }
 
+fn snapshot_revision(rig: &Rig, run: RunId) -> impl PartialEq + std::fmt::Debug {
+    storage::Database::open(&storage::StorageConfig {
+        db_path: rig.dir.path().join("sdk-e2e.db"),
+        ..Default::default()
+    })
+    .unwrap()
+    .snapshot_bundle(&run.to_string())
+    .unwrap()
+    .unwrap()
+    .snapshot_revision
+}
+
+/// The refusal of a parent's send to `child` on its used allowance.
+fn assert_spent_refusal(output: &str, child: RunId) {
+    assert!(
+        output.contains(&format!(
+            "{child} was not continued on the Claude Agent SDK backend: a host summary already \
+             continued it once without its user's input"
+        )),
+        "{output}"
+    );
+    assert!(output.contains("the message was not recorded"), "{output}");
+    assert!(output.contains("Start a new child run"), "{output}");
+}
+
 // Given: a finished child whose SDK session ended with it, and its live parent
-// When: the parent sends it a message with its `send` tool, and later sends it another
+// When: the parent sends it a message with its `send` tool, later sends it another, and sends a
+//       third once that new session is gone too
 // Then: the first continues the child in place from one host summary whose new session's first
 //       request (B) ends with that message, once; the next request reuses B's input and nothing
-//       is run again; the second is served by the same new session with no second summary
+//       is run again; the second is served by the same new session with no second summary; the
+//       turns completed, so the third is allowed a second summary
 #[tokio::test(flavor = "multi_thread")]
 async fn finished_child_is_continued_once_by_its_parents_send() {
     const CHILD: &str = "CCCC-8001";
@@ -244,6 +300,253 @@ async fn finished_child_is_continued_once_by_its_parents_send() {
         "the same session"
     );
     assert_eq!(stored_checkpoints(&rig, child).len(), start.checkpoints + 1);
+    assert!(!allowance_used(&rig, child), "its turns completed");
+
+    let start = ChildStart::of(&rig, child, CHILD);
+    drop_kept_copy(child);
+    let mut later = rig.bus.subscribe();
+    let output = parent_tool_send(&rig, &mut events, parent, child, "a third time").await;
+    assert!(output.starts_with("msg-"), "{output}");
+    until_phase(&mut later, child, AgentRunPhase::Done).await;
+    sdk::wait_retired().await;
+    assert_eq!(requests_of(&rig, CHILD).len(), start.requests + 1);
+    let (_, text) = assert_boundary(&rig, child, CHILD, &start, false);
+    assert!(text.ends_with("a third time"), "{text}");
+    assert!(!allowance_used(&rig, child));
+}
+
+// Given: a finished child with no SDK session, continued by its parent's send, whose new turn
+//        makes a tool call
+// When: the request with the call's result is answered with a 429, and the parent sends again
+// Then: the summary used the allowance up in the snapshot that holds its checkpoint; the failed
+//       turn leaves it used, and the second send is refused before anything of it is recorded
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parents_second_send_is_refused_when_the_first_continuation_completed_no_turn() {
+    const CHILD: &str = "CCCC-8007";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let (parent, child) = finished_child_and_idle_parent(&rig, &mut events, "8007", CHILD).await;
+    let start = ChildStart::of(&rig, child, CHILD);
+    drop_kept_copy(child);
+    assert!(!allowance_used(&rig, child));
+
+    let hold = rig.executed.hold_at(rig.executed.count() + 1);
+    let mut later = rig.bus.subscribe();
+    let asked = format!("follow-up {}", read_marker("b.txt"));
+    let output = parent_tool_send(&rig, &mut events, parent, child, &asked).await;
+    assert!(output.starts_with("msg-"), "{output}");
+    hold.reached().await;
+    assert!(allowance_used(&rig, child), "committed with the checkpoint");
+    let (b, text) = observe_boundary(&rig, child, CHILD, &start, false);
+    assert!(text.ends_with(&asked), "{text}");
+
+    // The parent waits and the child is inside its call: the next request is the child's.
+    rig.mock.rate_limit_response(rig.mock.requests().len() + 1);
+    let mut audit = rig.bus.subscribe();
+    hold.release();
+    until_phase(&mut later, child, AgentRunPhase::Error).await;
+    sdk::wait_retired().await;
+    let failures: Vec<_> = audit
+        .drain_pending_snapshot()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(event_bus::ProviderEvent::RequestFailed { failure, .. }) => {
+                Some(*failure)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures, [event_bus::ProviderFailureKind::RateLimited]);
+    let requests = requests_of(&rig, CHILD);
+    assert_eq!(requests.len(), start.requests + 2, "B and the refused step");
+    let n = &requests[start.requests + 1];
+    assert_eq!(host_continuity_broken(&b, n), None);
+    assert!(
+        reuses_previous_input(&b, n),
+        "N reused {} of {} bytes",
+        n.cached_bytes,
+        b.prompt_bytes
+    );
+    assert_paired_read(n, "b.txt");
+    assert_eq!(read_paths(&rig), ["b.txt"], "the call ran once");
+    assert_eq!(stored(&rig, child).terminal_phase, "Error");
+    assert!(allowance_used(&rig, child));
+    assert!(!sdk::run_end_pending(&child.to_string()));
+    assert_eq!(rig.copy_of(child), None, "no session is recorded");
+
+    let revision = snapshot_revision(&rig, child);
+    let checkpoints = stored_checkpoints(&rig, child).len();
+    let output = parent_tool_send(&rig, &mut events, parent, child, "try again").await;
+    assert_spent_refusal(&output, child);
+    assert_eq!(requests_of(&rig, CHILD).len(), start.requests + 2);
+    assert_eq!(read_paths(&rig), ["b.txt"]);
+    assert_eq!(sdk::pending_of(&child.to_string()).unwrap(), None);
+    assert_eq!(snapshot_revision(&rig, child), revision);
+    assert_eq!(stored_checkpoints(&rig, child).len(), checkpoints);
+}
+
+// Given: a finished child with no SDK session, continued by its parent's send
+// When: its new turn calls `finish`, and it ends Done
+// Then: the run's own finish gives the allowance back
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_child_that_finishes_gets_its_allowance_back() {
+    const CHILD: &str = "CCCC-8008";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let (parent, child) = finished_child_and_idle_parent(&rig, &mut events, "8008", CHILD).await;
+    let start = ChildStart::of(&rig, child, CHILD);
+    drop_kept_copy(child);
+
+    let mut later = rig.bus.subscribe();
+    let asked = r#"wrap up [call-tool:finish:{"result":"wrapped up"}]"#;
+    let output = parent_tool_send(&rig, &mut events, parent, child, asked).await;
+    assert!(output.starts_with("msg-"), "{output}");
+    until_phase(&mut later, child, AgentRunPhase::Done).await;
+    sdk::wait_retired().await;
+
+    assert_eq!(stored_checkpoints(&rig, child).len(), start.checkpoints + 1);
+    let record = stored(&rig, child);
+    assert_eq!(record.terminal_phase, "Done");
+    assert!(!allowance_used(&rig, child));
+}
+
+// Given: a finished child with no SDK session, continued by its parent's send
+// When: its new turn's `finish` is refused by the host and the request with that result is
+//       answered with a 429
+// Then: nothing completed, so the allowance stays used
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_child_whose_finish_failed_keeps_its_allowance_used() {
+    const CHILD: &str = "CCCC-8009";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let (parent, child) = finished_child_and_idle_parent(&rig, &mut events, "8009", CHILD).await;
+    let start = ChildStart::of(&rig, child, CHILD);
+    drop_kept_copy(child);
+
+    // The parent sends and then stays inside a read of its own, so the next requests are the
+    // parent's (the one that sends), the child's B and the child's step with the result.
+    let hold = rig.executed.hold_at(rig.executed.count() + 1);
+    rig.mock.rate_limit_response(rig.mock.requests().len() + 3);
+    let calls = json!([
+        {"name": "send", "input": {"run_id": child.to_string(), "message": "wrap up [call-tool:finish:{}]"}},
+        {"name": READ, "input": {"path": "p.txt"}},
+    ]);
+    let mut later = rig.bus.subscribe();
+    rig.runtime
+        .send_message(parent, format!("relay [call-many:{calls}]"))
+        .unwrap();
+    hold.reached().await;
+    until_phase(&mut later, child, AgentRunPhase::Error).await;
+    hold.release();
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    sdk::wait_retired().await;
+
+    let requests = requests_of(&rig, CHILD);
+    assert_eq!(requests.len(), start.requests + 2);
+    let refused = requests[start.requests + 1].body["messages"].to_string();
+    assert!(refused.contains(r#""is_error":true"#), "{refused}");
+    assert!(allowance_used(&rig, child));
+}
+
+#[cfg(feature = "recovery-test-support")]
+mod allowance_of_a_failed_commit {
+    use super::*;
+
+    fn sql(rig: &Rig, statements: &str) {
+        rusqlite::Connection::open(rig.dir.path().join("sdk-e2e.db"))
+            .unwrap()
+            .execute_batch(statements)
+            .unwrap();
+    }
+
+    /// Where the save of the continuation's summary fails.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Fails {
+        /// The checkpoint itself is not written.
+        BeforeTheCommit,
+        /// The checkpoint is written, the host's intent right after it is not.
+        AfterTheCommit,
+        /// Also the end of the failed run is not written.
+        AfterTheCommitAndAtTheEnd,
+    }
+
+    // Given: a finished child with no SDK session, continued by its parent's send
+    // When: saving the summary fails before or after its checkpoint is committed
+    // Then: only a failure before the commit gives the allowance back; after it the allowance
+    //       stays used in the committed record, whether or not the run's end is saved, and the
+    //       parent's next send to the ended child is refused
+    async fn the_allowance_follows_the_commit(fails: Fails, identifier: &str, tag: &str) {
+        let rig = Rig::start_observing_mcp().await.with_storage();
+        let mut events = rig.bus.subscribe();
+        let (parent, child) =
+            finished_child_and_idle_parent(&rig, &mut events, tag, identifier).await;
+        let start = ChildStart::of(&rig, child, identifier);
+        drop_kept_copy(child);
+        match fails {
+            Fails::BeforeTheCommit => sql(
+                &rig,
+                &format!(
+                    "CREATE TRIGGER reject_checkpoint BEFORE UPDATE ON run_contexts \
+                     WHEN NEW.run_id = '{child}' AND NEW.checkpoints_json <> '[]' \
+                     BEGIN SELECT RAISE(ABORT, 'checkpoint rejected'); END;"
+                ),
+            ),
+            Fails::AfterTheCommit | Fails::AfterTheCommitAndAtTheEnd => rig
+                .runtime
+                .arm_save_fault_after_checkpoint_commit_for_tests(child, start.checkpoints + 1),
+        }
+        if fails == Fails::AfterTheCommitAndAtTheEnd {
+            sql(
+                &rig,
+                &format!(
+                    "CREATE TRIGGER reject_terminal BEFORE UPDATE ON run_contexts \
+                     WHEN OLD.run_id = '{child}' AND OLD.terminal_phase = 'Checkpoint' \
+                     AND NEW.terminal_phase = 'Error' \
+                     BEGIN SELECT RAISE(ABORT, 'terminal save rejected'); END;"
+                ),
+            );
+        }
+
+        let mut later = rig.bus.subscribe();
+        let output = parent_tool_send(&rig, &mut events, parent, child, "carry on").await;
+        assert!(output.starts_with("msg-"), "{output}");
+        until_phase(&mut later, child, AgentRunPhase::Error).await;
+        sdk::wait_retired().await;
+
+        assert_eq!(requests_of(&rig, identifier).len(), start.requests);
+        assert_eq!(allowance_used(&rig, child), fails != Fails::BeforeTheCommit);
+        match fails {
+            Fails::BeforeTheCommit => {
+                assert_eq!(stored_checkpoints(&rig, child).len(), start.checkpoints);
+            }
+            Fails::AfterTheCommit => {
+                assert_eq!(stored(&rig, child).terminal_phase, "Error");
+                let output = parent_tool_send(&rig, &mut events, parent, child, "again").await;
+                assert_spent_refusal(&output, child);
+                assert_eq!(requests_of(&rig, identifier).len(), start.requests);
+            }
+            Fails::AfterTheCommitAndAtTheEnd => {
+                assert_eq!(stored(&rig, child).terminal_phase, "Checkpoint");
+                assert_eq!(stored_checkpoints(&rig, child).len(), start.checkpoints + 1);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_summary_that_was_not_committed_uses_nothing() {
+        the_allowance_follows_the_commit(Fails::BeforeTheCommit, "CCCC-8010", "8010").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_committed_summary_stays_used_when_the_intent_save_fails() {
+        the_allowance_follows_the_commit(Fails::AfterTheCommit, "CCCC-8011", "8011").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_committed_summary_stays_used_when_the_end_is_not_saved() {
+        the_allowance_follows_the_commit(Fails::AfterTheCommitAndAtTheEnd, "CCCC-8012", "8012")
+            .await;
+    }
 }
 
 /// The request holds one call, the read of `path`, and the one result that names its ID.

@@ -86,7 +86,12 @@ struct RoleChains {
 fn chains(config: &Config, address: &str) -> RoleChains {
     let agents = &config.agents;
     let (binding, base, categories) = match address {
-        "orchestrator" => (to_json(&agents.orchestrator), &agents.orchestrator, None),
+        // Its only category is the intake's, which no replay or judge runs as.
+        "orchestrator" => (
+            to_json(&agents.orchestrator.base),
+            &agents.orchestrator.base,
+            None,
+        ),
         "explorer" => (to_json(&agents.explorer), &agents.explorer, None),
         "worker" => (
             to_json(&agents.worker),

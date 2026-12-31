@@ -214,6 +214,8 @@ fn fixture_for_runtime(
         sdk_finished: None,
         sdk_wake: Default::default(),
         sdk_safe_stop: None,
+        sdk_unattended_boundary: false,
+        sdk_user_origin: false,
         unactivated_batch: None,
         first_sdk_ends: Default::default(),
         pending_user_messages: Vec::new(),

@@ -1,16 +1,13 @@
 //! Diagnostic only. Neither this file nor its fields grant recovery authority.
 use super::boot::BootFailure;
-use crate::{ConfigIdentity, regular, unsafe_path};
+use crate::{ConfigIdentity, check_unshared_directory, regular, rejected_path, unsafe_path};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::fs;
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    },
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::PathBuf,
 };
 pub const RECEIPT_LIMIT: usize = 16 * 1024;
@@ -212,9 +209,8 @@ impl ConfigIdentity {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(self.config_dir())?;
         let meta = dir.metadata()?;
-        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
-            return Err(unsafe_path());
-        }
+        // SAFETY: geteuid has no preconditions.
+        check_unshared_directory(self.config_dir(), &meta, unsafe { libc::geteuid() })?;
         #[cfg(target_os = "linux")]
         let anchored = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -246,8 +242,13 @@ fn open_receipt(path: &std::path::Path) -> io::Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
     regular(&file, path)?;
-    if file.metadata()?.len() > RECEIPT_LIMIT as u64 {
-        return Err(unsafe_path());
+    let length = file.metadata()?.len();
+    if length > RECEIPT_LIMIT as u64 {
+        return Err(rejected_path(
+            "receipt-too-large",
+            path,
+            format_args!(" limit={RECEIPT_LIMIT} actual={length}"),
+        ));
     }
     Ok(file)
 }
@@ -255,7 +256,7 @@ fn open_receipt(path: &std::path::Path) -> io::Result<File> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     #[test]
     fn durable_diagnostic_is_private_and_atomically_replaced() {
         let dir = tempfile::tempdir().unwrap();

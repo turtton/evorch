@@ -24,7 +24,12 @@ fn woke(f: &Fixture, id: &str) -> (Vec<QuestionRefTarget>, u32, bool) {
 
 #[tokio::test]
 async fn asking_after_lane_wakes_and_a_child_message_preserves_wire_prefix() {
-    let mut f = Fixture::new().await;
+    let read = Arc::new(GatedRead {
+        started: Notify::new(),
+        release: Notify::new(),
+        child_started: Notify::new(),
+    });
+    let mut f = Fixture::new_with_read(Wire::ChatCompletions, read.clone()).await;
     f.finish().await;
     f.report(0, event_bus::LaneStatus::Ready, 1);
     f.report(1, event_bus::LaneStatus::Failed, 2);
@@ -48,6 +53,17 @@ async fn asking_after_lane_wakes_and_a_child_message_preserves_wire_prefix() {
         }));
     }
 
+    // The child's send wakes the lead. Hold the child in that same tool batch until
+    // the lead has claimed inbox from the shared FIFO, then hold inbox until the
+    // child has consumed its final response. Neither can take the other's script.
+    struct ReleaseOnDrop(mock_openai::ResponseGate);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let (gate, arrived) = mock_openai::ResponseGate::new();
+    let inbox = ReleaseOnDrop(gate.clone());
     let lead = f.lead.to_string();
     f.h.mock.enqueue(vec![
         call(
@@ -59,15 +75,29 @@ async fn asking_after_lane_wakes_and_a_child_message_preserves_wire_prefix() {
             "wake-note",
             "send",
             json!({"run_id":lead,"message":"a note from the child"}),
-        ),
+        )
+        .with_extra_tool_call(1, "hold-child", "read", r#"{"index":0}"#),
+        call("wake-inbox", "inbox", json!({})).with_gate(gate),
         text_response("note sent"),
-        call("wake-inbox", "inbox", json!({})),
         call("wake-message", "ask_user", question()),
         text_response("asked again"),
     ]);
     f.h.runtime
         .send_message(f.lead, "ask a worker".into())
         .unwrap();
+    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
+        .await
+        .unwrap();
+    let child = result(&f.h, "wake-delegate")["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    read.release.notify_one();
+    assert_eq!(
+        f.h.runtime.wait(child.parse().unwrap()).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    drop(inbox);
     // The lead also waits while its worker runs, so the end of the turn this input starts is
     // waited for, not the next idle phase. The previous turn's end may still be unread.
     let mut started = false;
@@ -80,10 +110,7 @@ async fn asking_after_lane_wakes_and_a_child_message_preserves_wire_prefix() {
             break;
         }
     }
-    let child = result(&f.h, "wake-delegate")["run_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+
     let (sources, total, incomplete) = woke(&f, "wake-message");
     assert_eq!(sources, [QuestionRefTarget::Run { run_id: child }]);
     assert_eq!((total, incomplete), (1, false));
