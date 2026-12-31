@@ -531,11 +531,12 @@ async fn a_failed_composition_writes_nothing_so_no_link_can_be_followed() {
     assert!(message.contains("route `x` has no provider"), "{message}");
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "outside data");
     assert_eq!(f.project_file(&root).unwrap(), "# mine\nversion = 3\n");
-    let leftovers: Vec<_> = std::fs::read_dir(directory)
+    let mut leftovers: Vec<_> = std::fs::read_dir(directory)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .filter(|name| name != "config.toml")
         .collect();
+    leftovers.sort_unstable();
     assert_eq!(leftovers, ["config.toml.restore", "config.toml.tmp"]);
     assert!(f.applied.lock().unwrap().is_empty());
 }
@@ -580,7 +581,7 @@ async fn a_change_made_while_the_models_compose_is_a_conflict_and_is_kept() {
     failed_with(&state, ErrorCode::StaleRevision);
     assert_eq!(f.project_file(&other).unwrap(), "# created by hand\n");
     for directory in [&root, &other] {
-        let names: Vec<_> = std::fs::read_dir(
+        let mut names: Vec<_> = std::fs::read_dir(
             config::project_main_config_path(directory)
                 .parent()
                 .unwrap(),
@@ -588,6 +589,7 @@ async fn a_change_made_while_the_models_compose_is_a_conflict_and_is_kept() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
+        names.sort_unstable();
         assert_eq!(names, ["config.toml"], "no temporary file is left");
     }
     assert!(f.applied.lock().unwrap().is_empty());
