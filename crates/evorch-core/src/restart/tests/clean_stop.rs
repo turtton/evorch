@@ -1315,20 +1315,13 @@ profile = "restart-fixture"
 context_window_tokens = 1000000
 "#;
 
-/// A real conversation, a real clean stop, then the product's own cold start that
-/// reaches the automatic reservation: the live collector must hold what the cold
-/// recovery adopted, and must still be observable after that first attempt.
+/// The child process of a cold start test, `Some(home)` inside it. In the parent the
+/// calling test is run again as that child, and `None` is returned once it passed.
 ///
 /// The startup project's model catalog lives in `$XDG_CACHE_HOME/evorch` and cannot
-/// be injected, so the test re-runs itself in a child process whose environment and
-/// catalog are private to the fixture; nothing of the host's catalog is read.
-#[tokio::test]
-async fn a_product_cold_start_after_a_real_clean_stop_leaves_the_collector_in_step_with_storage() {
-    use crate::lifecycle::shutdown_watchdog::test_clock::TestClock;
-    use crate::recovery_service::CoreGraphRecovery;
-    use storage::recovery::RecoveryClaimState;
-    use storage::recovery::restart::RestartDisposition;
-
+/// be injected, so the child's environment and catalog are private to the fixture;
+/// nothing of the host's catalog is read.
+async fn cold_fixture_child() -> Option<std::path::PathBuf> {
     let Some(home) = std::env::var_os(COLD_FIXTURE_HOME).map(std::path::PathBuf::from) else {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let cache = home.path().join("cache/evorch");
@@ -1362,13 +1355,29 @@ async fn a_product_cold_start_after_a_real_clean_stop_leaves_the_collector_in_st
             "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        return;
+        return None;
     };
     assert_eq!(
         std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from),
         Some(home.join("cache"))
     );
     assert!(home.join("cache/evorch/models-dev.json").is_file());
+    Some(home)
+}
+
+/// A real conversation, a real clean stop, then the product's own cold start that
+/// reaches the automatic reservation: the live collector must hold what the cold
+/// recovery adopted, and must still be observable after that first attempt.
+#[tokio::test]
+async fn a_product_cold_start_after_a_real_clean_stop_leaves_the_collector_in_step_with_storage() {
+    use crate::lifecycle::shutdown_watchdog::test_clock::TestClock;
+    use crate::recovery_service::CoreGraphRecovery;
+    use storage::recovery::RecoveryClaimState;
+    use storage::recovery::restart::RestartDisposition;
+
+    let Some(home) = cold_fixture_child().await else {
+        return;
+    };
 
     let (dir, mut host) =
         boot_configured_composition(Arc::new(Model::default()), true, Some(COLD_FIXTURE_CONFIG))
@@ -1565,4 +1574,415 @@ fn assert_saved_startup_timing(
             );
         }
     }
+}
+
+/// The origins of the learning jobs as stored, to show that no cold start rewrites one.
+#[cfg(target_os = "linux")]
+fn learning_origins(db_path: &std::path::Path) -> Vec<Vec<String>> {
+    rusqlite::Connection::open(db_path)
+        .unwrap()
+        .prepare(
+            "SELECT task_id, quote(origin_kind), quote(origin_instance), quote(origin_pid),
+             quote(origin_start_ticks), quote(origin_boot_id), quote(origin_pid_ns),
+             quote(config_identity) FROM learning_jobs ORDER BY task_id",
+        )
+        .unwrap()
+        .query_map([], |row| (0..8).map(|i| row.get(i)).collect())
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// What an older build left behind, written through the storage it shares with the
+/// product: three planned restarts that never reached a terminal phase (one with a
+/// captured graph) and the interrupted learning jobs two of them hold.
+#[cfg(target_os = "linux")]
+fn write_old_planned_captures(
+    storage: &storage::StorageConfig,
+    config_identity: &str,
+    project: &std::path::Path,
+) {
+    use storage::learning_jobs::{
+        LearningAttemptChange, LearningAttemptWrite, LearningOrigin, LearningOriginKind,
+        NewLearningJob,
+    };
+    use storage::recovery::restart::{
+        PlannedTarget, RestartExpectedMember, RestartMutation, RestartPurpose,
+    };
+    use storage::recovery::{
+        RECOVERY_SCHEMA_VERSION, RecoveryManifestRecord, RecoveryMemberRecord,
+    };
+
+    let store = storage::Storage::open(storage.clone()).unwrap();
+    let writer = store.handle();
+    let db = storage::Database::open(storage).unwrap();
+
+    // The test child is both the predecessor and the cold core, so its own process
+    // identity under an earlier instance is definitively dead, as after an exec.
+    let origin = |instance: &str, identity: &str| {
+        let mut origin =
+            runtime::learning_jobs::current_origin(LearningOriginKind::Core, Some(identity.into()));
+        origin.instance = instance.into();
+        origin
+    };
+    let dead = origin("predecessor-dead", config_identity);
+    let mut unknown = origin("predecessor-unknown", config_identity);
+    unknown.boot_id = None;
+    let other = origin("predecessor-other-config", "other-config");
+    let interrupted = |id: &str, suspension: &str, origin: &LearningOrigin| {
+        writer
+            .admit_learning_job(
+                NewLearningJob {
+                    task_id: id.into(),
+                    roots: vec![id.into()],
+                    goal: false,
+                    boundary: false,
+                    daily_limit: 20,
+                    project: project.display().to_string(),
+                    source_run_id: id.into(),
+                    origin: origin.clone(),
+                    prompt: "private evidence".into(),
+                    evidence_json: "{}".into(),
+                    progress: Vec::new(),
+                },
+                std::time::SystemTime::now(),
+            )
+            .unwrap();
+        for change in [
+            LearningAttemptChange::Start,
+            LearningAttemptChange::Interrupt {
+                suspension_id: suspension.into(),
+            },
+        ] {
+            let key = db.learning_job(id).unwrap().unwrap().key();
+            assert!(
+                writer
+                    .write_learning_attempt(
+                        LearningAttemptWrite { key, change },
+                        std::time::SystemTime::now(),
+                    )
+                    .unwrap()
+            );
+        }
+    };
+    interrupted("old-dead", "suspended-dead", &dead);
+    interrupted("old-unknown", "suspended-unknown", &unknown);
+    interrupted("unrelated", "suspended-other", &other);
+
+    let create = |id: &str| {
+        let mut metadata = restart_metadata::metadata();
+        metadata.restart_id = id.into();
+        metadata.capture_id = format!("capture-{id}");
+        metadata.config_identity = config_identity.into();
+        metadata.old_build = "base".into();
+        metadata.purpose = RestartPurpose::PlannedExec(PlannedTarget {
+            successor_epoch: 2,
+            successor_build: "next".into(),
+            target_identity: "target".into(),
+        });
+        metadata.handoff_version = 2;
+        metadata.snapshot_version = 5;
+        metadata.storage_version = *storage::supported_schema_versions().unwrap().end();
+        writer
+            .mutate_restart(id.into(), None, RestartMutation::Create(Box::new(metadata)))
+            .unwrap()
+    };
+    let step = |tx: storage::recovery::restart::RestartTransaction, mutation: RestartMutation| {
+        writer
+            .mutate_restart(tx.metadata.restart_id.clone(), Some(tx.revision), mutation)
+            .unwrap()
+    };
+
+    // The old graph: an independent run whose intent, expected member, recovery
+    // member and record agree, so the manifest commit accepts the evidence.
+    let run = RunId::new(9001);
+    let intent = runtime::quiesce::ResumeIntent {
+        version: 1,
+        run_id: run,
+        incarnation: "old-9001".into(),
+        parent_run_id: None,
+        role: "Worker".into(),
+        wait: runtime::quiesce::ResumeWait::AdmissionQueued,
+        initial_input: Some(runtime::quiesce::DurableInput {
+            id: "initial".into(),
+            text: "old planned fixture".into(),
+            trusted_user: false,
+            model_preference_update: runtime::ModelPreferenceUpdate::Keep,
+        }),
+        inputs: vec![],
+        active: true,
+        replay_secret_detected: false,
+        resume_requested: false,
+        stop_reason: None,
+        checkpoint: None,
+        snapshot: None,
+        tool_intent: vec![],
+        provider_input: None,
+        boundary_pending: false,
+        responses_replay: Default::default(),
+        compactions: vec![],
+        route_pins: vec![],
+    };
+    writer
+        .save_resume_intent(
+            storage::resume_intent::ResumeIntentRecord {
+                run_id: run.to_string(),
+                incarnation: "old-9001".into(),
+                payload: serde_json::to_string(&intent).unwrap(),
+            },
+            None,
+        )
+        .unwrap();
+    let record = runtime::quiesce::RunRecoveryRecord {
+        version: 1,
+        run_id: run,
+        old_incarnation: "old-9001".into(),
+        intent_revision: 0,
+        parent: None,
+        root: run,
+        thread: Some("old-planned-thread".into()),
+        project: Some(project.into()),
+        role: "Worker".into(),
+        recipe: runtime::quiesce::RecoveryRecipe {
+            settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+            policy: runtime::quiesce::ResumePolicy::CoreOwned,
+            goal_id: None,
+            lane: None,
+            descriptor: None,
+        },
+        clean_lane: None,
+        waits: vec![],
+        deliveries: vec![],
+        next_message_id: 1,
+        completion: None,
+        completion_generation: None,
+        idle_turn_observed: false,
+        auto_wakes: 0,
+        user_reset_generation: 0,
+        input_ids: vec![],
+    };
+    let tx = step(
+        create("old-planned-graph-tx"),
+        RestartMutation::BeginCapture(vec![RestartExpectedMember {
+            run_id: run.to_string(),
+            incarnation: "old-9001".into(),
+            root_run_id: run.to_string(),
+            thread_id: Some("old-planned-thread".into()),
+            intent_revision: 0,
+            snapshot: None,
+            clean_snapshot_header_revision: None,
+            pending_follow_up_ids: Vec::new(),
+            lane_id: None,
+        }]),
+    );
+    let tx = step(
+        tx,
+        RestartMutation::SaveComponent(RecoveryManifestRecord {
+            manifest_id: "old-planned-graph".into(),
+            schema_version: RECOVERY_SCHEMA_VERSION,
+            committed: false,
+            superseded: false,
+            edges: vec![],
+            members: vec![RecoveryMemberRecord {
+                run_id: run.to_string(),
+                incarnation: "old-9001".into(),
+                intent_revision: 0,
+                snapshot: None,
+                resume: true,
+                record_json: serde_json::to_string(&record).unwrap(),
+            }],
+        }),
+    );
+    let inventory = db
+        .restart_learning_inventory(dead.clone(), "suspended-dead".into())
+        .unwrap();
+    step(tx, RestartMutation::LearningInventory(inventory));
+
+    let tx = step(
+        create("old-planned-learning-tx"),
+        RestartMutation::BeginCapture(vec![]),
+    );
+    let inventory = db
+        .restart_learning_inventory(unknown.clone(), "suspended-unknown".into())
+        .unwrap();
+    step(tx, RestartMutation::LearningInventory(inventory));
+
+    create("old-planned-preparing-tx");
+    drop(db);
+    store.close();
+}
+
+/// A product cold start after a real clean stop, beside readable planned captures an
+/// older build left without a terminal phase. The cold classification quarantines
+/// them, and the learning cleanup that requires this runs after it: the seal is still
+/// adopted, and the old graph and learning jobs gain no authority.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_product_cold_start_beside_old_planned_captures_adopts_the_seal_and_fences_their_learning()
+ {
+    use crate::lifecycle::shutdown_watchdog::test_clock::TestClock;
+    use crate::recovery_service::CoreGraphRecovery;
+    use event_bus::event::diagnostic_codes::RESTART_COLD_NEEDS_ATTENTION;
+    use storage::learning_jobs::LearningJobState;
+    use storage::recovery::RecoveryClaimState;
+    use storage::recovery::restart::{RestartDisposition, RestartPhase};
+
+    let Some(home) = cold_fixture_child().await else {
+        return;
+    };
+
+    let (dir, mut host) =
+        boot_configured_composition(Arc::new(Model::default()), true, Some(COLD_FIXTURE_CONFIG))
+            .await;
+    let root = dir.path().canonicalize().unwrap();
+    let core = RestartCoordinator::new(&host);
+    let parked = chat(&host, "parked").await;
+    let storage = host.storage_config().clone();
+    let config = core_instance::ConfigIdentity::new(&root).unwrap();
+    let mut meta = metadata(&host);
+    meta.config_identity = config.identity().into();
+    let operation = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
+        .unwrap();
+    let result = operation.finished().await;
+    assert!(
+        matches!(result, CleanStopProgress::Sealed { .. }),
+        "{result:?}"
+    );
+    host.shutdown().await.unwrap();
+    drop((operation, core, host));
+
+    // Written after the seal: a predecessor start would quarantine them itself.
+    write_old_planned_captures(&storage, config.identity(), &root);
+    let origins = learning_origins(&storage.db_path);
+
+    // This child runs only this test, so it can install the product's saved log
+    // process-wide, which also covers the threads off the async workers.
+    let saved_log = home.join("old-planned-captures.log");
+    let layer = crate::logging::file_layer(std::fs::File::create(&saved_log).unwrap());
+    tracing::subscriber::set_global_default(tracing_subscriber::Layer::with_subscriber(
+        layer,
+        tracing_subscriber::registry(),
+    ))
+    .unwrap();
+
+    let sockets = test_socket_dir::SplitDir::new();
+    let launch = core_instance::LaunchGuard::acquire(&config).unwrap();
+    let instance = Arc::new(core_instance::Instance::acquire(&launch, sockets.sockets()).unwrap());
+    drop(launch);
+    let mut cold = BootstrappedHost::open_cold_product(
+        BootstrapOptions {
+            config_dir: root.clone(),
+            project_root: root.clone(),
+            ownership_root: root.join("o"),
+        },
+        &instance.identity,
+    )
+    .await
+    .unwrap();
+    let collector = cold.graph_collector().clone();
+    let mut events = cold.runtime.event_bus().subscribe();
+    let hook = CoreGraphRecovery::for_cold_product(instance, TestClock::default().observer());
+    cold.activate_cold_product(&hook)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    // The seal is adopted and its run is resumed.
+    let epoch = collector.epoch().expect("the collector is bound");
+    let graphs =
+        storage::Database::read_owned_graphs(&storage, |db| db.owned_graph_snapshots()).unwrap();
+    let adopted: Vec<_> = graphs
+        .iter()
+        .filter(|graph| graph.adopted_epoch == Some(epoch.0))
+        .collect();
+    assert_eq!(adopted.len(), 1, "only the seal is adopted");
+    let graph = &adopted[0].cas;
+    assert!(
+        graph
+            .manifest
+            .members
+            .iter()
+            .any(|member| member.run_id == parked.to_string())
+    );
+    assert_eq!(
+        graph.component.disposition,
+        RestartDisposition::Activated,
+        "{:?}",
+        graph.component.reason
+    );
+    assert!(
+        matches!(
+            graph.claim.as_ref().map(|claim| &claim.state),
+            Some(RecoveryClaimState::Activated)
+        ),
+        "{:?}",
+        graph.claim
+    );
+    cold.runtime.inspect_agent(parked).unwrap();
+
+    // The old captures are terminal, and the old graph is neither claimed nor run.
+    let db = storage::Database::open_read_only(&storage.db_path).unwrap();
+    let transaction = |id: &str| db.restart_transaction(id).unwrap().unwrap();
+    let old = transaction("old-planned-graph-tx");
+    assert_eq!(old.phase, RestartPhase::Invalidated);
+    assert_eq!(
+        transaction("old-planned-learning-tx").phase,
+        RestartPhase::Invalidated
+    );
+    assert_eq!(
+        transaction("old-planned-preparing-tx").phase,
+        RestartPhase::Aborted
+    );
+    assert_eq!(old.components.len(), 1);
+    assert_eq!(old.components[0].manifest_id, "old-planned-graph");
+    assert_eq!(
+        old.components[0].disposition,
+        RestartDisposition::Quarantined
+    );
+    assert_eq!(
+        old.components[0].reason.as_deref(),
+        Some("cold boot has no inherited proof")
+    );
+    assert!(
+        db.recovery_claims()
+            .unwrap()
+            .iter()
+            .all(|claim| claim.manifest_id != "old-planned-graph")
+    );
+    assert!(cold.runtime.inspect_agent(RunId::new(9001)).is_err());
+
+    // Learning follows the liveness of its origin and its config identity.
+    let job = |id: &str| db.learning_job(id).unwrap().unwrap();
+    assert_eq!(job("old-dead").state, LearningJobState::Abandoned);
+    assert!(db.learning_job_evidence("old-dead").unwrap().is_none());
+    for id in ["old-unknown", "unrelated"] {
+        assert_eq!(job(id).state, LearningJobState::Interrupted, "{id}");
+        assert!(db.learning_job_evidence(id).unwrap().is_some(), "{id}");
+    }
+    let membership = |id: &str| {
+        let members = db.restart_learning_members(id).unwrap();
+        assert_eq!(members.len(), 1, "{id}");
+        members[0].disposition.clone()
+    };
+    assert_eq!(membership("old-planned-graph-tx"), "quarantined");
+    assert_eq!(membership("old-planned-learning-tx"), "pending");
+    assert_eq!(learning_origins(&storage.db_path), origins);
+
+    // The quarantined graph is reported. The diagnostic was emitted before the
+    // activation returned, so the pending events already hold it.
+    assert!(events.drain_pending_snapshot().iter().any(|event| matches!(
+        &event.kind,
+        event_bus::EventKind::Diagnostic(diagnostic)
+            if diagnostic.code == RESTART_COLD_NEEDS_ATTENTION
+    )));
+    let log = std::fs::read_to_string(&saved_log).unwrap();
+    assert!(
+        log.lines().any(|line| {
+            line.contains(crate::logging::RESTART_DIAGNOSTIC_TARGET)
+                && line.contains("cold startup needs attention")
+                && line.contains("did not start 1 quarantined graph(s)")
+        }),
+        "{log}"
+    );
+    cold.shutdown().await.unwrap();
 }
