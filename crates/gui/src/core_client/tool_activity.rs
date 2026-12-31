@@ -35,7 +35,7 @@ impl Default for Clock {
 }
 
 impl Clock {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_fn(f: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
         Self(Arc::new(f))
     }

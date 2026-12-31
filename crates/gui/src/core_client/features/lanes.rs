@@ -459,8 +459,8 @@ struct LinkAsk {
 
 impl LanesFeature {
     /// Moves the clock of the board's tick, for a test.
-    #[cfg(test)]
-    pub(crate) fn set_clock(&mut self, clock: Clock) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_clock(&mut self, clock: Clock) {
         self.clock = clock;
     }
 
