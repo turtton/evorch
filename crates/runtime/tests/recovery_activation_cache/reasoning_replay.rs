@@ -1,9 +1,10 @@
-//! A planned handoff keeps the reasoning a Chat Completions model generated, with the decision
-//! recorded when it was generated, in the history the successor sends: the sent messages stay
-//! byte-identical, and the cache affinity and the following prefix are reused.
+//! A planned handoff, and a restart without one, keep the reasoning a Chat Completions model
+//! generated, with the decision recorded when it was generated, in the history the successor
+//! sends: the sent messages stay byte-identical, and the cache affinity and the following prefix
+//! are reused.
 use super::*;
 
-const THOUGHT: &str = "HANDOFF_R1";
+pub(super) const THOUGHT: &str = "HANDOFF_R1";
 
 /// Every profile of the fixture serves `model` with the decision `preserve` for its own reasoning.
 pub(super) fn record_decisions(current: &mut Config, model: &str) {
@@ -31,7 +32,13 @@ fn thoughts(request: &Value) -> Vec<Option<&str>> {
 
 /// The intent holds the reasoning with its marker, and the last request before the handoff sent it.
 pub(super) fn assert_recorded(intent: &[providers::Message], sent: &Value, model: &str) {
-    let blocks: Vec<Value> = intent
+    assert_block(intent, model);
+    assert_eq!(thoughts(sent), [Some(THOUGHT)]);
+}
+
+/// The history holds exactly one reasoning, with its `{model, preserve}` marker.
+pub(super) fn assert_block(history: &[providers::Message], model: &str) {
+    let blocks: Vec<Value> = history
         .iter()
         .flat_map(|message| &message.content)
         .filter(|block| matches!(block, providers::ContentBlock::Reasoning { .. }))
@@ -45,7 +52,24 @@ pub(super) fn assert_recorded(intent: &[providers::Message], sent: &Value, model
             "replay": {"model": model, "decision": "preserve"},
         })]
     );
-    assert_eq!(thoughts(sent), [Some(THOUGHT)]);
+}
+
+/// The last request before a restart without a handoff and the first one after it send the
+/// reasoning of the first response, and nothing for the later ones.
+pub(super) fn assert_sent_across_restart(before: &Value, after: &Value) {
+    assert_eq!(thoughts(before), [Some(THOUGHT), None]);
+    assert_eq!(thoughts(after), [Some(THOUGHT), None, None]);
+}
+
+/// Chat Completions sends no `prompt_cache_key`; the affinity is the one the run's intent records.
+pub(super) fn assert_affinity(runtime: &AgentRuntime, run: RunId) {
+    let intent = runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == run)
+        .unwrap();
+    assert_eq!(intent.provider_input.unwrap().affinity_key, run.to_string());
 }
 
 /// The first request after the handoff sends the same reasoning, and nothing else is sent for it.
@@ -74,6 +98,19 @@ async fn a_planned_handoff_keeps_the_recorded_reasoning_in_the_sent_prefix() {
         )
         .await;
     }
+}
+
+// Given: a Chat Completions run whose first response carries a reasoning, with the setting
+// `preserve` for its model, stopped without a planned handoff
+// When: a build with another `wait` catalog continues it
+// Then: the history it loads holds the reasoning with its `{model, preserve}` marker, the
+// request before the stop and the first one after it send it as `reasoning_content`, the tool
+// catalog is the only difference, the affinity stays the run ID, and the following request
+// reuses the new prefix.
+#[tokio::test]
+async fn non_handoff_wait_schema_restart_keeps_the_recorded_reasoning_in_the_sent_prefix() {
+    wait_liveness::non_handoff_catalog_with(wait_liveness::Predecessor::WaitSchema, false, true)
+        .await;
 }
 
 use super::super::reasoning_replay_cache as cache;

@@ -173,26 +173,42 @@ async fn non_handoff_wait_liveness_catalog_restart_keeps_history_and_reuses_pref
 /// `lite` runs the Codex wire as Responses Lite, whose tool definitions are the leading
 /// `additional_tools` item of `input` rather than a top-level `tools`.
 pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: bool) {
-    let wires: &[Wire] = if lite || predecessor_kind == Predecessor::CodexNullable {
+    non_handoff_catalog_with(predecessor_kind, lite, false).await;
+}
+
+/// `reasoning` runs the Chat Completions wire only: the first response carries a reasoning, both
+/// processes replay it with `preserve`, and the successor must keep sending it.
+pub(super) async fn non_handoff_catalog_with(
+    predecessor_kind: Predecessor,
+    lite: bool,
+    reasoning: bool,
+) {
+    let wires: &[Wire] = if reasoning {
+        &[Wire::ChatCompletions]
+    } else if lite || predecessor_kind == Predecessor::CodexNullable {
         &[Wire::Codex]
     } else {
         &[Wire::ChatCompletions, Wire::Responses, Wire::Codex]
     };
     for &wire in wires {
+        let mut first = if predecessor_kind == Predecessor::WaitSchema {
+            call(
+                "legacy-wait-reply",
+                "wait_reply",
+                json!({"message_id":"msg-old", "timeout_ms":0}),
+            )
+        } else {
+            legacy_call()
+        };
+        if reasoning {
+            first = first.with_chat_reasoning([reasoning_replay::THOUGHT]);
+        }
         let mut h = harness_with_catalog(
             wire,
             MODEL,
             lite.then(lite_capabilities),
             vec![
-                if predecessor_kind == Predecessor::WaitSchema {
-                    call(
-                        "legacy-wait-reply",
-                        "wait_reply",
-                        json!({"message_id":"msg-old", "timeout_ms":0}),
-                    )
-                } else {
-                    legacy_call()
-                },
+                first,
                 read_response(0),
                 text_response("saved"),
                 read_response(2),
@@ -205,7 +221,10 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
             0.9,
             |_| {},
         );
-        let current = settings(&h);
+        let mut current = settings(&h);
+        if reasoning {
+            reasoning_replay::record_decisions(&mut current, MODEL);
+        }
         let config = storage::StorageConfig {
             db_path: h._directory.path().join("attachment-restart.db"),
             ..Default::default()
@@ -240,6 +259,9 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
             )
             .unwrap();
         let mut events = through_phase(&mut receiver, run, AgentRunPhase::Waiting).await;
+        if reasoning {
+            reasoning_replay::assert_affinity(&old, run);
+        }
         old.stop(run, runtime::StopScope::SelfOnly).unwrap();
         events.extend(through_phase(&mut receiver, run, AgentRunPhase::Stopped).await);
         old.wait(run).await.unwrap();
@@ -254,6 +276,17 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
         let old_catalog = super::nullable_oracle::predecessor(old_tools(
             &predecessor.successor_tools.lock().unwrap(),
         ));
+        if reasoning {
+            // The conversation the successor loads.
+            let saved = storage::Database::open(&config)
+                .unwrap()
+                .run_context(&run.to_string())
+                .unwrap()
+                .unwrap()
+                .messages_json;
+            let saved: Vec<providers::Message> = serde_json::from_str(&saved).unwrap();
+            reasoning_replay::assert_block(&saved, MODEL);
+        }
         let (new, _model, mut receiver) =
             process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));
         new.resume_chat(
@@ -269,6 +302,9 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
         new.send_message(run, "Resume with current build".into())
             .unwrap();
         events.extend(through_phase(&mut receiver, run, AgentRunPhase::Waiting).await);
+        if reasoning {
+            reasoning_replay::assert_affinity(&new, run);
+        }
         new.cancel(run).unwrap();
         new.wait(run).await.unwrap();
         let requests = h
@@ -279,6 +315,9 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
             .map(|r| super::flat_tools_body(r.body))
             .collect::<Vec<_>>();
         assert_eq!(requests.len(), 5);
+        if reasoning {
+            reasoning_replay::assert_sent_across_restart(&requests[2], &requests[3]);
+        }
         let new_catalog = predecessor.successor_tools.lock().unwrap().clone();
         match predecessor_kind {
             Predecessor::WaitSchema => {

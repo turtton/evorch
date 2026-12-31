@@ -256,11 +256,25 @@ async fn planned_default_apply_patch_description_keeps_history_and_reuses_prefix
 #[tokio::test]
 async fn non_handoff_apply_patch_description_change_keeps_history_and_reuses_prefix() {
     for wire in [Wire::Responses, Wire::Codex] {
-        non_handoff(wire).await;
+        non_handoff(wire, true).await;
     }
 }
 
-async fn non_handoff(wire: Wire) {
+#[tokio::test]
+async fn non_handoff_default_apply_patch_keeps_the_legacy_definition_and_reuses_prefix() {
+    for wire in [Wire::Responses, Wire::Codex] {
+        non_handoff(wire, false).await;
+    }
+}
+
+/// `overridden`: whether the model has its own `apply_patch` description. Without it the legacy
+/// freeform definition must reach the wire unchanged after the restart.
+async fn non_handoff(wire: Wire, overridden: bool) {
+    let configure: fn(&mut Config) = if overridden {
+        configure
+    } else {
+        configure_default
+    };
     let h = harness_with_wire(
         wire,
         vec![
@@ -287,7 +301,7 @@ async fn non_handoff(wire: Wire) {
     let storage = storage::Storage::open(config.clone()).unwrap();
     let predecessor = Arc::new(wait_schema::PredecessorCatalog {
         apply_patch_description: true,
-        apply_patch_description_override: true,
+        apply_patch_description_override: overridden,
         ..Default::default()
     });
     let tools = vec![Arc::new(tools::ApplyPatch::new()) as Arc<dyn Tool>];
@@ -358,7 +372,11 @@ async fn non_handoff(wire: Wire) {
         .map(|request| super::flat_tools_body(request.body))
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 6);
-    assert_transition(&requests, 3);
+    if overridden {
+        assert_transition(&requests, 3);
+    } else {
+        assert_unchanged(wire, &requests, 3);
+    }
 
     let old_input = &requests[2]["input"];
     let new_input = &requests[3]["input"];
@@ -393,10 +411,18 @@ async fn non_handoff(wire: Wire) {
     }
     let usage = completed_requests(&events, run);
     assert_eq!(usage.len(), requests.len());
-    assert!(
-        usage[3].1 < usage[2].0,
-        "the changed custom tool is a one-request cold boundary"
-    );
+    if !overridden && matches!(wire, Wire::Responses) {
+        assert_eq!(
+            usage[3].1, usage[2].0,
+            "unchanged tools reuse the request sent before the restart"
+        );
+    } else {
+        // On Codex the other tool schemas changed, even with the default description.
+        assert!(
+            usage[3].1 < usage[2].0,
+            "the changed tools are a one-request cold boundary"
+        );
+    }
     assert_eq!(usage[4].1, usage[3].0);
     assert_eq!(usage[5].1, usage[4].0);
     assert_eq!(h.mock.remaining_scripts(), 0);
