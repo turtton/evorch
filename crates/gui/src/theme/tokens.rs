@@ -62,6 +62,8 @@ pub struct Palette {
     pub EXTERNAL_WORKING_SURFACE: Color32,
     /// Foreground of a merged pull request (ADR 0043); always paired with the word and glyph.
     pub MERGED_FG: Color32,
+    /// Background of a search match that is not the current one; `None` is `ACCENT` at 30%.
+    pub SEARCH_MATCH: Option<Color32>,
 }
 
 impl Palette {
@@ -70,10 +72,11 @@ impl Palette {
             CANVAS: Color32::from_rgb(0x1a, 0x1b, 0x26),
             SURFACE: Color32::from_rgb(0x1f, 0x23, 0x35),
             SURFACE_RAISED: Color32::from_rgb(0x29, 0x2e, 0x42),
-            // Next blue-gray elevation: raised + (9, 10, 14), preserving its hue.
-            OVERLAY: Color32::from_rgb(0x32, 0x38, 0x50),
+            // Next blue-gray elevation: raised + (7, 7, 12), dark enough for `ERROR_FG` at 4.5:1.
+            // folke's Moon `#2f334d` passes too, but buttons (raised) would fade into it.
+            OVERLAY: Color32::from_rgb(0x30, 0x35, 0x4e),
             TEXT: Color32::from_rgb(0xc0, 0xca, 0xf5),
-            // Official (enkia: Markdown text). folke's `dark5` #737aa2 is only 2.77:1 on `OVERLAY`.
+            // Official (enkia: Markdown text). folke's `dark5` #737aa2 is under 3:1 on `OVERLAY`.
             TEXT_MUTED: Color32::from_rgb(0x9a, 0xa5, 0xce),
             BORDER: Color32::from_rgb(0x29, 0x2e, 0x42),
             INPUT: Color32::from_rgb(0x16, 0x16, 0x1e),
@@ -101,6 +104,9 @@ impl Palette {
             EXTERNAL_WORKING_FG: Color32::from_rgb(0xbb, 0x9a, 0xf7),
             EXTERNAL_WORKING_SURFACE: Color32::from_rgb(0x30, 0x2c, 0x4b),
             MERGED_FG: Color32::from_rgb(0xbb, 0x9a, 0xf7),
+            // The official search background `#3d59a1` at 50% over canvas. Opaque, so that muted text
+            // keeps 4.5:1 on it whatever is behind it.
+            SEARCH_MATCH: Some(Color32::from_rgb(0x2c, 0x3a, 0x64)),
         }
     }
 
@@ -162,6 +168,7 @@ impl Palette {
             EXTERNAL_WORKING_FG: MAUVE,
             EXTERNAL_WORKING_SURFACE: Color32::from_rgb(0x38, 0x32, 0x4c),
             MERGED_FG: MAUVE,
+            SEARCH_MATCH: None,
         }
     }
 
@@ -197,7 +204,12 @@ impl Palette {
             EXTERNAL_WORKING_FG: Color32::from_rgb(0xa7, 0x8b, 0xfa),
             EXTERNAL_WORKING_SURFACE: Color32::from_rgb(0x1f, 0x16, 0x35),
             MERGED_FG: Color32::from_rgb(0xa3, 0x71, 0xf7),
+            SEARCH_MATCH: None,
         }
+    }
+
+    pub fn search_match(&self) -> Color32 {
+        self.SEARCH_MATCH.unwrap_or(self.ACCENT.gamma_multiply(0.3))
     }
 }
 
