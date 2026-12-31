@@ -114,6 +114,10 @@ impl Snapshots {
         } = &self.stage
             && *waiting == scope
         {
+            // A pane reply may release the reader before the next draw.
+            if matches!(result, Err(HtmlReadError::Busy)) {
+                self.held_back = true;
+            }
             self.stage = Stage::Arrived {
                 holder: holder.clone(),
                 artifact: artifact.clone(),
@@ -410,9 +414,6 @@ impl BrowserFeature {
         in_view: bool,
     ) {
         // Gave way to an Open or to a busy reader: asked for again once the pane is quiet.
-        if matches!(result, Err(HtmlReadError::Busy)) {
-            self.snapshots.held_back = true;
-        }
         if matches!(
             result,
             Err(HtmlReadError::Busy | HtmlReadError::Replaced | HtmlReadError::Cancelled)
