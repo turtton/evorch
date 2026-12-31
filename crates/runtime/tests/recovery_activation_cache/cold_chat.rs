@@ -10,6 +10,250 @@ use storage::recovery::restart::{
 const THREAD: &str = "cold-chat-plan";
 const SNAPSHOT_VERSION: u32 = 5;
 
+#[tokio::test]
+async fn cold_plan_schema_boundary_keeps_history_defers_notice_and_reuses_prefix() {
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        cold_plan(wire, false).await;
+    }
+}
+
+#[tokio::test]
+async fn interrupted_cold_plan_schema_boundary_retries_exactly_then_delivers_the_durable_notice() {
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        cold_plan(wire, true).await;
+    }
+}
+
+async fn cold_plan(wire: Wire, interrupt: bool) {
+    use super::super::plan_cache;
+    let (gate, arrived) = mock_openai::ResponseGate::new();
+    let mut script = vec![
+        plan_schema::legacy_call(),
+        read_response(0),
+        text_response("saved"),
+        plan_cache::read("current-plan"),
+        read_response(2),
+        text_response("resumed"),
+    ];
+    if interrupt {
+        script.insert(3, plan_cache::read("current-plan").with_gate(gate.clone()));
+    }
+    let h = harness_with_catalog(
+        wire,
+        MODEL,
+        None,
+        script,
+        1_000_000,
+        Arc::new(BulkRead),
+        Vec::new(),
+        None,
+        0.9,
+        |_| {},
+    );
+    let current = settings(&h);
+    let config = storage::StorageConfig {
+        db_path: h._directory.path().join("cold-plan.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let predecessor = Arc::new(wait_schema::PredecessorCatalog {
+        plan: true,
+        ..Default::default()
+    });
+    let (old, _, mut events) = process_with_catalog(
+        &h,
+        &current,
+        &storage,
+        &config,
+        Arc::new(BulkRead),
+        Some(predecessor.clone()),
+    );
+    // The model wrapper only changes the visible tools. The seal must independently
+    // identify todo_write as a retired builtin, not a disappearing external tool.
+    let catalog = plan_schema::old_tools(&old.restart_builtin_tool_catalog(&[]));
+    old.set_restart_builtin_catalog_for_fixture(catalog)
+        .unwrap();
+    let chat = RunConfig {
+        conversation: true,
+        interactive: true,
+        keep_alive: true,
+        ..Default::default()
+    };
+    let run = old
+        .delegate_chat(
+            THREAD,
+            Role::Orchestrator,
+            "Original task".into(),
+            chat.clone(),
+        )
+        .unwrap();
+    let mut trace = through_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    old.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    trace.extend(through_phase(&mut events, run, AgentRunPhase::Stopped).await);
+    old.wait(run).await.unwrap();
+    plan_cache::age_record(&config, run);
+    old.resume_chat(run, chat.clone()).unwrap();
+    trace.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
+
+    let dirs = test_socket_dir::SplitDir::new();
+    let identity = ConfigIdentity::new(&dirs.path().join("config")).unwrap();
+    let sealed = seal_chat(
+        &old,
+        run,
+        &identity,
+        &storage.handle(),
+        "predecessor-plan-schema".into(),
+    )
+    .await;
+    let names = &sealed.metadata.old_builtin_tool_names;
+    assert!(names.contains("todo_write"));
+    assert!(!names.contains("plan_read") && !names.contains("plan_update"));
+    drop(old);
+    storage.close();
+
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let db = storage::Database::open(&config).unwrap();
+    let saved_notice = || {
+        let saved = db.run_context(&run.to_string()).unwrap().unwrap();
+        let descriptor: Value = serde_json::from_str(&saved.config_json).unwrap();
+        descriptor["plan_notice"].clone()
+    };
+    assert_eq!(saved_notice(), "pending");
+    let successor =
+        || successor_process_with_read(&h, &current, &storage, &config, Arc::new(BulkRead));
+    let (mut new, _, mut events) = successor();
+    let launch = LaunchGuard::acquire(&identity).unwrap();
+    let instance = Arc::new(Instance::acquire(&launch, dirs.sockets()).unwrap());
+    let ownership = dirs.path().join("ownership");
+    let leases = storage::shared_with_wait(&config.db_path, &ownership, Duration::ZERO).unwrap();
+    let startup = leases
+        .recovery_startup_complete(&config.db_path, &ownership)
+        .unwrap();
+    let epoch = sealed.metadata.old_epoch + 1;
+    let boot = new
+        .prepare_clean_cold_boot(
+            instance.cold_boot_proof(epoch).unwrap(),
+            startup.try_clone().unwrap(),
+            &ownership,
+            SNAPSHOT_VERSION,
+        )
+        .unwrap();
+    let [seal] = new
+        .inspect_clean_stop_seals(boot.storage_evidence())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let manifest = &sealed.components[0].manifest_id;
+    let authority = CurrentRecoveryAuthority {
+        members: BTreeMap::from([(run, chat.clone())]),
+    };
+    let models = new.pin_recovery_models(&authority);
+    let preview = new
+        .validate_clean_stop_component(
+            boot.storage_evidence(),
+            &seal,
+            manifest,
+            &authority,
+            &models,
+            &BTreeMap::from([(run, THREAD.into())]),
+        )
+        .unwrap();
+    new.adopt_clean_restart(boot, seal).unwrap();
+    new.bind_thread_root(THREAD, run).unwrap();
+    let plan = new.recovery_plan().unwrap();
+    assert_eq!(plan.components.len(), 1);
+    let mut paused = new
+        .prepare_component(&plan.components[0], startup, &ownership)
+        .unwrap();
+    new.restore_relations_and_continuations(&mut paused)
+        .unwrap();
+    new.prepare_planned_component_tool_evidence(&paused, &authority, &models)
+        .unwrap();
+    let id = &sealed.metadata.restart_id;
+    assert_eq!(
+        db.restart_transaction(id).unwrap().unwrap().adopted_epoch,
+        Some(epoch)
+    );
+    let (evidence, consumed) = db
+        .restart_tools_evidence(id, &run.to_string(), &sealed.expected[0].incarnation)
+        .unwrap()
+        .unwrap();
+    assert!(consumed);
+    plan_schema::assert_evidence(&evidence);
+    assert_eq!(preview, [evidence]);
+    let reservation = new.reserve_automatic_activation(manifest).unwrap();
+    let (runs, active) = new
+        .activate_component_with_models(paused, authority, models, reservation)
+        .unwrap();
+    assert_eq!(runs, [run]);
+    active.release();
+    trace.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
+    new.send_message(run, "Actual followup".into()).unwrap();
+    if interrupt {
+        tokio::task::spawn_blocking(move || arrived.recv().unwrap())
+            .await
+            .unwrap();
+        new.stop(run, runtime::StopScope::SelfOnly).unwrap();
+        trace.extend(through_phase(&mut events, run, AgentRunPhase::Stopped).await);
+        new.wait(run).await.unwrap();
+        gate.release();
+        assert_eq!(saved_notice(), "deferred");
+        (new, _, events) = successor();
+        new.resume_chat(run, chat).unwrap();
+    }
+    trace.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
+    new.cancel(run).unwrap();
+    new.wait(run).await.unwrap();
+    let mut requests = h
+        .mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.path == wire.path())
+        .map(|r| flat_tools_body(r.body))
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 6 + usize::from(interrupt));
+    if interrupt {
+        assert_eq!(requests[3], requests[4]);
+        requests.remove(3);
+    }
+    let current_tools = predecessor.successor_tools.lock().unwrap();
+    let old_tools = nullable_oracle::predecessor(plan_schema::old_tools(&current_tools));
+    plan_schema::assert_transition(wire, &requests, 3, &old_tools, &current_tools, true);
+    assert_eq!(
+        requests[5].to_string().matches(plan_cache::NOTICE).count(),
+        1
+    );
+    assert_system_kept(&requests);
+    support::assert_no_unexpected_input(&trace);
+    let diagnoses = support::agent_diagnoses(&trace);
+    assert_eq!(diagnoses.len(), 6 + usize::from(interrupt));
+    let boundary = diagnoses[3].as_ref().unwrap();
+    assert_eq!(boundary.outcome, event_bus::CacheInputOutcome::Expected);
+    assert_eq!(
+        boundary.boundaries,
+        [event_bus::CacheBoundary::HandoffTools]
+    );
+    assert_eq!(boundary.changed, [event_bus::CacheInputComponent::Tools]);
+    for following in &diagnoses[4..] {
+        assert_eq!(
+            following.as_ref().unwrap().outcome,
+            event_bus::CacheInputOutcome::Stable
+        );
+    }
+    let usage = completed_requests(&trace, run);
+    assert_eq!(usage.len(), requests.len());
+    if interrupt {
+        assert_eq!(usage[3].1, usage[3].0);
+    } else {
+        assert!(usage[3].1 < usage[2].0);
+    }
+    for (a, b) in [(0, 1), (1, 2), (3, 4), (4, 5)] {
+        assert_append_only(wire.protocol(), &requests[a], &requests[b]).unwrap();
+        assert_eq!(usage[b].1, usage[a].0);
+    }
+    assert_eq!(h.mock.remaining_scripts(), 0);
+}
+
 pub(super) async fn seal_chat(
     old: &AgentRuntime,
     run: RunId,
