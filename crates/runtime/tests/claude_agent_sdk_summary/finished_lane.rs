@@ -2,13 +2,15 @@
 //! input of its lead (ADR 0048, case (5)): the real runtime, run store, lane delivery and receive
 //! loop against the pinned bundle and the input-derived mock. The test drives every delivery
 //! (`lane_delivery_test_control`); no test here waits on a clock for a result.
+use super::finished_child::assert_paired_read;
 use super::finished_continuation::{
     CONTINUE_TEXT, UserWrites, error_reason, occurrences, press_continue_on, saved_blocks,
 };
 use super::*;
 use crate::support::single_question::SingleQuestion as _;
+use claude_agent_sdk_support::continuity::assert_next_turn_reuses_with;
 use claude_agent_sdk_support::finished_continuation::{
-    Start, assert_continued_with, requests_with,
+    NOT_FROM_USER_NOTICE, Start, assert_continued_with, host_tools_in, requests_with,
 };
 use claude_agent_sdk_support::no_boundary::allowance_used;
 use runtime::lane_delivery::{
@@ -145,7 +147,12 @@ fn brief(objective: String) -> event_bus::LaneBrief {
 
 /// A live lead and its lane root, which answered its brief once and waits.
 async fn waiting_lane() -> Lane {
-    let rig = Rig::start_observing_mcp().await.with_storage();
+    waiting_lane_on(Rig::start_observing_mcp().await).await
+}
+
+/// [`waiting_lane`] on `rig`, which has no storage yet.
+async fn waiting_lane_on(rig: Rig) -> Lane {
+    let rig = rig.with_storage();
     rig.runtime.lane_delivery_test_control(true, None);
     let gate = Arc::new(Gate::default());
     gate.install(&rig.runtime);
@@ -205,10 +212,14 @@ async fn waiting_lane() -> Lane {
     }
 }
 
-/// A lane root that ended with `finish`, its SDK session released. The host recorded no proof
-/// that its last turn was complete.
+/// A lane root that ended with `finish`, its SDK session released. The host recorded no
+/// completed text turn: the `finish` alone proves that its last turn ended.
 async fn finished_lane() -> Lane {
-    let lane = waiting_lane().await;
+    finish(waiting_lane().await).await
+}
+
+/// Ends the waiting lane root with its own `finish`.
+async fn finish(lane: Lane) -> Lane {
     let mut events = lane.rig.bus.subscribe();
     lane.rig
         .runtime
@@ -497,7 +508,7 @@ async fn a_lead_supplement_continues_a_finished_sdk_lane_root_once() {
 
     lane.deliver(1).await;
 
-    let texts = lane.assert_continued(&start, true).await;
+    let texts = lane.assert_continued(&start, false).await;
     assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
     assert_eq!(lane.receipts(&id), 1);
     let sent = lane.lane_requests();
@@ -690,7 +701,7 @@ async fn a_brief_revision_alone_wakes_a_finished_lane_root() {
 
     lane.deliver(1).await;
 
-    let texts = lane.assert_continued(&start, true).await;
+    let texts = lane.assert_continued(&start, false).await;
     assert_eq!(occurrences(&texts, "REVISED-OBJECTIVE"), 1, "{texts:?}");
     assert_eq!(lane.receipts(&id), 1);
 }
@@ -721,7 +732,7 @@ async fn answered_question_continues(by_user: bool) {
 
     lane.deliver(1).await;
 
-    let texts = lane.assert_continued(&start, true).await;
+    let texts = lane.assert_continued(&start, false).await;
     assert_eq!(occurrences(&texts, "ANSWER-TEXT"), 1, "{texts:?}");
     assert_eq!(
         lane.latest_wire().matches("ANSWER-TEXT").count(),
@@ -778,7 +789,7 @@ async fn an_unconfirmed_stop_reports_a_fixed_reason_and_continue_delivers_the_in
         Some(refusal)
     );
     until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
-    let texts = lane.assert_continued(&start, true).await;
+    let texts = lane.assert_continued(&start, false).await;
     assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
 }
 
@@ -825,7 +836,7 @@ async fn a_later_resend_continues_a_lane_root_that_waited_for_an_explicit_input(
     lane.advance();
     lane.deliver(1).await;
 
-    let texts = lane.assert_continued(&start, true).await;
+    let texts = lane.assert_continued(&start, false).await;
     assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
     assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 1, "{texts:?}");
     assert_eq!((lane.receipts(&first), lane.receipts(&second)), (1, 1));
@@ -900,7 +911,7 @@ async fn an_unrouted_user_answer_neither_wakes_nor_counts_against_a_waiting_lane
     lane.advance();
     lane.deliver(2).await;
 
-    let texts = lane.assert_continued(&start, true).await;
+    let texts = lane.assert_continued(&start, false).await;
     assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
     assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 1, "{texts:?}");
     assert_eq!(occurrences(&texts, "ANSWER-TEXT"), 1, "{texts:?}");
@@ -942,7 +953,7 @@ async fn a_resend_without_a_confirmable_stop_is_refused_again_then_continue_deli
         Some(second)
     );
     until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
-    let texts = lane.assert_continued(&start, true).await;
+    let texts = lane.assert_continued(&start, false).await;
     assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
     assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 1, "{texts:?}");
 }
@@ -952,6 +963,11 @@ async fn a_resend_without_a_confirmable_stop_is_refused_again_then_continue_deli
 async fn restart(lane: &Lane, drive: tokio::task::JoinHandle<LaneDeliveryOutcome>) -> Process {
     drive.abort();
     let _ = drive.await;
+    next_core(lane)
+}
+
+/// A cold restart: the next core, with the same storage and delivery host.
+fn next_core(lane: &Lane) -> Process {
     lane.rig.restart_sdk_host();
     let process = lane.rig.next_process(false);
     process.runtime.lane_delivery_test_control(true, None);
@@ -995,17 +1011,19 @@ async fn continue_on(process: &Process, lane: &Lane, start: &Start, unknown: boo
     .await
 }
 
-// Given: a woken lane root whose core stops before the input is received, its last turn unproven
+// Given: a woken lane root, ended by its own `finish`, whose core stops before the input is
+//        received and leaves a checkpoint record with no proof of a completed turn
 // When: the next core delivers twice
 // Then: the first delivery ends in Error with the input unreceived and nothing sent; the second
-//       receives it and continues the root
+//       receives it and continues the root, with no mark of a possible duplicate
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_before_the_receipt_delivers_the_input_again() {
     let lane = finished_lane().await;
-    // A root that ended without a turn anything calls complete.
-    let mut record = stored(&lane.rig, lane.root);
-    record.terminal_phase = "Error".into();
-    lane.store().upsert_run_context(&record).unwrap();
+    let saved: Value = serde_json::from_str(&stored(&lane.rig, lane.root).config_json).unwrap();
+    assert!(
+        saved["completed_turn_end"].is_null(),
+        "only the finish proves the end: {saved}"
+    );
     let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
     let start = lane.start();
     lane.gate.arm(FinishedLaneBoundary::FinishedLaneRestored);
@@ -1013,19 +1031,23 @@ async fn a_restart_before_the_receipt_delivers_the_input_again() {
     lane.gate
         .reached(FinishedLaneBoundary::FinishedLaneRestored)
         .await;
-    let record = stored(&lane.rig, lane.root);
-    let config: Value = serde_json::from_str(&record.config_json).unwrap();
+    let mut record = stored(&lane.rig, lane.root);
+    let mut config: Value = serde_json::from_str(&record.config_json).unwrap();
     assert_eq!(record.terminal_phase, "Checkpoint");
-    assert!(config["completed_turn_end"].is_null(), "{config}");
 
     let process = restart(&lane, drive).await;
     let mut events = process.bus.subscribe();
+    // The restore of a Done record saves its proof with the checkpoint. Without it, the next
+    // core has only the mark's completion point to take the same input up with.
+    config["completed_turn_end"] = Value::Null;
+    record.config_json = config.to_string();
+    lane.store().upsert_run_context(&record).unwrap();
     drive_on(&process, &lane).await;
     error_reason(&mut events, lane.root).await;
     assert_eq!(lane.receipts(&id), 0);
     assert_eq!(lane.lane_requests(), start.before);
 
-    let texts = continue_on(&process, &lane, &start, true).await;
+    let texts = continue_on(&process, &lane, &start, false).await;
     assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
     assert_eq!(lane.receipts(&id), 1);
 }
@@ -1091,7 +1113,7 @@ async fn a_restart_after_the_receipt_keeps_the_input_for_the_next() {
     assert_eq!(lane.lane_requests(), start.before);
 
     let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
-    let texts = continue_on(&process, &lane, &start, true).await;
+    let texts = continue_on(&process, &lane, &start, false).await;
     assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
     assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 1, "{texts:?}");
     assert_eq!((lane.receipts(&first), lane.receipts(&second)), (1, 1));
@@ -1151,7 +1173,7 @@ async fn an_expired_claim_is_not_received_and_leaves_the_refused_input_to_contin
         refused.refusal
     );
     until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
-    let texts = lane.assert_continued(&start, true).await;
+    let texts = lane.assert_continued(&start, false).await;
     assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
     assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 0, "{texts:?}");
     assert_eq!(lane.receipts(&first), 1);
@@ -1217,7 +1239,7 @@ async fn a_reclaimed_input_is_received_under_the_claim_that_holds_it() {
         .active_lane_recovery(lane.thread.clone())
         .unwrap();
     assert!(episode.is_none_or(|episode| episode.attempts == 0));
-    let texts = lane.assert_continued(&start, true).await;
+    let texts = lane.assert_continued(&start, false).await;
     assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
     assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 1, "{texts:?}");
     assert_eq!(lane.receipts(&first), 1);
@@ -1262,7 +1284,7 @@ async fn a_destination_epoch_change_before_the_receipt_delivers_on_the_next_clai
 
     lane.advance();
     lane.deliver(1).await;
-    let texts = lane.assert_continued(&start, true).await;
+    let texts = lane.assert_continued(&start, false).await;
     assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
     assert_eq!(lane.receipts(&id), 1);
 }
@@ -1321,7 +1343,7 @@ async fn a_close_before_the_receipt_does_not_stop_the_delivery() {
     // Before the follow-up turn below: a message of the user does reopen the lane.
     assert!(listed().closed, "an instruction does not reopen the lane");
 
-    let texts = lane.assert_continued(&start, true).await;
+    let texts = lane.assert_continued(&start, false).await;
     assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
     assert_eq!(lane.receipts(&id), 1);
 }
@@ -1368,7 +1390,7 @@ impl Lane {
         assert_eq!(UserWrites::of(&self.rig, self.root), user);
         assert_eq!(self.interventions(), interventions);
         assert_eq!(saved_blocks(&self.rig, self.root, CONTINUE_TEXT), 1);
-        let texts = self.assert_continued(&start, true).await;
+        let texts = self.assert_continued(&start, false).await;
         assert_eq!(occurrences(&texts, CONTINUE_TEXT), 1, "{texts:?}");
     }
 }
@@ -1460,7 +1482,7 @@ async fn a_continue_takes_up_a_pending_lane_input_after_a_restart() {
         &mut events,
         lane.root,
         &start,
-        true,
+        false,
     )
     .await;
     let text = texts.join("\n");
@@ -1495,7 +1517,233 @@ async fn a_continue_replaces_an_empty_reservation() {
     until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
 
     assert_eq!(lane.receipts(&id), 0);
-    let texts = lane.assert_continued(&start, true).await;
+    let texts = lane.assert_continued(&start, false).await;
     assert_eq!(occurrences(&texts, CONTINUE_TEXT), 1, "{texts:?}");
     assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 0, "{texts:?}");
+}
+
+/// The reason a lead input gets for a finished lane root with no proven completed turn.
+const UNSETTLED: &str = "this run was served by the Claude Agent SDK backend and has finished without a turn proven complete, so a lead input cannot continue it; the user must press Continue or send a message on the root (nothing was sent now)";
+
+// Given: a finished lane root whose saved record says it ended in Error
+// When: its lead sends a supplement and the delivery is driven, and its user then presses Continue
+// Then: the lead input is refused with the fixed reason before it is reserved or received, nothing
+//       is sent and the lead's Failed report asks no person; after the user's Continue, whose
+//       summary marks a possible duplicate, the pending input reaches the model once
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_input_does_not_continue_a_lane_root_that_ended_in_error() {
+    let lane = finished_lane().await;
+    let mut record = stored(&lane.rig, lane.root);
+    record.terminal_phase = "Error".into();
+    lane.store().upsert_run_context(&record).unwrap();
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+
+    assert_eq!(
+        lane.drive().await,
+        LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed)
+    );
+
+    assert_eq!(lane.receipts(&id), 0);
+    assert_eq!(sdk::pending_of(&lane.root.to_string()).unwrap(), None);
+    assert_eq!(lane.lane_requests(), start.before);
+    assert_eq!(
+        stored_checkpoints(&lane.rig, lane.root).len(),
+        start.checkpoints
+    );
+    let report = lane.latest_report().expect("a report");
+    assert_eq!(report.status, event_bus::LaneStatus::Failed);
+    assert!(!report.needs_human, "{report:?}");
+    let shown = report.summary.find(UNSETTLED).expect("the whole reason");
+    assert!(shown + UNSETTLED.len() <= 256, "{}", report.summary);
+
+    let mut events = lane.rig.bus.subscribe();
+    press_continue_on(&lane.rig.runtime, lane.root);
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    let texts = lane.assert_continued(&start, true).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 0, "{texts:?}");
+
+    lane.advance();
+    lane.deliver(1).await;
+    assert_eq!(lane.receipts(&id), 1);
+    assert_eq!(lane.latest_wire().matches("SUPPLEMENT-ONE").count(), 1);
+}
+
+// Given: a finished lane root continued once by its lead's supplement, whose turn failed
+// When: the lead sends another supplement, then the user sends a message whose turn ends with the
+//       root's own `finish`, and the delivery is driven again
+// Then: the second input is refused while the allowance is used; the finished turn gives it back
+//       and the input then starts a second boundary, with no mark of a possible duplicate
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_input_continues_again_after_a_turn_that_ended_with_finish() {
+    let lane = finished_lane().await;
+    // An explicit model keeps the refused request from cooling the role chain down.
+    let mut record = stored(&lane.rig, lane.root);
+    let mut config: Value = serde_json::from_str(&record.config_json).unwrap();
+    config["model_preference"] = serde_json::to_value(run_config().model_preference).unwrap();
+    record.config_json = config.to_string();
+    lane.store().upsert_run_context(&record).unwrap();
+    // The turn asks a question, and the request with that call's result is the one refused.
+    let first = lane.supplement("s1", "SUPPLEMENT-ONE [ask-one-question]");
+    lane.rig
+        .mock
+        .rate_limit_response(lane.rig.mock.requests().len() + 2);
+    lane.deliver_refused().await;
+    assert_eq!(lane.receipts(&first), 1);
+    assert!(allowance_used(&lane.rig, lane.root));
+    assert_eq!(lane.rig.copy_of(lane.root), None, "no session is recorded");
+
+    let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
+    lane.advance();
+    assert_eq!(
+        lane.drive().await,
+        LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed)
+    );
+    assert_eq!(lane.receipts(&second), 0);
+
+    let mut events = lane.rig.bus.subscribe();
+    lane.rig
+        .runtime
+        .continue_goal(
+            lane.root,
+            r#"USER-INPUT [call-tool:finish:{"result":"done again"}]"#.into(),
+            run_config(),
+        )
+        .unwrap();
+    until_phase(&mut events, lane.root, AgentRunPhase::Done).await;
+    lane.rig.runtime.wait(lane.root).await.unwrap();
+    sdk::wait_retired().await;
+    assert!(!allowance_used(&lane.rig, lane.root));
+
+    let start = lane.start();
+    lane.advance();
+    lane.deliver(1).await;
+    assert_eq!(lane.receipts(&second), 1);
+    assert!(
+        !allowance_used(&lane.rig, lane.root),
+        "the second boundary's turn completed"
+    );
+    let texts = lane.assert_continued(&start, false).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 1, "{texts:?}");
+}
+
+/// A reply of the scripted model that calls the host tool `name`.
+fn call(id: &str, name: &str, input: Value) -> Vec<Value> {
+    vec![json!({"type":"tool_use","id":id,"name":format!("mcp__evorch__{name}"),"input":input})]
+}
+
+/// A reply of the scripted model that ends its turn.
+fn say(text: &str) -> Vec<Value> {
+    vec![json!({"type":"text","text":text})]
+}
+
+/// The first request of a lane input's boundary (B): one host text that holds `input` and says
+/// once whose the inputs are, no call of the history, the same catalog on both sides of the
+/// boundary and in the new session's own listing, and one more checkpoint with no finding.
+fn assert_lane_boundary(
+    lane: &Lane,
+    runtime: &runtime::AgentRuntime,
+    start: &Start,
+    input: &str,
+) -> Recorded {
+    let requests = requests_with(&lane.rig, LANE_TOKEN);
+    let b = requests[start.before].clone();
+    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+    let wire = b.body["messages"].to_string();
+    assert!(
+        !wire.contains("tool_use") && !wire.contains("tool_result"),
+        "{wire}"
+    );
+    let texts = host_first_input_texts(&b);
+    assert_eq!(occurrences(&texts, input), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, NOT_FROM_USER_NOTICE), 1, "{texts:?}");
+    assert!(!texts.join("\n").contains("結果不明"), "{texts:?}");
+    assert_eq!(
+        stored_checkpoints(&lane.rig, lane.root).len(),
+        start.checkpoints + 1
+    );
+    let copy = lane
+        .rig
+        .copy_of(lane.root)
+        .expect("the new session's record");
+    let binding = binding_of(&copy);
+    assert_eq!(binding["transition"]["method"], "host_summary");
+    assert_eq!(binding["transition"]["finding"], Value::Null);
+    assert_eq!(
+        wire_catalog(&requests[start.before - 1]),
+        wire_catalog(&b),
+        "the CLI sends the host's catalog on both sides of the boundary"
+    );
+    let listed = mcp_tools(&host_tools_in(runtime, lane.root));
+    assert_session_catalog(&copy, binding["session_id"].as_str().unwrap(), &listed, &b);
+    b
+}
+
+/// The turn after B, asked for by the result of its `read` of `path`: it keeps what the host
+/// owns, reuses B's input and pairs the call with its one result.
+fn assert_follow_up(lane: &Lane, start: &Start, b: &Recorded, path: &str) {
+    let requests = requests_with(&lane.rig, LANE_TOKEN);
+    // The lane root's own instructions, as its last request before the boundary carried them.
+    let instructions = instruction_blocks(&requests[start.before - 1]);
+    assert_eq!(instructions.len(), 1, "{instructions:?}");
+    assert_eq!(instruction_blocks(b), instructions);
+    let n = &requests[start.before + 1];
+    assert_next_turn_reuses_with(b, n, &instructions);
+    assert_paired_read(n, path);
+}
+
+// Given: a finished lane root, and a scripted model that reads in each continued turn and ends
+//        the first one with the root's own `finish`
+// When: its lead sends a supplement, and after that turn and a cold restart another one, with no
+//       input of a person in between
+// Then: each starts its own boundary under the full cache gate and with no mark of a possible
+//       duplicate; the allowance is used by the first and given back by its `finish`
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_lets_a_lead_input_start_a_second_boundary_with_no_human_input() {
+    let script = vec![
+        say("lead ready"),
+        say("lane ready"),
+        call("toolu_l6_a", "finish", json!({"result":"lane done"})),
+        call("toolu_l6_b", READ, json!({"path":"a.txt"})),
+        call("toolu_l6_c", "finish", json!({"result":"second"})),
+        call("toolu_l6_d", READ, json!({"path":"b.txt"})),
+        say("read it"),
+    ];
+    let mock = claude_agent_sdk_support::mock::Mock::scripted(script).await;
+    let lane = finish(waiting_lane_on(Rig::start_observing_mcp_on(mock).await).await).await;
+
+    let first = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    let hold = lane.rig.executed.hold_at(lane.rig.executed.count() + 1);
+    let mut events = lane.rig.bus.subscribe();
+    assert_eq!(
+        lane.drive().await,
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    hold.reached().await;
+    assert!(allowance_used(&lane.rig, lane.root));
+    let b = assert_lane_boundary(&lane, &lane.rig.runtime, &start, "SUPPLEMENT-ONE");
+    hold.release();
+    until_phase(&mut events, lane.root, AgentRunPhase::Done).await;
+    lane.rig.runtime.wait(lane.root).await.unwrap();
+    sdk::wait_retired().await;
+    assert_follow_up(&lane, &start, &b, "a.txt");
+    assert!(!allowance_used(&lane.rig, lane.root));
+    assert_eq!(lane.receipts(&first), 1);
+
+    let process = next_core(&lane);
+    let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
+    let start = lane.start();
+    let mut events = process.bus.subscribe();
+    assert_eq!(
+        drive_on(&process, &lane).await,
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    let b = assert_lane_boundary(&lane, &process.runtime, &start, "SUPPLEMENT-TWO");
+    assert_follow_up(&lane, &start, &b, "b.txt");
+    assert!(!allowance_used(&lane.rig, lane.root), "the turn completed");
+    assert_eq!(lane.receipts(&second), 1);
+    assert_eq!(lane.lane_requests(), start.before + 2, "no other request");
+    lane.assert_lead_not_asked();
 }

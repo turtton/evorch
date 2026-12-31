@@ -482,6 +482,20 @@ impl Rig {
         Self::start_inner(false, observed_bundle_dir(), |_, _| {}, adjust).await
     }
 
+    /// [`Self::start_observing_mcp`] against `mock`, for a scripted one.
+    pub async fn start_observing_mcp_on(mock: mock::Mock) -> Self {
+        Self::start_inner_with(
+            mock,
+            false,
+            observed_bundle_dir(),
+            |_, _| {},
+            |_| {},
+            |model| model,
+            None,
+        )
+        .await
+    }
+
     /// The same rig on the bundle that records the MCP server's `tools/list` replies.
     pub async fn start_observing_mcp() -> Self {
         Self::start_inner(false, observed_bundle_dir(), |_, _| {}, |_| {}).await
@@ -515,6 +529,7 @@ impl Rig {
         instructions: Arc<runtime::SystemPromptCatalog>,
     ) -> Self {
         Self::start_inner_with(
+            mock::Mock::start().await,
             false,
             observed_bundle_dir(),
             |_, _| {},
@@ -531,10 +546,21 @@ impl Rig {
         configure: impl FnOnce(&mut ToolExecutor, &Arc<EventBus>),
         adjust: impl FnOnce(&mut Config),
     ) -> Self {
-        Self::start_inner_with(product, bundle, configure, adjust, |model| model, None).await
+        let mock = mock::Mock::start().await;
+        Self::start_inner_with(
+            mock,
+            product,
+            bundle,
+            configure,
+            adjust,
+            |model| model,
+            None,
+        )
+        .await
     }
 
     async fn start_inner_with(
+        mock: mock::Mock,
         product: bool,
         bundle: PathBuf,
         configure: impl FnOnce(&mut ToolExecutor, &Arc<EventBus>),
@@ -542,7 +568,6 @@ impl Rig {
         wrap: impl FnOnce(Arc<dyn runtime::AgentModel>) -> Arc<dyn runtime::AgentModel>,
         instructions: Option<Arc<runtime::SystemPromptCatalog>>,
     ) -> Self {
-        let mock = mock::Mock::start().await;
         mock.separate_cli_system_entries();
         mock.user_strings_as_text_blocks();
         let dir = test_socket_dir::SplitDir::new();
@@ -920,16 +945,28 @@ pub async fn parent_tool_send(
     child: RunId,
     text: &str,
 ) -> String {
+    parent_tool_send_on(&rig.runtime, &rig.mock, events, parent, child, text).await
+}
+
+/// [`parent_tool_send`] by the process that holds `runtime`, whose events `events` receives.
+pub async fn parent_tool_send_on(
+    runtime: &AgentRuntime,
+    mock: &mock::Mock,
+    events: &mut event_bus::EventReceiver,
+    parent: RunId,
+    child: RunId,
+    text: &str,
+) -> String {
     let args = json!({"run_id": child.to_string(), "message": text})
         .to_string()
         .replace(']', "\\u005d");
-    let before = rig.mock.requests().len();
-    rig.runtime
+    let before = mock.requests().len();
+    runtime
         .send_message(parent, format!("relay [call-tool:send:{args}]"))
         .expect("the parent takes its input");
     loop {
         until_phase(events, parent, AgentRunPhase::Waiting).await;
-        if let Some(output) = sent_tool_output(&rig.mock.requests()[before..], text) {
+        if let Some(output) = sent_tool_output(&mock.requests()[before..], text) {
             return output;
         }
     }

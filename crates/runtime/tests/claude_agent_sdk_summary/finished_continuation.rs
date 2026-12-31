@@ -85,7 +85,10 @@ async fn a_stopped_sdk_root_continues_in_a_new_session_from_one_host_summary() {
     assert!(text.starts_with(&format!("{GOAL}\n\n[COMPACTION CHECKPOINT {checkpoint}]\n")));
     assert!(text.contains("結果=completed 対象={\"path\":\"a.txt\"}"));
     assert!(
-        text.ends_with("> contents of a.txt\n\n\ncarry on"),
+        text.ends_with(&format!(
+            "> contents of a.txt\n\n\n{}\n\ncarry on",
+            claude_agent_sdk_support::finished_continuation::NOT_FROM_USER_NOTICE
+        )),
         "{text}"
     );
     assert!(!text.contains("結果不明"), "the last request was settled");

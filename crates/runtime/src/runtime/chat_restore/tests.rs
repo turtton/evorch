@@ -16,6 +16,7 @@ mod review_authority;
 mod root_start;
 mod saved_compaction;
 mod sdk_budget;
+mod sdk_entries;
 mod sdk_finished;
 mod shell_handles;
 mod skill_mention_paths;

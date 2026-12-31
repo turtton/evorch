@@ -4,9 +4,11 @@
 //! runtime and agent loop run against the pinned bundle in the product sandbox and the offline
 //! loopback mock, whose cache is derived from the input it receives. No test here waits on a
 //! clock: each one waits for an event.
-use super::finished_continuation::occurrences;
+use super::finished_continuation::{occurrences, press_continue_on};
 use super::*;
-use claude_agent_sdk_support::finished_continuation::{assert_calls_recorded, wire_calls};
+use claude_agent_sdk_support::finished_continuation::{
+    NOT_FROM_USER_NOTICE, assert_calls_recorded, wire_calls,
+};
 use claude_agent_sdk_support::no_boundary::{allowance_used, stored};
 use event_bus::{AgentMessageKind, LifecycleEvent};
 use runtime::budget_tracker::{BudgetSettings, ResourceLimit};
@@ -106,15 +108,15 @@ fn drop_kept_copy(child: RunId) -> std::path::PathBuf {
     dir
 }
 
-/// What the child holds before its parent sends to it.
-struct ChildStart {
-    requests: usize,
-    checkpoints: usize,
+/// What a run holds before it is continued.
+pub(super) struct ChildStart {
+    pub(super) requests: usize,
+    pub(super) checkpoints: usize,
     old_lists: Vec<Value>,
 }
 
 impl ChildStart {
-    fn of(rig: &Rig, child: RunId, identifier: &str) -> Self {
+    pub(super) fn of(rig: &Rig, child: RunId, identifier: &str) -> Self {
         Self {
             requests: requests_of(rig, identifier).len(),
             checkpoints: stored_checkpoints(rig, child).len(),
@@ -145,7 +147,7 @@ fn assert_boundary(
 }
 
 /// [`assert_boundary`] without what only holds once the run has ended.
-fn observe_boundary(
+pub(super) fn observe_boundary(
     rig: &Rig,
     child: RunId,
     identifier: &str,
@@ -188,6 +190,12 @@ fn observe_boundary(
         assert_eq!(old, &Value::Array(listed), "the same tools as before");
     }
     let [text] = host_texts(&b).try_into().expect("one host text");
+    assert_eq!(text.matches(NOT_FROM_USER_NOTICE).count(), 1, "{text}");
+    assert_eq!(
+        stored_checkpoints(rig, child).last().unwrap()["summary"]["content"][1]["text"],
+        json!(NOT_FROM_USER_NOTICE),
+        "the notice follows the summary body"
+    );
     let checkpoint = format!("ckpt-{child}-{}", start.checkpoints);
     assert!(
         text.contains(&format!("[COMPACTION CHECKPOINT {checkpoint}]")),
@@ -385,6 +393,274 @@ async fn a_parents_second_send_is_refused_when_the_first_continuation_completed_
     assert_eq!(stored_checkpoints(&rig, child).len(), checkpoints);
 }
 
+// Given: a finished child with no SDK session, whose second request and result are cut off by
+//        a Stop, and a core restart after it
+// When: its parent, resumed by its user's Continue, sends it a message
+// Then: the first summary used the allowance up and no turn completed, so the send is refused
+//       with that reason, not as an operator stop, and nothing of it is recorded or sent
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parents_send_after_a_restart_is_refused_by_the_spent_allowance() {
+    const CHILD: &str = "CCCC-8015";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let (parent, child) = finished_child_and_idle_parent(&rig, &mut events, "8015", CHILD).await;
+    let start = ChildStart::of(&rig, child, CHILD);
+    drop_kept_copy(child);
+
+    let hold = rig.executed.hold_at(rig.executed.count() + 1);
+    let asked = format!("follow-up {}", read_marker("b.txt"));
+    let output = parent_tool_send(&rig, &mut events, parent, child, &asked).await;
+    assert!(output.starts_with("msg-"), "{output}");
+    hold.reached().await;
+    assert!(allowance_used(&rig, child), "committed with the checkpoint");
+    let (_, text) = observe_boundary(&rig, child, CHILD, &start, false);
+    assert!(text.ends_with(&asked), "{text}");
+
+    // The parent waits and the child is inside its call: the next request is the child's.
+    let next = rig.mock.requests().len() + 1;
+    rig.mock.hold_response(next);
+    let mut stopped = rig.bus.subscribe();
+    hold.release();
+    rig.mock.wait_requests(next).await;
+    rig.runtime
+        .stop(child, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut stopped, child, AgentRunPhase::Stopped).await;
+    rig.mock.release();
+    sdk::wait_retired().await;
+    drop_kept_copy(child);
+    let mut stopped = rig.bus.subscribe();
+    rig.runtime
+        .stop(parent, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut stopped, parent, AgentRunPhase::Stopped).await;
+    sdk::wait_retired().await;
+
+    rig.restart_sdk_host();
+    let process = rig.next_process(false);
+    let mut events = process.bus.subscribe();
+    press_continue_on(&process.runtime, parent);
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    assert!(
+        allowance_used(&rig, child),
+        "the restart gives nothing back"
+    );
+
+    let requests = requests_of(&rig, CHILD).len();
+    let revision = snapshot_revision(&rig, child);
+    let checkpoints = stored_checkpoints(&rig, child).len();
+    let output = parent_tool_send_on(
+        &process.runtime,
+        &rig.mock,
+        &mut events,
+        parent,
+        child,
+        "try again",
+    )
+    .await;
+    let spent = format!(
+        "{child} was not continued on the Claude Agent SDK backend: a host summary already \
+         continued it once without its user's input, and no turn has completed since, so its \
+         parent's send does not start another. Nothing was sent and the message was not \
+         recorded; no tool was run again. Start a new child run for the remaining work (its \
+         history stays readable)."
+    );
+    assert!(output.contains(&spent), "{output}");
+    assert!(!output.contains("stopped by"), "{output}");
+    assert_eq!(requests_of(&rig, CHILD).len(), requests);
+    assert_eq!(read_paths(&rig), ["b.txt"], "nothing ran again");
+    assert_eq!(sdk::pending_of(&child.to_string()).unwrap(), None);
+    assert_eq!(snapshot_revision(&rig, child), revision);
+    assert_eq!(stored_checkpoints(&rig, child).len(), checkpoints);
+}
+
+// Given: a finished child whose saved record was left in Error with an input no reply followed
+// When: its parent sends it a message with its `send` tool
+// Then: it continues in place from one host summary that says whose the inputs are, marks them
+//       once as a possible duplicate and ends with the message; no call ran before it and the
+//       next request reuses B's input
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_left_in_error_is_continued_as_a_possible_duplicate() {
+    const CHILD: &str = "CCCC-8013";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let (parent, child) = finished_child_and_idle_parent(&rig, &mut events, "8013", CHILD).await;
+    let mut record = stored(&rig, child);
+    let mut messages: Vec<Value> = serde_json::from_str(&record.messages_json).unwrap();
+    messages.push(json!({"role":"user","content":[{"type":"text","text":"UNANSWERED-INPUT"}]}));
+    record.messages_json = serde_json::to_string(&messages).unwrap();
+    record.terminal_phase = "Error".into();
+    rig.db
+        .as_ref()
+        .unwrap()
+        .handle()
+        .upsert_run_context(&record)
+        .unwrap();
+    let start = ChildStart::of(&rig, child, CHILD);
+    drop_kept_copy(child);
+
+    let mut later = rig.bus.subscribe();
+    let asked = format!("after the error {}", read_marker("b.txt"));
+    let output = parent_tool_send(&rig, &mut events, parent, child, &asked).await;
+    assert!(output.starts_with("msg-"), "{output}");
+    until_phase(&mut later, child, AgentRunPhase::Done).await;
+    sdk::wait_retired().await;
+
+    let requests = requests_of(&rig, CHILD);
+    assert_eq!(requests.len(), start.requests + 2);
+    let (b, text) = assert_boundary(&rig, child, CHILD, &start, true);
+    assert_eq!(text.matches("結果不明").count(), 1, "{text}");
+    assert!(
+        text.find(NOT_FROM_USER_NOTICE) < text.find("結果不明"),
+        "{text}"
+    );
+    assert_eq!(text.matches("UNANSWERED-INPUT").count(), 1, "{text}");
+    assert!(text.ends_with(&asked), "{text}");
+    let n = &requests[start.requests + 1];
+    assert_eq!(host_continuity_broken(&b, n), None);
+    assert!(
+        reuses_previous_input(&b, n),
+        "N reused {} of {} bytes",
+        n.cached_bytes,
+        b.prompt_bytes
+    );
+    assert_paired_read(n, "b.txt");
+    assert_eq!(read_paths(&rig), ["b.txt"], "only the new call ran");
+}
+
+// Given: an interactive child stopped while its tool call runs, and its parent, resumed by its
+//        user's Continue
+// When: the parent sends it a message, and two more after it
+// Then: it continues from one host summary that says once that the call's outcome is unknown and
+//       marks the inputs once as a possible duplicate; the call is not run again, and the
+//       following requests reuse B's input
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_stopped_inside_a_call_is_continued_without_running_it_again() {
+    const CHILD: &str = "CCCC-8014";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let parent = parent_chat(&rig, &mut events, "8014").await;
+    let mut child_events = rig.bus.subscribe();
+    let child = rig
+        .runtime
+        .delegate_background_as_child(
+            parent,
+            Role::Worker,
+            purpose(CHILD),
+            runtime::RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..child_config()
+            },
+        )
+        .unwrap();
+    until_phase(&mut child_events, child, AgentRunPhase::Waiting).await;
+
+    let hold = rig.executed.hold_at(rig.executed.count() + 1);
+    let read = format!("read it {}", read_marker("a.txt"));
+    let output = parent_tool_send(&rig, &mut events, parent, child, &read).await;
+    assert!(output.starts_with("msg-"), "{output}");
+    hold.reached().await;
+    rig.runtime
+        .stop(child, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut child_events, child, AgentRunPhase::Stopped).await;
+    hold.release();
+    let descriptor: runtime::restore::RunRestoreDescriptor =
+        serde_json::from_str(&stored(&rig, child).config_json).unwrap();
+    let [call] = descriptor.interrupted_tool_calls.as_slice() else {
+        panic!(
+            "one interrupted call: {:?}",
+            descriptor.interrupted_tool_calls
+        );
+    };
+    sdk::wait_retired().await;
+    drop_kept_copy(child);
+    // The operator stop of the child holds until its root is explicitly resumed.
+    let mut stopped = rig.bus.subscribe();
+    rig.runtime
+        .stop(parent, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut stopped, parent, AgentRunPhase::Stopped).await;
+    sdk::wait_retired().await;
+    let mut events = rig.bus.subscribe();
+    press_continue_on(&rig.runtime, parent);
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+
+    let start = ChildStart::of(&rig, child, CHILD);
+    let executed = rig.executed.count();
+    let mut later = rig.bus.subscribe();
+    let output = parent_tool_send(&rig, &mut events, parent, child, "after the stop").await;
+    assert!(output.starts_with("msg-"), "{output}");
+    until_phase(&mut later, child, AgentRunPhase::Waiting).await;
+    assert_eq!(requests_of(&rig, CHILD).len(), start.requests + 1);
+    let (b, text) = assert_boundary(&rig, child, CHILD, &start, true);
+    assert_eq!(
+        text.matches("ToolExecutionOutcomeUnknown").count(),
+        1,
+        "{text}"
+    );
+    let notice = format!(r#"{{"call_id":"{}","tool_name":"read"}}"#, call.call_id);
+    assert_eq!(text.matches(&notice).count(), 1, "{text}");
+    assert_eq!(text.matches("直前の要求（結果不明").count(), 1, "{text}");
+    assert!(text.ends_with("after the stop"), "{text}");
+    assert_eq!(rig.executed.count(), executed, "no call ran again");
+
+    let again = format!("once more {}", read_marker("b.txt"));
+    rig.runtime
+        .send_agent_message(parent, child, AgentMessageKind::Send, &again, None)
+        .unwrap();
+    until_phase(&mut later, child, AgentRunPhase::Waiting).await;
+    let requests = requests_of(&rig, CHILD);
+    let n = &requests[start.requests + 1];
+    assert_eq!(host_continuity_broken(&b, n), None);
+    assert!(
+        reuses_previous_input(&b, n),
+        "N reused {} of {} bytes",
+        n.cached_bytes,
+        b.prompt_bytes
+    );
+    assert_paired_read(requests.last().unwrap(), "b.txt");
+    assert_eq!(rig.executed.count(), executed + 1, "only the new call ran");
+    rig.runtime
+        .stop(child, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut later, child, AgentRunPhase::Stopped).await;
+}
+
+// Given: a child whose first SDK request was refused, so no answer to it was adopted and no
+//        session is recorded
+// When: its parent sends it a message
+// Then: the send is refused as a first request that cannot be proven, and nothing is recorded or
+//       sent
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_with_no_proven_first_request_is_not_continued() {
+    const CHILD: &str = "CCCC-8017";
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let parent = parent_chat(&rig, &mut events, "8017").await;
+    rig.mock.rate_limit_response(rig.mock.requests().len() + 1);
+    let child = rig
+        .runtime
+        .delegate_background_as_child(parent, Role::Worker, purpose(CHILD), child_config())
+        .unwrap();
+    assert_eq!(rig.finish(child).await, AgentRunPhase::Error);
+    until_phase(&mut events, parent, AgentRunPhase::Running).await;
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    sdk::wait_retired().await;
+    let requests = requests_of(&rig, CHILD).len();
+    let revision = snapshot_revision(&rig, child);
+
+    let output = parent_tool_send(&rig, &mut events, parent, child, "carry on").await;
+    assert!(
+        output.contains("finished before its first SDK request was answered"),
+        "{output}"
+    );
+    assert_eq!(requests_of(&rig, CHILD).len(), requests);
+    assert_eq!(sdk::pending_of(&child.to_string()).unwrap(), None);
+    assert_eq!(snapshot_revision(&rig, child), revision);
+}
+
 // Given: a finished child with no SDK session, continued by its parent's send
 // When: its new turn calls `finish`, and it ends Done
 // Then: the run's own finish gives the allowance back
@@ -550,7 +826,7 @@ mod allowance_of_a_failed_commit {
 }
 
 /// The request holds one call, the read of `path`, and the one result that names its ID.
-fn assert_paired_read(request: &Recorded, path: &str) {
+pub(super) fn assert_paired_read(request: &Recorded, path: &str) {
     let blocks: Vec<&Value> = request.body["messages"]
         .as_array()
         .unwrap()

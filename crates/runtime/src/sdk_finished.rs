@@ -12,7 +12,7 @@
 //! that keep the run from being started another way live in the provider; the entry points are
 //! in `runtime::chat_restore`; the summary itself is `compaction::compact_finished`.
 
-use providers::provider::claude_agent_sdk::{AcceptedInput, verify_staged_redo};
+use providers::provider::claude_agent_sdk::{AcceptedInput, PendingView, verify_staged_redo};
 use providers::sdk_boundary::{FinishedPhase, RedoEvidence};
 use providers::{ContentBlock, Message, Role};
 
@@ -368,6 +368,41 @@ pub(crate) fn finish_batch(saved: &[Message]) -> Option<FinishBatch> {
 pub(crate) fn prove_finish_end(saved: &[Message], terminal_phase: &str) -> Option<usize> {
     (terminal_phase == "Done" && finish_batch(saved).is_some()).then(|| conversation_len(saved))
 }
+
+/// The host's proof that the saved record of a finished run ends a turn: a completed text turn
+/// ([`prove_completion`]), else the run's own `finish` ([`prove_finish_end`]).
+#[must_use]
+pub(crate) fn finished_completion(
+    saved: &[Message],
+    completed_turn_end: Option<usize>,
+    terminal_phase: &str,
+) -> Option<usize> {
+    prove_completion(saved, completed_turn_end).or_else(|| prove_finish_end(saved, terminal_phase))
+}
+
+/// The completion point a lead input may continue a finished lane root from, if there is one.
+/// A mark the run already holds (`held`) is the same boundary, not yet started, taken up again:
+/// the proof of its first attempt stands, whatever the phase is now. Without one, only a run that
+/// ended Done with a proven end is settled: an Error or Stopped root needs its user.
+#[must_use]
+pub(crate) fn lane_settlement(
+    held: Option<&PendingView>,
+    saved: &[Message],
+    completed_turn_end: Option<usize>,
+    terminal_phase: &str,
+) -> Option<usize> {
+    match held {
+        Some(held) => held.completed,
+        None if terminal_phase == "Done" => {
+            finished_completion(saved, completed_turn_end, terminal_phase)
+        }
+        None => None,
+    }
+}
+
+/// Why a lead input does not continue a finished lane root with no proven completed turn. As the
+/// lead is shown it (after the report's own opening words) it is within 256 bytes.
+pub(crate) const LANE_UNSETTLED: &str = "this run was served by the Claude Agent SDK backend and has finished without a turn proven complete, so a lead input cannot continue it; the user must press Continue or send a message on the root (nothing was sent now)";
 
 /// Whether a proof of completion (`completed`, messages without System) still names, in
 /// `messages`, the end of a turn: the history has that many messages, and the last of them is an

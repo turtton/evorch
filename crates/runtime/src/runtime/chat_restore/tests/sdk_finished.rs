@@ -92,7 +92,7 @@ pub(super) fn fixture_with(
     (Fixture::with_model(stub.clone()), stub)
 }
 
-fn pin(chain: &str, position: usize, model: &str) -> crate::RoutePinRecord {
+pub(super) fn pin(chain: &str, position: usize, model: &str) -> crate::RoutePinRecord {
     crate::RoutePinRecord {
         chain: chain.into(),
         position,
@@ -475,7 +475,7 @@ fn refusal(result: Result<RunId, RuntimeError>) -> String {
 
 /// Rewrites the saved record of `run` as one whose first SDK request got no adopted answer: only
 /// its user input, no first-answer pin and no checkpoint, served by the SDK backend.
-fn leave_unanswered(fixture: &Fixture, run: RunId) {
+pub(super) fn leave_unanswered(fixture: &Fixture, run: RunId) {
     save_pins(fixture, run, vec![pin("@backend", 0, "agent-sdk")]);
     let store = fixture.runtime.shared.run_store.get().unwrap();
     let mut record = store.restore_record(run).unwrap().unwrap();
@@ -594,12 +594,8 @@ async fn a_new_run_on_an_unanswered_sdk_thread_stays_refused() {
     assert!(reason.contains("new run ID either"), "{reason}");
 }
 
-// Given: a finished child whose first SDK request got no adopted answer
-// When: its parent asks whether it can be continued
-// Then: it still can: the recovery of an unanswered first request changes nothing for children
-#[tokio::test]
-async fn an_unanswered_sdk_child_stays_continuable() {
-    let (fixture, _) = fixture_with(|_, _| true);
+/// A root and its finished child, saved as one whose first SDK request got no adopted answer.
+async fn unanswered_child(fixture: &Fixture) -> (RunId, RunId) {
     let parent = fixture.terminal().await;
     let child = fixture
         .runtime
@@ -612,12 +608,71 @@ async fn an_unanswered_sdk_child_stays_continuable() {
         )
         .unwrap();
     fixture.runtime.wait(child).await.unwrap();
-    leave_unanswered(&fixture, child);
+    leave_unanswered(fixture, child);
+    (parent, child)
+}
 
+// Given: a finished child whose first SDK request got no adopted answer, in a project whose
+//        model is composed
+// When: its parent asks whether it can be continued
+// Then: it cannot, as a first request that cannot be proven
+#[tokio::test]
+async fn an_unanswered_sdk_child_is_not_continuable() {
+    host_services();
+    let (fixture, _) = fixture_with(|_, _| true);
+    let (parent, child) = unanswered_child(&fixture).await;
+
+    assert_eq!(
+        fixture.runtime.continuation_availability(parent, child),
+        Err(finished::first_request_unproven(false))
+    );
+}
+
+// Given: the same child in a project whose model is not composed yet
+// When: its parent asks whether it can be continued, and it is restored for the parent's send
+// Then: the read judges nothing and shows it as continuable; the send composes and refuses it
+#[tokio::test]
+async fn an_unanswered_sdk_child_of_an_uncomposed_project_is_judged_by_the_send() {
+    host_services();
+    let (mut fixture, stub) = fixture_with(|_, _| true);
+    let (parent, child) = unanswered_child(&fixture).await;
+    let project = tempfile::tempdir().unwrap();
+    let (mut record, mut descriptor) = saved(&fixture, child);
+    descriptor.project_root = Some(project.path().to_path_buf());
+    record.config_json = serde_json::to_string(&descriptor).unwrap();
     fixture
-        .runtime
-        .continuation_availability(parent, child)
+        .storage
+        .handle()
+        .upsert_run_context(&record)
         .unwrap();
+    fixture.runtime = fixture
+        .runtime
+        .with_project_models(Arc::new(move |_| Some(stub.clone() as Arc<dyn AgentModel>)));
+
+    assert_eq!(
+        fixture.runtime.continuation_availability(parent, child),
+        Ok(())
+    );
+    let store = fixture.runtime.shared.run_store.get().unwrap();
+    let bundle = store.restore_bundle(child).unwrap().unwrap();
+    let sent = fixture
+        .runtime
+        .renew_child(
+            &bundle,
+            &descriptor,
+            crate::runtime::child_renewal::ChildEntry::ParentSend,
+        )
+        .map(|(_, basis)| basis);
+    assert!(
+        matches!(
+            &sent,
+            Err(RuntimeError::RunRestoreFailed {
+                reason: RunRestoreFailure::UnsupportedConfig(reason),
+                ..
+            }) if *reason == finished::first_request_unproven(false)
+        ),
+        "{sent:?}"
+    );
 }
 
 /// The saved record of `run` and its descriptor.
@@ -667,12 +722,12 @@ const RESUMES: [(Option<u64>, bool); 4] = [
     (None, false),
 ];
 
-fn intent_file(run: RunId) -> std::path::PathBuf {
+pub(super) fn intent_file(run: RunId) -> std::path::PathBuf {
     run_copy_dir(&run.to_string()).unwrap().join("intent.json")
 }
 
 /// Writes a mark of `run` holding `input`, staged when `staged` is set.
-fn write_mark(run: RunId, staged: bool, input: AcceptedInput) {
+pub(super) fn write_mark(run: RunId, staged: bool, input: AcceptedInput) {
     std::fs::create_dir_all(run_copy_dir(&run.to_string()).unwrap()).unwrap();
     write_finished_mark_for_tests(
         &run.to_string(),
@@ -683,7 +738,7 @@ fn write_mark(run: RunId, staged: bool, input: AcceptedInput) {
 }
 
 /// Sets one field of the saved mark, which the test writer leaves unset.
-fn set_mark_field(run: RunId, field: &str, value: serde_json::Value) {
+pub(super) fn set_mark_field(run: RunId, field: &str, value: serde_json::Value) {
     let path = intent_file(run);
     let mut mark: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

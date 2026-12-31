@@ -253,6 +253,11 @@ impl AgentRuntime {
                     &mut queued.message,
                 )?);
             }
+            // A child's record of a refused first SDK request is used up by the admission of
+            // the continuation it allowed, as a root's is.
+            if parent.is_some() {
+                descriptor.sdk_unsent_first = None;
+            }
             descriptor.restorable = false;
             descriptor.non_restorable_reason = Some("snapshot_consumed".into());
             record.restorable = false;

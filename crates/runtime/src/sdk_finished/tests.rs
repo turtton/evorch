@@ -652,3 +652,82 @@ fn the_blocked_reason_and_the_way_on_fit_the_report_preview() {
         UNCONFIRMED_CONTINUE.contains("Press Continue with an empty composer on the root again")
     );
 }
+
+/// A history ended by the run's own `finish`, and one ended by a completed text turn.
+fn ended_histories() -> (Vec<Message>, Vec<Message>) {
+    let by_finish = finished(vec![
+        calls(&[finish("f")]),
+        answer("f", false),
+        assistant("all done"),
+    ]);
+    let by_text = vec![user("goal"), assistant("answered")];
+    (by_finish, by_text)
+}
+
+fn held(completed: Option<usize>) -> PendingView {
+    PendingView {
+        input: AcceptedInput {
+            prompt_id: "lane-notification:n".into(),
+            position: 2,
+            text_digest: String::new(),
+        },
+        refusal: None,
+        unknown: completed.is_none(),
+        completed,
+    }
+}
+
+// Given: a saved history with no proof of its end, one ending a recorded completed turn and one
+//        ended by the run's own `finish`, in each finished phase
+// When: the completion is proved, and a lead input asks for the settlement with no held mark and
+//       with one that does and does not hold a completion point
+// Then: the text turn is proven in every phase and the `finish` only for Done; without a mark a
+//       lead input gets the point of a Done record alone, and with one the mark's own, whatever
+//       the phase is
+#[test]
+fn a_lead_input_is_settled_by_a_done_end_or_by_the_mark_it_takes_up() {
+    let (by_finish, by_text) = ended_histories();
+    let unproven = vec![user("goal"), assistant("answered")];
+    for phase in ["Done", "Error", "Stopped"] {
+        let done = phase == "Done";
+        for (what, history, turn_end, completion, settled) in [
+            ("no proof", &unproven, None, None, None),
+            ("a text turn", &by_text, Some(2), Some(2), done.then_some(2)),
+            (
+                "the run's finish",
+                &by_finish,
+                None,
+                done.then_some(4),
+                done.then_some(4),
+            ),
+        ] {
+            assert_eq!(
+                finished_completion(history, turn_end, phase),
+                completion,
+                "{what}: {phase}"
+            );
+            assert_eq!(
+                lane_settlement(None, history, turn_end, phase),
+                settled,
+                "{what}: {phase}"
+            );
+            for mark in [Some(2), None] {
+                assert_eq!(
+                    lane_settlement(Some(&held(mark)), history, turn_end, phase),
+                    mark,
+                    "{what}: {phase}: {mark:?}"
+                );
+            }
+        }
+    }
+}
+
+// Given: the reason a lead input is refused over an unsettled end, as its Failed report quotes it
+// When: the report's summary is made
+// Then: the whole reason, with what to do next, is within the 256 bytes a preview shows
+#[test]
+fn the_unsettled_reason_and_the_way_on_fit_the_report_preview() {
+    assert!(LANE_UNSETTLED.len() <= 219, "{}", LANE_UNSETTLED.len());
+    let summary = storage::lane_delivery::restore_refused_summary("run-x", LANE_UNSETTLED);
+    assert!(summary[..256].contains(LANE_UNSETTLED), "{summary}");
+}
