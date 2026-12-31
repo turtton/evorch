@@ -206,6 +206,7 @@ async fn a_detached_lane_dropped_on_a_lead_is_attached_under_its_earlier_policy(
     desktop.until(|d| d.shows(OBJECTIVE)).await;
     detach_lane(&world, "e2e-detach-drag", &lane.lane_id);
     let detached = format!("Detached: {OBJECTIVE}");
+    desktop.unfold_detached().await;
     desktop.until(|d| d.shows(&detached)).await;
     assert_eq!(lane_row(&world, &lane.lane_id).0, None);
 
@@ -248,6 +249,7 @@ async fn a_drag_of_a_lane_whose_management_changed_moves_nothing_and_says_so() {
     desktop.until(|d| d.shows(OBJECTIVE)).await;
     detach_lane(&world, "e2e-detach-stale", &lane.lane_id);
     let detached = format!("Detached: {OBJECTIVE}");
+    desktop.unfold_detached().await;
     desktop.until(|d| d.shows(&detached)).await;
 
     drag_and_drop(&world, &lane.thread_id, new_lead);

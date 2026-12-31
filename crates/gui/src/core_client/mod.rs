@@ -2628,6 +2628,13 @@ impl CoreClientScreen {
         if frame.open_discord_pane {
             effects.push(shell::Effect::Open(shell::CoreTab::Discord));
         }
+        effects.extend(frame.open_decision.take().map(shell::Effect::OpenDecision));
+        if frame.open_plan {
+            effects.push(shell::Effect::Open(shell::CoreTab::Plan));
+        }
+        if frame.open_conversation {
+            effects.push(shell::Effect::Open(shell::CoreTab::Conversation));
+        }
         if !frame.lanes.is_empty()
             || !frame.pull_requests.is_empty()
             || !frame.report_problem.is_empty()
@@ -3157,6 +3164,11 @@ fn apply_effect(
             }
             shell::Effect::ReadWebBodies(ids) => enqueue_web_bodies(actions, shared, ids),
             shell::Effect::OpenDecision(target) => {
+                // A pane not drawn since the thread changed would take the first pass as the
+                // change and drop the lane it was just asked for.
+                conversation
+                    .decisions
+                    .follow_thread(shared.selected_thread.as_ref());
                 conversation.decisions.jump(target);
                 shell::focus(dock, shell::CoreTab::Decisions);
             }
@@ -3228,11 +3240,9 @@ fn apply_effect(
             shell::Effect::Open(tab @ (shell::CoreTab::Diff | shell::CoreTab::Terminal)) => {
                 shell::open_local(dock, tab);
             }
-            shell::Effect::Open(shell::CoreTab::Discord) => shell::focus_beside(
-                dock,
-                shell::CoreTab::Discord,
-                shell::CoreTab::Feature(features::FeatureId::Lanes),
-            ),
+            shell::Effect::Open(shell::CoreTab::Discord) => {
+                shell::focus_beside(dock, shell::CoreTab::Discord, shell::CoreTab::Notifications)
+            }
             shell::Effect::Open(tab @ shell::CoreTab::File(_)) => shell::focus_beside(
                 dock,
                 tab,
@@ -3532,6 +3542,9 @@ mod navigation_tests {
             lanes: Vec::new(),
             pull_requests: Vec::new(),
             open_discord_pane: false,
+            open_decision: None,
+            open_plan: false,
+            open_conversation: false,
             report_problem: Vec::new(),
             settings: Vec::new(),
             actions: vec![],

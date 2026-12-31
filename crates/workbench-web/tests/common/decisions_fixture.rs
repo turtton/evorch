@@ -54,7 +54,7 @@ pub fn lane(status: &str, reported_at: &str) -> Value {
             "lane_id": "lane-1", "thread_id": "thr-1", "lead_thread_id": "thr-lead",
             "policy": "attached", "management_revision": "5", "brief_revision": "2",
             "objective_preview": "Cover the redirect with tests", "generation": "1",
-            "start": "started", "last_activity_at": "1", "latest_report_status": status,
+            "start": "started", "last_activity_at": reported_at, "latest_report_status": status,
             "revision": "1", "root_run": "run-root",
         },
         "latest_report": {
@@ -92,8 +92,37 @@ pub fn lead_items() -> Vec<Value> {
     ]
 }
 
-/// What the core answers to the reads Decisions makes: the namespace, the kind and the
-/// payload of the reply to the query `name`.
+/// [`lead_snapshot`] with the lane's thread half way through its plan.
+pub fn board_snapshot() -> Vec<Value> {
+    let mut items = lead_snapshot();
+    for item in &mut items {
+        if item["type"] == "thread" && item["payload"]["id"] == "thr-1" {
+            item["payload"]["plan_progress"] = json!({"completed": 1, "total": 2});
+        }
+    }
+    items
+}
+
+/// A plan of `leaves` tasks of which `completed` are done.
+fn progress(leaves: u32, completed: u32) -> Value {
+    let counts = |pending: u32, completed: u32| {
+        json!({"pending": pending, "in_progress": 0, "completed": completed, "blocked": 0,
+            "interrupted": 0})
+    };
+    json!({"node_count": leaves, "leaf_count": leaves,
+        "leaf_counts": counts(leaves - completed, completed), "weighted_ppm": counts(0, 0)})
+}
+
+/// One task of the lane's plan.
+fn task(position: u32, title: &str, status: &str) -> Value {
+    json!({"task_id": format!("task-{position}"), "parent_id": null, "position": position,
+        "depth": 0, "title": title, "weight": 1, "status": status, "child_count": 0,
+        "progress_ppm": {"pending": 0, "in_progress": 0, "completed": 0, "blocked": 0,
+            "interrupted": 0}})
+}
+
+/// What the core answers to the reads Decisions and the Lanes board make: the namespace, the
+/// kind and the payload of the reply to the query `name`.
 pub fn reply(name: &str, query: &Value) -> Option<(&'static str, &'static str, Value)> {
     match name {
         // Only the lead manages the lane, and none was detached.
@@ -110,6 +139,32 @@ pub fn reply(name: &str, query: &Value) -> Option<(&'static str, &'static str, V
         "get_lane" if query["lane_id"] == "lane-1" => {
             Some(("lanes", "lane", lane("ready", FUTURE)))
         }
+        "list_run_details" => {
+            let items = if query["thread"] == "thr-lead" {
+                json!([{"summary": {"id": "run-lead", "thread": "thr-lead", "role": "orchestrator",
+                    "phase": "waiting_for_user", "revision": "1"},
+                    "name": "run-lead", "lifecycle": "active", "source": "live",
+                    "child_count": 0, "revision": "1"}])
+            } else {
+                json!([])
+            };
+            let page = json!({"items": items, "snapshot_revision": "1"});
+            Some(("execution", "run_details", page))
+        }
+        "get_conversation_plan" if query["thread"] == "thr-lead" => Some((
+            "execution",
+            "conversation_plan",
+            json!({"thread": "thr-lead", "plan_id": "plan-lead", "revision": "1",
+                "progress": progress(3, 1), "updated_at_unix_ms": null, "lane_leaves": 1}),
+        )),
+        "read_conversation_plan_tree" if query["thread"] == "thr-1" => Some((
+            "execution",
+            "conversation_plan_tree",
+            json!({"plan_id": "plan-lane", "revision": "1", "progress": progress(2, 1),
+                "nodes": [task(0, "Write the redirect tests", "completed"),
+                    task(1, "Run the suite", "pending")],
+                "next_cursor": null}),
+        )),
         "list_lead_attention" => {
             let groups = if query["lead_thread"] == "thr-lead" {
                 json!([{"lane": "lane-1", "management_revision": "5", "items": [{
@@ -199,3 +254,24 @@ pub fn lead_snapshot() -> Vec<Value> {
     items.extend(lead_items());
     items
 }
+
+/// Where the browser test of a lead's Lanes board taps at one size.
+pub struct BoardPoints {
+    pub size: (u32, u32),
+    /// The lane row's title, which expands it.
+    pub row_title: (f64, f64),
+    /// The row's "Needs you", on the page that leaves the board for Decisions.
+    pub needs_you: Option<(f64, f64)>,
+}
+
+pub const BOARD_PHONE: BoardPoints = BoardPoints {
+    size: (390, 844),
+    row_title: (180.0, 242.0),
+    needs_you: Some((161.0, 270.0)),
+};
+
+pub const BOARD_WIDE: BoardPoints = BoardPoints {
+    size: (900, 800),
+    row_title: (397.0, 197.0),
+    needs_you: None,
+};

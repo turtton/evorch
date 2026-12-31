@@ -1454,6 +1454,7 @@ fn lane_card(
                     cache,
                     selected: lane_thread.map(|thread| (&thread.project, &thread.id)),
                     asked: &mut asked,
+                    in_place: None,
                 },
             )
         })

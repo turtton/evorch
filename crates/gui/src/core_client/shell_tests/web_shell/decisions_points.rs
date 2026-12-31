@@ -269,3 +269,73 @@ fn the_points_of_a_leads_decisions() {
         );
     }
 }
+
+// Given: the pages of the browser test of a lead's Lanes board, on a phone and wide
+// When: they are loaded at the lead's board and tapped as the browser test taps them
+// Then: the board draws the one managed lane without a detached list or a failed read, its
+//       title expands it and reads its report, and on a phone "Needs you" opens Decisions
+#[test]
+fn the_points_of_a_leads_board() {
+    for points in [&fixture::BOARD_PHONE, &fixture::BOARD_WIDE] {
+        let size = egui::vec2(points.size.0 as f32, points.size.1 as f32);
+        let mut backend = Backend {
+            asked: Vec::new(),
+            commands: Vec::new(),
+        };
+        let mut screen = page(size, fixture::board_snapshot(), "#/t/thr-lead/lanes");
+        backend.serve(&mut screen);
+        backend.serve(&mut screen);
+        let asked = |backend: &Backend, name: &str| {
+            backend.asked.iter().filter(|asked| *asked == name).count()
+        };
+        // The board reads the managed and the detached list; the dock reads one more.
+        assert!(asked(&backend, "list_lanes") >= 2, "{size:?}");
+        for read in ["list_run_details", "list_lead_attention"] {
+            assert_eq!(asked(&backend, read), 1, "{read} {size:?}");
+        }
+        assert!(asked(&backend, "get_conversation_plan") >= 1, "{size:?}");
+        screen.harness.get_by_label("1 / 3 milestones");
+        screen.harness.get_by_label("Milestones 1/2");
+        for absent in [
+            "Detached lanes",
+            "Retry loading lanes",
+            "Retry loading detached lanes",
+            "Could not read",
+            "Reading",
+        ] {
+            assert_eq!(
+                screen.harness.query_all_by_label_contains(absent).count(),
+                0,
+                "{absent} {size:?}"
+            );
+        }
+        assert_eq!(asked(&backend, "get_lane"), 0, "{size:?}");
+        backend.tap(
+            &mut screen,
+            points.row_title,
+            "Cover the redirect with tests",
+        );
+        // A later tick may read it again, so how often is left to the tests with a clock.
+        assert!(asked(&backend, "get_lane") >= 1, "{size:?}");
+        screen.harness.get_by_label("Report asks for a person");
+        screen.harness.get_by_label("Write the redirect tests");
+        if let Some(needs_you) = points.needs_you {
+            backend.tap(&mut screen, needs_you, "Needs you · 1");
+            assert_eq!(
+                screen.harness.state_mut().web_shell_mut().unwrap().route(),
+                &Route::Decisions
+            );
+            // The lane's item is in view, open with its report.
+            let evidence = screen
+                .harness
+                .query_all_by(|node| node.value().is_some_and(|value| value.starts_with("#3 · ")))
+                .next()
+                .expect("the report of the lane jumped to")
+                .rect();
+            assert!(
+                egui::Rect::from_min_size(egui::pos2(MARGIN, MARGIN), size).contains_rect(evidence),
+                "{evidence:?}"
+            );
+        }
+    }
+}

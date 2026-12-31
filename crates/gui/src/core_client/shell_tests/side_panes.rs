@@ -62,7 +62,7 @@ fn the_left_column_is_folded_to_a_rail_and_shown_again() {
     assert!(folded(&screen, Side::Left));
     assert!(drawn(&screen, "Show left panels"));
     assert!(!drawn(&screen, "Projects tab") && !drawn(&screen, "Notifications tab"));
-    for icon in ["Projects", "Notifications", "Diff", "Lanes"] {
+    for icon in ["Projects", "Notifications", "Diff", "Memory"] {
         assert!(drawn(&screen, icon), "{icon} has an icon on the rail");
     }
     assert!(drawn(&screen, "Conversation tab"));

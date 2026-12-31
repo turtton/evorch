@@ -179,7 +179,9 @@ impl Effect {
     }
 }
 
-const LEFT: [FeatureId; 3] = [FeatureId::Lanes, FeatureId::Memory, FeatureId::Improvement];
+const LEFT: [FeatureId; 2] = [FeatureId::Memory, FeatureId::Improvement];
+/// The most of a lead's title the Lanes tab names.
+const LANES_TITLE_CHARS: usize = 32;
 const RIGHT_BOTTOM: [FeatureId; 3] = [
     FeatureId::Artifacts,
     FeatureId::PullRequests,
@@ -196,7 +198,7 @@ const CONVERSATION_FRACTION: f32 = 0.67;
 const TERMINAL_FRACTION: f32 = 0.7;
 
 /// The tabs of each leaf of the default layout: the projects, the notifications and the
-/// local panes below them, the conversation, the two areas on the right (the subagents
+/// local panes below them, the conversation with the lanes board, the two areas on the right (the subagents
 /// with their shell jobs and working note, and below them the artifacts, pull requests and
 /// the browser) and the Terminal.
 /// A closed tab of a leaf reopens beside the tabs it had there.
@@ -216,7 +218,7 @@ pub fn default_leaves() -> [Vec<CoreTab>; 6] {
             ],
             &LEFT,
         ),
-        vec![CoreTab::Conversation],
+        vec![CoreTab::Conversation, CoreTab::Feature(FeatureId::Lanes)],
         vec![
             CoreTab::Decisions,
             CoreTab::Feature(FeatureId::Execution),
@@ -532,8 +534,27 @@ impl Viewer<'_, '_> {
         match tab {
             CoreTab::ShellJobs => Cow::Borrowed("Shell jobs"),
             CoreTab::WorkingNote => Cow::Borrowed("Working note"),
+            CoreTab::Feature(FeatureId::Lanes) => Cow::Borrowed("Lanes board"),
             _ => self.label(tab).1,
         }
+    }
+
+    /// `Lanes`, with the selected thread whose board it is.
+    fn lanes_title(&self) -> Cow<'_, str> {
+        let title = self.title_of(FeatureId::Lanes);
+        let lead = self
+            .selection
+            .thread
+            .as_ref()
+            .and_then(|thread| self.io.cache.threads.get(thread.as_str()));
+        let Some(lead) = lead else {
+            return Cow::Borrowed(title);
+        };
+        let mut name: String = lead.title.chars().take(LANES_TITLE_CHARS).collect();
+        if name.len() < lead.title.len() {
+            name.push('…');
+        }
+        Cow::Owned(format!("{title} · {name}"))
     }
 
     /// The icon and the title drawn on a tab. The four tabs of the right-hand top leaf
@@ -553,6 +574,9 @@ impl Viewer<'_, '_> {
             CoreTab::Discord => (icons::CHAT_CIRCLE_DOTS, "Discord"),
             CoreTab::Feature(FeatureId::Execution) => {
                 return (feature_icon(FeatureId::Execution), Cow::Borrowed("Agents"));
+            }
+            CoreTab::Feature(FeatureId::Lanes) => {
+                return (feature_icon(FeatureId::Lanes), self.lanes_title());
             }
             CoreTab::Feature(feature) => (feature_icon(feature), self.title_of(feature)),
             CoreTab::Run(id) => {
@@ -1714,7 +1738,7 @@ mod tests {
         assert_eq!(leaf_of(&dock, CoreTab::Decisions), [CoreTab::Decisions]);
         assert_eq!(
             leaf_of(&dock, CoreTab::Conversation),
-            [CoreTab::Conversation]
+            [CoreTab::Conversation, CoreTab::Feature(FeatureId::Lanes)]
         );
 
         let mut dock = DockState::new(vec![CoreTab::Projects]);
@@ -1820,44 +1844,49 @@ mod tests {
         assert_eq!(front(&dock, execution), CoreTab::ShellJobs);
     }
 
-    // Given: the default dock with Lanes closed
-    // When: Lanes is focused again
-    // Then: it is back in the notifications' leaf between Diff and Memory, in front
+    // Given: the default dock with Memory closed, and a dock saved without Lanes
+    // When: each is focused again
+    // Then: Memory is back in the notifications' leaf after Diff, and Lanes beside the
+    //       conversation, each in front
     #[test]
     fn a_closed_default_tab_reopens_in_its_leaf() {
         let mut dock = default_dock();
+        let memory = CoreTab::Feature(FeatureId::Memory);
         let lanes = CoreTab::Feature(FeatureId::Lanes);
+        remove(&mut dock, memory);
         remove(&mut dock, lanes);
 
+        focus(&mut dock, memory);
         focus(&mut dock, lanes);
 
         assert_eq!(
-            leaf_of(&dock, lanes),
+            leaf_of(&dock, memory),
             [
                 CoreTab::Notifications,
                 CoreTab::Diff,
-                lanes,
-                CoreTab::Feature(FeatureId::Memory),
+                memory,
                 CoreTab::Feature(FeatureId::Improvement),
             ]
         );
+        assert_eq!(front(&dock, memory), memory);
+        assert_eq!(leaf_of(&dock, lanes), [CoreTab::Conversation, lanes]);
         assert_eq!(front(&dock, lanes), lanes);
     }
 
     // Given: the default dock, which has no Discord tab
     // When: the Discord tab is opened from a project row's badge, twice
-    // Then: it opens right after Lanes and in front, the second opening adds no second tab, and the
-    //       tab is one a person may close and move
+    // Then: it opens right after Notifications and in front, the second opening adds no second
+    //       tab, and the tab is one a person may close and move
     #[test]
-    fn the_discord_tab_opens_beside_lanes_once() {
-        let lanes = CoreTab::Feature(FeatureId::Lanes);
+    fn the_discord_tab_opens_beside_notifications_once() {
+        let notifications = CoreTab::Notifications;
         let mut dock = default_dock();
         assert!(dock.find_tab(&CoreTab::Discord).is_none());
         for _ in 0..2 {
-            focus_beside(&mut dock, CoreTab::Discord, lanes);
+            focus_beside(&mut dock, CoreTab::Discord, notifications);
         }
         let leaf = leaf_of(&dock, CoreTab::Discord);
-        let at = leaf.iter().position(|tab| *tab == lanes).unwrap();
+        let at = leaf.iter().position(|tab| *tab == notifications).unwrap();
         assert_eq!(leaf[at + 1], CoreTab::Discord);
         assert_eq!(
             leaf.iter().filter(|tab| **tab == CoreTab::Discord).count(),
@@ -1888,7 +1917,8 @@ mod tests {
             remove(&mut dock, tab);
         }
         focus(&mut dock, note);
-        assert_eq!(leaf_of(&dock, note), [CoreTab::Conversation, note]);
+        let lanes = CoreTab::Feature(FeatureId::Lanes);
+        assert_eq!(leaf_of(&dock, note), [CoreTab::Conversation, lanes, note]);
     }
 
     // Given: the default dock
@@ -1901,6 +1931,10 @@ mod tests {
 
         focus(&mut dock, settings);
 
-        assert_eq!(leaf_of(&dock, settings), [CoreTab::Conversation, settings]);
+        let lanes = CoreTab::Feature(FeatureId::Lanes);
+        assert_eq!(
+            leaf_of(&dock, settings),
+            [CoreTab::Conversation, lanes, settings]
+        );
     }
 }

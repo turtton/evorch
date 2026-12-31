@@ -6,12 +6,15 @@ use egui::{Label, RichText, Sense, Ui};
 use workbench_protocol::{
     ids::{ProjectId, ThreadId},
     lane_attention::LaneAttentionAction,
-    namespaces::lanes::{LaneAttentionTag, LaneDetail, LaneReportStatus, LaneSummary},
+    namespaces::{
+        artifacts::ArtifactRef,
+        lanes::{LaneAttentionTag, LaneDetail, LaneReportStatus, LaneSummary},
+    },
 };
 
 use crate::core_client::cache::Cache;
 use crate::core_client::conversation::layout_probe;
-use crate::core_client::ref_chips::{CardCandidate, report_refs};
+use crate::core_client::ref_chips::{CardCandidate, age, report_refs};
 use crate::panes::lane_widgets::{
     ABOUT_ROUTING, CONTINUE_LEAD, CONTINUE_LEAD_HOVER, RESUME_HOVER, RESUME_NOTIFICATIONS,
     attention_tag_label, brief_body, close_record_badge, held_line, held_short, needs_you_badge,
@@ -24,6 +27,9 @@ use crate::theme::tokens::palette;
 use crate::theme::widgets::info_mark;
 
 const OLDER_BRIEF_SHORT: &str = "Ready is for an older brief";
+/// What the board says of a report that asks for a person.
+pub const ASKS_FOR_A_PERSON: &str = "Report asks for a person";
+const NO_REFS: &str = "No artifacts or PR in this report.";
 
 /// The most of a conversation's lane card the references of the report take; more scrolls
 /// inside it, since that card is drawn above the composer in a header that does not scroll.
@@ -37,6 +43,8 @@ pub struct LaneRefs<'a> {
     /// The conversation the window has selected.
     pub selected: Option<(&'a ProjectId, &'a ThreadId)>,
     pub asked: &'a mut Vec<CardCandidate>,
+    /// The pictures opened in place on the board; `None` where a picture does not open.
+    pub in_place: Option<&'a mut Vec<ArtifactRef>>,
 }
 
 pub struct LaneCardView<'a> {
@@ -90,7 +98,7 @@ pub enum CardChoice {
 /// Where a lane card is drawn, which decides the operations it offers for held notices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardPlace {
-    /// The Lanes tab's detail of the opened lane: Resume notifications is offered for held
+    /// An expanded lane of the Lanes tab's board: Resume notifications is offered for held
     /// notices too, and the core answers whether the lead can take them.
     LanesTab,
     /// The conversation of a lane's thread. A stopped lead is continued, not resumed, as in
@@ -211,11 +219,27 @@ pub fn lane_body(
         if let Some(report) = &detail.latest_report {
             ui.horizontal_wrapped(|ui| {
                 ui.label(muted(format!("#{} {}", report.seq.0, report.summary)));
-                if report.needs_human {
-                    needs_you_badge(ui);
+                match place {
+                    // On the board `Needs you` is only the badge that opens Decisions, which
+                    // does not follow this flag.
+                    CardPlace::LanesTab => {
+                        ui.label(muted(age(report.created_at)));
+                        if report.needs_human {
+                            ui.label(muted(ASKS_FOR_A_PERSON));
+                        }
+                    }
+                    CardPlace::Conversation { .. } if report.needs_human => {
+                        needs_you_badge(ui);
+                    }
+                    CardPlace::Conversation { .. } => {}
                 }
             });
-            if !report.artifact_refs.is_empty() || report.unreadable_refs > 0 {
+            if report.artifact_refs.is_empty() && report.unreadable_refs == 0 {
+                if place == CardPlace::LanesTab {
+                    ui.label(muted(NO_REFS));
+                }
+            } else {
+                let mut in_place = refs.in_place;
                 let mut draw = |ui: &mut Ui| {
                     report_refs(
                         ui,
@@ -223,6 +247,7 @@ pub fn lane_body(
                         &report.artifact_refs,
                         report.unreadable_refs,
                         refs.selected,
+                        in_place.as_deref_mut(),
                         refs.asked,
                     );
                 };

@@ -137,23 +137,14 @@ fn y_turn(messages: &[providers::Message]) -> Option<providers::ChatResponse> {
 
 type Probe = Box<dyn Fn(&BoardView<'_>) -> bool + Send>;
 
-/// Whether the desktop's screens declare the board shown, and a check of every drawn frame.
+/// A check of every frame the desktop draws its board in.
 #[derive(Default)]
 pub(super) struct BoardWatch {
-    shown: AtomicBool,
     probe: Mutex<Option<Probe>>,
     violated: AtomicBool,
 }
 
 impl BoardWatch {
-    pub(super) fn before_frame(&self, features: &mut Features, egui: &egui::Context) {
-        if self.shown.load(Ordering::SeqCst)
-            && let Some(lanes) = features.lanes_mut()
-        {
-            lanes.show_board(egui);
-        }
-    }
-
     pub(super) fn after_frame(&self, features: &Features, cache: &gui::core_client::cache::Cache) {
         if let Some(probe) = self.probe.lock().unwrap().as_ref()
             && let Some(view) = features.lanes().and_then(|lanes| lanes.board(cache))
@@ -199,6 +190,7 @@ fn header_of(view: &BoardView<'_>) -> Option<(u32, u32, u32)> {
         HeaderView::Plan {
             summary,
             stale: false,
+            ..
         } => Some((
             summary.progress.leaf_counts.completed,
             summary.progress.leaf_count,
@@ -366,9 +358,6 @@ impl WebBoard {
                     };
                     let mut state = shared.lock().unwrap();
                     let state = &mut *state;
-                    if let Some(lanes) = state.features.lanes_mut() {
-                        lanes.show_board(ui.ctx());
-                    }
                     let view = FeatureView {
                         reads_held: false,
                         connected: state.connected,
@@ -498,7 +487,6 @@ async fn the_lead_board_reads_the_same_plans_lanes_runs_and_attention_on_desktop
         .unwrap();
 
     let mut desktop = world.desktop();
-    desktop.board.shown.store(true, Ordering::SeqCst);
     desktop.select(LEAD);
     desktop
         .until(|d| {

@@ -329,6 +329,8 @@ impl runtime::SandboxFactory for Unisolated {
 mod decisions;
 #[path = "execution_teams_lanes/lane_move.rs"]
 mod lane_move;
+#[path = "execution_teams_lanes/lanes_board.rs"]
+mod lanes_board;
 #[path = "execution_teams_lanes/lead_board.rs"]
 mod lead_board;
 #[path = "execution_teams_lanes/report_refs.rs"]
@@ -812,7 +814,7 @@ struct Desktop {
     /// Whether a Stop the page asked for reaches the actor; otherwise it is kept in `held_stops`.
     forward_stops: bool,
     held_stops: Vec<Action>,
-    /// The lead's board: whether it is shown, and a check of every drawn frame.
+    /// A check of every frame the lead's board is drawn in.
     board: Arc<lead_board::BoardWatch>,
     /// Whether an answer the page sends reaches the actor.
     forward_answers: bool,
@@ -942,7 +944,6 @@ impl Desktop {
                     };
                     let mut state = shared.lock().unwrap();
                     let state = &mut *state;
-                    board.before_frame(&mut state.features, ui.ctx());
                     let view = FeatureView {
                         reads_held: false,
                         connected: state.connected,
@@ -1281,6 +1282,21 @@ impl Desktop {
             .query_all_by_label(label)
             .map(|node| node.rect())
             .find(|rect| rect.left() < decisions)
+    }
+
+    /// Opens the board's fold of detached lanes, whatever it counts, once it is drawn.
+    async fn unfold_detached(&mut self) {
+        const FOLD: &str = "Detached lanes · ";
+        self.until(|d| d.shows_part(FOLD)).await;
+        self.press(|d| {
+            d.harness
+                .query_all_by_label_contains(FOLD)
+                .next()
+                .expect("the fold of detached lanes")
+                .rect()
+                .center()
+        })
+        .await;
     }
 
     async fn click_lane(&mut self, label: &str) {
@@ -1735,6 +1751,7 @@ async fn lane_operations_on_the_screen_reach_the_ledger_and_survive_a_thread_swi
     // Detach from the screen: the core's event, not a reload, brings the lane to the
     // detached section and takes it out of the lead's list.
     desktop.click("Detach lane").await;
+    desktop.unfold_detached().await;
     desktop
         .until(|d| d.shows(&format!("Detached: {OBJECTIVE}")))
         .await;
@@ -1752,6 +1769,7 @@ async fn lane_operations_on_the_screen_reach_the_ledger_and_survive_a_thread_swi
         .await;
     let mut restarted = world.restarted_desktop().await;
     restarted.select(LEAD);
+    restarted.unfold_detached().await;
     restarted
         .until(|d| d.shows(&format!("Detached: {OBJECTIVE}")))
         .await;
@@ -2378,6 +2396,7 @@ async fn a_detached_lane_past_the_first_page_is_shown_and_reattached_from_the_sc
     desktop.select(LEAD);
     let far_label = format!("Detached: {}", far.objective_preview);
     let first_row = format!("Detached: {}", first.items[0].objective_preview);
+    desktop.unfold_detached().await;
     desktop.until(|d| d.shows(&first_row)).await;
     assert!(
         !desktop.shows(&far_label),

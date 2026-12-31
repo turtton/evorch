@@ -1,4 +1,4 @@
-//! The Discord pane: a dock tab beside Lanes that shows one project's Discord connection as the
+//! The Discord pane: a dock tab beside Notifications that shows one project's Discord connection as the
 //! core observed it (issue #1413, ADR 0049 §6, P5 mock 2/3).
 //!
 //! It lists each registered parent channel with its connection, how its replies are decided and

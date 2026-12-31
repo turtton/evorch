@@ -118,7 +118,14 @@ fn both_columns_fold_and_unfold() {
     side.fold(&mut dock, Side::Right).unwrap();
     let mut left: Vec<_> = dock.iter_all_tabs().map(|(_, tab)| *tab).collect();
     left.sort_by_key(|tab| format!("{tab:?}"));
-    assert_eq!(left, [CoreTab::Conversation, CoreTab::Terminal]);
+    assert_eq!(
+        left,
+        [
+            CoreTab::Conversation,
+            CoreTab::Feature(FeatureId::Lanes),
+            CoreTab::Terminal
+        ]
+    );
 
     side.unfold(&mut dock, Side::Right, None);
     side.unfold(&mut dock, Side::Left, None);
@@ -220,27 +227,27 @@ fn bringing_a_tab_of_a_folded_column_forward_unfolds_the_column() {
     );
 }
 
-// Given: the left column folded and the Lanes tab closed from it earlier
-// When: the Lanes tab is brought forward
+// Given: the left column folded and the Memory tab closed from it earlier
+// When: the Memory tab is brought forward
 // Then: the column it returns to is unfolded, not the conversation's leaf used
 #[test]
 fn a_closed_tab_returns_to_its_folded_leaf() {
     let mut dock = shell::default_dock();
-    let lanes = CoreTab::Feature(FeatureId::Lanes);
-    let path = dock.find_tab(&lanes).unwrap();
+    let memory = CoreTab::Feature(FeatureId::Memory);
+    let path = dock.find_tab(&memory).unwrap();
     dock.remove_tab(path);
     let mut side = SidePanes::default();
     side.fold(&mut dock, Side::Left).unwrap();
 
-    assert!(side.reveal(&mut dock, lanes));
-    shell::focus(&mut dock, lanes);
+    assert!(side.reveal(&mut dock, memory));
+    shell::focus(&mut dock, memory);
 
     let leaf_of = |tab| {
         let path = dock.find_tab(&tab).unwrap();
         dock.leaf(path.node_path()).unwrap().tabs.clone()
     };
-    assert!(leaf_of(lanes).contains(&CoreTab::Notifications));
-    assert!(!leaf_of(CoreTab::Conversation).contains(&lanes));
+    assert!(leaf_of(memory).contains(&CoreTab::Notifications));
+    assert!(!leaf_of(CoreTab::Conversation).contains(&memory));
 }
 
 // Given: both columns folded

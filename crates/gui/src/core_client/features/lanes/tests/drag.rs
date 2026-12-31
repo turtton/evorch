@@ -460,6 +460,7 @@ fn the_reattach_button_tells_a_refusal_in_the_shared_words() {
         tag_of(&first, is_detached_list),
         lanes(vec![summary("d1", "detached", 4)]),
     );
+    unfold(&mut screen, "Detached lanes · 1");
     screen.get_by_label("Reattach").click();
     let asks = asked(&mut screen);
     let state = tag_of(&asks, |q| {

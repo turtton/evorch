@@ -228,9 +228,10 @@ impl LeadBoard {
 
     fn header_view(&self) -> HeaderView<'_> {
         match (&self.summary, &self.header_error) {
-            (Some(summary), _) => HeaderView::Plan {
+            (Some(summary), error) => HeaderView::Plan {
                 summary,
                 stale: self.header_stale,
+                error: error.as_deref(),
             },
             (None, Some(error)) => HeaderView::Failed(error),
             (None, None) => HeaderView::Unknown,
@@ -271,6 +272,8 @@ pub enum HeaderView<'a> {
         summary: &'a PlanSummary,
         /// Read before a failure or a relation change: not the current value.
         stale: bool,
+        /// Why the latest read failed.
+        error: Option<&'a str>,
     },
 }
 
@@ -482,9 +485,25 @@ impl LanesFeature {
         self.board.repaint();
     }
 
+    /// The expanded lanes, the longest expanded first.
+    pub(super) fn expanded_lanes(&self) -> &[LaneId] {
+        &self.board.expanded
+    }
+
+    /// Whether the board may ask about `lane`: its row shows the relation held.
+    pub(super) fn row_member(&self, lane: &LaneId) -> bool {
+        let relation = self.board.relations.get(lane);
+        self.lanes.iter().any(|row| {
+            row.lane_id == *lane
+                && relation.is_some_and(|(thread, revision)| {
+                    *thread == row.thread_id && *revision == row.management_revision
+                })
+        })
+    }
+
     /// Whether the detail of `lane` may be read for Decisions: a current, fresh group of the
     /// lane that the lane list does not contradict.
-    pub(super) fn detail_member(&self, lane: &LaneId) -> bool {
+    pub(super) fn attention_member(&self, lane: &LaneId) -> bool {
         let Some((group, false)) = self.board.groups.get(lane).map(|(g, stale)| (g, *stale)) else {
             return false;
         };
@@ -577,7 +596,12 @@ impl LanesFeature {
             _ => self.board.next_tick = Some(now + BOARD_TICK),
         }
         if board_shown || (due && board) {
-            self.list_stale = self.thread.is_some();
+            // The first list of a lead, asked for before the board was drawn and not yet
+            // answered, is as fresh as one asked for on showing it.
+            let first_read = self.managed_pages == 0 && self.list_in_flight();
+            if due || !first_read {
+                self.list_stale = self.thread.is_some();
+            }
             self.board.header.dirty = true;
             for tree in self.board.trees.values_mut() {
                 tree.slot.dirty = true;
@@ -626,13 +650,7 @@ impl LanesFeature {
     fn read_trees(&mut self, ctx: &mut FeatureContext<'_>) {
         for lane in self.board.expanded.clone() {
             // Only a lane whose row shows the relation held is asked about.
-            let relation = self.board.relations.get(&lane);
-            let member = self.lanes.iter().any(|row| {
-                row.lane_id == lane
-                    && relation.is_some_and(|(thread, revision)| {
-                        *thread == row.thread_id && *revision == row.management_revision
-                    })
-            });
+            let member = self.row_member(&lane);
             let Some(tree) = self.board.trees.get(&lane) else {
                 continue;
             };

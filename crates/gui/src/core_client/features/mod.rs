@@ -319,6 +319,12 @@ pub struct FeatureFrame {
     pub open_discord_pane: bool,
     /// A report form the Settings assistant or the ⚙ menu asked the improvement feature to open.
     pub report_problem: Vec<improvement::ReportIntent>,
+    /// What the lanes board asked Decisions to bring into view.
+    pub open_decision: Option<super::decisions::Target>,
+    /// The lanes board asked for the Plan pane.
+    pub open_plan: bool,
+    /// The lanes board opened a lane's thread: the conversation comes to the front.
+    pub open_conversation: bool,
 }
 
 /// What asking the features for the selector came to.
@@ -455,7 +461,29 @@ impl FeatureContext<'_> {
         self.frame.pull_requests.push(intent);
     }
 
-    /// Ask the window to open the Discord pane beside Lanes, applied after the frame.
+    /// Lanes only: bring Decisions forward at what a lane has for the person.
+    pub fn open_decision(&mut self, target: super::decisions::Target) {
+        if self.feature == FeatureId::Lanes {
+            self.frame.open_decision = Some(target);
+        }
+    }
+
+    /// Lanes only: bring the selected thread's Plan pane forward.
+    pub fn open_plan(&mut self) {
+        if self.feature == FeatureId::Lanes {
+            self.frame.open_plan = true;
+        }
+    }
+
+    /// Lanes only: bring the conversation forward, for a thread the board selects. The board
+    /// sits in front of it.
+    pub fn open_conversation(&mut self) {
+        if self.feature == FeatureId::Lanes {
+            self.frame.open_conversation = true;
+        }
+    }
+
+    /// Ask the window to open the Discord pane, applied after the frame.
     pub fn open_discord_pane(&mut self) {
         self.frame.open_discord_pane = true;
     }
@@ -2225,6 +2253,9 @@ impl FeatureFrame {
         self.pull_requests.extend(other.pull_requests);
         self.settings.extend(other.settings);
         self.open_discord_pane |= other.open_discord_pane;
+        self.open_decision = other.open_decision.or(self.open_decision.take());
+        self.open_plan |= other.open_plan;
+        self.open_conversation |= other.open_conversation;
         self.report_problem.extend(other.report_problem);
         if !other.observations.is_empty() {
             self.observations = other.observations;
