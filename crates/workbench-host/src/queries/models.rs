@@ -23,6 +23,8 @@ pub(crate) struct Models {
     pub projects: BTreeMap<String, ProjectSummary>,
     pub threads: BTreeMap<String, ThreadView>,
     pub runs: BTreeMap<String, RunSummary>,
+    /// Saved Checkpoints not yet superseded by a live run in this cut.
+    pub saved_checkpoints: std::collections::BTreeSet<String>,
     pub questions: BTreeMap<String, QuestionView>,
     pub approvals: BTreeMap<String, ApprovalView>,
     pub receipts: BTreeMap<String, InputReceipt>,
@@ -271,6 +273,9 @@ pub(crate) fn collect(
                                 revision: Revision(0),
                             };
                             summary.revision = revision(&summary);
+                            if meta.terminal_phase.eq_ignore_ascii_case("Checkpoint") {
+                                m.saved_checkpoints.insert(run.run_id.clone());
+                            }
                             m.runs.insert(run.run_id.clone(), summary);
                         }
                         let questions =
@@ -358,6 +363,7 @@ pub(crate) fn collect(
                     .iter()
                     .filter(|job| job.state == tools::ShellJobState::Running)
                     .count() as u32;
+                m.saved_checkpoints.remove(&id);
                 m.runs.insert(id, summary);
             }
         }

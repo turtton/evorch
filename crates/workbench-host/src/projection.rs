@@ -421,7 +421,7 @@ pub struct Projection {
     published: AtomicU64,
     #[cfg(test)]
     model_refreshes: tokio::sync::watch::Sender<usize>,
-    /// Snapshot reads that found a command not yet published and wait for a refresh.
+    /// Snapshot reads that need to wait for a refresh.
     #[cfg(test)]
     snapshot_waits: tokio::sync::watch::Sender<usize>,
     /// Replaces `MIN_REFRESH_INTERVAL` so a test can tell a throttled refresh apart.
@@ -1059,7 +1059,7 @@ impl Projection {
         self.model_refreshes.subscribe()
     }
 
-    /// Snapshot reads that wait for a command to be published.
+    /// Snapshot reads that wait for a refresh.
     #[cfg(test)]
     pub(crate) fn snapshot_waits(&self) -> tokio::sync::watch::Receiver<usize> {
         self.snapshot_waits.subscribe()
@@ -1554,7 +1554,10 @@ impl Projection {
     /// bootstrap still needs an initial model set, and a snapshot taken after a
     /// command's reply has to show that command: then this blocks until the
     /// refresh lock is free and collects at most once itself.
-    fn refresh_for_snapshot(&self) -> Result<(), WorkbenchError> {
+    fn refresh_for_snapshot(
+        &self,
+        scope: &SubscriptionScope,
+    ) -> Result<std::sync::MutexGuard<'_, State>, WorkbenchError> {
         let ready = self.state.lock().unwrap().models_ready;
         let need = self.requested.load(Ordering::SeqCst);
         let refresh = if !ready {
@@ -1573,8 +1576,28 @@ impl Projection {
         };
         if let Some(mut refresh) = refresh {
             self.refresh_models_serialized(&mut refresh, &[])?;
+            return Ok(self.state.lock().unwrap());
         }
-        Ok(())
+
+        // Check the actual cut under the state lock. Bootstrap may have collected
+        // before recovery registered the live runs. A saved Checkpoint then looks
+        // failed even if its run is now waiting. Even the in-flight read may have
+        // preceded recovery, so collect again instead of just waiting for it.
+        let state = self.state.lock().unwrap();
+        let models = &state.models;
+        if models.saved_checkpoints.iter().any(|id| {
+            models
+                .runs
+                .get(id)
+                .is_some_and(|run| run_in_scope(models, scope, run))
+        }) {
+            drop(state);
+            #[cfg(test)]
+            self.snapshot_waits.send_modify(|count| *count += 1);
+            self.refresh_models_serialized(&mut self.model_refresh.lock().unwrap(), &[])?;
+            return Ok(self.state.lock().unwrap());
+        }
+        Ok(state)
     }
     pub(crate) fn note_answer(&self, id: &str, provenance: &Provenance) {
         let mut state = self.state.lock().unwrap();
@@ -1986,8 +2009,7 @@ impl Projection {
         subscription
     }
     fn subscribe_after_refresh(&self, request: &Subscribe) -> Result<Subscription, WorkbenchError> {
-        self.refresh_for_snapshot()?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.refresh_for_snapshot(&request.scope)?;
         match &request.scope {
             SubscriptionScope::Project { project }
                 if !state.models.projects.contains_key(project.as_str()) =>
@@ -2636,6 +2658,14 @@ fn question_scopes_lost(
     }
     lost
 }
+fn run_in_scope(models: &Models, scope: &SubscriptionScope, run: &RunSummary) -> bool {
+    matches_scope(
+        models,
+        scope,
+        &UiEvent::Execution(ExecutionEvent::RunChanged { run: run.clone() }),
+    )
+}
+
 fn snapshot_items(models: &Models, scope: &SubscriptionScope) -> Vec<SnapshotItem> {
     let mut items = vec![SnapshotItem::CoreStatus(models.status())];
     items.extend(
@@ -2673,13 +2703,7 @@ fn snapshot_items(models: &Models, scope: &SubscriptionScope) -> Vec<SnapshotIte
         models
             .runs
             .values()
-            .filter(|r| {
-                matches_scope(
-                    models,
-                    scope,
-                    &UiEvent::Execution(ExecutionEvent::RunChanged { run: (*r).clone() }),
-                )
-            })
+            .filter(|r| run_in_scope(models, scope, r))
             .cloned()
             .map(SnapshotItem::Run),
     );
