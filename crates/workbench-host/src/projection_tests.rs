@@ -193,6 +193,107 @@ async fn saved_archive_and_pin_reach_existing_subscribers_without_the_sqlite_mir
     assert!(cut.started.initial_page.unwrap().items.iter().any(|item|
         matches!(item, SnapshotItem::Thread(thread) if !thread.archived && !thread.pinned && thread.tree.is_none())));
 }
+// Given: saved sidebar threads: one whose root only the runtime recorded, one whose record
+//        names an older root than the stored row, and one whose root only the record names
+// When: the thread list is projected
+// Then: each names the stored root when there is one, and the record's otherwise
+#[tokio::test]
+async fn a_listed_thread_names_the_root_the_runtime_recorded() {
+    use crate::areas::workspace::WorkspaceArea;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("host.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let row = |thread: &str, root: Option<&str>| storage::threads::ThreadUpsert {
+        thread_id: thread.into(),
+        project_id: Some("p".into()),
+        project_root: Some(dir.path().to_string_lossy().into_owned()),
+        root_run_id: root.map(Into::into),
+        ..Default::default()
+    };
+    // (thread, root the record names, root the runtime stored, root listed)
+    let cases = [
+        ("unnamed", None, Some("run-1"), "run-1"),
+        ("replaced", Some("run-2"), Some("run-3"), "run-3"),
+        ("recorded", Some("run-4"), None, "run-4"),
+    ];
+    let sidebar = workspace_state::SidebarStore::new(dir.path().join("sidebar.json"));
+    let mut doc = workspace_state::SidebarDocument::default();
+    let project = workspace_state::ProjectId::new("p");
+    doc.sidebar
+        .add_project(project.clone(), "repo", dir.path())
+        .unwrap();
+    for (thread, recorded, stored, _) in cases {
+        storage
+            .handle()
+            .upsert_threads_host(&[row(thread, None)])
+            .unwrap();
+        storage
+            .handle()
+            .upsert_thread_runtime(&row(thread, stored))
+            .unwrap();
+        let mut record = workspace_state::ThreadRecord::new(
+            workspace_state::ThreadId::new(thread),
+            project.clone(),
+            thread,
+        );
+        record.root_run_id = recorded.map(Into::into);
+        doc.sidebar.threads.push(record);
+    }
+    sidebar.write(&sidebar.lock().unwrap(), &doc).unwrap();
+    let bus = Arc::new(EventBus::new(64));
+    let runtime = AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        Arc::new(NoModel),
+    )
+    .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap());
+    let projection = Projection::new(
+        runtime,
+        &tokio::runtime::Handle::current(),
+        Default::default(),
+    );
+    let area = WorkspaceArea::with_store(
+        sidebar,
+        None,
+        vec![],
+        Some(projection.source("workspace").unwrap()),
+        |_| false,
+    );
+    projection.set_reminder_archive(area.archive_reader());
+    projection
+        .configure_projects(
+            vec![(ProjectId::new("p").unwrap(), dir.path().into())],
+            Default::default(),
+        )
+        .unwrap();
+    let sub = projection.subscribe_with_snapshot(&all(None)).unwrap();
+    let listed: std::collections::BTreeMap<String, Option<String>> = sub
+        .started
+        .initial_page
+        .unwrap()
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            SnapshotItem::Thread(thread) => Some((
+                thread.id.as_str().to_owned(),
+                thread
+                    .tree
+                    .and_then(|tree| tree.root_run)
+                    .map(|run| run.as_str().to_owned()),
+            )),
+            _ => None,
+        })
+        .collect();
+    for (thread, _, _, expected) in cases {
+        assert_eq!(listed[thread].as_deref(), Some(expected), "{thread}");
+    }
+    projection.set_reminder_archive(None);
+}
+
 #[tokio::test]
 async fn replay_in_range_repeats_exactly_the_suffix_and_ids_never_recur() {
     let (p, _) = make(&tokio::runtime::Handle::current(), 64, Default::default());

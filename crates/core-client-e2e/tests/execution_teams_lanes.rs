@@ -2770,6 +2770,8 @@ async fn a_boundary_learning_stage_shows_on_its_own_threads_screen_across_a_reco
     );
     desktop.until(|d| d.shows(stage)).await;
     assert!(!desktop.shows_part("Learning from"));
+    // The core names the roots of these chats, so their rows say how they stand.
+    assert!(desktop.shows_part("Thread status: Idle"));
     let web = world.web_execution("learning-web").await;
     assert_eq!(web.learning.len(), 1);
 
@@ -2816,6 +2818,7 @@ async fn a_boundary_learning_stage_shows_on_its_own_threads_screen_across_a_reco
     // Only a Done row says that learning failed; this root waits, so its row is what it was
     // before the job.
     for screen in [&desktop, &reconnected] {
+        assert!(screen.shows_part("Thread status: Idle"));
         assert!(!screen.shows("Learning failed or interrupted"));
         assert!(!screen.shows_part("Learning from"));
     }
@@ -2898,6 +2901,7 @@ async fn a_boundary_learning_stage_follows_its_job_from_extracting_to_done_witho
     desktop
         .until(|d| finished() && !d.shows_part("Learning in progress"))
         .await;
+    assert!(desktop.shows_part("Thread status: Idle"));
     world.boot.runtime.cancel(world.lead).unwrap();
     let _ = world.boot.runtime.wait(world.lead).await;
 }
