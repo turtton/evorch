@@ -481,13 +481,16 @@ fn screen_from_outbox_selecting(
     let mut populated = populated();
     patch(&mut populated);
     let shared = Arc::new(Mutex::new(populated));
-    let screen = CoreClientScreen::new(
+    let mut screen = CoreClientScreen::new(
         shared.clone(),
         tx,
         Some(ProjectId::new("proj-1").unwrap()),
         Some(ThreadId::new(thread).unwrap()),
     )
     .with_local_panes(local);
+    // Decisions is in front of the top right by default. The tests built on this window work
+    // in the Agents tab behind it, so it starts in front; the default is asserted elsewhere.
+    shell::focus(&mut screen.dock, CoreTab::Feature(FeatureId::Execution));
     let harness = Harness::builder()
         // egui_dock 0.23 draws its separators as unnamed splitters.
         .with_accessibility_check(false)
@@ -3899,6 +3902,7 @@ mod composer;
 mod context_nav;
 mod context_preview;
 mod conversation_links;
+mod decisions;
 mod delivery_stalled;
 mod english_panes;
 mod eval_approvals;
@@ -3910,6 +3914,7 @@ mod launch_splash;
 mod many_subagents;
 mod modal_stack;
 mod new_chat;
+mod old_draft;
 mod perf_probe;
 mod pull_requests;
 mod questions;

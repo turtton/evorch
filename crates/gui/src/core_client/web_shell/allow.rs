@@ -63,13 +63,9 @@ pub fn tab_allowed(tab: &CoreTab) -> bool {
         | CoreTab::ShellJobs
         | CoreTab::WorkingNote
         | CoreTab::Run(_)
-        | CoreTab::Inbox => true,
+        | CoreTab::Decisions => true,
         CoreTab::Feature(feature) => feature_allowed(*feature),
-        CoreTab::Questions
-        | CoreTab::Diff
-        | CoreTab::Terminal
-        | CoreTab::File(_)
-        | CoreTab::Discord => false,
+        CoreTab::Diff | CoreTab::Terminal | CoreTab::File(_) | CoreTab::Discord => false,
     }
 }
 
@@ -97,6 +93,7 @@ pub fn effect_allowed(effect: &Effect) -> bool {
         Effect::OpenArtifact(open) => !open.is_page(),
         Effect::Reveal(feature) => feature_allowed(*feature),
         Effect::Open(tab) => tab_allowed(tab),
+        Effect::OpenDecision(_) => true,
         _ => true,
     }
 }
@@ -117,7 +114,7 @@ mod tests {
             CoreTab::Projects,
             CoreTab::Conversation,
             CoreTab::Notifications,
-            CoreTab::Questions,
+            CoreTab::Decisions,
             CoreTab::Plan,
             CoreTab::Context,
             CoreTab::Diff,
@@ -125,7 +122,6 @@ mod tests {
             CoreTab::ShellJobs,
             CoreTab::WorkingNote,
             CoreTab::Discord,
-            CoreTab::Inbox,
         ];
         tabs.extend(
             [
@@ -158,11 +154,11 @@ mod tests {
             CoreTab::Projects,
             CoreTab::Conversation,
             CoreTab::Notifications,
+            CoreTab::Decisions,
             CoreTab::Plan,
             CoreTab::Context,
             CoreTab::ShellJobs,
             CoreTab::WorkingNote,
-            CoreTab::Inbox,
             CoreTab::Feature(FeatureId::Workspace),
             CoreTab::Feature(FeatureId::Execution),
             CoreTab::Feature(FeatureId::Lanes),
@@ -185,7 +181,6 @@ mod tests {
             Effect::Settings(SettingsIntent::ConfigFile),
             Effect::Open(CoreTab::Terminal),
             Effect::Open(CoreTab::Diff),
-            Effect::Open(CoreTab::Questions),
             Effect::Open(CoreTab::Feature(FeatureId::Settings)),
             Effect::Open(CoreTab::Feature(FeatureId::Browser)),
             Effect::Reveal(FeatureId::Mcp),
@@ -194,7 +189,7 @@ mod tests {
         }
         for allowed in [
             Effect::Open(CoreTab::Plan),
-            Effect::Open(CoreTab::Inbox),
+            Effect::Open(CoreTab::Decisions),
             Effect::Open(CoreTab::Conversation),
             Effect::Reveal(FeatureId::Lanes),
             Effect::ThemeSettings,

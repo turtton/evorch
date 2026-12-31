@@ -567,7 +567,7 @@ fn trio_context() -> QuestionContext {
         refs: Vec::new(),
         unreadable_refs: 0,
     };
-    QuestionContext::Loaded(Box::new(QuestionGroupContextView {
+    loaded(QuestionGroupContextView {
         group: QuestionGroupId::new("qgroup-trio").unwrap(),
         reports: vec![
             report(
@@ -587,7 +587,15 @@ fn trio_context() -> QuestionContext {
         refs: Vec::new(),
         unreadable_refs: 0,
         wake: None,
-    }))
+    })
+}
+
+/// A context put in the cache by hand: no read of the card answers to its number.
+fn loaded(context: workbench_protocol::views::QuestionGroupContextView) -> QuestionContext {
+    QuestionContext::Loaded {
+        request: 0,
+        context: Box::new(context),
+    }
 }
 
 fn screen_with_trio(size: egui::Vec2) -> Screen {
@@ -735,10 +743,10 @@ fn drafts_survive_a_resync_and_are_the_same_in_the_questions_tab() {
     screen.harness.run_steps(4);
     let dock = &screen.harness.state().dock;
     let path = dock
-        .find_tab(&CoreTab::Questions)
-        .expect("the Questions tab was opened");
+        .find_tab(&CoreTab::Decisions)
+        .expect("Decisions is in the dock");
     let leaf = dock.leaf(path.node_path()).unwrap();
-    assert_eq!(leaf.tabs[leaf.active.0], CoreTab::Questions);
+    assert_eq!(leaf.tabs[leaf.active.0], CoreTab::Decisions);
     // The tab's card is the same group: its second question holds the typed answer too.
     let holding = screen
         .harness
@@ -898,9 +906,9 @@ fn capture_question_group_workflow() {
     screen.capture("group-questions");
 }
 
-// Given: a group of three with the lead's note and the lane's reports, opened in the Questions
-//        tab while it waited, and then answered by the person
-// When: the tab shows the sent group
+// Given: a group of three with the lead's note and the lane's reports, opened in Decisions
+//        while it waited, and then answered by the person
+// When: Decisions shows the sent group under Answered
 // Then: it is the same card, read-only: the note, the reports, the heading tabs and each
 //       question with the answer that was sent, and nothing to send
 #[test]
@@ -919,6 +927,8 @@ fn a_sent_group_keeps_the_note_the_reports_and_the_heading_tabs() {
                 Some(view(json!({"text": answer})));
         }
     }
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Answered · 1").click();
     screen.harness.run_steps(4);
 
     screen.harness.get_by_label_contains("Answered question");
@@ -1066,7 +1076,7 @@ fn copying_question_text_still_works_after_the_reports_arrive() {
     };
     assert_eq!(copy(&mut screen).as_deref(), Some("branch"));
 
-    let QuestionContext::Loaded(mut context) = trio_context() else {
+    let QuestionContext::Loaded { mut context, .. } = trio_context() else {
         unreachable!()
     };
     context.reports.clear();
@@ -1076,7 +1086,7 @@ fn copying_question_text_still_works_after_the_reports_arrive() {
         .unwrap()
         .cache
         .question_contexts
-        .insert("qgroup-trio".into(), QuestionContext::Loaded(context));
+        .insert("qgroup-trio".into(), loaded(*context));
     screen.settle();
     assert!(screen.in_dock("Reading the lane's reports…").is_empty());
     assert_eq!(copy(&mut screen).as_deref(), Some("branch"));
@@ -1411,8 +1421,8 @@ fn the_waiting_list_gives_way_to_the_card_frame() {
 }
 
 // Given: a group whose reports before the questions are opened in the conversation's card
-// When: its details open the Questions tab in the conversation's place
-// Then: the tab's own card shows them open too
+// When: its details open Decisions beside the conversation
+// Then: the card there shows them open too
 #[test]
 fn a_part_opened_in_one_place_is_open_in_the_other() {
     let mut screen = screen_with_trio(egui::vec2(1440.0, 1500.0));
@@ -1423,13 +1433,15 @@ fn a_part_opened_in_one_place_is_open_in_the_other() {
     screen.harness.run_steps(4);
     screen.harness.get_by_label("Question details").click();
     screen.harness.run_steps(4);
-    assert!(
-        screen.harness.query_by_label("Message").is_none(),
-        "the conversation's card is still shown"
+    assert_eq!(screen.front_of_leaf(CoreTab::Decisions), CoreTab::Decisions);
+    assert_eq!(
+        screen
+            .harness
+            .query_all_by_label_contains("Migration is staged; waiting on a release target.")
+            .count(),
+        2,
+        "the conversation's card and the one in Decisions"
     );
-    screen
-        .harness
-        .get_by_label_contains("Migration is staged; waiting on a release target.");
 }
 
 // Given: an open question in the card above the composer
@@ -1585,7 +1597,7 @@ fn unreadable_lane_reports_are_warned_once_and_the_question_stays_answerable() {
     );
 
     for readable in [true, false] {
-        let QuestionContext::Loaded(mut context) = trio_context() else {
+        let QuestionContext::Loaded { mut context, .. } = trio_context() else {
             unreachable!()
         };
         context.unreadable_reports = 3;
@@ -1598,7 +1610,7 @@ fn unreadable_lane_reports_are_warned_once_and_the_question_stays_answerable() {
             .unwrap()
             .cache
             .question_contexts
-            .insert("qgroup-trio".into(), QuestionContext::Loaded(context));
+            .insert("qgroup-trio".into(), loaded(*context));
         screen.settle();
         assert_eq!(
             screen.harness.query_all_by_label_contains(WARNING).count(),
@@ -1693,7 +1705,7 @@ fn only_a_context_read_that_did_not_fit_the_queue_is_forgotten() {
     let drain = |screen: &mut Screen| {
         let mut reads = 0;
         while let Ok(action) = screen.actions.try_recv() {
-            reads += usize::from(matches!(action, Action::QuestionContext(..)));
+            reads += usize::from(matches!(action, Action::QuestionContext { .. }));
         }
         reads
     };
@@ -1704,20 +1716,39 @@ fn only_a_context_read_that_did_not_fit_the_queue_is_forgotten() {
     }
     assert!(asked(&screen));
 
+    // The read is answered and the tick passes: the card, shown in full, asks again.
     drain(&mut screen);
-    screen.shared.lock().unwrap().cache.lane_changes += 1;
+    let start = web_time::Instant::now();
+    let elapsed = Arc::new(Mutex::new(std::time::Duration::ZERO));
+    let clock = elapsed.clone();
+    screen.harness.state_mut().conversation.questions.set_clock(
+        crate::core_client::tool_activity::Clock::from_fn(move || start + *clock.lock().unwrap()),
+    );
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .question_contexts
+        .insert(
+            "qgroup-trio".into(),
+            QuestionContext::Failed {
+                request: u64::MAX,
+                reason: "answered".into(),
+            },
+        );
+    *elapsed.lock().unwrap() = crate::core_client::features::lanes::BOARD_TICK * 2;
     let filler = Action::Receipts(ThreadId::new("filler").unwrap());
     screen.harness.state().actions.try_send(filler).unwrap();
     screen.harness.step();
-    assert!(!asked(&screen), "the read did not fit the queue");
 
     let mut reads = drain(&mut screen);
+    assert_eq!(reads, 0, "the read did not fit the queue");
     for _ in 0..5 {
         screen.harness.step();
         reads += drain(&mut screen);
     }
     assert_eq!(reads, 1);
-    assert!(asked(&screen));
 
     // A card drawn while the cut is replaced asks for nothing, so only the effect of a frame
     // the resync overtook meets the drop: it is handed to the sink here.
@@ -1734,7 +1765,12 @@ fn only_a_context_read_that_did_not_fit_the_queue_is_forgotten() {
             &mut window.run_tabs,
             &window.subagents,
             &mut shared,
-            shell::Effect::Send(Box::new(Action::QuestionContext(thread, group.clone()))),
+            shell::Effect::Send(Box::new(Action::QuestionContext {
+                thread,
+                group: group.clone(),
+                request: 99,
+                projection: 0,
+            })),
         );
     }
     assert_eq!(drain(&mut screen), 0);
@@ -1755,7 +1791,7 @@ fn the_question_cards_page_gets_its_picture_through_the_snapshot_path() {
     let (wake, woken) = std::sync::mpsc::channel();
     {
         let mut shared = screen.shared.lock().unwrap();
-        let QuestionContext::Loaded(mut context) = trio_context() else {
+        let QuestionContext::Loaded { mut context, .. } = trio_context() else {
             unreachable!("the fixture is loaded");
         };
         context.reports[0].refs = vec![view(json!({
@@ -1769,7 +1805,7 @@ fn the_question_cards_page_gets_its_picture_through_the_snapshot_path() {
         shared
             .cache
             .question_contexts
-            .insert("qgroup-trio".into(), QuestionContext::Loaded(context));
+            .insert("qgroup-trio".into(), loaded(*context));
         let browser = shared.features.browser_mut().expect("the browser feature");
         Feature::reset(browser);
         browser.configure_preview(
@@ -1847,7 +1883,10 @@ fn a_failed_context_read_is_said_only_on_a_lanes_card() {
             shared.cache.threads.get_mut("thr-1").unwrap().lane = lane;
             shared.cache.question_contexts.insert(
                 "qgroup-trio".into(),
-                QuestionContext::Failed("refused".into()),
+                QuestionContext::Failed {
+                    request: 0,
+                    reason: "refused".into(),
+                },
             );
         }
         screen.harness.run_steps(3);

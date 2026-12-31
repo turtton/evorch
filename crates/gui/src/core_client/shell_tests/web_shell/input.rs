@@ -783,7 +783,12 @@ fn web_body_backpressure_leaves_room_for_other_actions() {
     let actions = [
         Action::Web(WebAction::Resend(RequestId::new("req-1").unwrap())),
         Action::ApprovalInput(approval.clone()),
-        Action::QuestionContext(thread.clone(), group.clone()),
+        Action::QuestionContext {
+            thread: thread.clone(),
+            group: group.clone(),
+            request: 1,
+            projection: 0,
+        },
         command(Command::Questions(
             QuestionsCommand::AnswerUserQuestionGroup(AnswerUserQuestionGroup {
                 thread: thread.clone(),
@@ -866,12 +871,12 @@ fn the_phone_has_no_text_edit_of_egui() {
     assert_eq!(text_inputs(&screen), 0);
 }
 
-// Given: a question asked in the conversation, with the Inbox pane beside it in a tall window (the
+// Given: a question asked in the conversation, with the Decisions pane beside it in a tall window (the
 //        same card is drawn in both places at once)
 // Then: each card has its own element of the page for the free-text answer, and the two show the
 //       one draft
 #[test]
-fn the_same_question_in_the_conversation_and_the_inbox_has_an_element_each() {
+fn the_same_question_in_the_conversation_and_decisions_has_an_element_each() {
     let (mut screen, dom, _) = typing(egui::vec2(1280.0, 1200.0));
     let answers = |dom: &FakeDom| -> Vec<String> {
         dom.visible()
@@ -881,6 +886,11 @@ fn the_same_question_in_the_conversation_and_the_inbox_has_an_element_each() {
     };
     screen.settle();
     screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Login redirect")
+        .click();
+    screen.harness.run_steps(3);
     let both = answers(&dom);
     assert_eq!(both.len(), 2, "{:?}", dom.visible());
     assert_ne!(both[0], both[1]);
@@ -888,6 +898,34 @@ fn the_same_question_in_the_conversation_and_the_inbox_has_an_element_each() {
         both.iter().all(|key| key.starts_with("answer:")),
         "{both:?}"
     );
+}
+
+// Given: an answer set by pressing an option, then edited in the page's field
+// When: the field is brought back to the option's words
+// Then: the option is not lit: the words were typed, not picked
+#[test]
+fn an_edit_of_the_page_field_forgets_what_was_picked() {
+    use egui_kittest::kittest::NodeT;
+    let (mut screen, dom, _) = typing(DESKTOP);
+    screen.harness.run_steps(3);
+    let lit = |screen: &Screen| {
+        screen
+            .harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "/home")
+            .accesskit_node()
+            .toggled()
+            == Some(egui::accesskit::Toggled::True)
+    };
+    screen.harness.get_by_label("/home").click();
+    screen.harness.run_steps(3);
+    assert!(lit(&screen));
+    let field = "answer:conversation:qgroup-1:q-1";
+    dom.type_text(field, " please");
+    screen.harness.run_steps(3);
+    dom.set_value(field, "/home");
+    screen.harness.run_steps(3);
+    assert_eq!(dom.value(field), "/home");
+    assert!(!lit(&screen));
 }
 
 // Given: words typed in the composer of a new conversation (a thread id of the tab's own, which
@@ -986,18 +1024,23 @@ fn the_draft_of_a_new_conversation_is_found_again_after_a_reload() {
     }
 }
 
-// Given: the Inbox of a phone with a question, its answer's edit sheet open and typed in
+// Given: Decisions on a phone with a question, its answer's edit sheet open and typed in
 // When: the window grows to the dock's width and Done is pressed
-// Then: the words are in the answer the Inbox shows now, an element of the page in place (the same
+// Then: the words are in the answer Decisions shows now, an element of the page in place (the same
 //       card, drawn the other way, is the same field)
 #[test]
-fn an_answer_typed_in_the_sheet_reaches_the_inbox_card_after_the_window_grows() {
+fn an_answer_typed_in_the_sheet_reaches_the_decisions_card_after_the_window_grows() {
     dom::uninstall();
     let dom = FakeDom::installed();
     let _drafts = MemoryDrafts::installed();
-    let mut screen = web_screen_from(PHONE, WebShell::default().with_route(Route::Inbox), |_| {});
+    let mut screen = web_screen_from(
+        PHONE,
+        WebShell::default().with_route(Route::Decisions),
+        |_| {},
+    );
     screen.settle();
     screen.harness.run_steps(3);
+    super::open_other_decision(&mut screen, "Login redirect");
     screen
         .harness
         .get_by_label_contains("Type an answer")
@@ -1012,13 +1055,88 @@ fn an_answer_typed_in_the_sheet_reaches_the_inbox_card_after_the_window_grows() 
     screen.harness.get_by_label("Done").click();
     screen.settle();
     screen.harness.run_steps(4);
-    let inbox_answers: Vec<String> = dom
+    let decisions_answers: Vec<String> = dom
         .visible()
         .into_iter()
-        .filter(|key| key.starts_with("answer:inbox:"))
+        .filter(|key| key.starts_with("answer:decisions:"))
         .collect();
-    assert_eq!(inbox_answers.len(), 1, "{:?}", dom.visible());
-    assert_eq!(dom.value(&inbox_answers[0]), "SQLite");
+    assert_eq!(decisions_answers.len(), 1, "{:?}", dom.visible());
+    assert_eq!(dom.value(&decisions_answers[0]), "SQLite");
+}
+
+// Given: Decisions on a phone with an option of a question pressed
+// When: the edit sheet changes the answer, and then writes the option's words again
+// Then: the option is no longer lit, as the words are now the person's own
+#[test]
+fn a_sheet_edit_that_changes_a_picked_answer_unlights_the_option() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::NodeT;
+    dom::uninstall();
+    let dom = FakeDom::installed();
+    let _drafts = MemoryDrafts::installed();
+    let mut screen = web_screen_from(
+        PHONE,
+        WebShell::default().with_route(Route::Decisions),
+        |shared| {
+            let question = view::<QuestionView>(json!({
+                "id": "q-pick",
+                "requester": {"run": "run-4", "thread": "thr-4", "root_run": "run-4"},
+                "target": {"type": "user"},
+                "management_revision": "1", "routing_revision": "1", "blocking": true,
+                "group": {"id": "qgroup-pick", "title": "About pick", "index": 0, "size": 1},
+                "heading": "Question", "body": "Which one?", "options": ["Yes", "No"],
+                "revision": "1", "sequence": "1",
+                "raised_by": {"actor": "agent", "agent_run_id": "run-4", "surface": "none"},
+            }));
+            shared.cache.questions.clear();
+            shared
+                .cache
+                .questions
+                .insert(question.id.to_string(), question);
+        },
+    );
+    screen.settle();
+    screen.harness.run_steps(3);
+    super::open_other_decision(&mut screen, "About pick");
+    let lit = |screen: &Screen| {
+        screen
+            .harness
+            .query_all_by_role_and_label(Role::Button, "Yes")
+            .any(|node| node.accesskit_node().toggled() == Some(Toggled::True))
+    };
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "Yes")
+        .click();
+    screen.harness.run_steps(3);
+    assert!(lit(&screen));
+
+    // The field is the last button that reads the answer: before the first edit the option
+    // reads the same.
+    for (open, text) in [("Yes", "Yes, later"), ("Yes, later", "Yes")] {
+        screen
+            .harness
+            .query_all_by_role_and_label(Role::Button, open)
+            .last()
+            .expect("the answer field")
+            .click();
+        screen.harness.run_steps(3);
+        dom.set_value(crate::core_client::web_shell::sheet::FIELD_KEY, text);
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label("Done").click();
+        screen.settle();
+        screen.harness.run_steps(4);
+    }
+
+    assert_eq!(
+        screen
+            .harness
+            .query_all_by_role_and_label(Role::Button, "Yes")
+            .count(),
+        2,
+        "the option and the field"
+    );
+    assert!(!lit(&screen));
 }
 
 // Given: a message sent from the page's composer on a conversation whose run works

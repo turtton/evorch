@@ -7,7 +7,7 @@
 //! replies) and gets back what was pressed, for its owner to send.
 
 use egui::{Align, Layout, RichText, Role, Sense, Ui, WidgetInfo};
-use workbench_protocol::lane_attention::LaneReadyState;
+use workbench_protocol::lane_attention::{LaneAttentionKind, LaneReadyState};
 use workbench_protocol::lane_management::{
     HumanLaneCloseKind, LaneCloseRecordKind, LaneManagementPolicy, ManagedLanePolicy,
 };
@@ -314,6 +314,24 @@ pub const fn routing_short(policy: LaneManagementPolicy, delivery_bound: bool) -
 
 /// The accessible name of the ⓘ next to the routing line.
 pub const ABOUT_ROUTING: &str = "About lane routing";
+
+/// The tag of an attention item's cause.
+#[must_use]
+pub const fn attention_tag(kind: &LaneAttentionKind) -> LaneAttentionTag {
+    match kind {
+        LaneAttentionKind::QuestionPending { .. } => LaneAttentionTag::QuestionPending,
+        LaneAttentionKind::Blocked { .. } => LaneAttentionTag::Blocked,
+        LaneAttentionKind::Failed { .. } => LaneAttentionTag::Failed,
+        LaneAttentionKind::RestoreFailed { .. } => LaneAttentionTag::RestoreFailed,
+        LaneAttentionKind::ReadyUnclosed { .. } => LaneAttentionTag::ReadyUnclosed,
+        LaneAttentionKind::QuestionCapacityBlocked { .. } => {
+            LaneAttentionTag::QuestionCapacityBlocked
+        }
+        LaneAttentionKind::WakeSuppressed { .. } => LaneAttentionTag::WakeSuppressed,
+        LaneAttentionKind::StopPending { .. } => LaneAttentionTag::StopPending,
+        LaneAttentionKind::Stall { .. } => LaneAttentionTag::Stall,
+    }
+}
 
 /// Why a lane wants attention, in the words of the Notifications attention section.
 #[must_use]

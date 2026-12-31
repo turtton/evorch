@@ -105,9 +105,11 @@ pub struct ConversationPane {
     review_send_waiting: Option<review::WaitingSend>,
     /// The desktop's send between the pass that took it and the pass that queues it.
     pub(super) held: Option<HeldSend>,
-    /// The question groups shown here and in the Questions tab: drafts, the question in
-    /// front of each group and what was sent.
+    /// The question groups shown here and in Decisions: drafts, the question in front of
+    /// each group and what was sent.
     pub(super) questions: super::questions::QuestionsState,
+    /// What Decisions keeps of its own view.
+    pub(super) decisions: super::decisions::DecisionsState,
     pub(super) attachment_io: AttachmentIo,
     pub(super) attachment_imports: BTreeMap<String, (ProjectId, ThreadId)>,
     composer_role: ComposerRole,
@@ -158,6 +160,7 @@ impl Default for ConversationPane {
             review_send_waiting: None,
             held: None,
             questions: Default::default(),
+            decisions: Default::default(),
             attachment_io: AttachmentIo::default(),
             attachment_imports: BTreeMap::new(),
             composer_role: ComposerRole::Worker,
@@ -874,6 +877,7 @@ pub fn show(
                         details: true,
                         place: "conversation",
                         selected: Some((&project, &thread)),
+                        extras: None,
                     };
                     let room = questions::card::DockRoom {
                         height: if compact_lane { (room - TOUCH_TARGET).max(0.0) } else { room },
@@ -1680,8 +1684,8 @@ fn pending_approvals<'a>(cache: &'a Cache, thread: &ThreadId) -> Vec<&'a Approva
         .collect()
 }
 
-/// An approval card for the Web's Inbox, which lists the approvals of every conversation: the
-/// same card as the conversation's, with the same rule that Approve waits for the whole input.
+/// An approval card for Decisions, which lists the approvals of many conversations: the same
+/// card as the conversation's, with the same rule that Approve waits for the whole input.
 pub(in crate::core_client) fn inbox_approval(
     ui: &mut Ui,
     pane: &mut ConversationPane,

@@ -386,7 +386,7 @@ fn the_hide_button_keeps_off_the_tabs() {
     assert!(drawn(&screen, "Hide right panels"));
     {
         let dock = &mut screen.harness.state_mut().dock;
-        for tab in [CoreTab::Plan, CoreTab::Questions, CoreTab::Context] {
+        for tab in [CoreTab::Plan, CoreTab::Discord, CoreTab::Context] {
             shell::place_beside(dock, tab, CoreTab::Feature(FeatureId::Execution));
         }
     }
@@ -868,10 +868,10 @@ fn narrowing_the_window_does_not_fold_the_column() {
 
 const CROWD: [CoreTab; 5] = [
     CoreTab::Plan,
-    CoreTab::Questions,
+    CoreTab::Feature(FeatureId::Evaluation),
     CoreTab::Context,
     CoreTab::Discord,
-    CoreTab::Inbox,
+    CoreTab::Feature(FeatureId::Maintenance),
 ];
 
 /// The left column: its top leaf's rectangle, from what the dock drew last.
@@ -946,7 +946,7 @@ fn the_last_tabs_close_button_and_the_left_hide_button_do_not_overlap() {
     screen.harness.run_steps(4);
 
     let column = left_column(&screen);
-    let last_tab = screen.harness.get_by_label_contains("Inbox").rect();
+    let last_tab = screen.harness.get_by_label("Maintenance tab").rect();
     let close = screen
         .harness
         .get_all_by_label("Close tab")
@@ -980,10 +980,13 @@ fn the_last_tabs_close_button_and_the_left_hide_button_do_not_overlap() {
         .click();
     screen.harness.run_steps(4);
 
-    assert!(!is_open(&screen, CoreTab::Inbox), "the last tab is closed");
+    assert!(
+        !is_open(&screen, CoreTab::Feature(FeatureId::Maintenance)),
+        "the last tab is closed"
+    );
     for tab in [
         CoreTab::Projects,
-        CoreTab::Questions,
+        CoreTab::Feature(FeatureId::Evaluation),
         CoreTab::Plan,
         CoreTab::Context,
         CoreTab::Discord,
@@ -995,7 +998,7 @@ fn the_last_tabs_close_button_and_the_left_hide_button_do_not_overlap() {
         "the click closed the tab only"
     );
 
-    crowd_the_left_bar(&mut screen, &[CoreTab::Inbox]);
+    crowd_the_left_bar(&mut screen, &[CoreTab::Feature(FeatureId::Maintenance)]);
     screen.harness.run_steps(4);
     screen.harness.get_by_label("Hide left panels").click();
     screen.harness.run_steps(3);
@@ -1082,7 +1085,7 @@ fn the_left_hide_button_stays_when_the_leaf_is_split_and_the_upper_leaves_collap
     let [upper, lower] = screen.harness.state_mut().dock[projects.surface].split_below(
         projects.node,
         0.5,
-        vec![CoreTab::Inbox],
+        vec![CoreTab::Feature(FeatureId::Maintenance)],
     );
     let path = |node| egui_dock::NodePath::new(projects.surface, node);
     collapse_the_left_leaves(&mut screen, &[path(upper), path(lower)]);

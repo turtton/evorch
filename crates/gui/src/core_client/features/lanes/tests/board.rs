@@ -16,6 +16,7 @@ enum Read {
     Header(String),
     Attention(String, Option<String>),
     Tree(String, Option<String>),
+    Detail(String),
 }
 
 fn list(cursor: Option<&str>) -> Read {
@@ -65,6 +66,7 @@ fn read_of(action: &FeatureAction) -> Read {
         Query::Lanes(LanesQuery::ListLanes(q)) if !q.detached => {
             Read::List(q.lead_thread.as_str().into(), cursor(&q.page))
         }
+        Query::Lanes(LanesQuery::GetLane { lane_id }) => Read::Detail(lane_id.as_str().into()),
         Query::Lanes(LanesQuery::ListLeadAttention(q)) => Read::Attention(
             q.lead_thread.as_str().into(),
             q.after.as_ref().map(|c| c.as_str().to_owned()),
@@ -250,6 +252,7 @@ impl Rig {
                     None,
                 ),
                 Read::Tree(..) => tree_reply(vec![], 1, None),
+                Read::Detail(lane) => detail_reply(lane, 1, 1),
             };
             self.reply(*tag, reply);
         }
@@ -532,6 +535,7 @@ fn answer_as_lead(rig: &mut Rig, sent: &[(u64, Read)]) {
             Read::Header(_) => header_reply(6, 2, 4, 1),
             Read::Attention(..) => attention_reply(vec![group("x", 3, 1)], 0, None),
             Read::Tree(..) => tree_reply(vec![node("l1", None, 0, None)], 1, None),
+            Read::Detail(_) => unreachable!("no lane is held here"),
         };
         rig.reply(*tag, reply);
     }
@@ -1450,4 +1454,161 @@ fn a_lane_left_out_as_unreadable_leaves_the_board_and_stays_named() {
     let failing = rig.shown().tag(&list(None));
     rig.reply(failing, failed(ErrorCode::StorageUnavailable));
     assert_eq!(rig.verdict("x"), "unknown");
+}
+
+// ---- The lane details Decisions holds open ---------------------------------------------------
+
+/// The detail of `lane` at management revision `revision`, whose latest report is `seq`.
+fn detail_reply(lane: &str, revision: u64, seq: u64) -> FeatureReply {
+    query_reply(
+        json!({"type": "lanes", "payload": {"type": "lane", "payload": {
+        "summary": row(lane, revision),
+        "latest_report": {"seq": seq.to_string(), "status": "working", "summary": "s",
+            "needs_human": false, "management_revision": revision.to_string(),
+            "brief_revision": "1", "created_at": "1"},
+        "delivery": {"held": false, "pending_count": 0},
+        "attention": []}}}),
+    )
+}
+
+/// Decisions alone, over the lanes `rows`, its attention answered.
+fn decisions_loaded(rows: &[(&str, u64)]) -> Rig {
+    let mut rig = rig();
+    let sent = rig.pass(false, true);
+    assert_eq!(sent.reads(), [attention(None)]);
+    rig.answer(&sent, rows);
+    rig
+}
+
+impl Rig {
+    /// One pass in which Decisions is drawn and holds `lanes` open.
+    fn holding(&mut self, lanes: &[&str]) -> Sent {
+        let lanes: Vec<LaneId> = lanes.iter().map(|lane| lane_id(lane)).collect();
+        self.feature.hold_details(DetailHolder::Decisions, &lanes);
+        self.pass(false, true)
+    }
+
+    /// The report number of the detail held for `lane`, and whether it is doubted.
+    fn report(&self, lane: &str) -> Option<(Option<u64>, bool)> {
+        self.feature.detail(&lane_id(lane)).map(|held| {
+            let seq = held
+                .detail
+                .and_then(|detail| detail.latest_report.as_ref())
+                .map(|report| report.seq.0);
+            (seq, held.stale)
+        })
+    }
+}
+
+// Given: Decisions drawn alone over two lanes of the lead
+// When: nothing is expanded, then one item of lane a is, and it stays expanded while unanswered
+// Then: only the attention is read until the expansion, which reads that lane once
+#[test]
+fn a_lane_detail_is_read_only_while_decisions_holds_it_and_once_at_a_time() {
+    let mut rig = decisions_loaded(&[("a", 1), ("b", 1)]);
+    assert_eq!(rig.holding(&[]).reads(), []);
+    let sent = rig.holding(&["a"]);
+    assert_eq!(sent.reads(), [Read::Detail("a".into())]);
+    assert_eq!(rig.holding(&["a"]).reads(), []);
+    rig.reply(sent.0[0].0, detail_reply("a", 1, 1));
+    assert_eq!(rig.holding(&["a"]).reads(), []);
+    assert_eq!(rig.report("a"), Some((Some(1), false)));
+}
+
+// Given: a detail read in flight
+// When: the item is collapsed and the answer arrives afterwards
+// Then: nothing of it is kept, and expanding again reads anew
+#[test]
+fn a_collapsed_lane_keeps_nothing_of_a_late_answer() {
+    let mut rig = decisions_loaded(&[("a", 1)]);
+    let sent = rig.holding(&["a"]);
+    assert_eq!(rig.holding(&[]).reads(), []);
+    rig.reply(sent.0[0].0, detail_reply("a", 1, 1));
+    assert_eq!(rig.report("a"), None);
+    assert_eq!(rig.holding(&["a"]).reads(), [Read::Detail("a".into())]);
+}
+
+// Given: the detail of report 1 being read
+// When: the lane reports again at the same management revision before the answer arrives
+// Then: that answer is dropped, one read follows the fresh attention, and report 1 is never held
+#[test]
+fn a_report_that_changes_during_the_read_is_read_again_and_the_old_answer_dropped() {
+    let mut rig = decisions_loaded(&[("a", 1)]);
+    let first = rig.holding(&["a"]);
+    rig.event(lane_event(row("a", 1)));
+    rig.reply(first.0[0].0, detail_reply("a", 1, 1));
+    assert_eq!(rig.report("a"), Some((None, true)));
+    let sent = rig.holding(&["a"]);
+    assert_eq!(
+        sent.reads(),
+        [attention(None)],
+        "the group is stale until read"
+    );
+    rig.answer(&sent, &[("a", 1)]);
+    let second = rig.holding(&["a"]);
+    assert_eq!(second.reads(), [Read::Detail("a".into())]);
+    rig.reply(second.0[0].0, detail_reply("a", 1, 2));
+    assert_eq!(rig.report("a"), Some((Some(2), false)));
+    assert_eq!(rig.holding(&["a"]).reads(), []);
+}
+
+// Given: a detail read in flight
+// When: the lane moves to another management revision
+// Then: the answer is not applied
+#[test]
+fn a_relation_change_voids_the_detail_read() {
+    let mut rig = decisions_loaded(&[("a", 1)]);
+    let sent = rig.holding(&["a"]);
+    rig.event(lane_event(row("a", 2)));
+    rig.reply(sent.0[0].0, detail_reply("a", 1, 1));
+    assert_eq!(rig.report("a"), Some((None, true)));
+}
+
+// Given: a held detail, read
+// When: the tick passes while Decisions is drawn, then while it is not
+// Then: it is read again only while drawn
+#[test]
+fn a_held_detail_is_read_on_the_tick_only_while_drawn() {
+    let mut rig = decisions_loaded(&[("a", 1)]);
+    let sent = rig.holding(&["a"]);
+    rig.reply(sent.0[0].0, detail_reply("a", 1, 1));
+    rig.advance(BOARD_TICK);
+    let sent = rig.holding(&["a"]);
+    assert!(
+        sent.reads().contains(&Read::Detail("a".into())),
+        "{:?}",
+        sent.0
+    );
+    rig.answer(&sent, &[("a", 1)]);
+    rig.advance(BOARD_TICK);
+    assert!(
+        !rig.pass(false, false)
+            .reads()
+            .contains(&Read::Detail("a".into()))
+    );
+}
+
+// Given: a first attention page with no lane, then a reset, then another lead
+// When: each is asked whether its attention was listed
+// Then: it is only after the first page of the current lead
+#[test]
+fn attention_counts_as_listed_only_from_the_first_page_of_the_lead() {
+    let listed = |rig: &Rig| {
+        rig.feature
+            .attention(&thread_id("lead"))
+            .is_some_and(|attention| attention.listed)
+    };
+    let mut rig = rig();
+    let sent = rig.pass(false, true);
+    assert!(!listed(&rig));
+    rig.answer(&sent, &[]);
+    assert!(listed(&rig));
+    rig.feature.reset();
+    assert!(!listed(&rig));
+    let sent = rig.pass(false, true);
+    rig.answer(&sent, &[]);
+    assert!(listed(&rig));
+    rig.selection.thread = Some(thread_id("other"));
+    rig.pass(false, true);
+    assert!(!listed(&rig));
 }

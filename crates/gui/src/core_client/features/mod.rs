@@ -1879,6 +1879,14 @@ impl<'a> DockPass<'a> {
             .is_some_and(|workspace| workspace.project_hidden(project))
     }
 
+    /// The lanes feature while it is available, to declare what is shown of it.
+    pub fn lanes_mut(&mut self) -> Option<&mut lanes::LanesFeature> {
+        if !self.is_available(FeatureId::Lanes) {
+            return None;
+        }
+        self.features.iter_mut().find_map(|f| f.as_lanes_mut())
+    }
+
     pub fn execution_mut(&mut self) -> Option<&mut execution::ExecutionFeature> {
         if !self.is_available(FeatureId::Execution) {
             return None;

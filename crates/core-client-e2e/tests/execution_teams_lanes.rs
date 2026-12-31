@@ -13,8 +13,12 @@ use event_bus::{AgentRunPhase, EventKind, EventReceiver, LifecycleEvent};
 use gui::core_client::{
     CoreClientScreen, Shared,
     connection::{Action, serve},
-    features::{FeatureAction, FeatureRequest, FeatureView, Selection},
+    features::{
+        Feature, FeatureAction, FeatureError, FeatureId, FeatureReply, FeatureRequest, FeatureView,
+        Selection,
+    },
 };
+use workbench_client::{UnixTransport, WorkbenchClient};
 use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost, TestSeams};
 use workbench_protocol::commands::{
     Command, ComposerRole, ContinueChat, ObservedStop, SendChat, StopChat, ThreadTarget,
@@ -76,7 +80,7 @@ impl runtime::AgentModel for HeldModel {
         }
         let script = self.6.lock().unwrap().clone();
         if let Some(script) = script
-            && let Some(response) = script.respond(&invocation.run_id, messages)
+            && let Some(response) = script.respond(&invocation.run_id, messages).await
         {
             return Ok(response);
         }
@@ -321,6 +325,8 @@ impl runtime::SandboxFactory for Unisolated {
     }
 }
 
+#[path = "execution_teams_lanes/decisions.rs"]
+mod decisions;
 #[path = "execution_teams_lanes/lane_move.rs"]
 mod lane_move;
 #[path = "execution_teams_lanes/lead_board.rs"]
@@ -814,6 +820,20 @@ struct Desktop {
     data_reads: usize,
     /// The page's own queue, to fill it.
     outbox: Option<tokio::sync::mpsc::Sender<Action>>,
+    /// Whether a decision on an approval the page sends reaches the actor.
+    forward_approvals: bool,
+    /// The lane of each detail read the features asked for.
+    lane_reads: Vec<String>,
+    /// One lane detail read that is answered only when the test releases it.
+    held_reply: Option<HeldReply>,
+}
+
+/// A lane's next detail read, taken off the queue and answered over a connection of the test's
+/// own, so that the screen gets the answer only when the test hands it over.
+struct HeldReply {
+    lane: String,
+    client: WorkbenchClient,
+    answer: Option<(u64, FeatureReply)>,
 }
 
 /// How a whole page is opened.
@@ -887,6 +907,9 @@ impl Desktop {
             forward_answers: false,
             data_reads: 0,
             outbox: Some(outbox),
+            forward_approvals: false,
+            lane_reads: Vec::new(),
+            held_reply: None,
         }
     }
 
@@ -949,6 +972,9 @@ impl Desktop {
             forward_answers: false,
             data_reads: 0,
             outbox: None,
+            forward_approvals: false,
+            lane_reads: Vec::new(),
+            held_reply: None,
         }
     }
 
@@ -1015,6 +1041,13 @@ impl Desktop {
                         self.commands.push("answer");
                         self.actions.send(action).await.unwrap();
                     }
+                    Action::Command {
+                        command: Command::Approvals(_),
+                        ..
+                    } if self.forward_approvals => {
+                        self.commands.push("decide");
+                        self.actions.send(action).await.unwrap();
+                    }
                     Action::Command { .. } => self.commands.push("other"),
                     Action::Data(_) => {
                         self.data_reads += 1;
@@ -1024,12 +1057,67 @@ impl Desktop {
                         if let FeatureRequest::Command(command) = &feature.request {
                             self.sent.push(command_name(command));
                         }
+                        if let FeatureRequest::Query(query @ Query::Lanes(LanesQuery::GetLane { lane_id })) =
+                            &feature.request
+                        {
+                            self.lane_reads.push(lane_id.to_string());
+                            if let Some(held) = self.held_reply.as_mut()
+                                && held.lane == lane_id.as_str()
+                                && held.answer.is_none()
+                            {
+                                self.shared
+                                    .lock()
+                                    .unwrap()
+                                    .features
+                                    .lanes_mut()
+                                    .expect("the lanes feature")
+                                    .query_sending(feature.tag);
+                                let reply = held.client.query(query.clone()).await;
+                                held.answer = Some((
+                                    feature.tag,
+                                    FeatureReply::Query(
+                                        reply.map_err(|error| FeatureError::new(error.to_string())),
+                                    ),
+                                ));
+                                continue;
+                            }
+                        }
                         self.actions.send(action).await.unwrap();
                     }
                     _ => self.actions.send(action).await.unwrap(),
                 }
             }
         }
+    }
+
+    /// Holds back the answer of the next detail read of `lane`.
+    async fn hold_reply(&mut self, lane: &str, socket: &std::path::Path) {
+        let client = WorkbenchClient::connect(
+            UnixTransport::connect(socket).await.unwrap(),
+            gui::core_client::client_config(),
+        )
+        .await
+        .unwrap();
+        self.held_reply = Some(HeldReply {
+            lane: lane.to_owned(),
+            client,
+            answer: None,
+        });
+    }
+
+    /// Hands the held answer to the screen.
+    async fn release_reply(&mut self) {
+        let (tag, reply) = self
+            .held_reply
+            .take()
+            .and_then(|held| held.answer)
+            .expect("a read was held");
+        self.shared
+            .lock()
+            .unwrap()
+            .features
+            .reply(FeatureId::Lanes, tag, reply);
+        self.flush().await;
     }
 
     fn shows(&self, label: &str) -> bool {
@@ -1180,6 +1268,25 @@ impl Desktop {
                 .center()
         })
         .await;
+    }
+
+    /// The row of the Lanes tab titled `label`. Decisions, the dock's right column, may name the
+    /// same lane once its attention is read.
+    fn lane_row(&self, label: &str) -> Option<egui::Rect> {
+        let decisions = self
+            .harness
+            .query_by_label("Decisions tab")
+            .map_or(f32::INFINITY, |tab| tab.rect().left() - 30.0);
+        self.harness
+            .query_all_by_label(label)
+            .map(|node| node.rect())
+            .find(|rect| rect.left() < decisions)
+    }
+
+    async fn click_lane(&mut self, label: &str) {
+        self.drawn(|d| d.lane_row(label).is_some()).await;
+        self.press(|d| d.lane_row(label).expect("the lane's row").center())
+            .await;
     }
 
     async fn click_button(&mut self, label: &str) {
@@ -1662,7 +1769,7 @@ async fn lane_operations_on_the_screen_reach_the_ledger_and_survive_a_thread_swi
 
     // The operator stops the lead: the open lane shows its notices held, and the refusal of a
     // resume while the stop stands comes back to the screen. Continuing frees them.
-    desktop.click(OBJECTIVE).await;
+    desktop.click_lane(OBJECTIVE).await;
     desktop.until(|d| d.shows_part("Questions → ")).await;
     world
         .boot
@@ -2066,7 +2173,7 @@ async fn pending_lane_attention_read_and_shown_leaves_the_provider_input_and_sav
     desktop.until(|d| d.shows(OBJECTIVE)).await;
     // The lead is stopped, so a report is held and the roots stay idle (a static fixture: no
     // delivery is scheduled that could add a request of its own).
-    desktop.click(OBJECTIVE).await;
+    desktop.click_lane(OBJECTIVE).await;
     desktop.until(|d| d.shows_part("Questions → ")).await;
     world
         .boot
@@ -2147,14 +2254,14 @@ async fn pending_lane_attention_read_and_shown_leaves_the_provider_input_and_sav
         .await;
     desktop.select(LEAD);
     desktop.until(|d| d.shows(OBJECTIVE)).await;
-    desktop.click(OBJECTIVE).await;
+    desktop.click_lane(OBJECTIVE).await;
     desktop
         .until(|d| d.shows_part("Ready (awaiting close)"))
         .await;
     let mut second = world.restarted_desktop().await;
     second.select(LEAD);
     second.until(|d| d.shows(OBJECTIVE)).await;
-    second.click(OBJECTIVE).await;
+    second.click_lane(OBJECTIVE).await;
     second
         .until(|d| d.shows_part("Ready (awaiting close)"))
         .await;

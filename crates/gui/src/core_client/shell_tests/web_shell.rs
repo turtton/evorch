@@ -9,7 +9,7 @@ use workbench_protocol::{
 
 use super::*;
 use crate::core_client::persistence::{
-    ClientStateStore, Layout, SavedNode, SavedState, SavedTab, SplitDirection,
+    ClientStateStore, Layout, SavedCollapsed, SavedNode, SavedState, SavedTab, SplitDirection,
 };
 use crate::core_client::web_shell::{Route, WebShell, allow, sheet::Outcome};
 
@@ -148,7 +148,7 @@ fn commands(sent: &[Action]) -> Vec<&Command> {
 
 // Given: a Web window wide enough for the dock, with nothing saved
 // Then: the dock is the desktop's without the Terminal, the Diff, the Browser and the problem
-//       report, with the Inbox first below the projects, and the conversation keeps the height
+//       report, with Decisions first on the right, and the conversation keeps the height
 #[test]
 fn the_web_dock_starts_without_the_panes_the_web_does_not_offer() {
     let mut screen = web_screen(DESKTOP, WebShell::default());
@@ -160,7 +160,6 @@ fn the_web_dock_starts_without_the_panes_the_web_does_not_offer() {
     assert_eq!(
         bottom_left,
         [
-            CoreTab::Inbox,
             CoreTab::Notifications,
             CoreTab::Feature(FeatureId::Lanes),
             CoreTab::Feature(FeatureId::Memory),
@@ -170,6 +169,7 @@ fn the_web_dock_starts_without_the_panes_the_web_does_not_offer() {
     assert_eq!(
         right_top,
         [
+            CoreTab::Decisions,
             CoreTab::Feature(FeatureId::Execution),
             CoreTab::ShellJobs,
             CoreTab::WorkingNote,
@@ -183,7 +183,7 @@ fn the_web_dock_starts_without_the_panes_the_web_does_not_offer() {
         ]
     );
     let harness = &screen.harness;
-    harness.get_by_label("Inbox tab");
+    harness.get_by_label("Decisions tab");
     for gone in ["Terminal tab", "Diff tab", "View tab", "Problems tab"] {
         assert!(harness.query_by_label(gone).is_none(), "{gone}");
     }
@@ -194,8 +194,8 @@ fn the_web_dock_starts_without_the_panes_the_web_does_not_offer() {
             .harness
             .state()
             .dock
-            .find_tab(&CoreTab::Inbox)
-            .is_none()
+            .find_tab(&CoreTab::Decisions)
+            .is_some()
     );
     assert!(
         native
@@ -240,7 +240,7 @@ fn a_saved_layout_cannot_open_a_pane_the_web_does_not_offer() {
                 fraction: 0.5,
                 first: Box::new(tabs(vec![
                     SavedTab::Conversation,
-                    SavedTab::Questions,
+                    SavedTab::Decisions,
                     feature(FeatureId::Browser),
                     SavedTab::Discord,
                 ])),
@@ -297,6 +297,81 @@ fn a_saved_layout_cannot_open_a_pane_the_web_does_not_offer() {
     assert!(every_tab(&native).contains(&CoreTab::Terminal));
 }
 
+// Given: a saved layout without Decisions whose right column is folded
+// When: the Web opens it on the Inbox's old address and on Decisions' own, then resets the layout
+// Then: there is one Decisions tab each time, and it is in front and drawn
+#[test]
+fn a_folded_layout_opens_decisions_once_from_both_addresses() {
+    use crate::core_client::side_panes::Side;
+    for hash in ["#/inbox", "#/decisions"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClientStateStore::in_config_dir(dir.path());
+        let leaf = |tabs: Vec<SavedTab>| SavedNode::Tabs {
+            tabs,
+            active: 0,
+            collapsed: false,
+        };
+        store
+            .save(&SavedState {
+                layout: Some(Layout {
+                    main: leaf(vec![SavedTab::Conversation]),
+                    windows: vec![],
+                    collapsed: vec![SavedCollapsed {
+                        side: Side::Right,
+                        fraction: 0.3,
+                        root: leaf(vec![SavedTab::Feature {
+                            feature: FeatureId::Execution,
+                        }]),
+                    }],
+                }),
+                ..SavedState::default()
+            })
+            .unwrap();
+        let (tx, actions) = tokio::sync::mpsc::channel(256);
+        let shared = Arc::new(Mutex::new(populated()));
+        let screen = CoreClientScreen::new(shared.clone(), tx, None, None)
+            .with_local_panes(local())
+            .with_web_shell(WebShell::default())
+            .with_state_store(store);
+        let mut web = build(DESKTOP, screen, shared, actions);
+        web.settle();
+        web.harness
+            .state_mut()
+            .web_shell_mut()
+            .unwrap()
+            .apply_hash(hash);
+        web.settle();
+        web.harness.run_steps(4);
+        let decisions = |screen: &Screen| {
+            every_tab(screen)
+                .iter()
+                .filter(|tab| **tab == CoreTab::Decisions)
+                .count()
+        };
+        assert_eq!(decisions(&web), 1, "{hash}");
+        web.harness.get_by_label("Needs your decision");
+
+        web.harness.get_by_label("⚙").click();
+        web.harness.run_steps(3);
+        web.harness.get_by_label("Reset layout").click();
+        web.settle();
+        web.harness.run_steps(4);
+        assert_eq!(decisions(&web), 1, "{hash} after a reset");
+        web.harness.get_by_label("Needs your decision");
+    }
+}
+
+/// Unfolds the other conversations in Decisions and opens the row titled `title` there.
+pub(super) fn open_other_decision(screen: &mut Screen, title: &str) {
+    screen
+        .harness
+        .get_by_label_contains("Other conversations · ")
+        .click();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label(title).click();
+    screen.harness.run_steps(3);
+}
+
 fn visible_labels(screen: &Screen, labels: &[&str]) -> Vec<String> {
     labels
         .iter()
@@ -309,7 +384,7 @@ fn visible_labels(screen: &Screen, labels: &[&str]) -> Vec<String> {
 // Then: Model Settings, Features, MCP servers, the Config file, the core's restart and update,
 //       Maintenance, Evaluations, the settings assistant and the problem report are in neither,
 //       and Appearance, Usage, the agent context and Reset layout are; the Panels menu lists the
-//       Inbox and the offered areas, never the Diff or the Terminal
+//       Decisions pane and the offered areas, never the Diff or the Terminal
 #[test]
 fn the_menus_list_only_what_the_web_offers() {
     let mut screen = web_screen(DESKTOP, WebShell::default());
@@ -345,7 +420,7 @@ fn the_menus_list_only_what_the_web_offers() {
         &[
             "Projects",
             "Conversation",
-            "Inbox",
+            "Decisions",
             "Notifications",
             "Plan",
             "Shell jobs",
@@ -359,7 +434,7 @@ fn the_menus_list_only_what_the_web_offers() {
             "Maintenance",
         ],
     );
-    assert!(panels.contains(&"Inbox".to_owned()), "{panels:?}");
+    assert!(panels.contains(&"Decisions".to_owned()), "{panels:?}");
     for gone in [
         "Diff",
         "Terminal",
@@ -570,14 +645,15 @@ fn the_web_offers_reload_on_a_changed_core_even_after_it_connects() {
     }
 }
 
-// Given: the Inbox with two tool approvals and a question waiting in different threads
-// When: Reject is pressed once, and Approve once after the whole input was read
+// Given: Decisions with two tool approvals and a question waiting in different threads
+// When: their rows are opened, then Reject is pressed once, and Approve once after the whole input
+//       was read
 // Then: each sends its decision at that one press, as the desktop does, with no second step
 #[test]
-fn the_inbox_decides_an_approval_with_one_press() {
+fn decisions_decides_an_approval_with_one_press() {
     let mut screen = web_screen_from(
         PHONE,
-        WebShell::default().with_route(Route::Inbox),
+        WebShell::default().with_route(Route::Decisions),
         |shared| {
             shared
                 .cache
@@ -587,9 +663,22 @@ fn the_inbox_decides_an_approval_with_one_press() {
     );
     screen.settle();
     screen.harness.run_steps(3);
-    screen.harness.get_by_label("Questions · 1");
-    screen.harness.get_by_label("Approvals · 2");
-    screen.capture("web-phone-inbox");
+    screen
+        .harness
+        .get_by_label("Other conversations · 3")
+        .click();
+    screen.harness.run_steps(3);
+    // From the lower row, so that opening it does not move the other.
+    for index in [1, 0] {
+        screen
+            .harness
+            .get_all_by_role_and_label(egui::accesskit::Role::Button, "shell")
+            .nth(index)
+            .expect("an approval row")
+            .click();
+        screen.harness.run_steps(3);
+    }
+    screen.capture("web-phone-decisions");
 
     let decide = |sent: &[Action]| -> Vec<ApprovalDecision> {
         commands(sent)
@@ -615,20 +704,22 @@ fn the_inbox_decides_an_approval_with_one_press() {
 }
 
 // Given: the Web's dock with the footer
-// Then: its Inbox button counts what waits, and opens the Inbox pane in front
+// Then: its Decisions button counts what waits, and opens the Decisions pane in front
 #[test]
-fn the_footer_inbox_button_opens_the_inbox_pane() {
+fn the_footer_decisions_button_opens_the_decisions_pane() {
     let mut screen = web_screen(DESKTOP, WebShell::default());
     screen.settle();
     screen.harness.run_steps(3);
-    screen.harness.get_by_label_contains("Inbox 3").click();
+    screen.harness.get_by_label_contains("Decisions 3").click();
     screen.settle();
     let dock = &screen.harness.state().dock;
-    let path = dock.find_tab(&CoreTab::Inbox).expect("the Inbox pane");
+    let path = dock
+        .find_tab(&CoreTab::Decisions)
+        .expect("the Decisions pane");
     let leaf = dock.leaf(path.node_path()).unwrap();
-    assert_eq!(leaf.tabs[leaf.active.0], CoreTab::Inbox);
-    screen.harness.get_by_label("Questions · 1");
-    screen.capture("web-dock-inbox");
+    assert_eq!(leaf.tabs[leaf.active.0], CoreTab::Decisions);
+    screen.harness.get_by_label("Other conversations · 3");
+    screen.capture("web-dock-decisions");
 }
 
 // Given: the same conversation on the desktop and on the Web
@@ -698,7 +789,7 @@ fn the_edit_sheet_returns_the_text_only_on_done() {
 }
 
 // Given: a Web window and its layout saved to a store
-// Then: the saved file holds the Inbox pane of the dock and the selection, and a new Web window
+// Then: the saved file holds the Decisions pane of the dock and the selection, and a new Web window
 //       restores both
 #[test]
 fn the_web_layout_and_selection_are_saved_and_restored() {
@@ -721,7 +812,7 @@ fn the_web_layout_and_selection_are_saved_and_restored() {
     let saved = store.load().expect("the layout was saved");
     let layout = saved.layout.expect("a layout");
     let json = serde_json::to_string(&layout).unwrap();
-    assert!(json.contains("\"inbox\""), "{json}");
+    assert!(json.contains("\"decisions\""), "{json}");
     assert!(
         !json.contains("terminal") && !json.contains("diff"),
         "{json}"
@@ -741,7 +832,7 @@ fn the_web_layout_and_selection_are_saved_and_restored() {
         .with_state_store(store);
     let mut second = build(DESKTOP, screen, shared, actions);
     second.settle();
-    assert!(every_tab(&second).contains(&CoreTab::Inbox));
+    assert!(every_tab(&second).contains(&CoreTab::Decisions));
     assert_eq!(
         second
             .harness
@@ -1104,16 +1195,17 @@ mod touch {
     }
 }
 
-// Given: a question waiting in the Inbox of a one-column screen, answered by free text
+// Given: a question waiting in Decisions on a one-column screen, answered by free text
 // When: its answer field is tapped, a text typed in the sheet, and Done pressed; then once more
 //       with Cancel
 // Then: the field stands on the page as a button (egui's text edit takes no focus in a browser
 //       tab), the sheet opens over it, Done writes the text back, and Cancel leaves it
 #[test]
 fn a_free_text_answer_is_written_through_the_edit_sheet() {
-    let mut screen = web_screen(PHONE, WebShell::default().with_route(Route::Inbox));
+    let mut screen = web_screen(PHONE, WebShell::default().with_route(Route::Decisions));
     screen.settle();
     screen.harness.run_steps(3);
+    open_other_decision(&mut screen, "Login redirect");
     let hint = "Type an answer (free text or pick an option)";
     assert_eq!(
         screen
@@ -1395,7 +1487,6 @@ fn a_short_card_cuts_the_line_of_where_its_question_comes_from() {
     screen.capture("question-card-web-short");
     assert!(origin(&screen).height() <= row, "{:?}", origin(&screen));
 
-    // Details reads the whole line in place: the Web has no Questions tab to open.
     let whole = |screen: &Screen| {
         screen
             .harness
@@ -1416,12 +1507,22 @@ fn a_short_card_cuts_the_line_of_where_its_question_comes_from() {
     };
     assert!(!whole(&screen), "the whole line is shown before Details");
     screen.harness.get_by_label("Details").click();
-    screen.harness.run_steps(4);
+    screen.harness.run_steps(6);
+    // Details opens Decisions at the question, whose card does not cut the line.
+    assert_eq!(
+        screen.harness.state_mut().web_shell_mut().unwrap().route(),
+        &Route::Decisions
+    );
     screen.capture("question-card-web-short-details");
-    assert!(whole(&screen), "Details did not show the whole line");
-    screen.harness.key_press(egui::Key::Escape);
-    screen.harness.run_steps(4);
-    assert!(!whole(&screen), "the whole line stayed after closing");
+    assert!(whole(&screen), "Decisions did not show the whole line");
+    screen
+        .harness
+        .state_mut()
+        .web_shell_mut()
+        .unwrap()
+        .go(Route::Conversation(ThreadId::new("thr-1").unwrap()));
+    screen.settle();
+    screen.harness.run_steps(6);
 
     // The question is still answered from the same card.
     screen.harness.get_by_label("/home").scroll_to_me();
@@ -2389,7 +2490,7 @@ mod review_round_one {
         screen.settle();
         screen.harness.run_steps(4);
         assert_eq!(screen.harness.state_mut().take_web_hash(), None);
-        assert_eq!(web(&mut screen).route(), &Route::Inbox);
+        assert_eq!(web(&mut screen).route(), &Route::Decisions);
 
         screen.harness.state_mut().selected = Some(ThreadId::new("thr-2").unwrap());
         screen.harness.run_steps(4);
@@ -3184,9 +3285,12 @@ mod rows_by_identity {
         let wide = egui::vec2(1200.0, 800.0);
         let narrow = egui::vec2(700.0, 800.0);
         let mut screen = selected(wide, WebShell::default());
+        // The sidebar's row is the first; Decisions names the thread again under its approval.
         screen
             .harness
-            .get_by_label("Fix login redirect")
+            .get_all_by_label("Fix login redirect")
+            .next()
+            .expect("the sidebar's row")
             .click_secondary();
         screen.harness.run();
         screen.settle();
@@ -3457,6 +3561,7 @@ mod link_pr {
         screen.capture("web-phone-link-pr-filled");
     }
 }
+mod decisions_points;
 mod input;
 mod live;
 
@@ -3641,15 +3746,15 @@ fn the_phone_says_why_a_stop_was_refused_until_it_is_dismissed() {
     assert!(screen.harness.query_by_label("Dismiss").is_none());
 }
 
-// Given: a phone on the Inbox, which keeps the thread selected on an earlier screen, whose run works
+// Given: a phone on Decisions, which keeps the thread selected on an earlier screen, whose run works
 // When: the top bar's More list is opened
 // Then: it has no Stop run: the thread is not on the screen
 #[test]
-fn the_inboxs_more_list_does_not_stop_the_thread_kept_from_before() {
+fn the_decisions_more_list_does_not_stop_the_thread_kept_from_before() {
     let dom = crate::core_client::web_shell::dom::fake::FakeDom::installed();
     let mut screen = web_screen_from(
         PHONE,
-        WebShell::default().with_route(Route::Inbox),
+        WebShell::default().with_route(Route::Decisions),
         |shared| {
             shared.cache.runs.get_mut("run-1").unwrap().phase = RunPhase::Running;
         },

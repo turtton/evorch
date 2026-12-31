@@ -5,20 +5,24 @@
 
 use egui::{Align2, Color32, FontId, Label, Sense, Ui, vec2};
 use workbench_protocol::{
-    RefResolution, RefUnavailableReason, ReportRefView,
+    PullRequestCardView, QuestionRefClaim, QuestionRefOrigin, QuestionRefView, RefResolution,
+    RefUnavailableReason, ReportRefView,
     ids::{ProjectId, ThreadId},
     namespaces::{
         artifacts::{ArtifactMetadata, ArtifactRef},
         browser::data::MediaType,
+        execution::plan::PlanTaskStatus,
         lanes::LaneReportRefView,
         pull_requests::{ChecksVerdict, PullRequestRef},
     },
+    wire::UnixMillis,
 };
 
 use super::cache::Cache;
 use super::card_snapshots::CardView;
 use super::shell::Effect;
 use super::transcript::artifacts::{OpenArtifact, paint_contained};
+use crate::panes::lane_widgets::status_label;
 use crate::panes::pull_request_widgets::{diff_totals_label, review_word, state_word};
 use crate::theme::icons;
 use crate::theme::text::muted;
@@ -65,36 +69,7 @@ pub(super) fn report_refs(
             Some(RefResolution::Artifact { metadata }) => {
                 artifact(ui, cache, metadata, selected, out);
             }
-            Some(RefResolution::PullRequest { card }) => {
-                let name = icons::with_icon(
-                    icons::GIT_PULL_REQUEST,
-                    format!(
-                        "{} · {}",
-                        pull_request_name(&card.pull_request),
-                        card.title.as_deref().unwrap_or("untitled")
-                    ),
-                );
-                ui.add(Label::new(name).wrap());
-                let mut facts = vec![card.state.map_or("not fetched yet", state_word).to_owned()];
-                if let Some(review) = card.review {
-                    facts.push(format!("Review: {}", review_word(review)));
-                }
-                if let Some(checks) = card.checks {
-                    facts.push(format!("CI {}", checks_word(checks)));
-                }
-                match (&card.head_branch, &card.base_branch) {
-                    (Some(head), Some(base)) => facts.push(format!("{head} → {base}")),
-                    (Some(branch), None) | (None, Some(branch)) => facts.push(branch.clone()),
-                    (None, None) => {}
-                }
-                if card.fetch_failed {
-                    facts.push("last fetch failed".to_owned());
-                }
-                ui.add(Label::new(muted(facts.join(" · "))).wrap());
-                if let Some(totals) = &card.diff_totals {
-                    diff_totals_label(ui, totals);
-                }
-            }
+            Some(RefResolution::PullRequest { card }) => pull_request(ui, card),
             // A report reference never resolves to these; the wire refuses it.
             Some(
                 RefResolution::LaneReport { .. }
@@ -120,6 +95,182 @@ pub(super) fn report_refs(
     if unreadable > 0 {
         let line = format!("{unreadable} reference(s) unreadable");
         ui.add(Label::new(muted(line)).wrap());
+    }
+}
+
+fn pull_request(ui: &mut Ui, card: &PullRequestCardView) {
+    let name = icons::with_icon(
+        icons::GIT_PULL_REQUEST,
+        format!(
+            "{} · {}",
+            pull_request_name(&card.pull_request),
+            card.title.as_deref().unwrap_or("untitled")
+        ),
+    );
+    ui.add(Label::new(name).wrap());
+    let mut facts = vec![card.state.map_or("not fetched yet", state_word).to_owned()];
+    if let Some(review) = card.review {
+        facts.push(format!("Review: {}", review_word(review)));
+    }
+    if let Some(checks) = card.checks {
+        facts.push(format!("CI {}", checks_word(checks)));
+    }
+    match (&card.head_branch, &card.base_branch) {
+        (Some(head), Some(base)) => facts.push(format!("{head} → {base}")),
+        (Some(branch), None) | (None, Some(branch)) => facts.push(branch.clone()),
+        (None, None) => {}
+    }
+    if card.fetch_failed {
+        facts.push("last fetch failed".to_owned());
+    }
+    ui.add(Label::new(muted(facts.join(" · "))).wrap());
+    if let Some(totals) = &card.diff_totals {
+        diff_totals_label(ui, totals);
+    }
+}
+
+/// Ref cards sit side by side from this width.
+const TWO_COLUMNS: f32 = 640.0;
+
+/// What a question group refers to, one card a reference. `who` names the asker ("the lead"
+/// or "this lane") for a reference that also woke it; `selected` is as for [`report_refs`].
+pub(super) fn question_refs(
+    ui: &mut Ui,
+    cache: &Cache,
+    refs: &[&QuestionRefView],
+    unreadable: u32,
+    who: &str,
+    selected: Option<(&ProjectId, &ThreadId)>,
+    out: &mut Vec<CardCandidate>,
+) {
+    let columns = if ui.available_width() >= TWO_COLUMNS {
+        2
+    } else {
+        1
+    };
+    for (row, items) in refs.chunks(columns).enumerate() {
+        ui.columns(columns, |cells| {
+            for (column, item) in items.iter().enumerate() {
+                let ui = &mut cells[column];
+                ui.push_id(("question-ref", row, column), |ui| {
+                    question_ref(ui, cache, item, selected, out);
+                    if item.origin == QuestionRefOrigin::LeadAndWake {
+                        let mark = format!("also woke {who}");
+                        ui.add(Label::new(muted(icons::with_icon(icons::LIGHTNING, mark))).wrap());
+                    }
+                });
+            }
+        });
+    }
+    if unreadable > 0 {
+        let line = format!("{unreadable} refs could not be read");
+        ui.add(Label::new(muted(line)).wrap());
+    }
+}
+
+fn question_ref(
+    ui: &mut Ui,
+    cache: &Cache,
+    item: &QuestionRefView,
+    selected: Option<(&ProjectId, &ThreadId)>,
+    out: &mut Vec<CardCandidate>,
+) {
+    match &item.resolution {
+        RefResolution::Artifact { metadata } => artifact(ui, cache, metadata, selected, out),
+        RefResolution::PullRequest { card } => pull_request(ui, card),
+        RefResolution::LaneReport {
+            lane_thread,
+            status,
+            summary,
+            created_at,
+        } => {
+            ui.add(Label::new(status_label(*status)).wrap());
+            let lane = lane_name(cache, lane_thread);
+            let seq = match &item.claim {
+                QuestionRefClaim::LaneReport { seq, .. } => format!(" #{}", seq.0),
+                _ => String::new(),
+            };
+            let line = format!("{lane}{seq} · {}", age(*created_at));
+            ui.add(Label::new(muted(line)).wrap());
+            ui.add(Label::new(summary.as_str()).wrap());
+        }
+        RefResolution::PlanTask { title, status } => {
+            let status = status.map_or("unknown", plan_word);
+            ui.add(Label::new(format!("Plan: {title} · {status}")).wrap());
+        }
+        RefResolution::Run { thread } => {
+            let role = run_role(cache, &item.claim);
+            let line = format!("{role} run in {}", lane_name(cache, thread));
+            ui.add(Label::new(line).wrap());
+        }
+        RefResolution::Reminder { due_at, summary } => {
+            let line = format!("Reminder due {}: {summary}", instant(*due_at));
+            ui.add(Label::new(line).wrap());
+        }
+        RefResolution::Unavailable { reason } => {
+            let kind = match item.claim {
+                QuestionRefClaim::LaneReport { .. } => "Lane report",
+                QuestionRefClaim::Artifact { .. } => "Artifact",
+                QuestionRefClaim::PullRequest { .. } => "Pull request",
+                QuestionRefClaim::PlanTask { .. } => "Plan task",
+                QuestionRefClaim::Run { .. } => "Run",
+                QuestionRefClaim::Reminder { .. } => "Reminder",
+            };
+            let line = format!("{kind} unavailable ({})", reason_word(*reason));
+            ui.add(Label::new(muted(line)).wrap());
+        }
+    }
+}
+
+/// The role of the run a claim names, when the run is cached.
+pub(super) fn run_role(cache: &Cache, claim: &QuestionRefClaim) -> String {
+    match claim {
+        QuestionRefClaim::Run { run } => cache.runs.get(run.as_str()).map_or_else(
+            || "run".to_owned(),
+            |run| crate::core_client::subagent_panes::scope::role_name(run.role).to_owned(),
+        ),
+        _ => "run".to_owned(),
+    }
+}
+
+/// The title of a thread, else its id.
+pub(super) fn lane_name(cache: &Cache, thread: &ThreadId) -> String {
+    cache
+        .threads
+        .get(thread.as_str())
+        .map_or_else(|| thread.to_string(), |summary| summary.title.clone())
+}
+
+/// How long ago `at` was.
+pub(super) fn age(at: UnixMillis) -> String {
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .unwrap_or_default();
+    crate::format::time_ago(now.saturating_sub(std::time::Duration::from_millis(at.get())))
+}
+
+/// `at` in the local zone.
+pub(super) fn instant(at: UnixMillis) -> String {
+    i64::try_from(at.get())
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map_or_else(
+            || "at an unknown time".to_owned(),
+            |at| {
+                at.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            },
+        )
+}
+
+fn plan_word(status: PlanTaskStatus) -> &'static str {
+    match status {
+        PlanTaskStatus::Pending => "pending",
+        PlanTaskStatus::InProgress => "in progress",
+        PlanTaskStatus::Completed => "completed",
+        PlanTaskStatus::Blocked => "blocked",
+        PlanTaskStatus::Interrupted => "interrupted",
     }
 }
 

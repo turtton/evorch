@@ -7,12 +7,12 @@ use workbench_protocol::ids::{ProjectId, ThreadId};
 use workbench_protocol::namespaces::QuestionsCommand;
 use workbench_protocol::views::{QuestionContextPlacement, QuestionContextReport};
 
-use super::{GroupState, MAX_ANSWER_BYTES, QuestionGroup, QuestionsState, valid_answer};
+use super::{Drawn, GroupState, MAX_ANSWER_BYTES, QuestionGroup, QuestionsState, valid_answer};
 use crate::core_client::cache::{Cache, QuestionContext};
 use crate::core_client::click_ops::{self, Kind};
 use crate::core_client::connection::Action;
 use crate::core_client::ref_chips::{CardCandidate, report_refs};
-use crate::core_client::shell::{CoreTab, Effect};
+use crate::core_client::shell::Effect;
 use crate::panes::transcript_widgets::request_card;
 use crate::theme::text::muted;
 use crate::theme::tokens::*;
@@ -22,16 +22,21 @@ use crate::theme::widgets::{ghost, hidden_text, pending_button};
 pub(in crate::core_client) struct CardView<'a> {
     pub cache: &'a Cache,
     pub connected: bool,
-    /// The conversation's card has a Details button that opens the Questions tab on this
-    /// group; the tab's own card has none.
+    /// The conversation's card has a Details button that opens Decisions on this group;
+    /// Decisions' own card has none.
     pub details: bool,
-    /// Where the card is drawn (`conversation`, `inbox`, `questions`): the page's element for its
+    /// Where the card is drawn (`conversation`, `decisions`): the page's element for its
     /// answer is named by it, since the same group may be drawn in two places at once. Unlike the
     /// place of the card in the layout, it is the same in one column and in the dock.
     pub place: &'static str,
     /// The conversation the window has selected, for what the reports' references offer.
     pub selected: Option<(&'a ProjectId, &'a ThreadId)>,
+    /// What Decisions adds between the question and its answer: what the asker attached, what
+    /// woke it and its plan.
+    pub extras: Option<&'a Extras<'a>>,
 }
+
+pub(in crate::core_client) type Extras<'a> = dyn Fn(&mut Ui, &mut Vec<Effect>) + 'a;
 
 /// How tall a card may be.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -99,9 +104,7 @@ pub(in crate::core_client) fn group_card(
     effects: &mut Vec<Effect>,
 ) -> f32 {
     let mut frame = 0.0;
-    if !crate::core_client::reads_held(ui.ctx()) {
-        state.want_context(view.cache, group, effects);
-    }
+    let top = ui.cursor().top();
     let gid = group.id.as_str().to_owned();
     let size = group.members.len();
     let active = state.active.get(&gid).copied().unwrap_or(0).min(size - 1);
@@ -128,8 +131,7 @@ pub(in crate::core_client) fn group_card(
                 });
                 // A card of fixed height cuts the line of where it comes from to one row when
                 // its wrapped rows would leave the question less than its least room; a cut
-                // label shows the whole line on hover, and Details shows it too (the Questions
-                // tab on the desktop, a popup on the Web).
+                // label shows the whole line on hover, and Details opens the group in Decisions.
                 let wrap = match fit {
                     Fit::Content => true,
                     Fit::Within { max, .. } => {
@@ -148,25 +150,14 @@ pub(in crate::core_client) fn group_card(
                     egui::TextWrapMode::Truncate
                 };
                 if let Some(details) = details {
-                    let width = ui.available_width();
                     egui::Sides::new().shrink_left().wrap_mode(mode).show(
                         ui,
                         |ui| ui.label(muted(origin.as_str())),
                         |ui| {
-                            let button = ui.add(ghost(details));
-                            if crate::core_client::web_shell::is_web(ui.ctx()) {
-                                // The Web has no Questions tab to open: the details are the
-                                // whole line of where the group comes from, read in place.
-                                egui::Popup::from_toggle_button_response(&button)
-                                    .width(width)
-                                    .show(|ui| {
-                                        ui.add(
-                                            egui::Label::new(RichText::new(origin.as_str())).wrap(),
-                                        );
-                                    });
-                            } else if button.clicked() {
-                                state.select(group.id);
-                                effects.push(Effect::Open(CoreTab::Questions));
+                            if ui.add(ghost(details)).clicked() {
+                                effects.push(Effect::OpenDecision(
+                                    crate::core_client::decisions::Target::Group(group.id.clone()),
+                                ));
                             }
                         },
                     );
@@ -193,6 +184,13 @@ pub(in crate::core_client) fn group_card(
             },
         );
     });
+    let drawn = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
+    let shown = if view.place == "decisions" {
+        Drawn::OpenRow
+    } else {
+        Drawn::Card
+    };
+    state.want_context(ui, drawn, view.cache, group, shown, view.connected, effects);
     frame
 }
 
@@ -221,7 +219,7 @@ fn card_body(
         .cache
         .question_contexts
         .get(gid)
-        .filter(|context| !(plain && matches!(context, QuestionContext::Failed(_))));
+        .filter(|context| !(plain && matches!(context, QuestionContext::Failed { .. })));
     let awaited = !plain && state.context_requested(group.id);
     let sent = group.state() == GroupState::Answered;
     ui.add(egui::Label::new(RichText::new(group.title()).strong()).wrap());
@@ -257,12 +255,16 @@ fn card_body(
         )
         .wrap(),
     );
+    if let Some(extras) = view.extras {
+        extras(ui, effects);
+    }
     if sent {
         sent_answer(ui, current);
     } else {
         answer_input(ui, state, group, view.place, active, size);
         over_limit_note(ui, state.draft(gid, current.id.as_str()));
         send_row(ui, state, group, view, active, effects);
+        state.old_drafts(ui, view.cache, group, active, effects);
     }
     context_lines(ui, gid, view, context, awaited, true, effects);
 }
@@ -404,13 +406,17 @@ fn answer_input(
     let gid = group.id.as_str();
     let question = group.members[active];
     let qid = question.id.as_str();
-    for option in &question.options {
-        let draft = state.draft_mut(gid, qid);
+    let key = (gid.to_owned(), qid.to_owned());
+    for (at, option) in question.options.iter().enumerate() {
+        // Lit only for a draft that was set by pressing this option, not one that was typed
+        // to read the same.
+        let chosen = state.picked.get(&key) == Some(&at) && state.draft(gid, qid) == option;
         if ui
-            .add(egui::Button::selectable(draft == option, option).wrap())
+            .add(egui::Button::selectable(chosen, option).wrap())
             .clicked()
         {
-            *draft = option.clone();
+            *state.draft_mut(gid, qid) = option.clone();
+            state.picked.insert(key.clone(), at);
         }
     }
     // Scoped to this card's place: the conversation and the Questions tab may both draw the
@@ -422,9 +428,10 @@ fn answer_input(
     }
     let advance = enter_moves_on(ui, state, input_id, active, size);
     if crate::core_client::web_shell::is_web(ui.ctx()) {
+        let before = state.draft(gid, qid).to_owned();
         let draft = state.draft_mut(gid, qid);
         // The draft is the group's; the page's element and the sheet belong to the place the card is
-        // drawn in, as the conversation and the Inbox may show the same question at once.
+        // drawn in, as the conversation and Decisions may show the same question at once.
         crate::core_client::web_shell::edit_through_sheet(
             ui,
             &format!("answer:{place}:{gid}:{qid}"),
@@ -432,11 +439,13 @@ fn answer_input(
             "Type an answer (free text or pick an option)",
             draft,
         );
+        if *draft != before {
+            state.picked.remove(&key);
+        }
         return;
     }
     // The person may pull the input's bottom-right corner down for a longer answer; the height
     // is kept with the draft, never saved.
-    let key = (gid.to_owned(), qid.to_owned());
     let grown = state.answer_heights.get(&key).copied().unwrap_or(0.0);
     let draft = state.draft_mut(gid, qid);
     let response = ui.add(
@@ -447,6 +456,9 @@ fn answer_input(
             .desired_rows(2)
             .min_size(egui::vec2(0.0, grown)),
     );
+    if response.changed() {
+        state.picked.remove(&key);
+    }
     if let Some(height) = answer_grip(ui, input_id.with("grow"), response.rect) {
         state.answer_heights.insert(key, height);
     }
@@ -676,7 +688,7 @@ fn context_lines(
     effects: &mut Vec<Effect>,
 ) {
     match context {
-        Some(QuestionContext::Loaded(found)) => {
+        Some(QuestionContext::Loaded { context: found, .. }) => {
             // Said once, on the side above the question, even when no report could be shown.
             if !after && found.unreadable_reports > 0 {
                 ui.add(
@@ -742,7 +754,7 @@ fn context_lines(
             });
             effects.extend(chips.into_iter().map(CardCandidate::effect));
         }
-        Some(QuestionContext::Failed(reason)) if !after => {
+        Some(QuestionContext::Failed { reason, .. }) if !after => {
             ui.add(
                 egui::Label::new(
                     RichText::new(format!("Could not read the lane's reports: {reason}"))

@@ -9,11 +9,11 @@ use workbench_protocol::ids::{ProjectId, ThreadId};
 use workbench_protocol::views::ThreadState;
 
 use super::Route;
-use super::inbox::{self, Counts};
 use crate::core_client::ReloadNotice;
 use crate::core_client::cache::{Cache, Revision};
 use crate::core_client::connection::Action;
 use crate::core_client::conversation;
+use crate::core_client::decisions::{self, Counts};
 use crate::core_client::features::pull_requests::PullRequestIntent;
 use crate::core_client::features::workspace::{Intent, LaneGroup, NarrowLine, NarrowSection};
 use crate::core_client::features::{FeatureId, Navigation, Selection};
@@ -57,7 +57,7 @@ pub(in crate::core_client) fn show(
     thread_lists: &mut ThreadLists,
 ) -> Output {
     let mut out = Output::default();
-    let counts = inbox::counts(viewer.io.cache);
+    let counts = decisions::counts(viewer.io.cache);
     top_bar(ui, viewer, &input, counts, &mut out);
     if let Some(notice) = input.reload_notice {
         super::reload_banner(ui, notice);
@@ -85,7 +85,7 @@ pub(in crate::core_client) fn show(
                     _ => projects(ui, viewer, counts, thread_lists, &mut out),
                 }
             }
-            Route::Conversation(_) | Route::Pane { .. } | Route::Inbox => {
+            Route::Conversation(_) | Route::Pane { .. } | Route::Decisions => {
                 if input.missing {
                     if empty_state(
                         ui,
@@ -134,7 +134,7 @@ fn title(viewer: &Viewer<'_, '_>, route: &Route) -> String {
             tab,
         } => format!("{} · {}", viewer.name(*tab), thread_title(thread)),
         Route::Pane { thread: None, tab } => viewer.name(*tab).into_owned(),
-        Route::Inbox => "Inbox".to_owned(),
+        Route::Decisions => "Decisions".to_owned(),
         Route::Admin => "Management".to_owned(),
     }
 }
@@ -173,19 +173,19 @@ fn top_bar(
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         more_menu(ui, viewer, input, out);
-                        if *input.route != Route::Inbox {
+                        if *input.route != Route::Decisions {
                             let label = if counts.total() > 0 {
-                                format!("{} Inbox {}", icons::TRAY, counts.total())
+                                format!("{} Decisions {}", icons::TRAY, counts.total())
                             } else {
-                                format!("{} Inbox", icons::TRAY)
+                                format!("{} Decisions", icons::TRAY)
                             };
                             let button = ui.add_sized(
                                 [TOUCH_TARGET, TOUCH_TARGET],
                                 ghost(label.as_str()).selected(false),
                             );
-                            accessible(&button, "Inbox");
+                            accessible(&button, "Decisions");
                             if button.clicked() {
-                                out.go = Some(Route::Inbox);
+                                out.go = Some(Route::Decisions);
                             }
                         }
                         connection(ui, input, viewer);
@@ -457,7 +457,7 @@ fn projects(
     out: &mut Output,
 ) {
     let cache = viewer.io.cache;
-    let by_project = inbox::by_project(cache);
+    let by_project = decisions::by_project(cache);
     let listed: Vec<_> = match viewer.pass.workspace() {
         Some(workspace) => workspace.model().project_list(cache),
         None => cache.projects.values().collect(),
@@ -515,7 +515,7 @@ fn projects(
             })
             .clicked()
             {
-                out.go = Some(Route::Inbox);
+                out.go = Some(Route::Decisions);
             }
             ui.add_space(SP_2);
         }

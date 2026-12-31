@@ -1258,6 +1258,16 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
         fixture: fixture.clone(),
     }));
     built.settle()?;
+    // Decisions is in front of the top right by default; the shots are of the Agents behind it.
+    built
+        .shared
+        .lock()
+        .map_err(|_| "the shared state is poisoned".to_owned())?
+        .features
+        .reveal(FeatureId::Execution);
+    built.harness.run_steps(3);
+    built.settle()?;
+    built.harness.run_steps(4);
     match id {
         "subagents-and-lanes" => {
             collapse_artifacts(&mut built)?;

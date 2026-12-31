@@ -11,7 +11,6 @@ pub mod browser;
 pub(in crate::core_client) mod compact;
 pub mod dom;
 pub mod drafts;
-pub(in crate::core_client) mod inbox;
 #[cfg(test)]
 mod instance_tests;
 pub mod outbox;
@@ -86,8 +85,8 @@ struct Surface {
     layout: Layout,
     /// A finger is the pointer: text is not selected by dragging, and each message has a Copy.
     coarse: bool,
-    /// How many questions and approvals wait, for the Inbox button of the footer.
-    inbox: usize,
+    /// How many questions and approvals wait, for the Decisions button of the footer.
+    decisions: usize,
 }
 
 const SURFACE: &str = "core-client-web-surface";
@@ -120,20 +119,20 @@ pub(crate) fn coarse_pointer(ctx: &egui::Context) -> bool {
     surface(ctx).is_some_and(|surface| surface.coarse)
 }
 
-/// What waits in the Inbox, for the footer's button; `None` unless the Web draws its dock.
-pub(in crate::core_client) fn dock_inbox_count(ctx: &egui::Context) -> Option<usize> {
+/// What waits in Decisions, for the footer's button; `None` unless the Web draws its dock.
+pub(in crate::core_client) fn dock_decisions_count(ctx: &egui::Context) -> Option<usize> {
     surface(ctx)
         .filter(|surface| surface.layout == Layout::Dock)
-        .map(|surface| surface.inbox)
+        .map(|surface| surface.decisions)
 }
 
 /// Tells the panes how many questions and approvals wait.
-pub(super) fn set_inbox_count(ctx: &egui::Context, count: usize) {
+pub(super) fn set_decisions_count(ctx: &egui::Context, count: usize) {
     if let Some(surface) = surface(ctx) {
         set_surface(
             ctx,
             Surface {
-                inbox: count,
+                decisions: count,
                 ..surface
             },
         );
@@ -445,7 +444,7 @@ impl WebShell {
             Surface {
                 layout,
                 coarse: self.coarse,
-                inbox: surface(ctx).map_or(0, |surface| surface.inbox),
+                decisions: surface(ctx).map_or(0, |surface| surface.decisions),
             },
         );
     }
@@ -521,7 +520,7 @@ impl WebShell {
             CoreTab::Conversation => thread.map_or(Route::Projects, |thread| {
                 Route::Conversation(thread.clone())
             }),
-            CoreTab::Inbox => Route::Inbox,
+            CoreTab::Decisions => Route::Decisions,
             tab if allow::tab_allowed(&tab) => Route::Pane {
                 thread: thread.filter(|_| has_thread(&tab)).cloned(),
                 tab,
