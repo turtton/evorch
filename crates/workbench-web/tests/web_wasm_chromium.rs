@@ -226,7 +226,14 @@ impl WorkbenchBackend for Backend {
             if request.body.admin_action().is_some() {
                 world.management_requests += 1;
             }
-            world.requests.push(format!("{kind}:{name}"));
+            // A context read is logged with the group it asks about.
+            let group = value["payload"]["payload"]["payload"]["group_id"].as_str();
+            world.requests.push(match group {
+                Some(group) if name == "get_question_group_context" => {
+                    format!("{kind}:{name}:{group}")
+                }
+                _ => format!("{kind}:{name}"),
+            });
             if kind == "command" {
                 world.commands.push(value.clone());
             }
@@ -2589,6 +2596,10 @@ const REPLY_PROBE: &str = r#"
             const reply = JSON.parse(new TextDecoder().decode(buffer));
             const kind = reply.payload?.payload?.payload?.type;
             if (kind) window.__replies[kind] = (window.__replies[kind] ?? 0) + 1;
+            if (kind === 'group_context') {
+                const group = `${kind}:${reply.payload.payload.payload.payload.group}`;
+                window.__replies[group] = (window.__replies[group] ?? 0) + 1;
+            }
         }
         return buffer;
     };
@@ -2610,7 +2621,7 @@ const REPLY_PROBE: &str = r#"
 async fn until_painted_replies(page: &Page, replies: &[(&str, usize)]) {
     let predicate: Vec<String> = replies
         .iter()
-        .map(|(kind, count)| format!("(window.__paintedReplies.{kind} ?? 0) >= {count}"))
+        .map(|(kind, count)| format!("(window.__paintedReplies['{kind}'] ?? 0) >= {count}"))
         .collect();
     wait_for_web_state(page, &predicate.join(" && ")).await;
 }
@@ -2649,10 +2660,19 @@ async fn check_a_leads_decisions(points: &decisions::LeadPoints) {
     fixture
         .until("Decisions reads the lead's and the lane's", |backend| {
             backend.count("query:list_lead_attention") >= 1
-                && backend.count("query:get_question_group_context") >= 2
+                && backend.count("query:get_question_group_context:g-lead") >= 1
+                && backend.count("query:get_question_group_context:g-1") >= 1
         })
         .await;
-    until_painted_replies(&page, &[("lead_attention", 1), ("group_context", 2)]).await;
+    until_painted_replies(
+        &page,
+        &[
+            ("lead_attention", 1),
+            ("group_context:g-lead", 1),
+            ("group_context:g-1", 1),
+        ],
+    )
+    .await;
     let blank = fixture.browser.new_page("about:blank").await.unwrap();
     if let Some(size) = wide {
         blank.execute(size).await.unwrap();
