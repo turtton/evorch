@@ -11,6 +11,9 @@
 //! different build with changed tools may use a tools-only boundary once,
 //! including on a cold adoption without planned exec.
 #[cfg(target_os = "linux")]
+#[path = "public_restart_cache/cold_graph.rs"]
+mod cold_graph;
+#[cfg(target_os = "linux")]
 #[path = "public_restart_cache/forced.rs"]
 mod forced;
 #[path = "../shared-test-support/product_exec.rs"]
