@@ -156,6 +156,11 @@ pub enum RunPurpose {
     DiscordIntake {
         generation: config::IntakeGeneration,
     },
+    /// Dedicated GitHub intake root, bound by the host to one intake. The runtime accepts
+    /// it only through the declared host authority.
+    GithubIntake {
+        generation: config::GithubGeneration,
+    },
     /// Runtime-issued, read-only review of a generic thread objective.
     ThreadGoalReview {
         root_run_id: RunId,
@@ -180,6 +185,38 @@ impl RunPurpose {
         match self {
             Self::Setup { binding } => Some(binding),
             _ => None,
+        }
+    }
+
+    /// The service whose intake conversation the run is.
+    pub fn intake_kind(self) -> Option<IntakeKind> {
+        match self {
+            Self::DiscordIntake { .. } => Some(IntakeKind::Discord),
+            Self::GithubIntake { .. } => Some(IntakeKind::Github),
+            _ => None,
+        }
+    }
+
+    /// Whether the run is an intake of any service: it reads outside text, and is sealed
+    /// off from what an ordinary conversation may reach.
+    pub fn is_intake(self) -> bool {
+        self.intake_kind().is_some()
+    }
+}
+
+/// Which service an intake conversation reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntakeKind {
+    Discord,
+    Github,
+}
+
+impl IntakeKind {
+    /// What the intake check of this service answers when it refuses.
+    pub(crate) const fn refusal(self) -> &'static str {
+        match self {
+            Self::Discord => crate::discord_intake::REFUSED,
+            Self::Github => crate::github_intake::REFUSED,
         }
     }
 }

@@ -58,6 +58,7 @@ pub(crate) fn persist_escalation_seed(
         thread_id: Some(event_bus::escalation_thread_id(&run_id.to_string())),
         setup_binding: None,
         discord_intake: None,
+        github_intake: None,
         turn: None,
         boundary_pending: true,
         continuity: continuity.clone(),

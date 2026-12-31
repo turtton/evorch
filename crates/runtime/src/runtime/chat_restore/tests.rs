@@ -6,6 +6,7 @@ mod cloud_recovery;
 mod compressed_snapshot;
 mod escalation;
 mod fork_seed;
+mod github_intake;
 mod host_receipts;
 mod input_selection;
 mod invalidation;

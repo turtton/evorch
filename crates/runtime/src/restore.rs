@@ -312,6 +312,10 @@ pub struct RunRestoreDescriptor {
         deserialize_with = "config::deserialize_saved_intake"
     )]
     pub discord_intake: Option<config::IntakeGeneration>,
+    /// Comparison material only; a snapshot never grants GitHub intake authority. A value
+    /// that does not read fails the decode of this record alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_intake: Option<config::GithubGeneration>,
     #[serde(default)]
     pub lane_scope: Option<event_bus::LaneScope>,
     #[serde(default)]
@@ -464,6 +468,13 @@ impl RunRestoreDescriptor {
         self.interrupted_tool_calls
             .iter()
             .any(|call| call.may_have_side_effects)
+    }
+
+    /// Whether a GitHub intake marker stands beside another dedicated purpose's. No run
+    /// saves that, so such a record is refused whatever authority is presented.
+    pub(crate) fn mixes_dedicated_markers(&self) -> bool {
+        self.github_intake.is_some()
+            && (self.setup_binding.is_some() || self.discord_intake.is_some())
     }
 
     /// ownership のみが復元不可の理由である記録かを返す。
@@ -926,6 +937,8 @@ fn write_snapshot_gated(
         Some(crate::setup::RENEWAL_REQUIRED.into())
     } else if config.purpose.discord_intake().is_some() {
         Some(crate::discord_intake::RENEWAL_REQUIRED.into())
+    } else if config.purpose.github_intake().is_some() {
+        Some(crate::github_intake::RENEWAL_REQUIRED.into())
     } else if state.task.parent.is_none() && unsupported.as_slice() == ["memory"] {
         Some(ROOT_CONTEXT_RENEWAL_REQUIRED_REASON.into())
     } else {
@@ -957,6 +970,7 @@ fn write_snapshot_gated(
         thread_id: state.thread_id.clone(),
         setup_binding: config.purpose.setup_binding(),
         discord_intake: config.purpose.discord_intake(),
+        github_intake: config.purpose.github_intake(),
         lane_scope: config.lane_scope,
         spawn_credits: state.budget.spawn_credits.clone(),
         harness_notice_pending: context.harness_notice_pending,

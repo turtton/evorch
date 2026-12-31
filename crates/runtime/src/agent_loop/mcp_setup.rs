@@ -28,10 +28,10 @@ impl LoopState {
             .map(|status| status.scope.canonical_root.clone())
     }
     pub(super) async fn prepare_mcp_run(&mut self, root: Option<PathBuf>, restore: bool) -> bool {
-        // A Discord intake run is offered its two tools and nothing else, so no MCP name is
-        // ever added to its permissions, and a saved one that carries any is not resumed.
+        // An intake run is offered its own tools and nothing else, so no MCP name is ever
+        // added to its permissions, and a saved one that carries any is not resumed.
         if self.task.config.purpose.setup_binding().is_some()
-            || self.task.config.purpose.discord_intake().is_some()
+            || self.task.config.purpose.is_intake()
         {
             if self
                 .inherited_mcp_snapshot

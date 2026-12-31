@@ -74,6 +74,24 @@ fn user_origin(continuation: &ChatContinuation, after_stop: Option<&ResumeFence>
     }
 }
 
+/// What the start record of a new root says it began as: `None` for an ordinary
+/// conversation. Each service judges the shape with its own check, and a service this build
+/// cannot start is refused here, before anything is written.
+fn intake_start_record(config: &RunConfig, role: Role) -> Result<Option<String>, RuntimeError> {
+    if let Some(generation) = config.purpose.discord_intake() {
+        if !crate::discord_intake::valid_config(config, role, None) {
+            return Err(RuntimeError::Model {
+                reason: crate::discord_intake::REFUSED.into(),
+            });
+        }
+        return Ok(Some(generation.to_string()));
+    }
+    match config.purpose.github_intake() {
+        Some(generation) => crate::github_intake::start_record(config, role, generation).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// A new chat run whose prompt is accepted, waiting to be started.
 struct SeededChat {
     run_id: RunId,
@@ -484,8 +502,8 @@ impl AgentRuntime {
             && live
             && (authority.purpose.setup_binding().is_some()
                 || entry.config.purpose.setup_binding().is_some()
-                || authority.purpose.discord_intake().is_some()
-                || entry.config.purpose.discord_intake().is_some())
+                || authority.purpose.is_intake()
+                || entry.config.purpose.is_intake())
             && (entry.config.purpose != authority.purpose
                 || authority.project_root != entry.config.project_root
                 || authority.model_preference != entry.config.model_preference
@@ -1530,12 +1548,12 @@ impl AgentRuntime {
         let _dispatch = self.dispatch_registration_guard()?;
         // Before any write: the intake shape is judged on the config as submitted (the skill
         // mentions are taken out of it below), and an intake root is never forked.
-        let intake = config.purpose.discord_intake();
-        if intake.is_some()
-            && (!crate::discord_intake::valid_config(&config, role, None) || seed.is_some())
+        intake_start_record(&config, role)?;
+        if let Some(intake) = config.purpose.intake_kind()
+            && seed.is_some()
         {
             return Err(RuntimeError::Model {
-                reason: crate::discord_intake::REFUSED.into(),
+                reason: intake.refusal().into(),
             });
         }
         let deleted = |deleted| RuntimeError::RunRestoreFailed {
@@ -1777,11 +1795,7 @@ impl AgentRuntime {
         row.validate()
             .map_err(|error| Self::review_error(run_id, error))?;
         // The final shape of the config, judged once more before the input is accepted.
-        if intake.is_some() && !crate::discord_intake::valid_config(&config, role, None) {
-            return Err(RuntimeError::Model {
-                reason: crate::discord_intake::REFUSED.into(),
-            });
-        }
+        let start_record = intake_start_record(&config, role)?;
         if let Some(store) = self.shared.run_store.get() {
             let edges = restored_source.map(|source| storage::LineageEdge {
                 child_run_id: run_id.to_string(),
@@ -1818,7 +1832,7 @@ impl AgentRuntime {
                             &storage::thread_root_start::ThreadRootStart {
                                 run_id: run_id.to_string(),
                                 thread_id: thread_id.to_owned(),
-                                intake_generation: intake.map(|generation| generation.to_string()),
+                                intake_generation: start_record,
                                 created_at_ns: now,
                             },
                         )
@@ -2084,6 +2098,11 @@ impl AgentRuntime {
         if source_descriptor.discord_intake.is_some() {
             return Err(fail(RunRestoreFailure::UnsupportedConfig(
                 crate::discord_intake::REFUSED.into(),
+            )));
+        }
+        if source_descriptor.github_intake.is_some() {
+            return Err(fail(RunRestoreFailure::UnsupportedConfig(
+                crate::github_intake::REFUSED.into(),
             )));
         }
         // A history the SDK backend answered in is not handed to another backend (ADR 0048, K12), and

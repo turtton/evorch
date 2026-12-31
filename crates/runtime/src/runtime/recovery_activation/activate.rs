@@ -560,6 +560,27 @@ impl AgentRuntime {
             .descriptor
             .as_ref()
             .and_then(|d| d.thread_id.as_ref());
+        if record
+            .recipe
+            .descriptor
+            .as_ref()
+            .is_some_and(crate::restore::RunRestoreDescriptor::mixes_dedicated_markers)
+        {
+            return Err(error(crate::github_intake::REFUSED));
+        }
+        if self
+            .verify_github_intake_restore(
+                record.recipe.descriptor.as_ref(),
+                config,
+                role,
+                record.parent,
+                record.thread.as_deref(),
+            )
+            .map_err(|_| error(crate::github_intake::REFUSED))?
+            && saved_thread != record.thread.as_ref()
+        {
+            return Err(error(crate::github_intake::REFUSED));
+        }
         if self
             .verify_discord_intake_restore(
                 record.recipe.descriptor.as_ref(),

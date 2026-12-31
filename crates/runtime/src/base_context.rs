@@ -190,9 +190,9 @@ pub(crate) struct SystemInputs<'a> {
     pub(crate) active_root: Option<&'a Path>,
     /// One snapshot, so the section matches the list the run records as told.
     pub(crate) allowed_directories: &'a [ToldDirectory],
-    /// A Discord intake run: its system carries no repository instructions and no
-    /// directories, and tells it what it is for instead of how to coordinate work.
-    pub(crate) discord_intake: bool,
+    /// An intake run: its system carries no repository instructions and no directories,
+    /// and tells it what it is for instead of how to coordinate work.
+    pub(crate) intake: Option<crate::IntakeKind>,
 }
 
 /// Resolve the initial system message as ordered sections: preamble, catalog, skills,
@@ -293,18 +293,21 @@ pub(crate) fn prepare_system_sections(
         }
     }
     if inputs.role == Role::Orchestrator {
-        let guidance = if inputs.discord_intake {
-            DISCORD_INTAKE_GUIDANCE
-        } else if inputs.lane_scope {
-            "This is an independent lane root. Coordinate its Planner/Worker/Reviewer roles with delegate; lane_open is unavailable here and to your children, including after detach. For managed attached/summary lanes, keep the lead informed with lane_report at meaningful milestones and when ready or failed; ready is an unverified claim, not acceptance. Phase 1b preview sends questions to the user for all policies, with no automatic lead wake. Detached lanes do not owe a lead reports."
-        } else {
-            "A lane keeps running when this lead stops or finishes."
+        let guidance = match inputs.intake {
+            Some(crate::IntakeKind::Discord) => Some(DISCORD_INTAKE_GUIDANCE),
+            // The overlay of the `intake` category is its whole guidance.
+            Some(crate::IntakeKind::Github) => None,
+            None if inputs.lane_scope => Some(
+                "This is an independent lane root. Coordinate its Planner/Worker/Reviewer roles with delegate; lane_open is unavailable here and to your children, including after detach. For managed attached/summary lanes, keep the lead informed with lane_report at meaningful milestones and when ready or failed; ready is an unverified claim, not acceptance. Phase 1b preview sends questions to the user for all policies, with no automatic lead wake. Detached lanes do not owe a lead reports.",
+            ),
+            None => Some("A lane keeps running when this lead stops or finishes."),
         };
         // Extend the configured role text instead of inserting another message.
         // Bare/custom runtimes deliberately have no generated role prompt.
-        if let Some(role) = sections
-            .iter_mut()
-            .find(|section| section.kind == ContextSectionKind::RoleBaseline)
+        if let Some(guidance) = guidance
+            && let Some(role) = sections
+                .iter_mut()
+                .find(|section| section.kind == ContextSectionKind::RoleBaseline)
         {
             role.text.push_str("\n\n");
             role.text.push_str(guidance);
@@ -312,7 +315,7 @@ pub(crate) fn prepare_system_sections(
     }
     // The rules budget counts the joined catalog text, separators included.
     let catalog_bytes = join_system_sections(&sections).len();
-    if !inputs.discord_intake
+    if inputs.intake.is_none()
         && let Some(skills) = resolve_skills_section(shared, inputs.load_skills)?
     {
         sections.push(skills);
@@ -320,7 +323,7 @@ pub(crate) fn prepare_system_sections(
     let compaction = shared
         .compaction_configured
         .then(|| compaction_policy_text(&shared.compaction, classify(&model_id)));
-    let allowed = if inputs.discord_intake {
+    let allowed = if inputs.intake.is_some() {
         None
     } else {
         allowed_directories::section_text(inputs.allowed_directories)
@@ -337,7 +340,7 @@ pub(crate) fn prepare_system_sections(
             + inputs.prompt_len,
     )
     .unwrap_or(u64::MAX);
-    if !inputs.discord_intake
+    if inputs.intake.is_none()
         && let Some(source) = shared.rules.as_ref()
         && let Some(prepared) =
             rules::prepare_startup(source, inputs.active_root, None, estimated_history_bytes)

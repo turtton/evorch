@@ -139,6 +139,7 @@ runtime standalone compaction_triggers contract-filter
 runtime standalone composition_user_config_skills process-env
 runtime standalone discord_candidate_cache contract-filter
 runtime standalone discord_notice_cache contract-filter
+runtime standalone github_intake_product_build ci-named
 runtime standalone gpt6_orchestrator_cache contract-filter
 runtime standalone harness_notice_delivery_cache contract-filter
 runtime standalone idle_compaction_cache contract-filter

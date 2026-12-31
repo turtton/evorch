@@ -1089,9 +1089,9 @@ impl RunStore {
         let intake = serde_json::from_str::<serde_json::Value>(&bundle.record.config_json)
             .ok()
             .is_none_or(|config| {
-                config
-                    .get("discord_intake")
-                    .is_some_and(|value| !value.is_null())
+                ["discord_intake", "github_intake"]
+                    .iter()
+                    .any(|marker| config.get(marker).is_some_and(|value| !value.is_null()))
             });
         let intake = intake
             || self

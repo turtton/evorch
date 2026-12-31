@@ -103,16 +103,20 @@ pub(super) async fn next_event(idle: &mut Option<LearningIdle>) -> LearningIdleE
     }
 }
 
+/// Whether a run of this shape is learned from while it stays idle: a root conversation
+/// that is neither a learning job nor an intake.
+fn learns_while_idle(config: &crate::RunConfig, parent: Option<RunId>) -> bool {
+    config.conversation
+        && config.interactive
+        && parent.is_none()
+        && !config.learning_internal
+        && !config.purpose.is_intake()
+}
+
 impl LoopState {
     /// Starts the learning deadline of a turn that just completed, when this run can have one.
     pub(super) fn begin_learning_idle(&self) -> Option<LearningIdle> {
-        let config = &self.task.config;
-        if !(config.conversation
-            && config.interactive
-            && self.task.parent.is_none()
-            && !config.learning_internal
-            && config.purpose.discord_intake().is_none())
-        {
+        if !learns_while_idle(&self.task.config, self.task.parent) {
             return None;
         }
         let runtime = self.runtime()?;
@@ -183,5 +187,34 @@ impl LoopState {
         }) {
             idle.request = Some(handle.cancel);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RunConfig, RunPurpose};
+
+    #[test]
+    fn a_github_intake_is_not_learned_from_while_idle() {
+        let conversation = RunConfig {
+            conversation: true,
+            interactive: true,
+            ..Default::default()
+        };
+        assert!(learns_while_idle(&conversation, None));
+        assert!(!learns_while_idle(
+            &crate::github_intake::tests::github_config(),
+            None
+        ));
+        assert!(!learns_while_idle(
+            &RunConfig {
+                purpose: RunPurpose::DiscordIntake {
+                    generation: config::IntakeGeneration::new(1, 1),
+                },
+                ..conversation
+            },
+            None
+        ));
     }
 }

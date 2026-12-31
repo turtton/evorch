@@ -432,7 +432,7 @@ impl AgentRuntime {
     /// live and has no snapshot yet starts from nothing the runtime did not write; a finished one
     /// without a snapshot cannot be restored. A history that cannot be shown is neither reserved
     /// for, woken, nor told to a `wait`.
-    fn lead_history_verified(&self, run: RunId, live: bool) -> bool {
+    pub(crate) fn lead_history_verified(&self, run: RunId, live: bool) -> bool {
         let Some(store) = self.shared.run_store.get() else {
             return false;
         };
@@ -449,6 +449,7 @@ impl AgentRuntime {
                 && descriptor.lane_scope.is_none()
                 && descriptor.setup_binding.is_none()
                 && descriptor.discord_intake.is_none()
+                && descriptor.github_intake.is_none()
         });
         normal
             && crate::restore::provenance::ConversationProvenance::from_bundle(&bundle).is_known()

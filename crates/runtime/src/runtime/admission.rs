@@ -25,7 +25,9 @@ impl UnstartedDrop {
     /// The kind for a `register_run` error: only the intake check of the final registration
     /// is told apart. A provider refusal never reaches this call.
     fn of_registration(intake: bool, error: &RuntimeError) -> Self {
-        if crate::discord_intake::refused_by_check(intake, error) {
+        if crate::discord_intake::refused_by_check(intake, error)
+            || crate::github_intake::refused_by_check(intake, error)
+        {
             Self::IntakeUnverified
         } else {
             Self::SpawnFailed
@@ -485,7 +487,7 @@ impl AgentRuntime {
         intents: &HashMap<RunId, cancellation::SpawnIntent>,
     ) -> Result<RunId, RuntimeError> {
         let initial_prompt_id = config.initial_prompt_id.clone();
-        let intake = config.purpose.discord_intake().is_some();
+        let intake = config.purpose.is_intake();
         let mut admissions = self
             .shared
             .admissions
@@ -726,7 +728,7 @@ impl AgentRuntime {
                 });
             }
             let initial_prompt_id = config.initial_prompt_id.clone();
-            let intake = config.purpose.discord_intake().is_some();
+            let intake = config.purpose.is_intake();
             if admitted.is_ok() {
                 // A refusal drops the continuation inside this call, under I and
                 // A, restoring an armed reservation as the arm below does.

@@ -323,6 +323,7 @@ pub(crate) struct Shared {
     /// Intake runs whose admission is being checked right now: their thread already names
     /// them as its root, but they are neither registered nor saved yet.
     pub(crate) discord_intake_admitting: Mutex<Vec<RunId>>,
+    pub(crate) github_intake: OnceLock<Arc<dyn crate::github_intake::GithubIntakeAuthority>>,
     pub(crate) discord_tools: OnceLock<Arc<dyn crate::discord_tools::DiscordToolSink>>,
     pub(crate) setup_guide: OnceLock<Arc<dyn crate::setup::SetupGuideSource>>,
     pub(crate) project_trust: Mutex<HashMap<PathBuf, crate::rules::ProjectTrust>>,
@@ -1124,6 +1125,7 @@ impl AgentRuntime {
                 setup: OnceLock::new(),
                 discord_intake: OnceLock::new(),
                 discord_intake_admitting: Mutex::default(),
+                github_intake: OnceLock::new(),
                 discord_tools: OnceLock::new(),
                 setup_guide: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
@@ -1612,6 +1614,7 @@ impl AgentRuntime {
                 setup: OnceLock::new(),
                 discord_intake: OnceLock::new(),
                 discord_intake_admitting: Mutex::default(),
+                github_intake: OnceLock::new(),
                 discord_tools: OnceLock::new(),
                 setup_guide: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
@@ -2053,7 +2056,7 @@ impl AgentRuntime {
             return Err(error);
         }
         // No closure here: the dylint baseline keys sites in this function by closure number.
-        let intake_thread = if config.purpose.discord_intake().is_some() {
+        let intake_thread = if config.purpose.is_intake() {
             match &continuation {
                 RunContinuation::FreshThread(thread) => Some(thread.clone()),
                 _ => self.goal_thread(run_id),
@@ -2061,13 +2064,9 @@ impl AgentRuntime {
         } else {
             None
         };
-        if let Err(error) = self.validate_discord_intake_for(
-            run_id,
-            parent,
-            role,
-            &config,
-            intake_thread.as_deref(),
-        ) {
+        if let Err(error) =
+            self.validate_intake_for(run_id, parent, role, &config, intake_thread.as_deref())
+        {
             self.fail_admission_dropping(
                 run_id,
                 parent,
@@ -2444,7 +2443,7 @@ impl AgentRuntime {
         }
         self.shared.bind_project(parent, &mut config);
         self.shared.validate_setup_project(parent, role, &config)?;
-        let intake_thread = if config.purpose.discord_intake().is_some() {
+        let intake_thread = if config.purpose.is_intake() {
             match &start_thread {
                 Some(thread) => Some(thread.clone()),
                 None => self.goal_thread(run_id),
@@ -2452,7 +2451,7 @@ impl AgentRuntime {
         } else {
             None
         };
-        self.validate_discord_intake_for(run_id, parent, role, &config, intake_thread.as_deref())?;
+        self.validate_intake_for(run_id, parent, role, &config, intake_thread.as_deref())?;
         let start_capture = start_thread.zip(
             self.shared
                 .run_project(&config)
