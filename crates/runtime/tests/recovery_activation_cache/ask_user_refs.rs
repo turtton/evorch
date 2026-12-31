@@ -147,6 +147,25 @@ async fn the_same_build_claiming_an_ask_user_refs_difference_is_refused_without_
     }
 }
 
+/// A lane root's question needs a lane, so only a conversation root stores one.
+#[tokio::test]
+async fn non_handoff_ask_user_refs_restart_keeps_a_conversation_roots_question_pending() {
+    for wire in WIRES {
+        lane_report_refs::non_handoff_case_on(
+            lane_report_refs::Root::Conversation(assert_question_kept),
+            wire,
+            (legacy_call(), AUDITED),
+            wait_schema::PredecessorCatalog {
+                ask_user_refs: true,
+                ..Default::default()
+            },
+            old_tools,
+            assert_transition,
+        )
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn non_handoff_ask_user_refs_restart_keeps_history_and_reuses_prefix() {
     for wire in WIRES {
