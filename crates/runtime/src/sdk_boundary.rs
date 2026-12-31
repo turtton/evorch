@@ -137,8 +137,9 @@ fn completed_batch(
         .then_some(BoundaryFact::CompletedBatch { calls, stopped_at })
 }
 
-/// [`completed_batch`] of a run no restart activated: only for a user's wake whose consumed
-/// restart intent proves it stopped right after applying the batch ([`crate::sdk_entry`]).
+/// [`completed_batch`] of a run no restart activated: only for a user's wake, or a parent's send
+/// to its child, whose consumed restart intent proves it stopped right after applying the batch
+/// ([`crate::sdk_entry`]).
 fn unactivated_completed_batch(
     activated: bool,
     wake: crate::sdk_entry::Wake,
@@ -149,7 +150,11 @@ fn unactivated_completed_batch(
     use crate::checkpoint::CheckpointBoundary;
     match safe_stop {
         Some(CheckpointBoundary::ToolsApplied)
-            if !activated && wake == crate::sdk_entry::Wake::Human =>
+            if !activated
+                && matches!(
+                    wake,
+                    crate::sdk_entry::Wake::Human | crate::sdk_entry::Wake::ParentSend
+                ) =>
         {
             completed_batch(CheckpointBoundary::ToolsApplied, messages, no_open_wait)
         }
@@ -659,13 +664,13 @@ mod tests {
         );
     }
 
-    // Given: a history ending in an answered tool call, for a user's wake that proved the run
-    //        stopped right after applying it
+    // Given: a history ending in an answered tool call, for a user's wake or a parent's send that
+    //        proved the run stopped right after applying it
     // When: the batch of a run no restart activated is taken from it, and again with one of the
     //       conditions missing
     // Then: only all of them together give the batch
     #[test]
-    fn an_unactivated_batch_needs_the_users_proven_wake() {
+    fn an_unactivated_batch_needs_a_proven_wake() {
         use crate::checkpoint::CheckpointBoundary::{BeforeModelRequest, ToolsApplied};
         use crate::sdk_entry::Wake;
         let message = |role, block| providers::Message {
@@ -695,14 +700,16 @@ mod tests {
         };
         let proven = Some(ToolsApplied);
 
-        assert_eq!(
-            take(false, Wake::Human, proven, &history, true),
-            Some(BoundaryFact::CompletedBatch {
-                calls: vec!["call-1".into()],
-                stopped_at: providers::sdk_boundary::StopPoint::ToolsApplied,
-            })
-        );
-        assert_eq!(take(true, Wake::Human, proven, &history, true), None);
+        for wake in [Wake::Human, Wake::ParentSend] {
+            assert_eq!(
+                take(false, wake, proven, &history, true),
+                Some(BoundaryFact::CompletedBatch {
+                    calls: vec!["call-1".into()],
+                    stopped_at: providers::sdk_boundary::StopPoint::ToolsApplied,
+                })
+            );
+            assert_eq!(take(true, wake, proven, &history, true), None);
+        }
         assert_eq!(take(false, Wake::Other, proven, &history, true), None);
         assert_eq!(take(false, Wake::Human, None, &history, true), None);
         assert_eq!(

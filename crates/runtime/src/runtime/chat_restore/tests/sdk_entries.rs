@@ -76,7 +76,7 @@ fn restored_for(
     fixture
         .runtime
         .renew_child(&bundle, &descriptor, entry)
-        .map(|(_, basis)| basis)
+        .map(|(_, basis, _)| basis)
         .map_err(reason_of)
 }
 
@@ -311,7 +311,7 @@ async fn a_child_whose_first_request_cannot_be_judged_is_refused() {
         let refused = fixture
             .runtime
             .renew_child(&unreadable, &descriptor, ChildEntry::ParentSend)
-            .map(|(_, basis)| basis)
+            .map(|(_, basis, _)| basis)
             .map_err(reason_of);
         assert_eq!(refused, Err(finished::inconsistent(what)));
     }

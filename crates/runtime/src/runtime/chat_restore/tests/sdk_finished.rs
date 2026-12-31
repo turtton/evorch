@@ -243,7 +243,7 @@ async fn a_finished_sdk_child_is_continued_only_by_its_parents_send() {
         let bundle = store.restore_bundle(child).unwrap().unwrap();
         let descriptor: RunRestoreDescriptor =
             serde_json::from_str(&bundle.record.config_json).unwrap();
-        let (_, needed) = fixture
+        let (_, needed, _) = fixture
             .runtime
             .renew_child(
                 &bundle,
@@ -662,7 +662,7 @@ async fn an_unanswered_sdk_child_of_an_uncomposed_project_is_judged_by_the_send(
             &descriptor,
             crate::runtime::child_renewal::ChildEntry::ParentSend,
         )
-        .map(|(_, basis)| basis);
+        .map(|(_, basis, _)| basis);
     assert!(
         matches!(
             &sent,

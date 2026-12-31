@@ -1,6 +1,6 @@
 //! What may start the host summary of an SDK run restored with no restart activation (ADR 0048,
-//! case (2), a completed tool batch): who woke the run, and what its restart intent proves of the
-//! point the restored snapshot stopped at.
+//! case (2), a completed tool batch): who woke the run (its user, or for a child its parent's own
+//! send), and what its restart intent proves of the point the restored snapshot stopped at.
 //!
 //! The evidence is read before the restore writes anything and is used up by the durable write
 //! that admits the run, so that nothing runs while the intent still names it.
@@ -47,11 +47,23 @@ pub(crate) fn unattended_refusal(run: &str, entry: UnattendedEntry) -> String {
     }
 }
 
+/// The refusal of a parent's send to its child saved mid-run on the SDK backend whose session
+/// record is gone: the child cannot be resumed, and it takes no host summary without it.
+#[must_use]
+pub(crate) fn checkpoint_child_without_record(run: &str) -> String {
+    format!(
+        "{run} was not continued: it was saved mid-run on the Claude Agent SDK backend and its SDK session record is gone, so its session cannot be resumed, and a child run is not continued from a host summary without that record. Nothing was sent and the message was not recorded; no tool was run again. Start a new child run for the remaining work (its history stays readable)."
+    )
+}
+
 /// Who woke a restored run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Wake {
     /// Its user's message, or the user's own Continue with an empty composer.
     Human,
+    /// The explicit send of the current execution of the child's live direct parent. Not the
+    /// user's: it uses up the non-human allowance and confirms no stop.
+    ParentSend,
     /// Anything else: a runtime wake, a delivery, a retained wait, a deferred resume, a child.
     #[default]
     Other,
@@ -94,14 +106,14 @@ pub(crate) fn settlement(
     }
 }
 
-/// Admits a user's wake of a run that stopped right after applying a tool batch. No other safe
-/// point shows that the results were never returned: a later execution of the run can write a
-/// `BeforeModelRequest` checkpoint too.
+/// Admits a user's wake, or a parent's send to its child, of a run that stopped right after
+/// applying a tool batch. No other safe point shows that the results were never returned: a later
+/// execution of the run can write a `BeforeModelRequest` checkpoint too.
 pub(crate) fn check_entry(
     wake: Wake,
     settlement: Settlement,
 ) -> Result<CheckpointBoundary, EntryRefusal> {
-    if wake != Wake::Human {
+    if !matches!(wake, Wake::Human | Wake::ParentSend) {
         return Err(EntryRefusal::Source);
     }
     match settlement {
@@ -219,12 +231,28 @@ mod tests {
         );
     }
 
+    // Given: the refusal of a parent's send to a child whose session record is gone, with a run
+    //        ID of full length
+    // When: it is measured
+    // Then: it is short enough to read whole and names the run and what to do instead
+    #[test]
+    fn the_refusal_without_a_session_record_is_within_400_bytes() {
+        let reason = checkpoint_child_without_record("run-01mb6krkxfgv1twah8n8yykbbf");
+        assert!(reason.len() <= 400, "{}", reason.len());
+        assert!(
+            reason.starts_with("run-01mb6krkxfgv1twah8n8yykbbf "),
+            "{reason}"
+        );
+        assert!(reason.contains("Start a new child run"), "{reason}");
+    }
+
     // Given: every wake and every settlement
     // When: the entry is checked
-    // Then: only the user's wake with the `ToolsApplied` safe point is admitted; anyone else is
-    //       refused for the source, and every other safe point as unproven
+    // Then: only the user's wake or the parent's send with the `ToolsApplied` safe point is
+    //       admitted; anyone else is refused for the source, and every other safe point as
+    //       unproven
     #[test]
-    fn only_a_human_wake_after_the_applied_batch_is_admitted() {
+    fn only_a_human_wake_or_parent_send_after_the_applied_batch_is_admitted() {
         use CheckpointBoundary::{BeforeModelRequest, ToolsApplied, ToolsWaiting, TurnEnd};
         let settlements = [
             Settlement::Settled(ToolsApplied),
@@ -244,6 +272,7 @@ mod tests {
                 Err(EntryRefusal::Unproven)
             };
             assert_eq!(check_entry(Wake::Human, settlement), expected);
+            assert_eq!(check_entry(Wake::ParentSend, settlement), expected);
         }
     }
 }

@@ -46,6 +46,9 @@ pub(super) enum ChildContinuation {
     ProvenUnsent,
     /// A host summary starts a new session, which only its parent's own send does.
     Summary,
+    /// A parent's send to its SDK child saved mid-run with its session record: restored under the
+    /// evidence of its stop, which its own loop judges (ADR 0048, case (2)). Never saved.
+    SdkCheckpoint,
     /// Its project is not composed yet, so nothing was judged: the send judges.
     Unjudged,
 }
@@ -579,6 +582,69 @@ impl AgentRuntime {
         }
     }
 
+    /// How a parent's send would continue its child saved mid-run (`Checkpoint`), when it goes to
+    /// the SDK backend: its session record says it is an SDK child. `Ok(None)` leaves the child to
+    /// the judgement it had.
+    fn sdk_checkpoint_child(
+        &self,
+        record: &storage::RunContextRecord,
+        descriptor: &RunRestoreDescriptor,
+        route: &SdkRoute<'_>,
+        project: SdkProject,
+    ) -> Result<Option<ChildContinuation>, String> {
+        use providers::provider::claude_agent_sdk::{holds_session_record, run_end_pending};
+        if !self
+            .continuation_goes_to_sdk(record, descriptor, route, SdkContinuation::InPlace, project)
+            .map_err(SdkRefusal::into_reason)?
+        {
+            return Ok(None);
+        }
+        // Without the record of a first SDK answer, only a session record says the child is the
+        // SDK's, so a missing or unreadable one refuses nothing here.
+        let answered = crate::compose::backend::answered_on_sdk(&descriptor.route_pins);
+        if run_end_pending(&record.run_id) {
+            return if answered {
+                Err(RELEASING.into())
+            } else {
+                Ok(None)
+            };
+        }
+        match holds_session_record(&record.run_id) {
+            Ok(true) => Ok(Some(ChildContinuation::SdkCheckpoint)),
+            Ok(false) if answered => Err(crate::sdk_entry::checkpoint_child_without_record(
+                &record.run_id,
+            )),
+            Err(error) if answered => Err(session_record_unread(&error)),
+            Ok(false) | Err(_) => Ok(None),
+        }
+    }
+
+    /// Whether a parent's send may take up the summary this core refused for the child's old
+    /// session's stop: the core holds that refusal and the child still goes to the SDK backend.
+    /// What the hold may be used for is judged by the restored loop and the provider.
+    pub(super) fn sdk_held_retry(
+        &self,
+        record: &storage::RunContextRecord,
+        descriptor: &RunRestoreDescriptor,
+        entry: ChildEntry,
+        judged: ChildContinuation,
+    ) -> bool {
+        entry == ChildEntry::ParentSend
+            && judged == ChildContinuation::Ordinary
+            && crate::sdk_finished::phase_of(&record.terminal_phase).is_some()
+            && providers::provider::claude_agent_sdk::current_refusal(&record.run_id).is_some()
+            && matches!(
+                self.continuation_goes_to_sdk(
+                    record,
+                    descriptor,
+                    &SdkRoute::saved(descriptor),
+                    SdkContinuation::InPlace,
+                    SdkProject::Compose,
+                ),
+                Ok(true)
+            )
+    }
+
     /// How the finished child `record` would be continued by `entry`, or why not. Nothing is
     /// written: the send that continues it and the reads that show whether it can share this.
     /// The old session's stop is the send's own to judge.
@@ -601,6 +667,13 @@ impl AgentRuntime {
         // A root restored for a delivery keeps the root's own handling.
         if descriptor.parent_run_id.is_some()
             && let Some(judged) = self.child_first_request(record, descriptor, &route, project)?
+        {
+            return Ok(judged);
+        }
+        if entry == ChildEntry::ParentSend
+            && descriptor.parent_run_id.is_some()
+            && record.terminal_phase == "Checkpoint"
+            && let Some(judged) = self.sdk_checkpoint_child(record, descriptor, &route, project)?
         {
             return Ok(judged);
         }
@@ -698,17 +771,24 @@ impl AgentRuntime {
         descriptor: &RunRestoreDescriptor,
     ) -> Result<RestoredState, RuntimeError> {
         self.renew_child(bundle, descriptor, ChildEntry::Other)
-            .map(|(restored, _)| restored)
+            .map(|(restored, _, _)| restored)
     }
 
     /// [`Self::renewed_child_state`] for `entry`, with the basis of the host summary that the
-    /// continuation needs, if it needs one.
+    /// continuation needs, if it needs one, and what the child was judged to be.
     pub(super) fn renew_child(
         &self,
         bundle: &storage::thread_index::SnapshotBundle,
         descriptor: &RunRestoreDescriptor,
         entry: ChildEntry,
-    ) -> Result<(RestoredState, Option<crate::sdk_finished::Basis>), RuntimeError> {
+    ) -> Result<
+        (
+            RestoredState,
+            Option<crate::sdk_finished::Basis>,
+            ChildContinuation,
+        ),
+        RuntimeError,
+    > {
         let record = &bundle.record;
         let run =
             record
@@ -740,7 +820,7 @@ impl AgentRuntime {
         restored.sdk_unsent_basis = judged == ChildContinuation::ProvenUnsent;
         let basis =
             (judged == ChildContinuation::Summary).then_some(crate::sdk_finished::Basis::Input);
-        Ok((restored, basis))
+        Ok((restored, basis, judged))
     }
 
     /// Whether `parent` could continue its finished `child` with a message now,

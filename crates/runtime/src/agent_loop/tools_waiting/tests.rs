@@ -1820,14 +1820,14 @@ async fn a_stopped_boundary_comes_before_the_batch_summary() {
 }
 
 // Given: a restored run carrying the batch a refused summary of this core kept
-// When: the restart's summary step runs for its user's wake, and for anyone else's
-// Then: the user's wake retries the summary once, with no read-only question, and the batch is no
-//       longer held; anyone else's leaves it held and asks nothing
+// When: the restart's summary step runs for its user's wake, its parent's send and anyone else's
+// Then: the user's wake and the parent's send retry the summary once, with no read-only question,
+//       and the batch is no longer held; anyone else's leaves it held and asks nothing
 #[tokio::test]
-async fn only_the_user_retries_a_held_batch_summary() {
+async fn only_the_user_or_the_parent_retries_a_held_batch_summary() {
     use crate::sdk_entry::Wake;
     use providers::sdk_boundary::BoundaryFactKind::{CompletedBatch, Unactivated};
-    for wake in [Wake::Human, Wake::Other] {
+    for wake in [Wake::Human, Wake::ParentSend, Wake::Other] {
         let model = Finds::new(Ok(Some(providers::sdk_boundary::Finding::CatalogChanged)));
         let (_dir, runtime, mut state) = restored_with_nothing_declared(&model).await;
         state.sdk_wake = wake;
@@ -1835,7 +1835,7 @@ async fn only_the_user_retries_a_held_batch_summary() {
 
         let continued = state.summarize_unreadable_restore().await;
 
-        if wake == Wake::Human {
+        if wake != Wake::Other {
             assert!(!continued, "the refused preparation ends the run");
             assert_eq!(
                 model.questions(),
