@@ -21,7 +21,9 @@ use crate::mcp_settings::{
 use crate::theme::icons;
 use crate::theme::text::{muted, section};
 use crate::theme::tokens::palette;
-use crate::theme::widgets::{accessible, icon_button, primary_button, spinner, status_dot};
+use crate::theme::widgets::{
+    accessible, icon_button, primary_button, radio_value, spinner, status_dot,
+};
 use egui::{Color32, RichText, Ui};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use workbench_protocol::{
@@ -1555,12 +1557,13 @@ impl McpFeature {
                 });
             });
             ui.horizontal(|ui| {
-                ui.radio_value(
+                radio_value(
+                    ui,
                     &mut draft.transport,
                     DraftTransport::Stdio,
                     "Command (stdio)",
                 );
-                ui.radio_value(&mut draft.transport, DraftTransport::Http, "HTTP");
+                radio_value(ui, &mut draft.transport, DraftTransport::Http, "HTTP");
                 ui.checkbox(&mut draft.enabled, "Enabled");
             });
             ui.horizontal_wrapped(|ui| {

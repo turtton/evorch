@@ -422,53 +422,80 @@ mod tests {
         assert!(ratio >= 4.5, "TEXT_MUTED on its own tint: {ratio}");
     }
 
-    // Given: every preset, and an unchecked checkbox at rest, hovered and focused
-    // Then: the border egui paints reaches 3:1 (WCAG non-text contrast) on the box's own fill and
-    // on every ground a checkbox can stand on
+    // Given: every preset, and an unchecked checkbox and an unselected radio button at rest, hovered
+    // and focused, and an empty task-list box in Markdown, which has no such states
+    // Then: the border painted reaches 3:1 (WCAG non-text contrast) on the control's own fill and
+    // on every ground it can stand on
     #[test]
-    fn an_unchecked_checkbox_border_reaches_three_to_one_in_every_preset() {
-        use egui_kittest::kittest::Queryable as _;
+    fn an_empty_checkbox_radio_and_task_box_border_reaches_three_to_one_in_every_preset() {
+        let every_state = ["at rest", "hovered", "focused"];
         for preset in ThemePreset::ALL {
-            let mut harness = egui_kittest::Harness::builder()
-                .allow_missing_glyphs()
-                .build_ui(move |ui| {
-                    install_preset(ui.ctx(), preset);
-                    ui.checkbox(&mut false, "Unchecked");
-                });
-            let p = preset.palette();
-            for state in ["at rest", "hovered", "focused"] {
-                match state {
-                    "hovered" => harness.get_by_label("Unchecked").hover(),
-                    "focused" => harness.get_by_label("Unchecked").focus(),
-                    _ => {}
-                }
-                harness.run_steps(3);
-                let boxes: Vec<_> = harness
-                    .output()
-                    .shapes
-                    .iter()
-                    .filter_map(|clipped| match &clipped.shape {
-                        egui::Shape::Rect(rect) if !rect.stroke.is_empty() => Some(rect),
-                        _ => None,
-                    })
-                    .collect();
-                let [checkbox] = boxes[..] else {
-                    panic!("{preset:?} {state}: one bordered box, not {boxes:?}");
-                };
-                for (ground, fill) in [
-                    ("its fill", checkbox.fill),
-                    ("CANVAS", p.CANVAS),
-                    ("SURFACE", p.SURFACE),
-                    ("SURFACE_RAISED", p.SURFACE_RAISED),
-                    ("OVERLAY", p.OVERLAY),
-                    ("INPUT", p.INPUT),
-                    ("HOVER_ROW", p.HOVER_ROW),
-                    ("ACTIVE_ROW", p.ACTIVE_ROW),
-                    ("SELECTED_ROW", p.SELECTED_ROW),
-                ] {
-                    let ratio = contrast_ratio(checkbox.stroke.color, fill);
-                    assert!(ratio >= 3.0, "{preset:?} {state} on {ground}: {ratio}");
-                }
+            border_reaches_three_to_one(preset, "checkbox", &every_state, |ui| {
+                ui.checkbox(&mut false, "Empty");
+            });
+            border_reaches_three_to_one(preset, "radio button", &every_state, |ui| {
+                ui.add(crate::theme::widgets::radio(false, "Empty"));
+            });
+            border_reaches_three_to_one(preset, "task-list box", &["at rest"], |ui| {
+                crate::panes::markdown_render::render_markdown(ui, "- [ ] Empty", "task");
+            });
+        }
+    }
+
+    fn border_reaches_three_to_one(
+        preset: ThemePreset,
+        control: &str,
+        states: &[&str],
+        draw: fn(&mut egui::Ui),
+    ) {
+        use egui_kittest::kittest::Queryable as _;
+        let mut harness = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui(move |ui| {
+                install_preset(ui.ctx(), preset);
+                draw(ui);
+            });
+        let p = preset.palette();
+        for state in states {
+            match *state {
+                "hovered" => harness.get_by_label("Empty").hover(),
+                "focused" => harness.get_by_label("Empty").focus(),
+                _ => {}
+            }
+            harness.run_steps(3);
+            let bordered: Vec<_> = harness
+                .output()
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) if !rect.stroke.is_empty() => {
+                        Some((rect.stroke.color, rect.fill))
+                    }
+                    egui::Shape::Circle(circle) if !circle.stroke.is_empty() => {
+                        Some((circle.stroke.color, circle.fill))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let [(border, own_fill)] = bordered[..] else {
+                panic!("{preset:?} {control} {state}: one border, not {bordered:?}");
+            };
+            for (ground, fill) in [
+                ("its fill", own_fill),
+                ("CANVAS", p.CANVAS),
+                ("SURFACE", p.SURFACE),
+                ("SURFACE_RAISED", p.SURFACE_RAISED),
+                ("OVERLAY", p.OVERLAY),
+                ("INPUT", p.INPUT),
+                ("HOVER_ROW", p.HOVER_ROW),
+                ("ACTIVE_ROW", p.ACTIVE_ROW),
+                ("SELECTED_ROW", p.SELECTED_ROW),
+            ] {
+                let ratio = contrast_ratio(border, fill);
+                assert!(
+                    ratio >= 3.0,
+                    "{preset:?} {control} {state} on {ground}: {ratio}"
+                );
             }
         }
     }

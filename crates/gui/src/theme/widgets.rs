@@ -166,6 +166,38 @@ pub fn compact_controls<R>(
     out
 }
 
+/// egui's radio button with a border that shows against the ground and its own fill, as the theme
+/// gives checkboxes. egui has no style for radio buttons alone, so the border is set around the one
+/// drawn here. A pressed or focused radio button keeps its accent border.
+pub fn radio<'a>(selected: bool, atoms: impl egui::IntoAtoms<'a>) -> impl egui::Widget {
+    move |ui: &mut Ui| {
+        let saved = ui.style().clone();
+        let visuals = ui.visuals_mut();
+        let border = visuals.weak_text_color();
+        visuals.widgets.inactive.bg_stroke.color = border;
+        visuals.widgets.hovered.bg_stroke.color = border;
+        visuals.widgets.noninteractive.bg_stroke.color = border;
+        let response = ui.add(egui::RadioButton::new(selected, atoms));
+        ui.set_style(saved);
+        response
+    }
+}
+
+/// [`egui::Ui::radio_value`] with [`radio`].
+pub fn radio_value<'a, Value: PartialEq>(
+    ui: &mut Ui,
+    current: &mut Value,
+    alternative: Value,
+    atoms: impl egui::IntoAtoms<'a>,
+) -> Response {
+    let mut response = ui.add(radio(*current == alternative, atoms));
+    if response.clicked() && *current != alternative {
+        *current = alternative;
+        response.mark_changed();
+    }
+    response
+}
+
 /// Buttons drawn in `ui` have no frame at rest, and show `HOVER_ROW` with a `BORDER` outline
 /// while hovered.
 pub fn ghost_hover(ui: &mut Ui) {
