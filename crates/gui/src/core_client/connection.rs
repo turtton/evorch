@@ -138,6 +138,24 @@ pub enum Action {
     Shutdown,
 }
 
+impl Action {
+    /// The card snapshot read this action asks for, with its page: a test outside the crate holds
+    /// one before it reaches the connection and asks whether it is still waited for.
+    pub fn snapshot_read(
+        &self,
+    ) -> Option<(
+        html_artifact::HtmlReadScope,
+        &workbench_protocol::namespaces::artifacts::ArtifactRef,
+    )> {
+        match self {
+            Self::Html(html_artifact::HtmlAction::Snapshot(scope, artifact)) => {
+                Some((*scope, artifact))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A bubble of the Web's outbox, pressed.
 pub enum WebAction {
     /// Send the request again, as it was first sent, if the core has no record of it.

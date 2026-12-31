@@ -828,6 +828,8 @@ struct Desktop {
     lane_reads: Vec<String>,
     /// One lane detail read that is answered only when the test releases it.
     held_reply: Option<HeldReply>,
+    /// While set, the card snapshot reads the page asks for are kept here, unsent.
+    held_snapshots: Option<Vec<Action>>,
 }
 
 /// A lane's next detail read, taken off the queue and answered over a connection of the test's
@@ -912,6 +914,7 @@ impl Desktop {
             forward_approvals: false,
             lane_reads: Vec::new(),
             held_reply: None,
+            held_snapshots: None,
         }
     }
 
@@ -976,6 +979,7 @@ impl Desktop {
             forward_approvals: false,
             lane_reads: Vec::new(),
             held_reply: None,
+            held_snapshots: None,
         }
     }
 
@@ -1006,6 +1010,12 @@ impl Desktop {
         }
         if let Some(inbox) = self.inbox.as_mut() {
             while let Ok(action) = inbox.try_recv() {
+                if let Some(held) = self.held_snapshots.as_mut()
+                    && action.snapshot_read().is_some()
+                {
+                    held.push(action);
+                    continue;
+                }
                 match &action {
                     Action::Command {
                         command: Command::Conversation(ConversationCommand::ContinueChat(_)),
