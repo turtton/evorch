@@ -229,12 +229,8 @@ impl AgentRuntime {
             // The stop evidence of an SDK child saved mid-run is read under the run's stop gate,
             // held until the restored run is admitted and registered, so that nothing rewrites
             // the intent it comes from in between (restore gate, then stop gate, as for a root).
-            let stop_gate = (judged == ChildContinuation::SdkCheckpoint)
-                .then(|| self.stop_restore_gate(recipient));
-            let mut stop_guard = stop_gate.as_ref().map(|gate| {
-                gate.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            });
+            let stop_gate = self.child_stop_gate(recipient, judged);
+            let mut stop_guard = lock_child_gate(stop_gate.as_deref());
             // The incarnation of the intent that proves the batch unreturned: the admission
             // replaces that one and no other.
             let mut evidence = None;
@@ -373,19 +369,14 @@ impl AgentRuntime {
                     &runs,
                 )?;
             }
-            // The parent's send gave the restored run its wake: a parent that is not that
-            // execution any more admits no summary by it.
-            if restored.sdk_wake == Wake::ParentSend
-                && let Some(token) = proof
-                && !Self::parent_execution_current(sender, token, &intents, &admissions, &runs)
-            {
-                if evidence.is_some() {
-                    return Err(RuntimeError::RunTerminated {
-                        run_id: sender.to_string(),
-                    });
-                }
-                restored.sdk_wake = Wake::Other;
-            }
+            Self::recheck_parent_send_wake(
+                &mut restored,
+                evidence.is_some(),
+                (sender, proof),
+                &intents,
+                &admissions,
+                &runs,
+            )?;
             restored.saved_children.fence(&intents, &admissions);
             route_model.restore_route_pins(&recipient.to_string(), &descriptor.route_pins);
             let execution = Self::prepare_restored_execution(recipient, parent, &intents)?;
@@ -487,7 +478,49 @@ impl AgentRuntime {
     }
 }
 
+/// Holds the gate of [`AgentRuntime::child_stop_gate`], if it gave one.
+fn lock_child_gate(gate: Option<&std::sync::Mutex<()>>) -> Option<std::sync::MutexGuard<'_, ()>> {
+    gate.map(|gate| {
+        gate.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    })
+}
+
 impl AgentRuntime {
+    /// The run's stop gate, which only the restore of an SDK child saved mid-run takes.
+    fn child_stop_gate(
+        &self,
+        child: RunId,
+        judged: ChildContinuation,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<()>>> {
+        (judged == ChildContinuation::SdkCheckpoint).then(|| self.stop_restore_gate(child))
+    }
+
+    /// Judged again under the locks of the admission: the parent's send gave the restored run its
+    /// wake, and a parent that is not that execution any more admits no summary by it. With
+    /// evidence to use up (`with_evidence`) the send is refused; otherwise the wake is dropped.
+    fn recheck_parent_send_wake(
+        restored: &mut RestoredState,
+        with_evidence: bool,
+        (parent, proof): (RunId, Option<&cancellation::PublicationToken>),
+        intents: &HashMap<RunId, cancellation::SpawnIntent>,
+        admissions: &HashMap<RunId, admission::Admission>,
+        runs: &HashMap<RunId, RunEntry>,
+    ) -> Result<(), RuntimeError> {
+        if restored.sdk_wake == Wake::ParentSend
+            && let Some(token) = proof
+            && !Self::parent_execution_current(parent, token, intents, admissions, runs)
+        {
+            if with_evidence {
+                return Err(RuntimeError::RunTerminated {
+                    run_id: parent.to_string(),
+                });
+            }
+            restored.sdk_wake = Wake::Other;
+        }
+        Ok(())
+    }
+
     /// What the restart intent of the child saved mid-run proves of its saved `record`, with the
     /// incarnation of that intent. An intent that cannot be read proves nothing. The caller holds
     /// the restore gate and the run's stop gate.
