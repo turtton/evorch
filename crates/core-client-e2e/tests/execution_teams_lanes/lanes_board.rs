@@ -8,6 +8,7 @@ use super::*;
 
 use egui::accesskit::Role;
 use gui::core_client::shell::CoreTab;
+use gui::core_client::tool_activity::Clock;
 use gui::core_client::web_shell::Route;
 use serde_json::{Value, json};
 use storage::pull_requests::DiffTotals;
@@ -90,7 +91,18 @@ async fn the_board_shows_a_lanes_work_in_place_and_leads_to_decisions() {
         })
         .expect("the page resolved");
 
-    // The desktop: the board is in the centre, beside the conversation.
+    // The desktop: the board is in the centre, beside the conversation. Its periodic read adds
+    // and removes lines above the rows, which moves what a press is aimed at, so its clock is
+    // held; the core's own events still drive every update.
+    let now = Clock::default().now();
+    refs.world
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .lanes_mut()
+        .expect("the lanes feature")
+        .set_clock(Clock::from_fn(move || now));
     let mut desktop = refs.page(LEAD);
     desktop.harness.set_size(egui::vec2(1440.0, 1600.0));
     desktop.drawn(|d| d.shows("Lanes board tab")).await;
