@@ -57,7 +57,7 @@ fn lit(d: &Desktop, option: &str) -> bool {
 }
 
 /// The widgets of the Decisions column whose text holds `part`.
-fn count_in_decisions(d: &Desktop, part: &str) -> usize {
+pub(super) fn count_in_decisions(d: &Desktop, part: &str) -> usize {
     let left = column(d);
     d.harness
         .query_all_by_label_contains(part)
@@ -685,8 +685,8 @@ async fn web_checks(refs: &Refs, web: &mut WebPage, made: &WebChecks) {
 
 /// A Web page of the lead on a phone, drawn whole. Its reads and commands go over HTTP, and it
 /// takes a cut of the core's projection when the test asks, as a page does on connecting.
-struct WebPage {
-    shared: Arc<Mutex<Shared>>,
+pub(super) struct WebPage {
+    pub(super) shared: Arc<Mutex<Shared>>,
     harness: Harness<'static>,
     inbox: tokio::sync::mpsc::Receiver<Action>,
     lane_reads: Vec<String>,
@@ -696,6 +696,10 @@ struct WebPage {
 
 impl WebPage {
     fn open(refs: &Refs) -> Self {
+        Self::open_at(refs, Route::Decisions)
+    }
+
+    pub(super) fn open_at(refs: &Refs, route: Route) -> Self {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (outbox, inbox) = tokio::sync::mpsc::channel(256);
         let mut screen = CoreClientScreen::new(
@@ -705,7 +709,7 @@ impl WebPage {
             Some(ThreadId::new(LEAD).unwrap()),
         )
         .without_first_run_onboarding()
-        .with_web_shell(WebShell::default().with_route(Route::Decisions));
+        .with_web_shell(WebShell::default().with_route(route));
         let harness = Harness::builder()
             .with_accessibility_check(false)
             .allow_missing_glyphs()
@@ -750,7 +754,7 @@ impl WebPage {
     }
 
     /// Takes the core's present projection, its later pages over HTTP.
-    async fn install(&mut self, refs: &Refs) {
+    pub(super) async fn install(&mut self, refs: &Refs) {
         let subscription = refs.changes();
         let started = subscription.started.clone();
         let id = started.snapshot_id.expect("a cut");
@@ -806,7 +810,10 @@ impl WebPage {
                             if let Query::Lanes(LanesQuery::GetLane { lane_id }) = &query {
                                 self.lane_reads.push(lane_id.to_string());
                             }
-                            if let Some(lanes) = self.shared.lock().unwrap().features.lanes_mut() {
+                            if feature.feature == FeatureId::Lanes
+                                && let Some(lanes) =
+                                    self.shared.lock().unwrap().features.lanes_mut()
+                            {
                                 lanes.query_sending(feature.tag);
                             }
                             FeatureReply::Query(Ok(self.query(world, query).await))
@@ -918,7 +925,7 @@ impl WebPage {
     /// Pumps until `done`. Nothing reaches the page but what it asks for, so a page that asks
     /// for nothing and is not there yet never will be.
     #[track_caller]
-    fn until<'a>(
+    pub(super) fn until<'a>(
         &'a mut self,
         refs: &'a Refs,
         done: impl Fn(&WebPage) -> bool + 'a,
@@ -946,18 +953,18 @@ impl WebPage {
         }
     }
 
-    fn shows(&self, label: &str) -> bool {
+    pub(super) fn shows(&self, label: &str) -> bool {
         self.harness.query_all_by_label(label).next().is_some()
     }
 
-    fn shows_part(&self, part: &str) -> bool {
+    pub(super) fn shows_part(&self, part: &str) -> bool {
         self.harness
             .query_all_by_label_contains(part)
             .next()
             .is_some()
     }
 
-    fn thumbnails(&self) -> usize {
+    pub(super) fn thumbnails(&self) -> usize {
         self.harness
             .query_all_by_role(Role::Image)
             .filter(|node| {
@@ -968,7 +975,7 @@ impl WebPage {
             .count()
     }
 
-    async fn click(&mut self, refs: &Refs, label: &str) {
+    pub(super) async fn click(&mut self, refs: &Refs, label: &str) {
         self.until(refs, |w| {
             w.harness
                 .query_all_by_role_and_label(Role::Button, label)

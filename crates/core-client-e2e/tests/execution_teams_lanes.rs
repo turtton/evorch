@@ -329,6 +329,8 @@ impl runtime::SandboxFactory for Unisolated {
 mod decisions;
 #[path = "execution_teams_lanes/lane_move.rs"]
 mod lane_move;
+#[path = "execution_teams_lanes/lanes_board.rs"]
+mod lanes_board;
 #[path = "execution_teams_lanes/lead_board.rs"]
 mod lead_board;
 #[path = "execution_teams_lanes/report_refs.rs"]

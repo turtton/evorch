@@ -261,6 +261,16 @@ impl Refs {
         lane_root: runtime::RunId,
         files: &[&str],
     ) -> Vec<String> {
+        self.capture_for(lane_root, None, files).await
+    }
+
+    /// As [`Refs::capture`], the Worker working on the plan task `task` of the lane.
+    pub(super) async fn capture_for(
+        &mut self,
+        lane_root: runtime::RunId,
+        task: Option<&str>,
+        files: &[&str],
+    ) -> Vec<String> {
         let marker = self.next_id("refs-capture-marker");
         let mut calls = VecDeque::new();
         let mut ids = Vec::new();
@@ -290,12 +300,12 @@ impl Refs {
             .lock()
             .unwrap()
             .push((marker.clone(), calls));
-        self.call(
-            lane_root,
-            "delegate",
-            json!({"target": {"role": "worker", "category": "visual"}, "prompt": marker}),
-        )
-        .await;
+        let mut input =
+            json!({"target": {"role": "worker", "category": "visual"}, "prompt": marker});
+        if let Some(task) = task {
+            input["plan_task_id"] = json!(task);
+        }
+        self.call(lane_root, "delegate", input).await;
         let mut artifacts = Vec::new();
         for id in ids {
             let output = returned(&mut events, &id, &mut Vec::new()).await;
