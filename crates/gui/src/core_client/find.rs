@@ -715,6 +715,12 @@ pub(super) fn current_fill() -> Color32 {
     palette().ACCENT.gamma_multiply(0.85)
 }
 
+/// The text on [`current_fill`], whatever color it has elsewhere: `TEXT_MUTED`, links and
+/// syntax colors are too close to the fill to be read on it.
+pub(super) fn current_text() -> Color32 {
+    palette().ACCENT_FG
+}
+
 pub(super) fn other_fill() -> Color32 {
     palette().search_match()
 }
@@ -770,6 +776,7 @@ impl Marker<'_> {
                 } else {
                     other_fill()
                 },
+                color: range.current.then(current_text),
                 reveal,
             });
         }

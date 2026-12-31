@@ -76,12 +76,13 @@ pub fn marked_label(
     response
 }
 
-/// `text` as a layout job in the bubble's text style, with the background of each mark.
+/// `text` as a layout job in the bubble's text style, with the background and text color of each
+/// mark.
 fn marked_job(ui: &egui::Ui, text: &str, marks: &[egui_commonmark::TextMark]) -> LayoutJob {
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let format = |background: Color32| TextFormat {
+    let format = |background: Color32, color: Option<Color32>| TextFormat {
         font_id: font.clone(),
-        color: palette().TEXT,
+        color: color.unwrap_or(palette().TEXT),
         background,
         ..TextFormat::default()
     };
@@ -101,12 +102,16 @@ fn marked_job(ui: &egui::Ui, text: &str, marks: &[egui_commonmark::TextMark]) ->
         job.append(
             &text[at..mark.range.start],
             0.0,
-            format(Color32::TRANSPARENT),
+            format(Color32::TRANSPARENT, None),
         );
-        job.append(&text[mark.range.start..end], 0.0, format(mark.fill));
+        job.append(
+            &text[mark.range.start..end],
+            0.0,
+            format(mark.fill, mark.color),
+        );
         at = end;
     }
-    job.append(&text[at..], 0.0, format(Color32::TRANSPARENT));
+    job.append(&text[at..], 0.0, format(Color32::TRANSPARENT, None));
     job
 }
 

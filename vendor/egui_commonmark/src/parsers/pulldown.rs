@@ -1399,7 +1399,7 @@ impl CommonMarkViewerInternal {
             }
             let marked = self
                 .text_style
-                .to_marked_richtext(ui, &text[start..end], mark.fill);
+                .to_marked_richtext(ui, &text[start..end], &mark);
             pieces.push((marked, mark.reveal));
             at = end;
         }

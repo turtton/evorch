@@ -256,9 +256,10 @@ impl Style {
         text
     }
 
-    /// [`Self::to_richtext`] with a background. Code text is drawn in monospace without its
-    /// own background, which `RichText` would otherwise put in place of `fill`.
-    pub fn to_marked_richtext(&self, ui: &Ui, text: &str, fill: egui::Color32) -> RichText {
+    /// [`Self::to_richtext`] with the background and text color of `mark`. Code text is drawn in
+    /// monospace without its own background, which `RichText` would otherwise put in place of
+    /// the mark's.
+    pub fn to_marked_richtext(&self, ui: &Ui, text: &str, mark: &crate::TextMark) -> RichText {
         let marked = if self.code {
             let mut plain = self.clone();
             plain.code = false;
@@ -266,7 +267,11 @@ impl Style {
         } else {
             self.to_richtext(ui, text)
         };
-        marked.background_color(fill)
+        let marked = marked.background_color(mark.fill);
+        match mark.color {
+            Some(color) => marked.color(color),
+            None => marked,
+        }
     }
 }
 
@@ -741,8 +746,8 @@ impl CodeBlock {
     }
 }
 
-/// Gives the parts of `job` that `marks` name their background, splitting the sections they
-/// begin or end inside.
+/// Gives the parts of `job` that `marks` name their background and text color, splitting the
+/// sections they begin or end inside.
 fn mark_job(job: &mut LayoutJob, marks: &[crate::TextMark]) {
     use egui::text::ByteIndex;
     if marks.is_empty() {
@@ -790,6 +795,9 @@ fn mark_job(job: &mut LayoutJob, marks: &[crate::TextMark]) {
                 .filter(|mark| mark.range.start <= at && at < mark.range.end)
             {
                 format.background = mark.fill;
+                if let Some(color) = mark.color {
+                    format.color = color;
+                }
             }
             sections.push(egui::text::LayoutSection {
                 leading_space: if at == first {

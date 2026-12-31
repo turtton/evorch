@@ -44,6 +44,7 @@ impl Probe {
             .map(|(which, range)| TextMark {
                 range: byte(range.start.max(start) - start)..byte(range.end.min(end) - start),
                 fill: if which == 0 { RED } else { BLUE },
+                color: None,
                 reveal: false,
             })
             .collect()

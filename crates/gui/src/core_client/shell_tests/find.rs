@@ -1130,3 +1130,94 @@ fn another_thread_does_not_keep_the_bar_or_its_hits() {
     assert!(screen.harness.query_by_label(QUERY_LABEL).is_none());
     assert!(painted(&screen).is_empty());
 }
+
+/// Every kind of text a hit can be on. "needle" is in each part once.
+fn text_of_every_kind() -> Vec<CommittedMessage> {
+    vec![
+        message(0, "user", "a user message with a needle"),
+        message(
+            1,
+            "assistant",
+            "plain needle and **bold needle**\n\n\
+             > a muted needle in a quote\n\n\
+             a [needle link](https://example.com) and `needle code`\n\n\
+             ```rust\nlet needle = \"text\"; // comment\n```\n",
+        ),
+    ]
+}
+
+/// The text color and the background of what the last frame painted as the current hit.
+fn current_colors(screen: &Screen) -> Vec<(egui::Color32, egui::Color32)> {
+    fn collect(shape: &egui::epaint::Shape, out: &mut Vec<(egui::Color32, egui::Color32)>) {
+        match shape {
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+            egui::epaint::Shape::Text(text) => {
+                for section in &text.galley.job.sections {
+                    let format = &section.format;
+                    if format.background == find::current_fill() {
+                        let color = match text.override_text_color {
+                            Some(color) => color,
+                            None if format.color == egui::Color32::PLACEHOLDER => {
+                                text.fallback_color
+                            }
+                            None => format.color,
+                        };
+                        out.push((color, format.background));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &screen.harness.output().shapes {
+        collect(&clipped.shape, &mut out);
+    }
+    out
+}
+
+// Given: every preset, and a hit on normal, bold, quoted (muted), link, code and highlighted text
+// When: each hit in turn is the current one
+// Then: its text reaches WCAG AA (4.5:1) on every ground a message can have, and its fill stays
+//       apart from that of the other hits
+#[test]
+fn text_on_the_current_hit_reaches_aa_in_every_preset() {
+    use crate::theme::style::tests::contrast_ratio;
+    use crate::theme::style::{ThemePreset, install_preset};
+    for preset in ThemePreset::ALL {
+        let mut screen = thread_of(text_of_every_kind());
+        install_preset(&screen.harness.ctx, preset);
+        open(&mut screen);
+        type_query(&mut screen, "needle");
+        let hits = find(&screen).count();
+        assert_eq!(hits, 7, "{preset:?}");
+        let p = preset.palette();
+        let grounds = [
+            ("CANVAS", p.CANVAS),
+            ("SURFACE", p.SURFACE),
+            ("SURFACE_RAISED", p.SURFACE_RAISED),
+            ("OVERLAY", p.OVERLAY),
+            ("INPUT", p.INPUT),
+            ("ACTIVE_ROW", p.ACTIVE_ROW),
+        ];
+        for _ in 0..hits {
+            let at = find(&screen).position().unwrap().0;
+            let painted = current_colors(&screen);
+            assert!(!painted.is_empty(), "{preset:?} hit {at} is painted");
+            for (color, fill) in painted {
+                for (ground, behind) in grounds {
+                    let ratio = contrast_ratio(color, behind.blend(fill));
+                    assert!(ratio >= 4.5, "{preset:?} hit {at} on {ground}: {ratio}");
+                }
+            }
+            enter(&mut screen);
+        }
+        for (ground, behind) in grounds {
+            let ratio = contrast_ratio(
+                behind.blend(find::current_fill()),
+                behind.blend(find::other_fill()),
+            );
+            assert!(ratio >= 2.0, "{preset:?} fills on {ground}: {ratio}");
+        }
+    }
+}

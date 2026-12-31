@@ -244,7 +244,7 @@ pub fn install_preset(ctx: &egui::Context, preset: ThemePreset) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Given: the Graphite theme / When: a single-line text field is drawn / Then: it is as tall as its
@@ -509,7 +509,7 @@ mod tests {
         }
     }
 
-    fn contrast_ratio(foreground: Color32, background: Color32) -> f32 {
+    pub(crate) fn contrast_ratio(foreground: Color32, background: Color32) -> f32 {
         fn luminance(color: Color32) -> f32 {
             fn linearize(channel: u8) -> f32 {
                 let channel = f32::from(channel) / 255.0;
