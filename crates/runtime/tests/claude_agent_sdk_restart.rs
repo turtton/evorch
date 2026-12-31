@@ -10,6 +10,8 @@
 //! from the run's own copy. Assertions on the wire are made on the bytes the mock received, not
 //! on usage numbers.
 mod claude_agent_sdk_support;
+#[path = "claude_agent_sdk_restart/cloud_recovery_notice.rs"]
+mod cloud_recovery_notice;
 #[path = "claude_agent_sdk_restart/completed_batch.rs"]
 mod completed_batch;
 #[path = "claude_agent_sdk_restart/delegate_plan_omit.rs"]

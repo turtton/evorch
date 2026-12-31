@@ -17,7 +17,7 @@ use tools::{
     Permissions, RemoteResult, RemoteRoute, Route, ToolError, ToolExecutionContext, ToolResult,
 };
 
-use super::{CloudInterruptions, StoreJournal};
+use super::{CloudInterruptions, RecoveryEnvironmentSource, StoreJournal};
 
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -62,6 +62,7 @@ impl Dispatch for Arc<SessionPool> {
 pub struct CloudExecution {
     resolver: Arc<dyn RemoteExecutionResolver>,
     pub(super) dispatch: Arc<dyn Dispatch>,
+    recovery_environments: Option<Arc<dyn RecoveryEnvironmentSource>>,
 }
 
 impl CloudExecution {
@@ -74,7 +75,26 @@ impl CloudExecution {
         resolver: Arc<dyn RemoteExecutionResolver>,
         dispatch: Arc<dyn Dispatch>,
     ) -> Self {
-        Self { resolver, dispatch }
+        Self {
+            resolver,
+            dispatch,
+            recovery_environments: None,
+        }
+    }
+
+    /// Where a restore learns which environments the thread of an interrupted run has.
+    /// Without it they are unknown.
+    #[must_use]
+    pub fn with_recovery_environments(
+        mut self,
+        source: Arc<dyn RecoveryEnvironmentSource>,
+    ) -> Self {
+        self.recovery_environments = Some(source);
+        self
+    }
+
+    pub(super) fn recovery_environments(&self) -> Option<&dyn RecoveryEnvironmentSource> {
+        self.recovery_environments.as_deref()
     }
 
     pub(crate) async fn resolve(

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use async_trait::async_trait;
 use cloud::EnvironmentId;
 use remote_exec::protocol::WireResult;
-use remote_exec::session::recovery::InterruptionId;
+use remote_exec::session::recovery::{InterruptionId, ThreadEnvironment};
 use remote_exec::session::{
     CallLease, CloudTarget, DispatchEntry, DispatchJournal, EnvironmentHandle, Incarnation,
     LeaseError, LeaseErrorKind, NotSent, RemoteCall, RemoteExecutionResolver, RemoteOutcome,
@@ -14,8 +14,8 @@ use remote_exec::session::{
 };
 use tokio::sync::Notify;
 
-use super::CloudExecution;
 use super::route::Dispatch;
+use super::{CloudExecution, RecoveryEnvironmentSource};
 use crate::AgentRuntime;
 
 /// The environment id of every journal row a [`ScriptedDispatch`] writes.
@@ -192,4 +192,33 @@ pub fn install(
         Arc::new(resolver),
         Arc::new(dispatch),
     ))
+}
+
+/// The environments every thread has, as the test says; `None` for unknown.
+pub struct FixedEnvironments(Mutex<Option<Vec<ThreadEnvironment>>>);
+
+impl FixedEnvironments {
+    #[must_use]
+    pub fn new(environments: Option<Vec<ThreadEnvironment>>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(environments)))
+    }
+}
+
+impl RecoveryEnvironmentSource for FixedEnvironments {
+    fn environments(&self, _: &str, _: &str) -> Option<Vec<ThreadEnvironment>> {
+        lock(&self.0).clone()
+    }
+}
+
+/// [`install`], with the environments a restore is told of.
+pub fn install_with_environments(
+    runtime: &AgentRuntime,
+    resolver: FixedResolver,
+    dispatch: Arc<ScriptedDispatch>,
+    environments: Arc<FixedEnvironments>,
+) -> bool {
+    runtime.install_cloud_execution(
+        CloudExecution::with_dispatch(Arc::new(resolver), Arc::new(dispatch))
+            .with_recovery_environments(environments),
+    )
 }

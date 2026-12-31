@@ -5,6 +5,8 @@ mod apply_patch_cache;
 #[path = "approval_cache/mod.rs"]
 mod approval_cache;
 mod btw_cache;
+#[path = "cache_preservation_e2e/cloud_recovery_notice.rs"]
+mod cloud_recovery_notice;
 #[path = "cache_preservation_e2e/cloud_route.rs"]
 mod cloud_route;
 #[path = "cache_preservation_e2e/codex_catalog.rs"]

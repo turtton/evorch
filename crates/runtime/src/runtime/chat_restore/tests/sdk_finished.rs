@@ -1072,3 +1072,69 @@ fn delete_receipt(fixture: &Fixture, prompt_id: &str) {
         .unwrap();
     assert_eq!(deleted, 1, "the typed message had a receipt");
 }
+
+// Given: a finished cloud root the SDK answered in, with an interrupted environment call
+// When: its user presses Continue on it
+// Then: the continuation is judged on the saved history as it was read, and the saved history
+//       then holds the outcome notice, the cloud recovery notice and the Continue input in
+//       that order
+#[cfg(unix)]
+#[tokio::test]
+async fn a_continue_of_a_finished_cloud_root_follows_the_recovery_notice() {
+    use crate::cloud_exec::CloudInterruptionLedger;
+    use crate::cloud_exec::recovery::test_hooks::FINISHED_PLAN_READ;
+
+    host_services();
+    let (fixture, _) = fixture_with(|_, _| true);
+    let run = fixture.terminal().await;
+    let (mut record, mut descriptor) = saved(&fixture, run);
+    descriptor.route_pins = sdk_answered();
+    descriptor.cloud_interruptions = Some(CloudInterruptionLedger {
+        run_id: run.to_string(),
+        calls: std::collections::BTreeMap::from([("c1".into(), "interruption-1".into())]),
+    });
+    descriptor.interrupted_tool_calls = vec![crate::restore::InterruptedToolCall {
+        call_id: "c1".into(),
+        tool_name: "shell".into(),
+        result_observed: true,
+        may_have_side_effects: true,
+    }];
+    record.config_json = serde_json::to_string(&descriptor).unwrap();
+    fixture
+        .storage
+        .handle()
+        .upsert_run_context(&record)
+        .unwrap();
+    let observation = fixture.runtime.observe_chat_resume(run).confirming_stop();
+
+    fixture
+        .runtime
+        .resume_chat_observed(run, RunConfig::default(), observation)
+        .unwrap();
+
+    // Read before the started loop can run on this single-threaded executor.
+    assert_eq!(
+        FINISHED_PLAN_READ.with(|read| read.borrow_mut().take()),
+        Some(record.messages_json.clone())
+    );
+    let (now, _) = saved(&fixture, run);
+    let messages: Vec<providers::Message> = serde_json::from_str(&now.messages_json).unwrap();
+    let held: Vec<providers::Message> = serde_json::from_str(&record.messages_json).unwrap();
+    let added: Vec<&str> = messages[held.len()..]
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            providers::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let [outcome, cloud, input] = added[..] else {
+        panic!("{added:?}");
+    };
+    assert!(outcome.starts_with("[Runtime tool error: ToolExecutionOutcomeUnknown]"));
+    assert!(
+        cloud.starts_with("[Runtime notice: CloudToolRecovery]"),
+        "{cloud}"
+    );
+    assert_eq!(input, finished::CONTINUE_INPUT);
+}

@@ -15,6 +15,8 @@ thread_local! {
     pub(super) static BEFORE_STOP_CAS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 mod cancelled_questions;
+#[cfg(unix)]
+mod cloud_recovery;
 mod discord_candidates;
 mod finished_wake;
 mod harness;

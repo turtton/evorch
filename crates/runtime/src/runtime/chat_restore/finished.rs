@@ -101,6 +101,9 @@ impl AgentRuntime {
                 UnattendedEntry::Lane,
             )));
         }
+        #[cfg(test)]
+        crate::cloud_exec::recovery::test_hooks::FINISHED_PLAN_READ
+            .with(|read| *read.borrow_mut() = Some(record.messages_json.clone()));
         let saved: Vec<providers::Message> = serde_json::from_str(&record.messages_json)
             .map_err(|_| refuse(finished::inconsistent("its saved history cannot be read")))?;
         if unanswered_first {

@@ -1327,3 +1327,64 @@ async fn prepared_publication_invalidates_unused_scratch_observation() {
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_recovery_continue_saves_the_cloud_notice_with_its_receipt() {
+    use crate::cloud_exec::CloudInterruptionLedger;
+    use crate::cloud_exec::testing::{self, FixedResolver, ScriptedDispatch};
+
+    let f = Fixture::new(0);
+    let run = saved(&f).await;
+    let runtime = new_process(&f);
+    assert!(testing::install(
+        &runtime,
+        FixedResolver::Cloud,
+        ScriptedDispatch::new(|_| ScriptedDispatch::completed("unused")),
+    ));
+    let paused = prepare(&f, &runtime);
+    runtime
+        .release_prepared_component(&paused, "manual Continue")
+        .unwrap();
+    // Written after the claim is released: a saved wait does not plan with an interrupted call.
+    let db = storage::Database::open(&f.config).unwrap();
+    let mut record = db.run_context(&run.to_string()).unwrap().unwrap();
+    let mut descriptor: crate::restore::RunRestoreDescriptor =
+        serde_json::from_str(&record.config_json).unwrap();
+    descriptor.cloud_interruptions = Some(CloudInterruptionLedger {
+        run_id: run.to_string(),
+        calls: [("A".to_owned(), "interruption-a".to_owned())].into(),
+    });
+    descriptor.interrupted_tool_calls = vec![crate::restore::InterruptedToolCall {
+        call_id: "A".into(),
+        tool_name: "shell".into(),
+        result_observed: true,
+        may_have_side_effects: true,
+    }];
+    record.config_json = serde_json::to_string(&descriptor).unwrap();
+    f._storage.handle().upsert_run_context(&record).unwrap();
+
+    runtime
+        .continue_goal(run, "continue".into(), RunConfig::default())
+        .unwrap();
+
+    let record = db.run_context(&run.to_string()).unwrap().unwrap();
+    let saved = &record.messages_json;
+    assert_eq!(
+        saved.matches("[Runtime notice: CloudToolRecovery]").count(),
+        1,
+        "{saved}"
+    );
+    let receipts: u64 = rusqlite::Connection::open(&f.config.db_path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM host_input_receipts WHERE status = 'delivered' \
+             AND json_extract(provenance_json, '$.kind') = 'cloud_recovery_notice'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipts, 1);
+    runtime.cancel(run).unwrap();
+    runtime.wait(run).await.unwrap();
+}

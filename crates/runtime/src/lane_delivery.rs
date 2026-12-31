@@ -2593,6 +2593,56 @@ impl AgentRuntime {
         self.append_harness_failure(lane, None, episode, "restore_failed", true, summary)
     }
 
+    /// The Harness report of one restore whose cloud recovery needs a person (ADR 0056 §10),
+    /// to the lane as it was read before the restore wrote: only while that lane still runs
+    /// `run` at the same generation and management revision. `Err` says why its lead got none.
+    pub(crate) fn report_cloud_recovery(
+        &self,
+        lane: &LaneRecord,
+        run: RunId,
+        episode: String,
+        summary: String,
+    ) -> Result<(), &'static str> {
+        const CHANGED: &str = "The lane changed during the restore, so its lead gets no report.";
+        const FAILED: &str = "The lane report cannot be written, so the lead gets no report.";
+        let store = self.shared.run_store.get().ok_or(FAILED)?;
+        let appended = store
+            .handle
+            .append_lane_report_for_root(
+                lane.lane_id.clone(),
+                lane.management_revision,
+                lane.generation,
+                run.to_string(),
+                event_bus::LaneReportInput {
+                    status: LaneStatus::Failed,
+                    summary,
+                    artifact_refs: Vec::new(),
+                    artifact_revision: None,
+                    failure_episode: Some(episode),
+                    needs_human: false,
+                    question_refs: Vec::new(),
+                    reason_code: Some(storage::lane_delivery::CLOUD_RECOVERY_ATTENTION.into()),
+                    producer: event_bus::LaneReportProducer::Harness,
+                },
+                crate::run_store::review_time_ns(),
+            )
+            .map_err(|error| {
+                tracing::warn!(%run, %error, "cannot append the cloud recovery report");
+                FAILED
+            })?
+            .ok_or(CHANGED)?;
+        self.sync_lane_plan(&appended.lane.lane_id);
+        self.shared.bus.emit(event_bus::Event::new(
+            appended
+                .lane
+                .report_appended_event(&appended.report, Some(run.to_string())),
+        ));
+        if let Some(lead) = &lane.lead_thread_id {
+            self.schedule_lane_deliveries(lead);
+        }
+        Ok(())
+    }
+
     fn append_harness_failure(
         &self,
         lane: &LaneRecord,

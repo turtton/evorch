@@ -1,6 +1,8 @@
 use super::*;
 
 mod admission_retry;
+#[cfg(unix)]
+mod cloud_recovery;
 mod compressed_snapshot;
 mod escalation;
 mod fork_seed;
