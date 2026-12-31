@@ -19,7 +19,8 @@ use workbench_protocol::{
 };
 
 use super::cache::Cache;
-use super::card_snapshots::CardView;
+use super::card_snapshots::{CardView, Holder};
+use super::features::lanes::grants::LanePage;
 use super::shell::Effect;
 use super::transcript::artifacts::{OpenArtifact, paint_contained};
 use crate::panes::lane_widgets::status_label;
@@ -55,9 +56,35 @@ impl CardCandidate {
     }
 }
 
+/// The row of the lane board whose report is drawn. Under its lane's `grant`, the pages of the
+/// lane's own thread get a picture there, asked for through `pages`.
+pub struct BoardLane<'a> {
+    pub lead: &'a ThreadId,
+    pub lane_thread: &'a ThreadId,
+    pub grant: Option<u64>,
+    pub pages: &'a mut Vec<LanePage>,
+}
+
+impl BoardLane<'_> {
+    /// The page of `reference` as this row asks for it, when the row may have its picture.
+    fn page(
+        &self,
+        reference: &ArtifactRef,
+        selected: Option<(&ProjectId, &ThreadId)>,
+    ) -> Option<LanePage> {
+        let grant = self.grant?;
+        let (project, _) = selected?;
+        (&reference.project == project && &reference.thread == self.lane_thread).then(|| LanePage {
+            lead: self.lead.clone(),
+            grant,
+            artifact: reference.clone(),
+        })
+    }
+}
+
 /// One row for each of `refs`, then how many stored references could not be shown.
 /// `selected` is the conversation the window has selected: only its artifacts have Open and a
-/// picture of a page. With `in_place`, a press on an image opens it in its row, and it stays
+/// picture of a page. With `in_place`, a press on a picture opens it in its row, and it stays
 /// open while `in_place` names it.
 pub(super) fn report_refs(
     ui: &mut Ui,
@@ -65,13 +92,36 @@ pub(super) fn report_refs(
     refs: &[ReportRefView],
     unreadable: u32,
     selected: Option<(&ProjectId, &ThreadId)>,
+    in_place: Option<&mut Vec<ArtifactRef>>,
+    out: &mut Vec<CardCandidate>,
+) {
+    board_report_refs(ui, cache, refs, unreadable, selected, in_place, None, out);
+}
+
+/// [`report_refs`] for a row of the lane board: `lane` adds the pictures of its own pages.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn board_report_refs(
+    ui: &mut Ui,
+    cache: &Cache,
+    refs: &[ReportRefView],
+    unreadable: u32,
+    selected: Option<(&ProjectId, &ThreadId)>,
     mut in_place: Option<&mut Vec<ArtifactRef>>,
+    mut lane: Option<&mut BoardLane<'_>>,
     out: &mut Vec<CardCandidate>,
 ) {
     for (at, item) in refs.iter().enumerate() {
         ui.push_id(("report-ref", at), |ui| match &item.resolution {
             Some(RefResolution::Artifact { metadata }) => {
-                artifact(ui, cache, metadata, selected, in_place.as_deref_mut(), out);
+                artifact(
+                    ui,
+                    cache,
+                    metadata,
+                    selected,
+                    in_place.as_deref_mut(),
+                    lane.as_deref_mut(),
+                    out,
+                );
             }
             Some(RefResolution::PullRequest { card }) => pull_request(ui, card),
             // A report reference never resolves to these; the wire refuses it.
@@ -181,7 +231,7 @@ fn question_ref(
 ) {
     match &item.resolution {
         RefResolution::Artifact { metadata } => {
-            artifact(ui, cache, metadata, selected, None, out);
+            artifact(ui, cache, metadata, selected, None, None, out);
         }
         RefResolution::PullRequest { card } => pull_request(ui, card),
         RefResolution::LaneReport {
@@ -286,6 +336,7 @@ fn artifact(
     metadata: &ArtifactMetadata,
     selected: Option<(&ProjectId, &ThreadId)>,
     in_place: Option<&mut Vec<ArtifactRef>>,
+    mut lane: Option<&mut BoardLane<'_>>,
     out: &mut Vec<CardCandidate>,
 ) {
     // The Web's connection carries no data, so it has no picture of any kind.
@@ -315,40 +366,61 @@ fn artifact(
     if web {
         return;
     }
-    if MediaType::from_mime(&metadata.media_type).is_some() {
-        let candidate = CardCandidate::Image(reference.clone());
-        let shown = thumbnail(ui, cache, metadata, candidate, out);
-        let Some(open) = in_place else {
-            return;
-        };
-        if shown.is_some_and(|shown| shown.interact(Sense::click()).clicked()) {
-            match open.iter().position(|held| held == reference) {
-                Some(at) => {
-                    open.remove(at);
-                }
-                None => open.push(reference.clone()),
+    let lane_page = lane
+        .as_deref()
+        .filter(|_| page && !own)
+        .and_then(|lane| lane.page(reference, selected));
+    let card = if MediaType::from_mime(&metadata.media_type).is_some() {
+        Some(CardCandidate::Image(reference.clone()))
+    } else {
+        (page && own).then(|| CardCandidate::Page(reference.clone()))
+    };
+    if card.is_none() && lane_page.is_none() {
+        if page {
+            ui.add(Label::new(muted(PAGE_ELSEWHERE)).wrap());
+        }
+        return;
+    }
+    let holder = lane_page
+        .as_ref()
+        .map_or(Holder::Selected, LanePage::holder);
+    // A picture in view asks for itself: a lane's page through its row, any other as a card.
+    let mut ask = || {
+        if let Some(card) = &card {
+            out.push(card.clone());
+        } else if let (Some(lane), Some(page)) = (lane.as_deref_mut(), &lane_page)
+            && !lane.pages.contains(page)
+        {
+            lane.pages.push(page.clone());
+        }
+    };
+    let shown = thumbnail(ui, cache, metadata, &holder, &mut ask);
+    let Some(open) = in_place else {
+        return;
+    };
+    if shown.is_some_and(|shown| shown.interact(Sense::click()).clicked()) {
+        match open.iter().position(|held| held == reference) {
+            Some(at) => {
+                open.remove(at);
             }
-            ui.ctx().request_repaint();
+            None => open.push(reference.clone()),
         }
-        if open.contains(reference) {
-            picture_in_place(ui, cache, metadata, open, out);
-        }
-    } else if page && own {
-        let candidate = CardCandidate::Page(reference.clone());
-        thumbnail(ui, cache, metadata, candidate, out);
-    } else if page {
-        ui.add(Label::new(muted(PAGE_ELSEWHERE)).wrap());
+        ui.ctx().request_repaint();
+    }
+    if open.contains(reference) {
+        picture_in_place(ui, cache, metadata, &holder, open, &mut ask);
     }
 }
 
-/// The picture of an image at the width of its row, within [`IN_PLACE_MAX`]. It is the picture
+/// The picture of a chip at the width of its row, within [`IN_PLACE_MAX`]. It is the picture
 /// the chip already asks for: nothing else is read.
 fn picture_in_place(
     ui: &mut Ui,
     cache: &Cache,
     metadata: &ArtifactMetadata,
+    holder: &Holder,
     open: &mut Vec<ArtifactRef>,
-    out: &mut Vec<CardCandidate>,
+    ask: &mut impl FnMut(),
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.add(Label::new(metadata.title.as_str()).wrap());
@@ -360,7 +432,10 @@ fn picture_in_place(
             ui.ctx().request_repaint();
         }
     });
-    let CardView::Picture(texture) = cache.card_snapshots.view(ui.ctx(), &metadata.reference)
+    let CardView::Picture(texture) =
+        cache
+            .card_snapshots
+            .view_for(holder, ui.ctx(), &metadata.reference)
     else {
         return;
     };
@@ -371,7 +446,7 @@ fn picture_in_place(
     if !ui.is_rect_visible(rect) {
         return;
     }
-    out.push(CardCandidate::Image(metadata.reference.clone()));
+    ask();
     paint_contained(ui, rect, &texture, Color32::WHITE);
     let name = format!("{} shown in place", metadata.title);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &name));
@@ -383,8 +458,8 @@ fn thumbnail(
     ui: &mut Ui,
     cache: &Cache,
     metadata: &ArtifactMetadata,
-    candidate: CardCandidate,
-    out: &mut Vec<CardCandidate>,
+    holder: &Holder,
+    ask: &mut impl FnMut(),
 ) -> Option<egui::Response> {
     let width = ui.available_width().min(CHIP_THUMB.x);
     let size = vec2(width, width * CHIP_THUMB.y / CHIP_THUMB.x);
@@ -392,10 +467,13 @@ fn thumbnail(
     if !ui.is_rect_visible(rect) {
         return None;
     }
-    out.push(candidate);
+    ask();
     ui.painter()
         .rect_filled(rect, R_SM, palette().SURFACE_RAISED);
-    let words = match cache.card_snapshots.view(ui.ctx(), &metadata.reference) {
+    let words = match cache
+        .card_snapshots
+        .view_for(holder, ui.ctx(), &metadata.reference)
+    {
         CardView::Picture(texture) => {
             paint_contained(ui, rect, &texture, Color32::WHITE);
             None

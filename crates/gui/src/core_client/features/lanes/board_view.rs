@@ -31,11 +31,12 @@ use super::{
 };
 use crate::core_client::cache::Cache;
 use crate::core_client::decisions::{LaneEntries, Target, lane_entries};
+use crate::core_client::features::lanes::grants::LanePage;
 use crate::core_client::features::layout::{
     ListWindow, Tail, TailAction, list_tail, reveal_once, row_pitch,
 };
 use crate::core_client::features::{FeatureContext, Navigation};
-use crate::core_client::ref_chips::{CardCandidate, age};
+use crate::core_client::ref_chips::{BoardLane, CardCandidate, age};
 use crate::core_client::subagent_panes::scope::role_name;
 use crate::panes::conversation_plan::status_style;
 use crate::panes::lane_widgets::{
@@ -140,17 +141,20 @@ impl LanesFeature {
         let mut window = std::mem::take(&mut self.detached_window);
         let mut acts = Vec::new();
         let mut asked = Vec::new();
+        let mut pages = Vec::new();
         Draw {
             feature: self,
             cache: ctx.cache(),
             acts: &mut acts,
             asked: &mut asked,
+            pages: &mut pages,
             pictures: &mut pictures,
         }
         .board(ui, &mut window);
         self.view.pictures = pictures;
         self.detached_window = window;
         ctx.card_candidates(asked);
+        ctx.lane_pages(pages);
         if !acts.is_empty() {
             ui.ctx().request_repaint();
         }
@@ -269,6 +273,7 @@ struct Draw<'a> {
     acts: &'a mut Vec<Act>,
     asked: &'a mut Vec<CardCandidate>,
     pictures: &'a mut Vec<ArtifactRef>,
+    pages: &'a mut Vec<LanePage>,
 }
 
 impl Draw<'_> {
@@ -803,6 +808,12 @@ impl Draw<'_> {
                 selected: lead_project.as_ref().map(|project| (project, lead)),
                 asked: &mut *self.asked,
                 in_place: Some(&mut *self.pictures),
+                lane: Some(BoardLane {
+                    lead,
+                    lane_thread: &lane.thread_id,
+                    grant: feature.lane_grant(&lane.thread_id),
+                    pages: &mut *self.pages,
+                }),
             };
             let choice = lane_body(ui, &view, CardPlace::LanesTab, refs);
             if detail.is_none() {

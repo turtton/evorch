@@ -5,21 +5,29 @@
 //! Browser feature fills it (`features/browser/snapshot.rs`); the cards only read it. A page
 //! is never kept here: only a small image, or a short mark that it could not be taken.
 //!
+//! Every picture has a [`Holder`]: the conversation shown, or a lane board under a grant. The
+//! methods without a holder are the conversation's.
+//!
 //! An image is uploaded as a texture by the first card that draws it, not by whoever made it,
 //! so no work for a card that is not on screen is done and the image is uploaded once.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard},
 };
 
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
-use workbench_protocol::namespaces::artifacts::ArtifactRef;
+use workbench_protocol::{
+    ids::{ProjectId, ThreadId},
+    namespaces::artifacts::ArtifactRef,
+};
+
+use super::features::lanes::grants::LaneGrants;
 
 /// The size a picture is kept at: the size the page is captured at (960x540), so the card shows
 /// it as it was taken, never enlarged.
 pub const THUMB_WIDTH: u32 = 960;
 pub const THUMB_HEIGHT: u32 = 540;
-/// Pictures kept for the conversation shown. A failure keeps no pixels and is not counted.
+/// Pictures kept at once, of every holder. A failure keeps no pixels and is not counted.
 pub const MAX_PICTURES: usize = 16;
 
 /// What a card shows for one page.
@@ -41,16 +49,31 @@ enum Picture {
     Uploaded(TextureHandle),
 }
 
-/// The whole reference: no part of it alone says which page a picture is of.
-type Key = (String, String, String, String);
+/// Whose card a picture is for. A lane board's picture of another conversation's page is kept
+/// apart from the ones the conversation takes: neither is ever shown as the other.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Holder {
+    /// The conversation shown: its cards, images and reference chips.
+    Selected,
+    /// The board of `lead`, under the grant of the page's lane (see the lanes feature).
+    LaneBoard { lead: ThreadId, grant: u64 },
+}
 
-fn key(artifact: &ArtifactRef) -> Key {
+/// The holder and the whole reference: no part of it alone says which page a picture is of.
+type Key = (Holder, ProjectId, ThreadId, String, String);
+
+fn key_for(holder: &Holder, artifact: &ArtifactRef) -> Key {
     (
-        artifact.project.as_str().to_owned(),
-        artifact.thread.as_str().to_owned(),
+        holder.clone(),
+        artifact.project.clone(),
+        artifact.thread.clone(),
         artifact.artifact_id.clone(),
         artifact.digest.clone(),
     )
+}
+
+fn key(artifact: &ArtifactRef) -> Key {
+    key_for(&Holder::Selected, artifact)
 }
 
 enum Entry {
@@ -76,6 +99,9 @@ impl Entry {
 struct Inner {
     entries: BTreeMap<Key, Entry>,
     order: u64,
+    /// The cards of the frame last drawn, of every holder: another picture taken or put back
+    /// does not push theirs out. It orders eviction and permits nothing.
+    protected: BTreeSet<Key>,
 }
 
 /// The pictures of one projection. `Clone` gives an empty board: a held cut does not copy
@@ -108,9 +134,14 @@ impl CardBoard {
     /// What `artifact`'s card shows. A picture not yet uploaded is, here, on the thread that
     /// draws.
     pub fn view(&self, ctx: &Context, artifact: &ArtifactRef) -> CardView {
+        self.view_for(&Holder::Selected, ctx, artifact)
+    }
+
+    /// What `holder`'s card of `artifact` shows.
+    pub fn view_for(&self, holder: &Holder, ctx: &Context, artifact: &ArtifactRef) -> CardView {
         let mut inner = self.lock();
         let name = format!("card-snapshot-{}", artifact.artifact_id);
-        match inner.entries.get_mut(&key(artifact)) {
+        match inner.entries.get_mut(&key_for(holder, artifact)) {
             None => CardView::NotTaken,
             Some(Entry::Making) => CardView::Making,
             Some(Entry::Failed) => CardView::Failed,
@@ -157,7 +188,11 @@ impl CardBoard {
 
     /// Any state is known: it is neither asked for again nor given another turn.
     pub fn known(&self, artifact: &ArtifactRef) -> bool {
-        self.lock().entries.contains_key(&key(artifact))
+        self.known_for(&Holder::Selected, artifact)
+    }
+
+    pub fn known_for(&self, holder: &Holder, artifact: &ArtifactRef) -> bool {
+        self.lock().entries.contains_key(&key_for(holder, artifact))
     }
 
     pub fn pictures(&self) -> usize {
@@ -180,27 +215,36 @@ impl CardBoard {
     /// What a result of the making of a picture writes never replaces a picture that is
     /// there: one put back by [`Self::restore`] is the page's own, whatever a request that
     /// started before it found.
-    fn put(&self, artifact: &ArtifactRef, entry: Entry) {
+    fn put(&self, holder: &Holder, artifact: &ArtifactRef, entry: Entry) {
         let mut inner = self.lock();
-        if !inner
-            .entries
-            .get(&key(artifact))
-            .is_some_and(Entry::is_ready)
-        {
-            inner.entries.insert(key(artifact), entry);
+        let key = key_for(holder, artifact);
+        if !inner.entries.get(&key).is_some_and(Entry::is_ready) {
+            inner.entries.insert(key, entry);
         }
     }
 
     pub fn making(&self, artifact: &ArtifactRef) {
-        self.put(artifact, Entry::Making);
+        self.making_for(&Holder::Selected, artifact);
+    }
+
+    pub fn making_for(&self, holder: &Holder, artifact: &ArtifactRef) {
+        self.put(holder, artifact, Entry::Making);
     }
 
     pub fn failed(&self, artifact: &ArtifactRef) {
-        self.put(artifact, Entry::Failed);
+        self.failed_for(&Holder::Selected, artifact);
+    }
+
+    pub fn failed_for(&self, holder: &Holder, artifact: &ArtifactRef) {
+        self.put(holder, artifact, Entry::Failed);
     }
 
     pub fn unavailable(&self, artifact: &ArtifactRef) {
-        self.put(artifact, Entry::Unavailable);
+        self.unavailable_for(&Holder::Selected, artifact);
+    }
+
+    pub fn unavailable_for(&self, holder: &Holder, artifact: &ArtifactRef) {
+        self.put(holder, artifact, Entry::Unavailable);
     }
 
     /// The texture of the picture of `artifact` when it is already on the GPU side (a card
@@ -217,9 +261,9 @@ impl CardBoard {
 
     /// Puts the picture `texture` back as the picture of `artifact`, always. A picture that is
     /// there for the same page (a request made again meanwhile) is replaced by it. At
-    /// [`MAX_PICTURES`] one other picture goes: the oldest of a page not in `shown`, else the
-    /// oldest of all. The picture put back is guarded until [`Self::seen`] says its card is
-    /// drawn again.
+    /// [`MAX_PICTURES`] one other picture goes: the oldest of a page neither in `shown` nor
+    /// protected (see [`Self::protect`]), else the oldest of all. The picture put back is
+    /// guarded until [`Self::seen`] says its card is drawn again.
     pub fn restore(&self, artifact: &ArtifactRef, texture: TextureHandle, shown: &[ArtifactRef]) {
         let mut inner = self.lock();
         let shown: Vec<Key> = shown.iter().map(key).collect();
@@ -230,7 +274,11 @@ impl CardBoard {
                 .entries
                 .iter()
                 .filter_map(|(key, entry)| match entry {
-                    Entry::Ready { order, .. } => Some((shown.contains(key), *order, key)),
+                    Entry::Ready { order, .. } => Some((
+                        shown.contains(key) || inner.protected.contains(key),
+                        *order,
+                        key,
+                    )),
                     _ => None,
                 })
                 .min()
@@ -263,27 +311,41 @@ impl CardBoard {
 
     /// Back to not taken (a request that gave way, or was dropped, is not a failure).
     pub fn forget(&self, artifact: &ArtifactRef) {
+        self.forget_for(&Holder::Selected, artifact);
+    }
+
+    pub fn forget_for(&self, holder: &Holder, artifact: &ArtifactRef) {
         let mut inner = self.lock();
-        if matches!(inner.entries.get(&key(artifact)), Some(Entry::Making)) {
-            inner.entries.remove(&key(artifact));
+        let key = key_for(holder, artifact);
+        if matches!(inner.entries.get(&key), Some(Entry::Making)) {
+            inner.entries.remove(&key);
         }
     }
 
     /// Keeps the picture of `artifact`. At [`MAX_PICTURES`] the oldest picture of a page not
-    /// in `shown` (and not put back by [`Self::restore`] and still unseen) goes; when every
-    /// picture is of such a page the new one is not kept (and the page stays not taken). A
-    /// picture already there for the page is not replaced. True when the picture was kept.
+    /// in `shown`, not protected (see [`Self::protect`]) and not put back by [`Self::restore`]
+    /// and still unseen goes; when every picture is of such a page the new one is not kept (and
+    /// the page stays not taken). A picture already there for the page is not replaced. True
+    /// when the picture was kept.
     pub fn ready(&self, artifact: &ArtifactRef, image: ColorImage, shown: &[ArtifactRef]) -> bool {
+        self.ready_for(&Holder::Selected, artifact, image, shown)
+    }
+
+    /// [`Self::ready`] for `holder`; `shown` is always of the conversation.
+    pub fn ready_for(
+        &self,
+        holder: &Holder,
+        artifact: &ArtifactRef,
+        image: ColorImage,
+        shown: &[ArtifactRef],
+    ) -> bool {
         let mut inner = self.lock();
         let shown: Vec<Key> = shown.iter().map(key).collect();
-        if inner
-            .entries
-            .get(&key(artifact))
-            .is_some_and(Entry::is_ready)
-        {
+        let new = key_for(holder, artifact);
+        if inner.entries.get(&new).is_some_and(Entry::is_ready) {
             return false;
         }
-        inner.entries.remove(&key(artifact));
+        inner.entries.remove(&new);
         let kept = inner
             .entries
             .values()
@@ -294,7 +356,9 @@ impl CardBoard {
                 .entries
                 .iter()
                 .filter_map(|(key, entry)| match entry {
-                    Entry::Ready { order, guarded, .. } if !shown.contains(key) && !guarded => {
+                    Entry::Ready { order, guarded, .. }
+                        if !shown.contains(key) && !inner.protected.contains(key) && !guarded =>
+                    {
                         Some((*order, key))
                     }
                     _ => None,
@@ -309,7 +373,7 @@ impl CardBoard {
         inner.order += 1;
         let order = inner.order;
         inner.entries.insert(
-            key(artifact),
+            new,
             Entry::Ready {
                 picture: Picture::Pending(image),
                 order,
@@ -317,6 +381,30 @@ impl CardBoard {
             },
         );
         true
+    }
+
+    /// The cards of the frame just drawn. True when the set is another one than before.
+    pub fn protect(&self, cards: impl IntoIterator<Item = (Holder, ArtifactRef)>) -> bool {
+        let cards: BTreeSet<Key> = cards
+            .into_iter()
+            .map(|(holder, artifact)| key_for(&holder, &artifact))
+            .collect();
+        let mut inner = self.lock();
+        let changed = inner.protected != cards;
+        inner.protected = cards;
+        changed
+    }
+
+    /// Drops every lane board entry, in any state, whose grant `grants` no longer holds.
+    pub(in crate::core_client) fn purge(&self, grants: &LaneGrants) {
+        self.lock()
+            .entries
+            .retain(|(holder, project, thread, ..), _| match holder {
+                Holder::Selected => true,
+                Holder::LaneBoard { lead, grant } => {
+                    grants.grant(project, lead, thread) == Some(*grant)
+                }
+            });
     }
 
     /// Everything goes: the conversation or the connection it was made for is gone.

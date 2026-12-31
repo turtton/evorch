@@ -54,6 +54,10 @@ struct Backend {
     /// The queries asked, by name.
     asked: Vec<String>,
     commands: Vec<Command>,
+    /// The detail served for the lane, where it is not the fixture's own.
+    lane_detail: Option<Value>,
+    /// The page and data reads the screen asked the connection for.
+    content_reads: usize,
 }
 
 impl Backend {
@@ -69,6 +73,9 @@ impl Backend {
                 "project_layout",
                 json!({"uncategorized": [], "categories": [], "revision": "1"}),
             )),
+            "get_lane" if let Some(detail) = &self.lane_detail => {
+                Some(("lanes", "lane", detail.clone()))
+            }
             _ => fixture::reply(name, query),
         }
     }
@@ -125,6 +132,7 @@ impl Backend {
                         .insert(group.to_string(), found);
                 }
                 Action::Command { command, .. } => self.commands.push(command),
+                Action::Html(_) | Action::Data(_) => self.content_reads += 1,
                 _ => {}
             }
         }
@@ -175,6 +183,8 @@ fn the_points_of_a_question_on_a_phone() {
     let mut backend = Backend {
         asked: Vec::new(),
         commands: Vec::new(),
+        lane_detail: None,
+        content_reads: 0,
     };
     let mut screen = page(PHONE_SIZE, with_a_question(), "#/t/thr-1");
     backend.serve(&mut screen);
@@ -219,6 +229,8 @@ fn the_points_of_a_leads_decisions() {
         let mut backend = Backend {
             asked: Vec::new(),
             commands: Vec::new(),
+            lane_detail: None,
+            content_reads: 0,
         };
         let mut screen = page(size, fixture::lead_snapshot(), "#/t/thr-lead");
         backend.serve(&mut screen);
@@ -281,6 +293,8 @@ fn the_points_of_a_leads_board() {
         let mut backend = Backend {
             asked: Vec::new(),
             commands: Vec::new(),
+            lane_detail: None,
+            content_reads: 0,
         };
         let mut screen = page(size, fixture::board_snapshot(), "#/t/thr-lead/lanes");
         backend.serve(&mut screen);
@@ -337,5 +351,57 @@ fn the_points_of_a_leads_board() {
                 "{evidence:?}"
             );
         }
+    }
+}
+
+// Given: the pages of the browser test of a lane's page on the board, on a phone and wide
+// When: the lane is expanded as the browser test expands it
+// Then: its row draws the page and the picture by title and media type alone, and reads and
+//       opens neither
+#[test]
+fn the_points_of_a_lanes_page() {
+    for points in [&fixture::BOARD_PHONE, &fixture::BOARD_WIDE] {
+        let size = egui::vec2(points.size.0 as f32, points.size.1 as f32);
+        let mut backend = Backend {
+            asked: Vec::new(),
+            commands: Vec::new(),
+            lane_detail: Some(fixture::lane_with_page()),
+            content_reads: 0,
+        };
+        let mut screen = page(size, fixture::board_snapshot(), "#/t/thr-lead/lanes");
+        backend.serve(&mut screen);
+        backend.serve(&mut screen);
+        backend.tap(
+            &mut screen,
+            points.row_title,
+            "Cover the redirect with tests",
+        );
+        screen.harness.get_by_label("text/html");
+        let window = egui::Rect::from_min_size(egui::pos2(MARGIN, MARGIN), size);
+        for label in ["page.html", "text/html", "shot.png", "image/png"] {
+            let rect = screen.harness.get_by_label(label).rect();
+            eprintln!("{size:?} {label}: {rect:?}");
+            assert!(window.contains_rect(rect), "{label} {rect:?} {size:?}");
+        }
+        for absent in [
+            "Preview of",
+            "Loading preview",
+            "Preview not available",
+            "Picture shown in its own conversation",
+            "Open page.html",
+            "Open shot.png",
+        ] {
+            assert_eq!(
+                screen.harness.query_all_by_label_contains(absent).count(),
+                0,
+                "{absent} {size:?}"
+            );
+        }
+        assert_eq!(backend.content_reads, 0, "{size:?}");
+        assert!(
+            backend.asked.iter().all(|name| !name.contains("artifact")),
+            "{:?}",
+            backend.asked
+        );
     }
 }

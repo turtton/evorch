@@ -53,6 +53,7 @@ impl Feature for Probe {
 }
 fn features(log: &Log, availability: Availability) -> Features {
     Features {
+        grants: Default::default(),
         features: vec![Box::new(Probe {
             log: log.clone(),
             availability,
@@ -1076,6 +1077,7 @@ fn a_revealed_area_missing_from_the_layout_is_opened_as_a_tab() {
     let shared = Arc::new(Mutex::new(Shared {
         connected: true,
         features: Features {
+            grants: Default::default(),
             features: vec![
                 Box::new(OnDemand),
                 Box::new(Probe {

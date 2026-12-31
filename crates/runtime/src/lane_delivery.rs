@@ -13,6 +13,7 @@ mod tests;
 use crate::{AgentRuntime, RunConfig, RunId, lanes::LaneError};
 use event_bus::lane::{LaneDeliveryBinding, LaneNotificationKind};
 use event_bus::{AgentRunPhase, LaneReport, LaneStatus};
+pub(crate) use finished_wake::LaneWakeTarget;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 pub use harness::{PrNoticeLog, PrNoticeView, prepare_pr_notice_payload, view_pr_notice_payload};
 use outbox::DeliveryClaim;
@@ -2768,7 +2769,8 @@ impl crate::agent_loop::LoopState {
     }
     /// Receives the claim's unreceived notices into the context. `finished` is the receipt by
     /// the loop of a woken finished lane root: it commits nothing unless one of them wakes
-    /// that root, and returns that input as it was recorded.
+    /// that root and every lead input among them is still current, and returns that input as
+    /// it was recorded.
     fn accept_lane_batch(
         &mut self,
         runtime: &AgentRuntime,
@@ -2810,12 +2812,14 @@ impl crate::agent_loop::LoopState {
             .iter()
             .filter(|n| !received.contains(&n.notification_id))
             .collect();
+        // Judged again on the claim taken here, which may not be the one the wake judged.
         let target = if finished {
-            let target = missing
-                .iter()
-                .find(|n| runtime.lane_wake_input_qualifies(n, self.task.run_id))
-                .ok_or(LaneDeliveryNack::BindingConflict)?;
-            Some(target.notification_id.clone())
+            let LaneWakeTarget::Eligible(target) =
+                runtime.lane_wake_verdict(self.task.run_id, &missing)
+            else {
+                return Err(LaneDeliveryNack::BindingConflict);
+            };
+            Some(target)
         } else {
             None
         };

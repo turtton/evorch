@@ -1368,6 +1368,7 @@ fn composition() -> (
         connected: true,
         capabilities: vec![Capability::Queries, Capability::Commands],
         features: Features {
+            grants: Default::default(),
             features: vec![Box::new(Held(feature.clone()))],
             data: DataInbox::default(),
             selection: None,

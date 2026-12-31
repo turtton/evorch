@@ -731,3 +731,15 @@ fn the_unsettled_reason_and_the_way_on_fit_the_report_preview() {
     let summary = storage::lane_delivery::restore_refused_summary("run-x", LANE_UNSETTLED);
     assert!(summary[..256].contains(LANE_UNSETTLED), "{summary}");
 }
+
+// Given: the reasons a lane input of a closed lane, or one not proven current, is refused
+// When: the report's summary is made of each
+// Then: the same
+#[test]
+fn the_freshness_reasons_fit_the_report_preview() {
+    for reason in [LANE_CLOSED, LANE_STALE] {
+        assert!(reason.len() <= 219, "{}", reason.len());
+        let summary = storage::lane_delivery::restore_refused_summary("run-x", reason);
+        assert!(summary[..256].contains(reason), "{summary}");
+    }
+}

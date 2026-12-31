@@ -129,6 +129,10 @@ struct World {
     lane: Option<Value>,
     /// The reads of [`decisions::reply`] are answered.
     decisions: bool,
+    /// The lane detail answered in place of the one of [`decisions::reply`].
+    lane_detail: Option<Value>,
+    /// Every query the backend received, as the request envelope.
+    queries: Vec<Value>,
     /// The review setting a `/run` inherits from the project.
     sandbox_review: Option<Value>,
     thread_detail: Option<Value>,
@@ -236,6 +240,8 @@ impl WorkbenchBackend for Backend {
             });
             if kind == "command" {
                 world.commands.push(value.clone());
+            } else {
+                world.queries.push(value.clone());
             }
         }
         self.requests_changed.notify_waiters();
@@ -286,6 +292,9 @@ impl WorkbenchBackend for Backend {
                 "project_layout",
                 json!({"uncategorized": [], "categories": [], "revision": "1"}),
             ),
+            ("query", "get_lane") if let Some(detail) = &world.lane_detail => {
+                query_reply("lanes", "lane", detail.clone())
+            }
             ("query", _)
                 if world.decisions
                     && let Some((namespace, kind, payload)) =
@@ -2750,12 +2759,14 @@ fn with_a_lead_board(world: &mut World) {
     world.items.extend(decisions::board_snapshot());
 }
 
-/// The Lanes board of the lead of [`with_a_lead_board`] at `points`' size, loaded at its own
-/// address, which selects the lead. The lane's row is only there for the selected lead, so the
-/// press on it fails on a page that shows nothing of it.
-async fn check_a_leads_board(points: &decisions::BoardPoints) {
+/// The Lanes board of the lead of `world` at `points`' size, loaded at its own address, which
+/// selects the lead, once it has drawn what it read.
+async fn open_a_leads_board(
+    world: fn(&mut World),
+    points: &decisions::BoardPoints,
+) -> (Fixture, Page) {
     use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
-    let fixture = Fixture::start_with(|_| {}, false, with_a_lead_board).await;
+    let fixture = Fixture::start_with(|_| {}, false, world).await;
     let (width, height) = points.size;
     // A phone's page is the browser's own size.
     let wide = (points.size != decisions::BOARD_PHONE.size).then(|| {
@@ -2797,6 +2808,14 @@ async fn check_a_leads_board(points: &decisions::BoardPoints) {
     }
     until_shown(blank, &fixture.base, &page).await;
     page.bring_to_front().await.unwrap();
+    (fixture, page)
+}
+
+/// The lead's board of [`with_a_lead_board`] used at `points`' size. The lane's row is only there
+/// for the selected lead, so the press on it fails on a page that shows nothing of it.
+async fn check_a_leads_board(points: &decisions::BoardPoints) {
+    let (fixture, page) = open_a_leads_board(with_a_lead_board, points).await;
+    let (width, height) = points.size;
     assert_eq!(problems(&page).await, json!([]));
     save(&page, &format!("board-collapsed-{width}x{height}.png")).await;
 
@@ -2840,6 +2859,71 @@ async fn a_leads_board_is_read_and_opened_on_a_phone() {
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn a_leads_board_is_read_at_a_tablets_width() {
     check_a_leads_board(&decisions::BOARD_WIDE).await;
+}
+
+/// [`with_a_lead_board`], with the lane's report naming a page and a picture of its own thread.
+fn with_a_lane_page(world: &mut World) {
+    with_a_lead_board(world);
+    world.lane_detail = Some(decisions::lane_with_page());
+}
+
+/// The lane of [`with_a_lane_page`] expanded on the lead's board at `points`' size. The page and
+/// the picture are in view there without scrolling, which gui's native test of these points checks.
+async fn check_a_lanes_page_on_the_web(points: &decisions::BoardPoints) {
+    let (fixture, page) = open_a_leads_board(with_a_lane_page, points).await;
+    let asked = fixture.backend.world.lock().unwrap().queries.len();
+    assert_eq!(fixture.backend.count("query:get_lane"), 0);
+    tap(&page, points.row_title.0, points.row_title.1).await;
+    fixture
+        .until("the expanded lane is read", |backend| {
+            backend.count("query:get_lane") >= 1
+        })
+        .await;
+    // Judged only on a frame drawn after the report was read.
+    until_painted_replies(&page, &[("lane", 1)]).await;
+    next_frame(&page).await;
+    assert_eq!(problems(&page).await, json!([]));
+    save(&page, &format!("board-lane-page-{}.png", points.size.0)).await;
+
+    // Neither the page nor the picture is read: not its content, its metadata or its HTML.
+    let ids = [decisions::PAGE_ID, decisions::IMAGE_ID];
+    let named = |sent: &str| ids.iter().any(|id| sent.contains(id));
+    {
+        let world = fixture.backend.world.lock().unwrap();
+        for query in &world.queries {
+            assert!(!named(&query.to_string()), "{query}");
+        }
+        for query in &world.queries[asked..] {
+            let namespace = query["payload"]["type"].as_str();
+            assert!(
+                !matches!(namespace, Some("artifacts" | "browser")),
+                "{query}"
+            );
+        }
+    }
+    for seen in fixture.http.all() {
+        let body = seen.request_body.as_deref().unwrap_or_default();
+        assert!(!named(&seen.target) && !named(body), "{seen:?}");
+    }
+    fixture.shutdown().await;
+}
+
+// Given: a lead's lane whose report names a page and a picture of its own thread, on a phone
+// When: the person opens the address of the lead's board and expands the lane
+// Then: the lane is read and drawn, and the Web reads neither the page nor the picture
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_lanes_page_is_named_and_not_read_on_a_phone() {
+    check_a_lanes_page_on_the_web(&decisions::BOARD_PHONE).await;
+}
+
+// Given: the same, on the dock of a wider window
+// When: the person opens the address of the lead's board and expands the lane
+// Then: as on a phone
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_lanes_page_is_named_and_not_read_at_a_tablets_width() {
+    check_a_lanes_page_on_the_web(&decisions::BOARD_WIDE).await;
 }
 
 /// "Done" of the edit sheet. The points of the canvas are [`decisions`]'.

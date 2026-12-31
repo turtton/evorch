@@ -1,14 +1,18 @@
 //! What decides a wake of a finished SDK lane root by its lead's input: which notices qualify,
-//! when the root waits for another explicit input, what its lead is told, and the check of a
-//! received reminder that rides on such a wake.
-use super::super::finished_wake::explicit_wait_holds;
+//! whether they are still current, when the root waits for another explicit input, what its
+//! lead is told, and the check of a received reminder that rides on such a wake.
+use super::super::finished_wake::{LeadInput, explicit_wait_holds, lead_input_current};
 use super::setup_required::{authority, queue_delivery};
 use super::*;
 use crate::escalation_review::support::SingleStorageQuestion as _;
 use crate::lane_instructions::{LaneInstructionAction, LaneInstructionRequest};
+use crate::lane_management::*;
+use crate::sdk_finished::{LANE_CLOSED, LANE_STALE};
 use event_bus::AnswerOrigin;
 use providers::provider::claude_agent_sdk::AcceptedInput;
-use storage::lane_delivery::{LaneGroupAction, LaneGroupMutation, LaneNotification};
+use storage::lane_delivery::{
+    LaneGroupAction, LaneGroupMutation, LaneNotification, LaneQuestionForwarding,
+};
 
 fn host_origin() -> AnswerOrigin {
     AnswerOrigin::Host {
@@ -65,7 +69,7 @@ fn decide(f: &Fixture, lane: &crate::lanes::LaneOpened, nonce: &str, action: Lan
             lane_id: lane.lane_id.clone(),
             group_id: event_bus::UserQuestion::group_id_for(nonce),
             lead_thread_id: "delivery-lead".into(),
-            expected_management_revision: 1,
+            expected_management_revision: record(f, lane).management_revision,
             expected_routing_revision: 1,
             operation_id: format!("decide-{nonce}"),
             action,
@@ -509,4 +513,421 @@ async fn a_lane_claim_carrying_a_received_reminder_checks_both() {
 #[test]
 fn the_explicit_wait_diagnostic_fits_a_preview() {
     assert!(super::super::finished_wake::LANE_AWAITS_INPUT.len() <= 256);
+}
+
+fn record(f: &Fixture, lane: &crate::lanes::LaneOpened) -> storage::lanes::LaneRecord {
+    f.storage.handle().lane(&lane.lane_id).unwrap().unwrap()
+}
+
+/// A person changes the lane's policy, which raises its management revision.
+fn change_policy(f: &Fixture, lane: &crate::lanes::LaneOpened) {
+    let revision = record(f, lane).management_revision;
+    f.runtime
+        .set_lane_policy(
+            LaneManagementContext::User(LaneHumanContext),
+            LaneManagementRequest {
+                operation_id: format!("policy-{}-{revision}", lane.lane_id),
+                lane_id: lane.lane_id.clone(),
+                expected_management_revision: revision,
+                action: LaneManagementAction::SetPolicy {
+                    policy: ManagedLanePolicy::Summary,
+                },
+            },
+        )
+        .unwrap();
+}
+
+fn detach(f: &Fixture, lane: &crate::lanes::LaneOpened) {
+    f.runtime
+        .detach_lane(
+            LaneManagementContext::User(LaneHumanContext),
+            LaneManagementRequest {
+                operation_id: format!("detach-{}", lane.lane_id),
+                lane_id: lane.lane_id.clone(),
+                expected_management_revision: record(f, lane).management_revision,
+                action: LaneManagementAction::Detach,
+            },
+        )
+        .unwrap();
+}
+
+fn close(f: &Fixture, lane: &crate::lanes::LaneOpened) {
+    let listed = f
+        .storage
+        .handle()
+        .lane_list(storage::lanes::LaneListRequest {
+            lead_thread_id: "delivery-lead".into(),
+            policy: None,
+            cursor: None,
+            limit: 20,
+            include_closed: true,
+        })
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|item| item.lane_id == lane.lane_id)
+        .unwrap();
+    f.runtime
+        .close_lane_from_host(
+            LaneHumanContext,
+            crate::lane_close::HumanLaneCloseRequest {
+                lane_id: lane.lane_id.clone(),
+                ready_seq: None,
+                expected_management_revision: listed.management_revision,
+                expected_request_revision: listed.request_revision,
+                discard: true,
+                note: "done with it".into(),
+                surface: "test".into(),
+                client_id: None,
+            },
+        )
+        .unwrap();
+}
+
+/// `notice` as the lane's thread holds it now (a management change restamps it).
+fn reread(
+    f: &Fixture,
+    lane: &crate::lanes::LaneOpened,
+    notice: &LaneNotification,
+) -> LaneNotification {
+    notices(f, lane)
+        .into_iter()
+        .find(|current| current.notification_id == notice.notification_id)
+        .unwrap()
+}
+
+fn verdict(
+    f: &Fixture,
+    lane: &crate::lanes::LaneOpened,
+    claim: &[&LaneNotification],
+) -> LaneWakeTarget {
+    f.runtime.lane_wake_verdict(lane.root_run_id, claim)
+}
+
+fn eligible(notice: &LaneNotification) -> LaneWakeTarget {
+    LaneWakeTarget::Eligible(notice.notification_id.clone())
+}
+
+const STALE: LaneWakeTarget = LaneWakeTarget::Ineligible(LANE_STALE);
+
+/// The lead's instruction to the lane: its pending notice.
+fn supplement(
+    f: &Fixture,
+    lead: RunId,
+    lane: &crate::lanes::LaneOpened,
+    key: &str,
+) -> LaneNotification {
+    added(f, lane, || {
+        queue_delivery(f, lead, lane, &format!("{}-{key}", lane.lane_id));
+    })
+}
+
+/// A question of the lane root that its lead answered: the answer's notice and question ID.
+fn answered_by_lead(
+    f: &Fixture,
+    lead: RunId,
+    lane: &crate::lanes::LaneOpened,
+    nonce: &str,
+) -> (LaneNotification, String) {
+    let mut id = String::new();
+    let notice = added(f, lane, || {
+        let owner = lane.root_run_id.to_string();
+        id = ask(f, lane, nonce, &owner, LaneDeliveryBinding::Bound);
+        decide(
+            f,
+            lane,
+            nonce,
+            LaneGroupAction::Answer {
+                answers: vec![(id.clone(), "scope A".into())],
+                origin: lead_origin(lead),
+            },
+        );
+    });
+    (notice, id)
+}
+
+/// A question of the lane root that its lead hands to the user.
+fn hand_over(f: &Fixture, lane: &crate::lanes::LaneOpened, nonce: &str) -> String {
+    let owner = lane.root_run_id.to_string();
+    let id = ask(f, lane, nonce, &owner, LaneDeliveryBinding::Bound);
+    decide(f, lane, nonce, LaneGroupAction::RouteToUser { note: None });
+    id
+}
+
+fn user_answers(f: &Fixture, lane: &crate::lanes::LaneOpened, id: &str) -> LaneNotification {
+    added(f, lane, || {
+        f.storage
+            .handle()
+            .answer_user_question(id, "scope B", &host_origin())
+            .unwrap();
+    })
+}
+
+// Given: a lane record, managed or detached, and the records of each kind of lead input
+// When: the lead, the management revision or the forwarding operation differ
+// Then: only an input of the current lead under the current revision is current
+#[tokio::test]
+async fn a_lead_input_is_current_only_for_the_lanes_lead_and_revision() {
+    let mut f = Fixture::new();
+    let (lead, _) = f.lead().await;
+    let lane = f.lane(lead, "current").await;
+    let mut managed = record(&f, &lane);
+    managed.lead_thread_id = Some("lead".into());
+    managed.management_revision = 3;
+    let mut detached = managed.clone();
+    detached.policy = event_bus::LanePolicy::Detached;
+    let mut unled = managed.clone();
+    unled.lead_thread_id = None;
+
+    let instruction = |thread: &str, revision| LeadInput::Instruction {
+        lead_thread_id: thread.into(),
+        management_revision: revision,
+    };
+    let answer = |thread: &str, revision| LeadInput::LeadAnswer {
+        thread_id: thread.into(),
+        management_revision: revision,
+    };
+    let forwarded = |thread: &str, revision, before| LeadInput::Forwarded {
+        forwarding: Some(LaneQuestionForwarding {
+            lead_thread_id: thread.into(),
+            management_revision: revision,
+            routing_revision_before: before,
+        }),
+        routing_revision: 3,
+    };
+    for current in [
+        instruction("lead", 3),
+        answer("lead", Some(3)),
+        forwarded("lead", 3, 1),
+    ] {
+        assert!(lead_input_current(&current, &managed), "{current:?}");
+        assert!(!lead_input_current(&current, &detached), "{current:?}");
+        assert!(!lead_input_current(&current, &unled), "{current:?}");
+    }
+    for stale in [
+        instruction("old", 3),
+        instruction("lead", 2),
+        answer("old", Some(3)),
+        answer("lead", Some(2)),
+        answer("lead", None),
+        forwarded("old", 3, 1),
+        forwarded("lead", 2, 1),
+        forwarded("lead", 3, 2),
+        forwarded("lead", 3, u64::MAX),
+        LeadInput::Forwarded {
+            forwarding: None,
+            routing_revision: 3,
+        },
+    ] {
+        assert!(!lead_input_current(&stale, &managed), "{stale:?}");
+    }
+}
+
+// Given: lead inputs given before a management change, and others given after it
+// When: each is judged as a wake of the finished root
+// Then: a restamped notice does not make an earlier input current; a later one wakes
+#[tokio::test]
+async fn a_management_change_makes_the_earlier_lead_inputs_stale() {
+    let mut f = Fixture::new();
+    let (lead, _) = f.lead().await;
+
+    let instructed = f.lane(lead, "instructed").await;
+    let before = supplement(&f, lead, &instructed, "before");
+    assert_eq!(verdict(&f, &instructed, &[&before]), eligible(&before));
+    change_policy(&f, &instructed);
+    let restamped = reread(&f, &instructed, &before);
+    assert_eq!(
+        restamped.management_revision,
+        record(&f, &instructed).management_revision
+    );
+    assert_eq!(verdict(&f, &instructed, &[&restamped]), STALE);
+
+    let answered = f.lane(lead, "answered").await;
+    let (old_answer, _) = answered_by_lead(&f, lead, &answered, "oldanswer");
+    let early = hand_over(&f, &answered, "early");
+    assert_eq!(
+        verdict(&f, &answered, &[&old_answer]),
+        eligible(&old_answer)
+    );
+    change_policy(&f, &answered);
+    let old_answer = reread(&f, &answered, &old_answer);
+    assert_eq!(verdict(&f, &answered, &[&old_answer]), STALE);
+    // Handed over before the change and answered by the user after it.
+    let early = user_answers(&f, &answered, &early);
+    assert_eq!(verdict(&f, &answered, &[&early]), STALE);
+
+    let (new_answer, _) = answered_by_lead(&f, lead, &answered, "newanswer");
+    assert_eq!(
+        verdict(&f, &answered, &[&new_answer]),
+        eligible(&new_answer)
+    );
+    let late = hand_over(&f, &answered, "late");
+    let late = user_answers(&f, &answered, &late);
+    assert_eq!(verdict(&f, &answered, &[&late]), eligible(&late));
+    // One earlier input refuses the whole batch.
+    assert_eq!(verdict(&f, &answered, &[&new_answer, &old_answer]), STALE);
+    let after = supplement(&f, lead, &answered, "after");
+    assert_eq!(verdict(&f, &answered, &[&old_answer, &after]), STALE);
+    assert_eq!(verdict(&f, &answered, &[&after, &late]), eligible(&after));
+}
+
+// Given: a current answer in the claim and an instruction of an earlier revision still queued
+// When: the claim is judged
+// Then: it is refused until that instruction is no longer queued
+#[tokio::test]
+async fn a_stale_queued_instruction_outside_the_claim_refuses_a_current_input() {
+    let mut f = Fixture::new();
+    let (lead, _) = f.lead().await;
+    let lane = f.lane(lead, "queued").await;
+    let old = supplement(&f, lead, &lane, "old");
+    change_policy(&f, &lane);
+    let (answer, _) = answered_by_lead(&f, lead, &lane, "current");
+    assert_eq!(verdict(&f, &lane, &[&answer]), STALE);
+
+    // Withdrawn: it does not stand in the way any more.
+    f.sql(&format!(
+        "UPDATE lane_notifications SET state='obsolete' WHERE notification_id='{}'",
+        old.notification_id
+    ));
+    assert_eq!(verdict(&f, &lane, &[&answer]), eligible(&answer));
+}
+
+// Given: a claim with and without a lead input, of a lane that is closed or detached
+// When: it is judged
+// Then: only a lead input is refused; the others are no candidate as before
+#[tokio::test]
+async fn a_closed_or_detached_lane_refuses_a_lead_input_and_only_a_lead_input() {
+    let mut f = Fixture::new();
+    let (lead, _) = f.lead().await;
+    let closed = f.lane(lead, "closed").await;
+    let instruction = supplement(&f, lead, &closed, "one");
+    let child = "run-01k6z3x2q4w8e9r0t1y2u3i4o5";
+    let childs = added(&f, &closed, || {
+        let id = ask(&f, &closed, "childs", child, LaneDeliveryBinding::Bound);
+        decide(
+            &f,
+            &closed,
+            "childs",
+            LaneGroupAction::Answer {
+                answers: vec![(id, "for the child".into())],
+                origin: lead_origin(lead),
+            },
+        );
+    });
+    let unrouted = added(&f, &closed, || {
+        let owner = closed.root_run_id.to_string();
+        let id = ask(
+            &f,
+            &closed,
+            "unrouted",
+            &owner,
+            LaneDeliveryBinding::Unbound,
+        );
+        f.storage
+            .handle()
+            .answer_user_question(&id, "scope C", &host_origin())
+            .unwrap();
+    });
+    let mut nudge = instruction.clone();
+    nudge.kind = LaneNotificationKind::Nudge {
+        episode_id: "episode".into(),
+    };
+    close(&f, &closed);
+    assert_eq!(
+        verdict(&f, &closed, &[&instruction]),
+        LaneWakeTarget::Ineligible(LANE_CLOSED)
+    );
+    assert_eq!(
+        verdict(&f, &closed, &[&nudge, &childs, &unrouted]),
+        LaneWakeTarget::NoCandidate
+    );
+
+    let detached = f.lane(lead, "detached").await;
+    let instruction = supplement(&f, lead, &detached, "one");
+    detach(&f, &detached);
+    let instruction = reread(&f, &detached, &instruction);
+    assert_eq!(verdict(&f, &detached, &[&instruction]), STALE);
+}
+
+// Given: records of lead inputs that cannot be decoded, are missing, or name another question
+// When: each is judged, alone and beside a current instruction
+// Then: all of them refuse the wake; another root's claim is judged as before
+#[tokio::test]
+async fn evidence_that_cannot_be_read_or_matched_refuses_the_wake() {
+    let mut f = Fixture::new();
+    let (lead, _) = f.lead().await;
+    let lane = f.lane(lead, "evidence").await;
+    let other = f.lane(lead, "bystander").await;
+    let bystander = supplement(&f, lead, &other, "one");
+    let current = supplement(&f, lead, &lane, "one");
+    let refused = |notice: &LaneNotification| {
+        assert_eq!(verdict(&f, &lane, &[notice]), STALE, "{notice:?}");
+        assert_eq!(verdict(&f, &lane, &[&current, notice]), STALE, "{notice:?}");
+        assert_eq!(verdict(&f, &other, &[&bystander]), eligible(&bystander));
+    };
+    let question = |id: &str| f.runtime.user_question(id);
+
+    // A question stored before groups existed does not decode.
+    let (legacy, id) = answered_by_lead(&f, lead, &lane, "legacy");
+    assert_eq!(verdict(&f, &lane, &[&legacy]), eligible(&legacy));
+    f.sql(&format!(
+        "UPDATE user_questions SET payload=json_remove(payload,'$.group_id') WHERE id='{id}'"
+    ));
+    assert!(matches!(question(&id), Ok(None)));
+    refused(&legacy);
+
+    // An answer with no recorded origin.
+    let (unsourced, id) = answered_by_lead(&f, lead, &lane, "unsourced");
+    f.sql(&format!(
+        "UPDATE user_questions SET payload=json_remove(payload,'$.answer_origin') WHERE id='{id}'"
+    ));
+    assert!(question(&id).unwrap().unwrap().answer_origin.is_none());
+    refused(&unsourced);
+
+    // The row of one question carries the ID of another whose answer is current.
+    let (renamed, id) = answered_by_lead(&f, lead, &lane, "renamed");
+    let (_, named) = answered_by_lead(&f, lead, &lane, "named");
+    assert_eq!(verdict(&f, &lane, &[&renamed]), eligible(&renamed));
+    f.sql(&format!(
+        "UPDATE user_questions SET payload=json_set(payload,'$.id','{named}') WHERE id='{id}'"
+    ));
+    assert_eq!(question(&id).unwrap().unwrap().id, named);
+    refused(&renamed);
+
+    let id = hand_over(&f, &lane, "undecodable");
+    let undecodable = user_answers(&f, &lane, &id);
+    f.sql(&format!(
+        "UPDATE lane_question_routes SET payload='not json' WHERE question_id='{id}'"
+    ));
+    refused(&undecodable);
+
+    // Handed over and answered, then the route is gone: nothing shows it was not handed over.
+    let id = hand_over(&f, &lane, "routegone");
+    let gone = user_answers(&f, &lane, &id);
+    assert_eq!(verdict(&f, &lane, &[&gone]), eligible(&gone));
+    f.sql(&format!(
+        "DELETE FROM lane_question_routes WHERE question_id='{id}'"
+    ));
+    assert!(matches!(
+        f.storage.handle().lane_question_routing(id.clone()),
+        Ok(None)
+    ));
+    refused(&gone);
+
+    let id = hand_over(&f, &lane, "misnamed");
+    let misnamed = user_answers(&f, &lane, &id);
+    assert_eq!(verdict(&f, &lane, &[&misnamed]), eligible(&misnamed));
+    f.sql(&format!(
+        "UPDATE lane_question_routes SET payload=json_set(payload,'$.question_id','another') WHERE question_id='{id}'"
+    ));
+    refused(&misnamed);
+
+    let mut missing = current.clone();
+    missing.kind = LaneNotificationKind::Instruction {
+        instruction_seq: 999,
+    };
+    assert_eq!(verdict(&f, &lane, &[&missing]), STALE);
+    assert_eq!(verdict(&f, &lane, &[&current, &missing]), STALE);
+
+    assert_eq!(verdict(&f, &lane, &[&current]), eligible(&current));
 }
