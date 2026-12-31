@@ -190,6 +190,11 @@ impl CommandHost {
                     settings.route_append_report(operation_id)?,
                 ))
             }
+            SettingsQuery::GetGeneratedRoutePreview { operation_id } => {
+                SettingsReply::GeneratedRoutePreview(Box::new(
+                    settings.generated_route_preview(operation_id)?,
+                ))
+            }
             SettingsQuery::GetInitialRoutingPreview { operation_id } => {
                 SettingsReply::InitialRoutingPreview(
                     settings.initial_routing_preview(operation_id)?,

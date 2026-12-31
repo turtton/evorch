@@ -47,6 +47,7 @@ mod account_capabilities;
 mod compaction;
 mod config_file;
 mod feature_options;
+mod generated_routes;
 mod initial_routing;
 mod modal;
 mod model_fetch;
@@ -107,6 +108,8 @@ enum Pending {
     /// The read of what a finished provider save did to the routes.
     RouteAppendReport(OperationId),
     InitialRoutingPreview(OperationId),
+    /// The read of what a finished preparation of generated routes proposes.
+    GeneratedRoutePreview(OperationId),
     SetupStart,
     SetupDiagnostics,
     SetupAvailability,
@@ -561,6 +564,10 @@ impl SettingsFeature {
             modal.save_lost(save.job);
         }
         if let Some(modal) = &mut self.modal {
+            modal.generation_ended(
+                id,
+                Some("The result is unknown (the core may have restarted).".into()),
+            );
             modal.refresh_ended(
                 id,
                 Some(match asked_failure {
@@ -623,6 +630,8 @@ impl SettingsFeature {
                         | SettingsOperationKind::DeleteRoleProfile
                         | SettingsOperationKind::PrepareInitialRouting
                         | SettingsOperationKind::ResolveInitialRouting
+                        | SettingsOperationKind::PrepareGeneratedRoutes
+                        | SettingsOperationKind::AddGeneratedRoutes
                 ))
         {
             return;
@@ -660,6 +669,14 @@ impl SettingsFeature {
                 | SettingsOperationKind::ResolveInitialRouting
         ) {
             self.initial_operation_ended(&id, state, revision, message.as_deref());
+            return;
+        }
+        if kind == SettingsOperationKind::PrepareGeneratedRoutes {
+            if state.is_final()
+                && let Some(modal) = &mut self.modal
+            {
+                modal.generation_ended(&id, operation_failure(&state, message.as_deref()));
+            }
             return;
         }
         if state.is_final() && !saved {
@@ -1168,6 +1185,18 @@ impl Feature for SettingsFeature {
                 };
                 self.route_notices.report_arrived(&id, report);
             }
+            (Pending::GeneratedRoutePreview(id), FeatureReply::Query(result)) => {
+                let found = match result {
+                    Ok(QueryReply::Settings(SettingsReply::GeneratedRoutePreview(found))) => {
+                        Ok(*found)
+                    }
+                    Ok(_) => Err("The core answered with something else.".to_owned()),
+                    Err(error) => Err(error.message),
+                };
+                if let Some(modal) = &mut self.modal {
+                    modal.generation_arrived(&id, found);
+                }
+            }
             (Pending::InitialRoutingPreview(id), FeatureReply::Query(result)) => {
                 let found = match result {
                     Ok(QueryReply::Settings(SettingsReply::InitialRoutingPreview(found))) => {
@@ -1207,6 +1236,7 @@ impl Feature for SettingsFeature {
                         self.provider_quoted.remove(&id);
                         self.modal_saves.remove(&id);
                         if let Some(modal) = &mut self.modal {
+                            modal.generation_ended(&id, Some(error.message.clone()));
                             modal.refresh_ended(&id, Some(error.message.clone()));
                         }
                         self.finish_provider_save(&id, false, None);
@@ -1268,6 +1298,13 @@ impl Feature for SettingsFeature {
             ctx.query(
                 tag,
                 Query::Settings(SettingsQuery::GetProviderModels { operation_id: id }),
+            );
+        }
+        if let Some(operation_id) = self.modal.as_mut().and_then(Modal::take_generation_read) {
+            let tag = self.tag(Pending::GeneratedRoutePreview(operation_id.clone()));
+            ctx.query(
+                tag,
+                Query::Settings(SettingsQuery::GetGeneratedRoutePreview { operation_id }),
             );
         }
         if let Some(operation_id) = self.route_notices.take_read() {

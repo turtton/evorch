@@ -87,7 +87,7 @@ pub struct RouteCandidate {
 }
 
 impl RouteCandidate {
-    fn validate(&self) -> Result<(), ValidationError> {
+    pub(super) fn validate(&self) -> Result<(), ValidationError> {
         check_line(
             "candidate.provider_profile",
             &self.provider_profile,

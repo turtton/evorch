@@ -133,3 +133,50 @@ fn only_a_pure_insertion_counts_as_local() {
     assert!(!is_single_insertion("ab", "aX"));
     assert!(!is_single_insertion("ab", "ab"));
 }
+
+#[test]
+fn new_routes_follow_the_file_as_it_is_and_read_back_with_their_names() {
+    let names = ["vendor/pool:standard", "with \"quote\" and \\ and space"];
+    let routes: Vec<_> = names
+        .iter()
+        .map(|name| ((*name).to_owned(), vec![added(), added()]))
+        .collect();
+    for (scope, text) in [
+        (
+            DEFAULT_ROLE_PROFILE,
+            "version = 3\n\n[routing.routes]\nkept = [{ profile = 'z' }] # kept",
+        ),
+        (
+            "cheap",
+            "version = 3\n\n[[role_profiles.cheap.routing.routes.kept]]\nprofile = 'z'\n",
+        ),
+    ] {
+        let after = append_new_routes(text, scope, &routes).expect("the file takes the routes");
+
+        assert!(after.starts_with(text), "{after}");
+        let routing = Config::load_standalone_text(&after)
+            .expect("loads")
+            .role_profile_config(Some(scope))
+            .expect("the profile")
+            .routing;
+        assert_eq!(routing.routes.len(), 3, "{after}");
+        for name in names {
+            assert_eq!(routing.routes[name], [added(), added()], "{after}");
+        }
+    }
+}
+
+#[test]
+fn an_inline_routing_table_takes_no_new_route() {
+    let routes = vec![("new:standard".to_owned(), vec![added()])];
+    for text in [
+        "version = 3\nrouting = { routes = {} }\n",
+        "version = 3\n[routing]\nroutes = { kept = [{ profile = 'z' }] }\n",
+    ] {
+        assert_eq!(
+            append_new_routes(text, DEFAULT_ROLE_PROFILE, &routes),
+            None,
+            "{text}"
+        );
+    }
+}

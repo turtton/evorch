@@ -40,6 +40,42 @@ pub fn append_route_candidate(
     Some(doc.to_string())
 }
 
+/// `text` followed by the new `routes` of the role profile `scope`, each an array of tables. The
+/// bytes of `text` are kept as its prefix: nothing already written is serialized again.
+///
+/// The caller gives names that no route has: a header of an existing array of tables would extend
+/// it. `None` when the result is not TOML, as when an ancestor is written as an inline table.
+#[must_use]
+pub fn append_new_routes(
+    text: &str,
+    scope: &str,
+    routes: &[(String, Vec<RouteCandidateConfig>)],
+) -> Option<String> {
+    let mut added = Table::new();
+    for (name, candidates) in routes {
+        let mut tables = ArrayOfTables::new();
+        for candidate in candidates {
+            push_table(&mut tables, candidate);
+        }
+        added.insert(name, Item::ArrayOfTables(tables));
+    }
+    let mut ancestors = vec!["routes", "routing"];
+    if scope != DEFAULT_ROLE_PROFILE {
+        ancestors.extend([scope, "role_profiles"]);
+    }
+    // Implicit tables write no header of their own.
+    for key in ancestors {
+        added.set_implicit(true);
+        let mut parent = Table::new();
+        parent.insert(key, Item::Table(added));
+        added = parent;
+    }
+    let separator = if text.ends_with('\n') { "\n" } else { "\n\n" };
+    let after = format!("{text}{separator}{}", DocumentMut::from(added));
+    after.parse::<DocumentMut>().ok()?;
+    Some(after)
+}
+
 /// Whether `after` is `before` with one contiguous piece of text inserted.
 #[must_use]
 pub fn is_single_insertion(before: &str, after: &str) -> bool {

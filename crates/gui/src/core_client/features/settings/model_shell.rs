@@ -181,6 +181,14 @@ impl SettingsFeature {
             self.send(ctx, save.command(id.clone()));
             self.modal_saves.insert(id, (self.modal_epoch, save));
         }
+        if let Some(command) = self
+            .modal
+            .as_mut()
+            .and_then(|modal| modal.generation_command(new_operation()))
+        {
+            self.send(ctx, command);
+            egui_ctx.request_repaint();
+        }
     }
 
     /// The status of the last operation, or the question whether to discard what was edited;

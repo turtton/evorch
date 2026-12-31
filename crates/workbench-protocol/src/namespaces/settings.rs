@@ -41,12 +41,14 @@ mod bindings;
 mod discord;
 mod discord_settings;
 mod feature_options;
+mod generated_routes;
 mod project_profile;
 mod route_append;
 pub use bindings::*;
 pub use discord::*;
 pub use discord_settings::*;
 pub use feature_options::*;
+pub use generated_routes::*;
 pub use project_profile::*;
 pub use route_append::*;
 
@@ -71,6 +73,8 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "fetch_provider_models",
     "prepare_initial_routing",
     "resolve_initial_routing",
+    "prepare_generated_routes",
+    "add_generated_routes",
     "save_routing",
     "delete_route",
     "save_role_binding",
@@ -90,6 +94,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_provider_models",
     "get_route_append_report",
     "get_initial_routing_preview",
+    "get_generated_route_preview",
     "get_binding_settings",
     "get_project_role_profile",
     "get_project_discord_status",
@@ -473,6 +478,8 @@ pub enum SettingsOperationKind {
     FetchProviderModels,
     PrepareInitialRouting,
     ResolveInitialRouting,
+    PrepareGeneratedRoutes,
+    AddGeneratedRoutes,
     SaveRouting,
     DeleteRoute,
     SaveRoleBinding,
@@ -1147,6 +1154,8 @@ pub enum SettingsCommand {
     FetchProviderModels(FetchProviderModels),
     PrepareInitialRouting(PrepareInitialRouting),
     ResolveInitialRouting(ResolveInitialRouting),
+    PrepareGeneratedRoutes(PrepareGeneratedRoutes),
+    AddGeneratedRoutes(AddGeneratedRoutes),
     SaveRouting(SaveRouting),
     DeleteRoute(DeleteRoute),
     SaveRoleBinding(Box<SaveRoleBinding>),
@@ -1177,6 +1186,8 @@ impl SettingsCommand {
             Self::FetchProviderModels(c) => &c.operation_id,
             Self::PrepareInitialRouting(c) => &c.operation_id,
             Self::ResolveInitialRouting(c) => &c.operation_id,
+            Self::PrepareGeneratedRoutes(c) => &c.operation_id,
+            Self::AddGeneratedRoutes(c) => &c.operation_id,
             Self::SaveRouting(c) => &c.operation_id,
             Self::DeleteRoute(c) => &c.operation_id,
             Self::SaveRoleBinding(c) => &c.operation_id,
@@ -1202,6 +1213,8 @@ impl SettingsCommand {
             Self::FetchProviderModels(_) => SettingsOperationKind::FetchProviderModels,
             Self::PrepareInitialRouting(_) => SettingsOperationKind::PrepareInitialRouting,
             Self::ResolveInitialRouting(_) => SettingsOperationKind::ResolveInitialRouting,
+            Self::PrepareGeneratedRoutes(_) => SettingsOperationKind::PrepareGeneratedRoutes,
+            Self::AddGeneratedRoutes(_) => SettingsOperationKind::AddGeneratedRoutes,
             Self::SaveRouting(_) => SettingsOperationKind::SaveRouting,
             Self::DeleteRoute(_) => SettingsOperationKind::DeleteRoute,
             Self::SaveRoleBinding(_) => SettingsOperationKind::SaveRoleBinding,
@@ -1241,6 +1254,8 @@ impl SettingsCommand {
                 check_line("provider", &c.provider, MAX_NAME_BYTES, false)
             }
             Self::ResolveInitialRouting(_) => Ok(()),
+            Self::PrepareGeneratedRoutes(c) => c.validate(),
+            Self::AddGeneratedRoutes(c) => c.validate(),
             Self::SaveRouting(c) => c.validate(),
             Self::DeleteRoute(c) => c.validate(),
             Self::SaveRoleBinding(c) => c.validate(),
@@ -1318,6 +1333,11 @@ pub enum SettingsQuery {
     GetInitialRoutingPreview {
         operation_id: OperationId,
     },
+    /// What a finished `prepare_generated_routes` proposes. It lives as long as the operation
+    /// does.
+    GetGeneratedRoutePreview {
+        operation_id: OperationId,
+    },
     /// One role profile of the saved file as the Routing and Agent roles screens edit it
     /// (`None`: `default`). An unknown named profile is `not_found`.
     GetBindingSettings {
@@ -1375,6 +1395,7 @@ pub enum SettingsReply {
     ProviderModels(ProviderModelCandidates),
     RouteAppendReport(Box<RouteAppendReport>),
     InitialRoutingPreview(InitialRoutingPreview),
+    GeneratedRoutePreview(Box<GeneratedRoutePreview>),
     BindingSettings(Box<BindingSettingsView>),
     ProjectRoleProfile(ProjectRoleProfileReply),
     ProjectDiscordStatus(ProjectDiscordStatus),
@@ -1600,6 +1621,7 @@ impl SettingsReply {
             Self::ProviderModels(found) => found.validate(),
             Self::RouteAppendReport(report) => report.validate(),
             Self::InitialRoutingPreview(preview) => preview.validate(),
+            Self::GeneratedRoutePreview(preview) => preview.validate(),
             Self::BindingSettings(view) => view.validate(),
             Self::ProjectRoleProfile(reply) => reply.validate(),
             Self::ProjectDiscordStatus(status) => status.validate(),

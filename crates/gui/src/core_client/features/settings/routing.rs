@@ -15,13 +15,16 @@ use crate::theme::{
     text::{medium, muted},
     tokens::*,
     widgets::{
-        ghost_icon_button, icon_button, labeled, primary_icon_button, reason_label, surface_frame,
+        ghost, ghost_icon_button, icon_button, labeled, primary_icon_button, reason_label,
+        surface_frame,
     },
 };
 use egui::{Margin, vec2};
 
 /// What a route's controls ask of Model Settings.
 pub(super) enum RouteAction {
+    /// Show the routes the models.dev grouping proposes.
+    Generate,
     /// Delete the saved route `key` (after confirmation) or drop the unsaved route.
     Delete(String),
 }
@@ -279,6 +282,17 @@ pub(super) fn routing_body(
                 })
                 .inner
                 .clicked();
+            // The proposals are made from the saved file, so a draft would be left out of them.
+            let unsaved = !model.dirty_routes().is_empty() || state.typed_rename().is_some();
+            let generate = ui
+                .add_enabled_ui(editable && !unsaved && model.conflict.is_none(), |ui| {
+                    ui.add(ghost("Generate from models.dev…"))
+                })
+                .inner
+                .on_disabled_hover_text("Save or discard your routing changes first.");
+            if generate.clicked() {
+                action = Some(RouteAction::Generate);
+            }
         });
     });
     if add {

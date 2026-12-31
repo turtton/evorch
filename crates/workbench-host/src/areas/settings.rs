@@ -20,6 +20,7 @@ pub(crate) use bindings::claude_subscription_effort_levels;
 mod discord;
 pub mod draft;
 pub mod feature_options;
+mod generated_routes;
 pub(crate) mod initial_routing;
 pub(in crate::areas) mod operations;
 mod project_profile;
@@ -183,6 +184,8 @@ struct State {
     /// What finished fetches found, kept while their operation is in the table.
     found: Vec<ProviderModelCandidates>,
     initial_routing: Option<initial_routing::Prepared>,
+    /// The routes last proposed, while the operation that prepared them is retained.
+    generated_routes: Option<Arc<store::PreparedRoutes>>,
     /// What provider saves did to the routes, kept while their operation is in the table.
     route_appends: Vec<(RouteAppendSummary, RouteAppendReport)>,
 }
@@ -524,6 +527,7 @@ impl SettingsArea {
                     reads_published: 0,
                     found: Vec::new(),
                     initial_routing: None,
+                    generated_routes: None,
                     route_appends: Vec::new(),
                 }),
                 writer: Arc::default(),
@@ -652,6 +656,13 @@ impl SettingsArea {
                 .is_some_and(|preview| state.operations.get(&preview.view.prepare_id).is_none())
             {
                 state.initial_routing = None;
+            }
+            if state
+                .generated_routes
+                .as_ref()
+                .is_some_and(|held| state.operations.get(&held.view.prepare_id).is_none())
+            {
+                state.generated_routes = None;
             }
             view
         };
@@ -847,6 +858,7 @@ impl Inner {
             | SettingsCommand::DeleteProvider(_)
             | SettingsCommand::SaveRouting(_)
             | SettingsCommand::DeleteRoute(_)
+            | SettingsCommand::AddGeneratedRoutes(_)
             | SettingsCommand::SaveRoleBinding(_)
             | SettingsCommand::CreateRoleProfile(_)
             | SettingsCommand::DeleteRoleProfile(_)) => {
@@ -887,9 +899,13 @@ impl Inner {
             | SettingsCommand::DeleteProvider(_)
             | SettingsCommand::SaveRouting(_)
             | SettingsCommand::DeleteRoute(_)
+            | SettingsCommand::AddGeneratedRoutes(_)
             | SettingsCommand::SaveRoleBinding(_)
             | SettingsCommand::CreateRoleProfile(_)
             | SettingsCommand::DeleteRoleProfile(_) => unreachable!("handled in run"),
+            SettingsCommand::PrepareGeneratedRoutes(prepare) => {
+                self.prepare_generated_routes(prepare).await
+            }
             SettingsCommand::FetchProviderModels(fetch) => self.fetch_provider_models(fetch).await,
             SettingsCommand::PrepareInitialRouting(_) => unreachable!("handled in run"),
             SettingsCommand::ResolveInitialRouting(_) => unreachable!("handled in run"),

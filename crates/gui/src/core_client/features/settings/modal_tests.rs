@@ -20,8 +20,9 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 use workbench_protocol::namespaces::settings::{
-    BindingSettingsView, CategoryBinding, CredentialRef, ModelKind, OpenaiCompatibleKind,
-    ProviderInput, ProviderKind, RouteCandidateView, SaveRouting,
+    BindingSettingsView, CategoryBinding, CredentialRef, GeneratedRoute, GeneratedRouteCounts,
+    GeneratedRoutePreview, ModelKind, OpenaiCompatibleKind, ProviderInput, ProviderKind,
+    RouteCandidateView, SaveRouting,
 };
 
 const DOCUMENT: &str = "version = 3\n";
@@ -3444,4 +3445,178 @@ fn role_fallbacks_are_reordered_by_their_handles() {
     };
     assert_eq!(routes(&sent.binding.models), ["mid", "fast", "slow"]);
     assert_eq!(routes(&sent.binding.review_models), ["fast", "slow"]);
+}
+
+const GENERATE: &str = "Generate from models.dev…";
+const PROPOSED: &str = "maker/k3:standard";
+
+fn generated_preview(prepare_id: &OperationId, saved: char) -> GeneratedRoutePreview {
+    let route = |name: &str| GeneratedRoute {
+        name: name.into(),
+        candidates: vec![candidate("local", Some("k3"), ModelKind::Chat).candidate()],
+    };
+    GeneratedRoutePreview {
+        prepare_id: prepare_id.clone(),
+        revision: revision(saved),
+        profile: None,
+        catalog_fetched_at: None,
+        proposals: vec![route(PROPOSED), route("maker/other:standard")],
+        not_proposed: GeneratedRouteCounts {
+            already_grouped: 2,
+            several_models_match: 1,
+            ..Default::default()
+        },
+    }
+}
+
+/// Answers the read of the preview with `preview`.
+fn answer_preview(screen: &mut Harness<'static, Screen>, preview: GeneratedRoutePreview) {
+    let sent = asked(screen);
+    let tag = sent
+        .iter()
+        .find(|action| {
+            matches!(
+                query_of(action),
+                Query::Settings(SettingsQuery::GetGeneratedRoutePreview { operation_id })
+                    if operation_id == &preview.prepare_id
+            )
+        })
+        .expect("the preview is asked for")
+        .tag;
+    answer(
+        screen,
+        tag,
+        FeatureReply::Query(Ok(QueryReply::Settings(
+            SettingsReply::GeneratedRoutePreview(Box::new(preview)),
+        ))),
+    );
+    screen.run();
+}
+
+/// Clicks Generate and answers the preparation with a preview of the revision `saved`.
+fn open_proposals(screen: &mut Harness<'static, Screen>, saved: char) -> OperationId {
+    click(screen, GENERATE);
+    let command = typed_save(screen);
+    let SettingsCommand::PrepareGeneratedRoutes(prepare) = &command else {
+        panic!("a preparation was expected: {command:?}");
+    };
+    assert_eq!(prepare.expected_revision, revision('a'));
+    assert_eq!(prepare.profile, None);
+    let id = prepare.operation_id.clone();
+    end(screen, &command, OperationState::Ready);
+    answer_preview(screen, generated_preview(&id, saved));
+    id
+}
+
+// Given: the Routing section
+// When: routes are generated, one proposal is selected and added
+// Then: nothing is selected at first, only the selected name is sent with the preview it came
+//       from, and the panel closes once the view that holds the write is in
+#[test]
+fn only_the_selected_generated_routes_are_sent_and_the_view_after_the_add_is_awaited() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    let prepare = open_proposals(&mut screen, 'a');
+    assert_eq!(screen.query_all_by_label("local · k3").count(), 2);
+    screen.get_by_label(
+        "Not proposed: 2 already pooled by a route · 1 where a provider has several matching models",
+    );
+    assert!(disabled(&screen, "Add 0 routes"));
+
+    click(&mut screen, PROPOSED);
+    click(&mut screen, "Add 1 route");
+    let command = typed_save(&mut screen);
+    let SettingsCommand::AddGeneratedRoutes(add) = &command else {
+        panic!("an add was expected: {command:?}");
+    };
+    assert_eq!(add.prepare_id, prepare);
+    assert_eq!(add.expected_revision, revision('a'));
+    assert_eq!(add.names, [PROPOSED]);
+
+    end(&mut screen, &command, OperationState::Ready);
+    let mut written = bindings_view('e');
+    written.routes.push(slow_route());
+    answer_view(&mut screen, written);
+
+    screen.get_by_label("1 route added from models.dev. Applied to the running core.");
+    screen.get_by_label(GENERATE);
+    assert!(screen.query_by_label(PROPOSED).is_none());
+}
+
+// Given: the proposals, and an add the core refuses
+// When: the refusal arrives
+// Then: the selection is kept so it can be changed, and the reason is shown
+#[test]
+fn a_refused_add_keeps_the_selection() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    open_proposals(&mut screen, 'a');
+    click(&mut screen, "Select all");
+    click(&mut screen, "Add 2 routes");
+    let command = typed_save(&mut screen);
+
+    end_with(
+        &mut screen,
+        &command,
+        OperationState::Failed {
+            code: ErrorCode::InvalidRequest,
+        },
+        Some("The selected routes do not fit. Select fewer routes."),
+    );
+
+    assert!(
+        screen
+            .query_by_label_contains("Select fewer routes")
+            .is_some()
+    );
+    assert!(!disabled(&screen, "Add 2 routes"));
+}
+
+// Given: an unsaved route
+// When: the Routing bar is shown
+// Then: routes cannot be generated until the draft is saved or discarded
+#[test]
+fn routes_are_not_generated_over_an_unsaved_draft() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    assert!(!disabled(&screen, GENERATE));
+
+    add_route(&mut screen, "slow");
+
+    assert!(disabled(&screen, GENERATE));
+}
+
+// Given: a preview made from another revision than the screen shows, or no preview at all
+// When: it arrives
+// Then: nothing can be added from it, and Try again prepares a new one
+#[test]
+fn an_outdated_or_failed_preparation_offers_only_another_try() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    open_proposals(&mut screen, 'b');
+    screen.get_by_label("The settings changed. Generate the routes again.");
+    assert!(screen.query_by_label(PROPOSED).is_none());
+
+    click(&mut screen, "Try again");
+    let command = typed_save(&mut screen);
+    assert!(matches!(
+        command,
+        SettingsCommand::PrepareGeneratedRoutes(_)
+    ));
+    end_with(
+        &mut screen,
+        &command,
+        OperationState::Failed {
+            code: ErrorCode::NotFound,
+        },
+        Some("models.dev data is not available yet. Try again later."),
+    );
+
+    assert!(
+        screen
+            .query_by_label_contains("models.dev data is not available yet")
+            .is_some()
+    );
+    click(&mut screen, "Back to routes");
+    screen.get_by_label(GENERATE);
 }

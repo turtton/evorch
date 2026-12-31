@@ -104,6 +104,33 @@ fn route_append_report() -> RouteAppendReport {
     }
 }
 
+fn generated_route_preview() -> GeneratedRoutePreview {
+    let candidate = |profile: &str| RouteCandidate {
+        provider_profile: profile.into(),
+        model: Some("model-a".into()),
+        auto: false,
+        speed: Default::default(),
+        daybreak: Default::default(),
+    };
+    GeneratedRoutePreview {
+        prepare_id: op("op-generate"),
+        revision: revision(0x11),
+        profile: Some("cheap".into()),
+        catalog_fetched_at: Some(1_800_000_000),
+        proposals: vec![GeneratedRoute {
+            name: "vendor/model-a:standard".into(),
+            candidates: vec![candidate("personal"), candidate("work")],
+        }],
+        not_proposed: GeneratedRouteCounts {
+            already_grouped: 1,
+            name_conflict: 2,
+            several_models_match: 3,
+            undisplayable: 4,
+            over_limit: 5,
+        },
+    }
+}
+
 fn models() -> Vec<ModelInput> {
     vec![
         ModelInput {
@@ -512,6 +539,19 @@ pub fn samples() -> AreaSamples {
                     approved: true,
                 },
             )),
+            Command::Settings(SettingsCommand::PrepareGeneratedRoutes(
+                PrepareGeneratedRoutes {
+                    operation_id: op("op-generate"),
+                    expected_revision: revision(0x11),
+                    profile: Some("cheap".into()),
+                },
+            )),
+            Command::Settings(SettingsCommand::AddGeneratedRoutes(AddGeneratedRoutes {
+                operation_id: op("op-add-generated"),
+                prepare_id: op("op-generate"),
+                expected_revision: revision(0x11),
+                names: vec!["vendor/model-a:standard".into()],
+            })),
             Command::Settings(SettingsCommand::SaveRouting(SaveRouting {
                 operation_id: op("op-route"),
                 expected_revision: revision(0x11),
@@ -622,6 +662,9 @@ pub fn samples() -> AreaSamples {
             }),
             Query::Settings(SettingsQuery::GetInitialRoutingPreview {
                 operation_id: op("op-prepare"),
+            }),
+            Query::Settings(SettingsQuery::GetGeneratedRoutePreview {
+                operation_id: op("op-generate"),
             }),
             Query::Settings(SettingsQuery::GetBindingSettings {
                 profile: Some("cheap".into()),
@@ -803,6 +846,9 @@ pub fn samples() -> AreaSamples {
                     problems: vec![],
                 },
             )),
+            QueryReply::Settings(SettingsReply::GeneratedRoutePreview(Box::new(
+                generated_route_preview(),
+            ))),
             QueryReply::Settings(SettingsReply::ProviderModels(ProviderModelCandidates {
                 operation_id: op("op-fetch"),
                 provider: "work".into(),

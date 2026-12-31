@@ -9,8 +9,9 @@ use event_bus::EventBus;
 use runtime::AgentRuntime;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use workbench_protocol::namespaces::settings::{
-    CredentialRef, DeleteProvider, ModelInput, OpenaiCompatibleKind, ProviderInput,
-    RouteAppendSummary, RouteCandidate, RouteEdit, SaveDocument, SaveProvider, SaveRouting,
+    AddGeneratedRoutes, CredentialRef, DeleteProvider, ModelInput, OpenaiCompatibleKind,
+    PrepareGeneratedRoutes, ProviderInput, RouteAppendSummary, RouteCandidate, RouteEdit,
+    SaveDocument, SaveProvider, SaveRouting, SettingsOperationKind,
 };
 
 const BASE: &str = "version = 3\n\
@@ -515,4 +516,70 @@ async fn a_provider_save_reports_its_route_additions_whether_or_not_it_applies()
             );
         }
     }
+}
+
+fn prepare_routes(id: &str, expected: SettingsRevision) -> SettingsCommand {
+    SettingsCommand::PrepareGeneratedRoutes(PrepareGeneratedRoutes {
+        operation_id: op(id),
+        expected_revision: expected,
+        profile: None,
+    })
+}
+
+fn add_routes(id: &str, prepare: &str, expected: SettingsRevision) -> SettingsCommand {
+    SettingsCommand::AddGeneratedRoutes(AddGeneratedRoutes {
+        operation_id: op(id),
+        prepare_id: op(prepare),
+        expected_revision: expected,
+        names: vec!["maker/m:standard".into()],
+    })
+}
+
+// Given: two providers that serve one model of the catalog
+// When: the routes are prepared, the file is taken away for the read, and one route is added
+// Then: preparing writes and reloads nothing, the preview is answered from what was held, and
+//       the add is written and applied like any settings save
+#[tokio::test]
+async fn generated_routes_are_previewed_without_a_write_and_added_like_a_save() {
+    let world = World::new();
+    let file = world.dir.path().join("config.toml");
+    routed(&world);
+    let text = format!(
+        "{BASE}\n[providers.other]\ntype = 'openai-compatible'\n\
+         base_url = 'https://llm.example.invalid/v1'\n\
+         api_key_env = 'EVORCH_TEST_ABSENT_KEY'\nmodels = ['m']\ndefault_model = 'm'\n"
+    )
+    .replace("fast = [{ profile = 'local' }]\n", "");
+    std::fs::write(&file, &text).unwrap();
+
+    let missing = world
+        .finish(add_routes("early", "prepare", rev(&text)))
+        .await;
+    assert!(matches!(
+        missing.operation.state,
+        OperationState::Failed {
+            code: ErrorCode::NotFound
+        }
+    ));
+    let prepared = world.finish(prepare_routes("prepare", rev(&text))).await;
+    assert_eq!(prepared.operation.state, OperationState::Ready);
+    assert_eq!(world.file(), text);
+    assert_eq!(world.gate.calls.load(Ordering::SeqCst), 0);
+
+    std::fs::remove_file(&file).unwrap();
+    let preview = world.area.generated_route_preview(&op("prepare")).unwrap();
+    std::fs::write(&file, &text).unwrap();
+    assert_eq!(preview.proposals.len(), 1);
+    assert_eq!(preview.proposals[0].name, "maker/m:standard");
+
+    let added = world
+        .finish(add_routes("add", "prepare", preview.revision))
+        .await;
+    assert_eq!(added.operation.state, OperationState::Ready, "{added:?}");
+    assert_eq!(added.kind, SettingsOperationKind::AddGeneratedRoutes);
+    assert!(world.file().starts_with(&text));
+    assert_eq!(added.revision, Some(rev(&world.file())));
+    assert_eq!(world.gate.last(), world.file());
+    let snapshot = world.snapshot();
+    assert_eq!(snapshot.applied_revision.as_ref(), Some(&snapshot.revision));
 }
