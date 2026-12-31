@@ -3303,8 +3303,11 @@ impl LoopState {
     fn append_boundary_context(&mut self) {
         let raw_start = self.context.messages.len();
         self.append_plan_notice();
-        self.append_scratch_context();
-        self.append_allowed_directories_context();
+        // As in the first System, an intake run is told no local path.
+        if !self.task.config.purpose.is_intake() {
+            self.append_scratch_context();
+            self.append_allowed_directories_context();
+        }
         self.context
             .provenance
             .generated_since(&self.context.messages, raw_start);
