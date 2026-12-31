@@ -25,6 +25,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use storage::lane_control::CloseWithdrawal;
 use storage::lane_delivery::{
     LaneClaimRequest, LaneClaimResult, LaneDeliveryClaim, LaneDeliveryNack, LaneDeliveryOwner,
     LaneDestinationAction, LaneGuardSignal, LaneRecoveryFailureKind,
@@ -40,6 +41,24 @@ const LANE_NUDGE_HEADER: &str = "[Runtime nudge: report the lane's current statu
 /// report fields for more than a notice (they cannot back `lane_close`).
 const LANE_HANDOVER_HEADER: &str = "[Lane hand-over: a notice of kind \"handover\" means a person made you this lane's lead. Its status, needs_human and summary are from report_seq at hand-over and cannot back lane_close; read lane_list for the lane's latest report.]\n";
 const USER_ANSWER_UNAVAILABLE: &str = "Answer text unavailable; no answer text is included.\n";
+/// Said with a count of withdrawn instructions, under a Closed notice and in a lead's own close.
+pub(crate) const WITHDRAWN_BY_CLOSE_NOTE: &str =
+    "Undelivered instructions withdrawn by this close; the lane never received them.";
+
+/// The line under a Closed notice, or `None` when there is nothing to tell. With its newline it
+/// stays within the claim's `LANE_CLOSE_WITHDRAWAL_RESERVE_BYTES`.
+fn close_withdrawal_line(withdrawal: CloseWithdrawal) -> Option<String> {
+    match withdrawal {
+        CloseWithdrawal::NotCounted | CloseWithdrawal::Count(0) => None,
+        CloseWithdrawal::Count(count) => Some(format!(
+            r#"{{"lane_close_withdrawal":{{"withdrawn_instructions":{count},"note":"{WITHDRAWN_BY_CLOSE_NOTE}"}}}}"#
+        )),
+        CloseWithdrawal::Unreadable => Some(
+            r#"{"lane_close_withdrawal":{"error":"unreadable","note":"The close record cannot tell how many undelivered instructions this close withdrew."}}"#
+                .to_owned(),
+        ),
+    }
+}
 
 fn append_user_answer(body: &mut String, text: Option<&str>) {
     if let Some(text) = text {
@@ -2891,6 +2910,28 @@ impl crate::agent_loop::LoopState {
             };
             reports.push(read);
         }
+        // What each close withdrew, in the order of `missing`. A record that cannot be read is
+        // said so in the batch; only a database failure defers it.
+        let mut withdrawals = Vec::with_capacity(missing.len());
+        for notice in &missing {
+            let LaneNotificationKind::Closed { close_id } = &notice.kind else {
+                withdrawals.push(None);
+                continue;
+            };
+            let withdrawal = store
+                .handle
+                .lane_close_withdrawal(close_id.clone())
+                .map_err(|_| LaneDeliveryNack::StorageFailed)?;
+            if withdrawal == CloseWithdrawal::Unreadable {
+                tracing::warn!(
+                    lane_id = %notice.lane_id,
+                    notification_id = %notice.notification_id,
+                    close_id = %close_id,
+                    "lane close record cannot be read; its withdrawn count is not reported"
+                );
+            }
+            withdrawals.push(close_withdrawal_line(withdrawal));
+        }
         // Each notice's own lines, for its transcript row once the batch is adopted.
         let mut shown: Vec<presented::Shown<'_>> = Vec::new();
         shown.resize_with(missing.len(), Default::default);
@@ -2898,7 +2939,12 @@ impl crate::agent_loop::LoopState {
         // details can only use the remainder; references alone earn no credit. A report that
         // cannot be decoded is omitted the same way, and its reference line says so; the
         // flag fits the header reserve for every reference of a page.
-        for ((notice, read), entry) in missing.iter().zip(&reports).zip(&mut shown) {
+        for (((notice, read), withdrawal), entry) in missing
+            .iter()
+            .zip(&reports)
+            .zip(&withdrawals)
+            .zip(&mut shown)
+        {
             let start = body.len();
             let mut line =
                 serde_json::to_string(notice).map_err(|_| LaneDeliveryNack::StorageFailed)?;
@@ -2910,6 +2956,10 @@ impl crate::agent_loop::LoopState {
             }
             body.push_str(&line);
             body.push('\n');
+            if let Some(withdrawal) = withdrawal {
+                body.push_str(withdrawal);
+                body.push('\n');
+            }
             if matches!(notice.kind, LaneNotificationKind::UserAnswered { .. }) {
                 append_user_answer(
                     &mut body,

@@ -1228,18 +1228,26 @@ pub(crate) fn append_report_in_transaction(
 /// The brief revision the lane's conversation holds when it reports.
 ///
 /// A report answers what the lane has read, not what the lead has since stored. With
-/// no revision awaiting delivery that is the current revision; otherwise it is the
-/// revision before the oldest undelivered revision, because delivery is in order. The
-/// delivery receipt (committed with the conversation snapshot) decides, never the ACK,
-/// which can be lost after the lane already holds the text. Receipts are written only
-/// between provider requests, so a response already in flight when a revision is
-/// delivered still reports the revision it was produced under. A report bound to a
-/// revision older than the current one is not the current brief's Ready, so it can
-/// never be closed as if it answered the revision.
+/// every revision received that is the current revision. Otherwise the oldest revision
+/// without a receipt (still queued, or withdrawn) holds the report at the revision before
+/// it, unless a later revision was received: a revision replaces the whole brief, so the
+/// newest received one is what the conversation holds. The delivery receipt (committed
+/// with the conversation snapshot) decides, never the ACK, which can be lost after the
+/// lane already holds the text. Receipts are written only between provider requests, so a
+/// response already in flight when a revision is delivered still reports the revision it
+/// was produced under. A report bound to a revision older than the current one is not the
+/// current brief's Ready, so it can never be closed as if it answered the revision.
 fn observed_brief_revision(tx: &Transaction<'_>, lane: &LaneRecord) -> Result<u64, StorageError> {
-    let undelivered: Option<i64> = tx
+    let observed: Option<i64> = tx
         .query_row(
-            "SELECT i.brief_revision_before FROM lane_instructions i \
+            "SELECT COALESCE(\
+               (SELECT r.brief_revision_after FROM lane_instructions r \
+                JOIN lane_notifications rn ON rn.notification_id = r.notification_id \
+                WHERE r.lane_id = i.lane_id AND r.kind = 'brief_revision' \
+                  AND r.instruction_seq > i.instruction_seq AND rn.receipt_prompt_id IS NOT NULL \
+                ORDER BY r.instruction_seq DESC LIMIT 1), \
+               i.brief_revision_before) \
+             FROM lane_instructions i \
              JOIN lane_notifications n ON n.notification_id = i.notification_id \
              WHERE i.lane_id = ?1 AND i.kind = 'brief_revision' AND n.receipt_prompt_id IS NULL \
              ORDER BY i.instruction_seq LIMIT 1",
@@ -1247,8 +1255,8 @@ fn observed_brief_revision(tx: &Transaction<'_>, lane: &LaneRecord) -> Result<u6
             |row| row.get(0),
         )
         .optional()?;
-    undelivered.map_or(Ok(lane.brief_revision), |before| {
-        u64::try_from(before).map_err(|_| StorageError::OutOfRange("brief revision"))
+    observed.map_or(Ok(lane.brief_revision), |revision| {
+        u64::try_from(revision).map_err(|_| StorageError::OutOfRange("brief revision"))
     })
 }
 

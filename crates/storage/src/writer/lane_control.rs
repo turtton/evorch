@@ -56,6 +56,10 @@ impl StorageHandle {
     ) -> Result<Option<LaneCloseResult>, StorageError> {
         self.lane_job(false, move |c| ledger::current_close(c, &lane_id))
     }
+    /// What the named close record says it withdrew; read only.
+    pub fn lane_close_withdrawal(&self, close_id: String) -> Result<CloseWithdrawal, StorageError> {
+        self.lane_job(false, move |c| ledger::close_withdrawal(c, &close_id))
+    }
     /// Current revisions a close compares; read only.
     pub fn lane_close_context(&self, lane_id: String) -> Result<LaneCloseContext, StorageError> {
         self.lane_job(false, move |c| ledger::close_context(c, &lane_id))

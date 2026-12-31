@@ -25,6 +25,9 @@ pub const LANE_DELIVERY_HEADER_RESERVE_BYTES: usize = 1024;
 /// Added before the closing brace of a reference line whose report cannot be decoded, so the
 /// lead can tell a report that is unreadable from one that was merely left out of the budget.
 pub const LANE_REPORT_DECODE_MARK: &str = r#","report_err":"decode""#;
+/// Per Closed notice: the line, with its newline, that says how many undelivered instructions
+/// the close withdrew.
+pub const LANE_CLOSE_WITHDRAWAL_RESERVE_BYTES: usize = 256;
 /// Per forwarded user answer: presentation overhead excluding the raw text.
 pub const LANE_USER_ANSWER_FRAME_RESERVE_BYTES: usize = 128;
 /// Longest line that presents a question group with its notice.

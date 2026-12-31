@@ -11,6 +11,7 @@ tokio::task_local! {
 mod automatic_wake_stop;
 mod binding;
 mod chat_resume;
+mod close_withdrawal;
 thread_local! {
     pub(super) static BEFORE_STOP_CAS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }

@@ -220,6 +220,117 @@ fn a_human_close_writes_the_terminal_row_and_nothing_follows() {
     assert_eq!(c.rows(PEER).len(), after);
 }
 
+/// A started lane with one instruction the lane has not received.
+fn with_queued_instruction(c: &Cluster, lane: &str) {
+    c.h().start_lane_run(lane, 0, "run-1", 2).unwrap();
+    let state = c.state(lane);
+    let sent = c
+        .h()
+        .federation_send_instruction(FederatedInstruction {
+            context: c.ctx(PEER, "send-1", "h1"),
+            remote_lane_id: lane.into(),
+            expected_management_revision: state["management_revision"].as_u64().unwrap(),
+            expected_brief_revision: state["brief_revision"].as_u64().unwrap(),
+            message: "go on".into(),
+        })
+        .unwrap();
+    assert!(sent.applied, "{sent:?}");
+}
+
+fn close_by_human(c: &Cluster, lane: &str, ready_seq: Option<u64>, note: String) {
+    let state = c.state(lane);
+    c.h()
+        .close_lane(CloseLane {
+            closer: LaneCloser::Human {
+                surface: "web".into(),
+                client_id: None,
+            },
+            kind: LaneCloseKind::HumanClosed,
+            lane_id: lane.into(),
+            ready_seq,
+            expected_management_revision: state["management_revision"].as_u64().unwrap(),
+            expected_request_revision: state["request_revision"].as_u64().unwrap(),
+            note,
+            verification_id: None,
+            at_ns: 20,
+        })
+        .unwrap();
+}
+
+fn closed_body(c: &Cluster) -> Value {
+    let rows = c.rows(PEER);
+    let row = rows
+        .iter()
+        .find(|r| r.kind == "closed")
+        .expect("closed row");
+    serde_json::from_str(&row.body_json).unwrap()
+}
+
+// Given: a peer's lane with an undelivered instruction
+// When: a person on the cluster closes it, or the peer's lead does and retries
+// Then: the closed journal body counts the withdrawn instruction, the lead's operation result
+//       counts it too, and the retry returns the stored result
+#[test]
+fn a_close_reports_the_withdrawn_instructions_to_the_remote_lead() {
+    let person = Cluster::new();
+    let lane = person.open(PEER, "fed-lane-1", "open-1");
+    person.report(&lane, LaneStatus::Ready, 'a', "ready");
+    with_queued_instruction(&person, &lane);
+    close_by_human(&person, &lane, None, "human".into());
+    assert_eq!(closed_body(&person)["withdrawn_instructions"], 1);
+
+    let lead = Cluster::new();
+    let lane = lead.open(PEER, "fed-lane-1", "open-1");
+    lead.report(&lane, LaneStatus::Ready, 'a', "ready");
+    with_queued_instruction(&lead, &lane);
+    let request = lead.close_request(&lane, "close-1", "hc");
+    let (first, _) = lead.h().federation_close_lane(request.clone()).unwrap();
+    assert!(first.applied, "{first:?}");
+    let result: Value = serde_json::from_str(&first.body_json).unwrap();
+    assert_eq!(result["withdrawn_instructions"], 1);
+    assert_eq!(closed_body(&lead)["withdrawn_instructions"], 1);
+    let (retry, _) = lead.h().federation_close_lane(request).unwrap();
+    assert!(retry.replayed);
+    assert_eq!(retry.body_json, first.body_json);
+}
+
+// Given: a Ready with many long references and a note that grows when escaped, so that the
+//        closed body exceeds what a lead's conversation presents
+// When: a person closes the lane, with and without an undelivered instruction
+// Then: with a withdrawn instruction the body is cut to the presented size and keeps the count;
+//       without one it keeps the journal row's size
+#[test]
+fn a_large_closed_body_keeps_the_withdrawn_count_within_the_presented_size() {
+    let presented = storage::federation_link::PRESENTED_BODY_MAX_BYTES;
+    for withdraw in [true, false] {
+        let c = Cluster::new();
+        let lane = c.open(PEER, "fed-lane-1", "open-1");
+        let refs = (0..8)
+            .map(|i| storage::lanes::LaneArtifactRef::Path {
+                path: format!("{i}{}", "p".repeat(240)),
+            })
+            .collect();
+        c.report_with(&lane, LaneStatus::Ready, 'a', "ready", refs);
+        if withdraw {
+            with_queued_instruction(&c, &lane);
+        }
+        let ready = c.state(&lane)["latest_report"]["report_seq"].as_u64();
+        close_by_human(&c, &lane, ready, "\u{1}".repeat(2000));
+        let rows = c.rows(PEER);
+        let row = rows.iter().find(|r| r.kind == "closed").unwrap();
+        let body: Value = serde_json::from_str(&row.body_json).unwrap();
+        if withdraw {
+            assert!(row.body_json.len() <= presented, "{}", row.body_json.len());
+            assert_eq!(body["withdrawn_instructions"], 1);
+            assert_eq!(body["truncated"], true);
+        } else {
+            assert!(row.body_json.len() > presented, "{}", row.body_json.len());
+            assert_eq!(body["withdrawn_instructions"], 0);
+            assert!(body.get("truncated").is_none(), "{body}");
+        }
+    }
+}
+
 // Given: two peers, each with a lane
 // When: one peer names the other's lane
 // Then: reads treat it as unknown and operations are refused as another peer's

@@ -174,6 +174,7 @@ pub(crate) fn apply_in(
         brief_revision: current.brief_revision,
         changed,
         replayed: false,
+        withdrawn_by_close: None,
     };
     if changed {
         let seq: i64 = tx.query_row(
@@ -227,6 +228,20 @@ pub(crate) fn apply_in(
             ],
         )?;
         tx.execute("UPDATE lane_state SET revision=revision+1 WHERE id=1", [])?;
+        // A changed brief revision has already lifted any close (its trigger). A close that
+        // still stands keeps the lane ended: the instruction is stored but never delivered.
+        let standing_close: Option<String> = tx.query_row(
+            "SELECT current_close_id FROM lanes WHERE lane_id=?1",
+            [&r.lane_id],
+            |row| row.get(0),
+        )?;
+        if standing_close.is_some() {
+            tx.execute(
+                "UPDATE lane_notifications SET state='obsolete' WHERE notification_id=?1 AND state='pending' AND receipt_prompt_id IS NULL",
+                [&notification_id],
+            )?;
+            result.withdrawn_by_close = standing_close;
+        }
         result.instruction_seq = Some(seq);
         result.notification_id = Some(notification_id);
     }
@@ -238,6 +253,17 @@ pub(crate) fn apply_in(
     )?;
     checkpoint(6)?;
     Ok(result)
+}
+
+/// Withdraws every instruction of the lane that is still [`LaneInstructionDelivery::Queued`],
+/// inside the transaction of an explicit close, and returns how many. Only columns are read, so
+/// an undecodable payload cannot stop the close.
+pub(crate) fn withdraw_undelivered(c: &Connection, lane_id: &str) -> Result<u64, StorageError> {
+    let changed = c.execute(
+        "UPDATE lane_notifications SET state='obsolete' WHERE notification_id IN (SELECT notification_id FROM lane_instructions WHERE lane_id=?1) AND event_kind='instruction' AND state='pending' AND receipt_prompt_id IS NULL",
+        [lane_id],
+    )?;
+    u64::try_from(changed).map_err(|_| StorageError::OutOfRange("withdrawn instructions"))
 }
 
 fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaneInstructionRecord> {

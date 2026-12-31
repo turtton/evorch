@@ -1,6 +1,8 @@
 use super::*;
+use crate::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
 use crate::lane_management::{LaneManagementAction, LaneManagementActor, LaneManagementRequest};
 use crate::lanes::*;
+use event_bus::lane::{LaneCloseOutcome, LaneCloseResult};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -140,6 +142,36 @@ fn code(error: StorageError) -> String {
     }
 }
 
+impl Fixture {
+    fn close_request(&self) -> CloseLane {
+        let context = crate::repo::lane_control::close_context(self.c(), "lane").unwrap();
+        CloseLane {
+            closer: LaneCloser::Human {
+                surface: "web".into(),
+                client_id: None,
+            },
+            kind: LaneCloseKind::HumanClosed,
+            lane_id: "lane".into(),
+            ready_seq: None,
+            expected_management_revision: context.management_revision,
+            expected_request_revision: context.request_revision,
+            note: "ended".into(),
+            verification_id: None,
+            at_ns: 20,
+        }
+    }
+    fn close(&self) -> LaneCloseResult {
+        crate::repo::lane_control::close_lane(self.c(), self.close_request())
+            .unwrap()
+            .0
+    }
+    fn close_record(&self) -> String {
+        self.c()
+            .query_row("SELECT payload FROM lane_closes", [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
 #[test]
 fn a_supplement_leaves_the_brief_and_close_evidence_while_a_revision_retires_them() {
     let f = Fixture::started();
@@ -161,6 +193,12 @@ fn a_supplement_leaves_the_brief_and_close_evidence_while_a_revision_retires_the
     assert_eq!(
         (first.instruction_seq, first.brief_revision, first.changed),
         (Some(1), 1, true)
+    );
+    // A close stands: the supplement is stored and withdrawn.
+    assert_eq!(first.withdrawn_by_close.as_deref(), Some("close"));
+    assert_eq!(
+        delivery(f.c(), "lane", 1).unwrap(),
+        Some(LaneInstructionDelivery::Withdrawn)
     );
     assert_eq!(f.lane().brief_revision, 1);
     assert_eq!(f.request_revision(), before);
@@ -185,6 +223,8 @@ fn a_supplement_leaves_the_brief_and_close_evidence_while_a_revision_retires_the
         (second.instruction_seq, second.brief_revision),
         (Some(2), 2)
     );
+    // The changed brief lifted the close first, so it is delivered as usual.
+    assert_eq!(second.withdrawn_by_close, None);
     assert_eq!(f.lane().brief.objective, "new objective");
     assert_eq!(f.request_revision(), before + 1);
     let close: Option<String> = f
@@ -229,6 +269,109 @@ fn a_supplement_leaves_the_brief_and_close_evidence_while_a_revision_retires_the
         texts[1].body.contains("new objective")
             && texts[1].body.contains("\"previous_brief_revision\":1")
     );
+    assert_eq!(
+        delivery(f.c(), "lane", 2).unwrap(),
+        Some(LaneInstructionDelivery::Queued)
+    );
+}
+
+// Given: a lane a person has closed
+// When: its lead sends a supplement, and an unchanged and then a changed brief revision
+// Then: the supplement is withdrawn at acceptance and the close record stays as it was; the
+//       unchanged revision stores nothing and lifts nothing; the changed one lifts the close
+#[test]
+fn a_supplement_under_a_standing_close_is_withdrawn_without_touching_the_close() {
+    let f = Fixture::started();
+    let close = f.close();
+    assert_eq!(close.withdrawn_instructions, Some(0));
+    let record = f.close_record();
+
+    let sent = apply(f.c(), &request("s1", 1, 1, supplement("late")), &lead(), 30).unwrap();
+    assert_eq!(
+        sent.withdrawn_by_close.as_deref(),
+        Some(close.close_id.as_str())
+    );
+    assert_eq!(
+        delivery(f.c(), "lane", 1).unwrap(),
+        Some(LaneInstructionDelivery::Withdrawn)
+    );
+    assert_eq!(oldest_queued(f.c(), "lane").unwrap(), None);
+    assert_eq!(f.close_record(), record);
+
+    let unchanged = apply(f.c(), &request("r0", 1, 1, revise("work")), &lead(), 31).unwrap();
+    assert_eq!(
+        (unchanged.changed, unchanged.withdrawn_by_close),
+        (false, None)
+    );
+    let changed = apply(f.c(), &request("r1", 1, 1, revise("more")), &lead(), 32).unwrap();
+    assert_eq!(changed.withdrawn_by_close, None);
+    assert_eq!(
+        delivery(f.c(), "lane", 2).unwrap(),
+        Some(LaneInstructionDelivery::Queued)
+    );
+}
+
+#[test]
+fn close_and_supplement_retries_replay_what_was_recorded() {
+    let f = Fixture::started();
+    apply(f.c(), &request("s1", 1, 1, supplement("one")), &lead(), 10).unwrap();
+    let request_close = f.close_request();
+    let closed = crate::repo::lane_control::close_lane(f.c(), request_close.clone())
+        .unwrap()
+        .0;
+    assert_eq!(closed.withdrawn_instructions, Some(1));
+    let late = request("s2", 1, 1, supplement("two"));
+    let sent = apply(f.c(), &late, &lead(), 30).unwrap();
+
+    let again = crate::repo::lane_control::close_lane(f.c(), request_close)
+        .unwrap()
+        .0;
+    assert_eq!(again.outcome, LaneCloseOutcome::AlreadyClosed);
+    assert_eq!(again.withdrawn_instructions, Some(1));
+
+    apply(f.c(), &request("r1", 1, 1, revise("more")), &lead(), 31).unwrap();
+    let replayed = apply(f.c(), &late, &lead(), 32).unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(replayed.withdrawn_by_close, sent.withdrawn_by_close);
+    assert_eq!(replayed.withdrawn_by_close, Some(closed.close_id));
+}
+
+#[test]
+fn every_failure_point_under_a_standing_close_leaves_nothing() {
+    for step in 1..=6u8 {
+        let f = Fixture::started();
+        let close = f.close();
+        let before = f.dump();
+        let r = request("op", 1, 1, supplement("late"));
+        let result = apply_inner(f.c(), &r, &lead(), 30, |at| {
+            if at == step {
+                Err(StorageError::Serialization("injected before commit".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err(), "step {step}");
+        assert_eq!(f.dump(), before, "step {step} left a partial commit");
+        let done = apply(f.c(), &r, &lead(), 30).unwrap();
+        assert_eq!(done.withdrawn_by_close, Some(close.close_id));
+    }
+}
+
+#[test]
+fn a_maintenance_close_withdraws_nothing() {
+    let f = Fixture::started();
+    apply(f.c(), &request("s1", 1, 1, supplement("one")), &lead(), 10).unwrap();
+    let tx = Transaction::new_unchecked(f.c(), TransactionBehavior::Immediate).unwrap();
+    let closed = crate::repo::lane_control::close_lane_in(
+        &tx,
+        f.close_request(),
+        crate::repo::lane_control::CloseArchive::Maintenance,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(closed.withdrawn_instructions, None);
+    assert!(!f.close_record().contains("withdrawn_instructions"));
     assert_eq!(
         delivery(f.c(), "lane", 1).unwrap(),
         Some(LaneInstructionDelivery::Queued)
