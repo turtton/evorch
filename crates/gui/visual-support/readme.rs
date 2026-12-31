@@ -1269,20 +1269,8 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     built.settle()?;
     built.harness.run_steps(4);
     match id {
-        "subagents-and-lanes" => {
-            collapse_artifacts(&mut built)?;
-            // The tab is cut off at the edge of the narrow left column, so it is brought
-            // forward the way the app does it when a lane action asks for it.
-            built
-                .shared
-                .lock()
-                .map_err(|_| "the shared state is poisoned".to_owned())?
-                .features
-                .reveal(FeatureId::Lanes);
-            built.harness.run_steps(3);
-            built.settle()?;
-            built.harness.run_steps(4);
-        }
+        // The conversation stays in front: the sidebar lists the lanes and Agents the subagents.
+        "subagents-and-lanes" => collapse_artifacts(&mut built)?,
         "cache-tps-ttft" => {
             collapse_artifacts(&mut built)?;
             click(&mut built, "Agents scope: This thread")?;
