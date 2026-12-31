@@ -179,11 +179,12 @@ impl FormKind {
         }
     }
 
-    /// The sign-in a new provider of the kind makes before it is saved (the core keeps it until
+    /// The sign-in a new provider of the kind can make before it is saved (the core keeps it until
     /// the save or a discard); the other kinds sign in after they are saved, or keep a key.
     pub(super) const fn draft_sign_in(self) -> Option<LoginMethod> {
         match self {
             Self::ClaudeSubscription => Some(LoginMethod::ClaudeAgentSdk),
+            Self::Codex => Some(LoginMethod::Codex),
             _ => None,
         }
     }
@@ -729,12 +730,30 @@ impl ProviderForm {
 
     /// What the core is told of a form that signs in before it is saved: only enough to judge
     /// the sign-in (the kind and the name); the models come from the sign-in itself. None while
-    /// the name or the address is missing.
+    /// the name is missing, or the address of a kind that has one.
     pub(super) fn sign_in_input(&self) -> Option<ProviderInput> {
-        self.kind.draft_sign_in()?;
+        let method = self.kind.draft_sign_in()?;
         let name = self.name.trim().to_owned();
         let base_url = self.base_url.trim().to_owned();
-        if name.is_empty() || base_url.is_empty() {
+        if name.is_empty() {
+            return None;
+        }
+        if method == LoginMethod::Codex {
+            // The core picks the account a Codex sign-in is saved under: the name stands in
+            // for the one typed, which may be empty or too long to be sent.
+            return Some(ProviderInput::Codex {
+                account: name.clone(),
+                name,
+                base_url,
+                models: Vec::new(),
+                default_model: String::new(),
+                show_quota: None,
+                max_concurrent_requests: None,
+                stop_at_quota_used_percent: None,
+                stop_below_balance_usd: None,
+            });
+        }
+        if base_url.is_empty() {
             return None;
         }
         let account = match self.account.trim() {
@@ -1468,7 +1487,13 @@ impl ProviderForm {
         } else {
             Vec::new()
         };
-        let account = self.account.trim().to_owned();
+        // A signed-in Codex form shows no account: the core writes its own over what is sent,
+        // so the name is sent whatever the hidden field holds.
+        let account = if self.kind == FormKind::Codex && self.signed_in.is_some() {
+            name.clone()
+        } else {
+            self.account.trim().to_owned()
+        };
         if !self.kind.names_credential() && account.is_empty() {
             return Err("Enter the credential account that holds the sign-in.".into());
         }

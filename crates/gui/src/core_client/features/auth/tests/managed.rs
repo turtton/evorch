@@ -8,7 +8,7 @@ use workbench_protocol::namespaces::settings::{
 };
 
 /// Saves the frame to `EVORCH_CORE_CLIENT_CAPTURE` for a person to look at, when it is set.
-fn capture_themed(screen: &mut Harness<'static, Screen>, name: &str) {
+pub(super) fn capture_themed(screen: &mut Harness<'static, Screen>, name: &str) {
     if std::env::var_os("EVORCH_CORE_CLIENT_CAPTURE").is_none() {
         return;
     }
@@ -47,7 +47,7 @@ fn sdk_login_view(
     }
 }
 
-fn start_login_of(action: &FeatureAction) -> StartLogin {
+pub(super) fn start_login_of(action: &FeatureAction) -> StartLogin {
     let AuthCommand::StartLogin(start) = auth_command(action).clone() else {
         panic!("a login start was expected");
     };
@@ -55,7 +55,7 @@ fn start_login_of(action: &FeatureAction) -> StartLogin {
 }
 
 /// The login read among `queries`, answered with `view`.
-fn answer_login_read(
+pub(super) fn answer_login_read(
     screen: &mut Harness<'static, Screen>,
     queries: &[FeatureAction],
     view: LoginView,
@@ -103,7 +103,7 @@ fn start_draft_sign_in(screen: &mut Harness<'static, Screen>) -> StartLogin {
     start
 }
 
-fn login_ended(
+pub(super) fn login_ended(
     screen: &mut Harness<'static, Screen>,
     id: &OperationId,
     state: OperationState,
@@ -121,7 +121,7 @@ fn login_ended(
     screen.run_steps(4);
 }
 
-fn settings_op(
+pub(super) fn settings_op(
     id: &OperationId,
     kind: SettingsOperationKind,
     state: OperationState,
@@ -134,19 +134,22 @@ fn settings_op(
     }
 }
 
-fn settings_op_reply(view: SettingsOperationView) -> FeatureReply {
+pub(super) fn settings_op_reply(view: SettingsOperationView) -> FeatureReply {
     FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Settings(
         SettingsResult::Operation(view),
     ))))
 }
 
-fn settings_op_ended(screen: &mut Harness<'static, Screen>, view: SettingsOperationView) {
+pub(super) fn settings_op_ended(
+    screen: &mut Harness<'static, Screen>,
+    view: SettingsOperationView,
+) {
     screen.state_mut().feature.event(&UiEvent::Settings(
         SettingsEvent::SettingsOperationCompleted { operation: view },
     ));
 }
 
-fn fetch_of(action: &FeatureAction) -> FetchProviderModels {
+pub(super) fn fetch_of(action: &FeatureAction) -> FetchProviderModels {
     let Command::Settings(SettingsCommand::FetchProviderModels(fetch)) = command_of(action) else {
         panic!("a model fetch was expected");
     };
@@ -154,7 +157,10 @@ fn fetch_of(action: &FeatureAction) -> FetchProviderModels {
 }
 
 /// The fetch the form sent after its sign-in worked, answered through to the models it found.
-fn fetched_models(screen: &mut Harness<'static, Screen>, models: &[&str]) {
+pub(super) fn fetched_models(
+    screen: &mut Harness<'static, Screen>,
+    models: &[&str],
+) -> FetchProviderModels {
     let sent = sent_commands(screen);
     assert_eq!(sent.len(), 1, "the models are asked for once");
     let fetch = fetch_of(&sent[0]);
@@ -202,6 +208,7 @@ fn fetched_models(screen: &mut Harness<'static, Screen>, models: &[&str]) {
         )))),
     );
     screen.run_steps(4);
+    fetch
 }
 
 /// A sign-in that worked: the Add form asks for the models it found, and they arrive.

@@ -1,5 +1,6 @@
 //! Provider form classification, and the shared policy for UI, commands and reconciliation.
 use super::*;
+use workbench_protocol::namespaces::auth::LoginMethod;
 use workbench_protocol::namespaces::settings::{CredentialRef, ProviderInput, ProviderKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,7 +107,7 @@ pub(super) fn new_form(list: &SettingsSnapshot, kind: FormKind) -> ProviderForm 
         }),
     );
     form.fresh = true;
-    if kind.draft_sign_in().is_some() {
+    if kind.draft_sign_in() == Some(LoginMethod::ClaudeAgentSdk) {
         // The models are listed by the sign-in: none of the template's is offered before it.
         form.models.clear();
         form.default_model.clear();
