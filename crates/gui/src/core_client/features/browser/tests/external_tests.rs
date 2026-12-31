@@ -75,6 +75,7 @@ impl Rig {
         Feature::reset(&mut browser);
         let state = State {
             features: Features {
+                grants: Default::default(),
                 features: vec![Box::new(browser)],
                 data: DataInbox::default(),
                 selection: None,

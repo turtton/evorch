@@ -22,6 +22,7 @@ mod board_view;
 mod card;
 mod close;
 mod details;
+pub(in crate::core_client) mod grants;
 mod move_lane;
 
 pub use crate::panes::lane_widgets::CloseChoice;
@@ -48,7 +49,7 @@ use workbench_protocol::{
     errors::ErrorCode,
     events::UiEvent,
     handshake::Capability,
-    ids::{PageCursor, RunId, ThreadId},
+    ids::{PageCursor, ProjectId, RunId, ThreadId},
     lane_attention::LaneId,
     lane_management::{
         LaneCloseRecordKind, LaneFamilyRevision, LaneManagementAction, LaneManagementOperationId,
@@ -345,6 +346,10 @@ impl LaneMenu {
 
 #[derive(Default)]
 pub struct LanesFeature {
+    /// Where the board's expanded lanes are granted to (see [`grants`]), and the project of
+    /// the lead served, taken when the lead was switched to.
+    grants: grants::SharedGrants,
+    grant_project: Option<ProjectId>,
     next_tag: u64,
     pending: BTreeMap<u64, Pending>,
     thread: Option<ThreadId>,
@@ -439,6 +444,27 @@ struct LinkAsk {
 }
 
 impl LanesFeature {
+    /// The feature publishes its expanded lanes into `grants`, shared with the window.
+    pub(in crate::core_client) fn with_grants(grants: grants::SharedGrants) -> Self {
+        Self {
+            grants,
+            ..Self::default()
+        }
+    }
+
+    /// Grants the pages of each lane expanded on the board to the lead served.
+    fn publish_grants(&self) {
+        let from = self.grant_project.clone().zip(self.thread.clone());
+        let threads = self.expanded_threads();
+        self.grants.lock().publish(&from, threads);
+    }
+
+    /// The grant under which the pages of the lane thread `thread` are read for the board.
+    pub fn lane_grant(&self, thread: &ThreadId) -> Option<u64> {
+        let (project, lead) = (self.grant_project.as_ref()?, self.thread.as_ref()?);
+        self.grants.lock().grant(project, lead, thread)
+    }
+
     /// Moves the clock of the board's tick, for a test.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_clock(&mut self, clock: Clock) {
@@ -554,6 +580,7 @@ impl LanesFeature {
         self.status.clear();
         self.list_stale = self.thread.is_some();
         self.detached_stale = self.thread.is_some();
+        self.publish_grants();
     }
 
     /// A read of the lead's lanes is asked for or on its way: the end of the list asks for
@@ -1651,6 +1678,7 @@ impl Feature for LanesFeature {
         if let Some(dialog) = &mut self.close {
             dialog.drop_intent();
         }
+        self.publish_grants();
     }
 
     fn reset(&mut self) {
@@ -1693,6 +1721,7 @@ impl Feature for LanesFeature {
         if let Some(dialog) = &mut self.close {
             dialog.start_over();
         }
+        self.publish_grants();
     }
 
     /// The board also reads what questions, plans and runs change. The close dialog reads the
@@ -1761,6 +1790,7 @@ impl Feature for LanesFeature {
         }
         self.move_event(lane);
         self.board_lane_changed(lane, ours);
+        self.publish_grants();
     }
 
     /// Notes how many lane events had arrived when a lane read was sent, so that an answer
@@ -1792,15 +1822,18 @@ impl Feature for LanesFeature {
             self.changed_at.clear();
             self.board.lane_changed_at.clear();
         }
+        self.publish_grants();
     }
 
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, visibility: Visibility) {
         let selected = ctx.selection().thread.clone();
         if selected != self.thread {
+            self.grant_project = ctx.selection().project.clone();
             self.switch_thread(selected);
         }
         self.follow_card(ctx);
         self.board_pass(ctx, visibility);
+        self.publish_grants();
         if !visibility.available {
             self.intents.clear();
             self.card_actions.clear();

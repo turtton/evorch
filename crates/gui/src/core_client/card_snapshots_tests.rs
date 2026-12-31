@@ -1,4 +1,5 @@
 use super::*;
+use crate::core_client::features::lanes::grants::LaneGrants;
 use workbench_protocol::ids::{ProjectId, ThreadId};
 
 fn page(n: u32) -> ArtifactRef {
@@ -257,4 +258,123 @@ fn only_an_uploaded_picture_has_a_texture_to_take() {
     assert!(board.texture(&page(1)).is_none());
     board.view(&ctx, &page(1));
     assert!(board.texture(&page(1)).is_some());
+}
+
+fn lane() -> Holder {
+    Holder::LaneBoard {
+        lead: ThreadId::new("lead").unwrap(),
+        grant: 1,
+    }
+}
+
+/// Sixteen pictures of both holders, all of the frame last drawn.
+fn full_and_protected() -> (CardBoard, Vec<(Holder, ArtifactRef)>) {
+    let board = CardBoard::default();
+    let cards: Vec<(Holder, ArtifactRef)> = (0..MAX_PICTURES as u32)
+        .map(|n| {
+            let holder = if n % 2 == 0 { Holder::Selected } else { lane() };
+            (holder, page(n))
+        })
+        .collect();
+    for (holder, artifact) in &cards {
+        assert!(board.ready_for(holder, artifact, image(), &[]));
+    }
+    assert!(board.protect(cards.clone()));
+    (board, cards)
+}
+
+// Given: sixteen pictures of the conversation and the lane board, all in the frame last drawn
+// When: a picture of either holder arrives, or one is put back
+// Then: no picture of the frame is pushed out by an arrival; one put back goes within the bound
+#[test]
+fn both_holders_share_the_places_and_the_frame_drawn_is_kept() {
+    let (board, cards) = full_and_protected();
+    assert!(!board.ready(&page(100), image(), &[]));
+    assert!(!board.ready_for(&lane(), &page(100), image(), &[]));
+    assert_eq!(board.pictures(), MAX_PICTURES);
+    assert!(
+        cards
+            .iter()
+            .all(|(holder, artifact)| board.known_for(holder, artifact))
+    );
+
+    let egui = egui::Context::default();
+    let texture = egui.load_texture("t", image(), TextureOptions::LINEAR);
+    // One of the frame is not among the pictures: the unprotected one makes room first.
+    let keep: Vec<_> = cards[1..].to_vec();
+    board.protect(keep);
+    board.restore(&page(101), texture, &[]);
+    assert_eq!(board.pictures(), MAX_PICTURES);
+    assert!(!board.known_for(&cards[0].0, &cards[0].1));
+}
+
+// Given: sixteen pictures of the frame last drawn and one more page in view of each holder
+// When: the two late pictures arrive in either order
+// Then: the board ends the same: no picture of the frame goes and neither late one is kept
+#[test]
+fn the_order_of_two_arrivals_does_not_change_what_stays() {
+    for holder in [Holder::Selected, lane()] {
+        let states: Vec<Vec<bool>> = [false, true]
+            .into_iter()
+            .map(|reversed| {
+                let (board, cards) = full_and_protected();
+                let mut late = [(Holder::Selected, page(200)), (holder.clone(), page(201))];
+                if reversed {
+                    late.reverse();
+                }
+                for (holder, artifact) in &late {
+                    assert!(!board.ready_for(holder, artifact, image(), &[]));
+                }
+                cards
+                    .iter()
+                    .map(|(holder, artifact)| board.known_for(holder, artifact))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(states[0], states[1]);
+        assert!(states[0].iter().all(|kept| *kept));
+    }
+}
+
+// Given: a full board and a page first in view in this frame
+// When: its picture arrives before the frame's set is told, and after
+// Then: before, nothing of the earlier frame makes room for it and it stays not taken; once in
+//       the set it is kept against the next arrival
+#[test]
+fn a_page_new_in_this_frame_is_protected_from_the_next_one() {
+    let (board, mut cards) = full_and_protected();
+    let new = page(300);
+    cards.truncate(MAX_PICTURES - 1);
+    assert!(board.protect(cards.clone()));
+    assert!(
+        board.ready(&new, image(), &[]),
+        "the one left out made room"
+    );
+
+    let (board, mut cards) = full_and_protected();
+    cards.truncate(MAX_PICTURES - 1);
+    cards.push((Holder::Selected, new.clone()));
+    assert!(board.protect(cards));
+    assert!(board.ready(&new, image(), &[]));
+    assert!(!board.ready(&page(302), image(), &[]));
+    assert!(board.known(&new));
+}
+
+// Given: a protected picture of a lane board
+// When: its grant is gone and the board is purged
+// Then: it goes in any state, protected or not, and the conversation's pictures stay
+#[test]
+fn protection_never_keeps_a_revoked_picture() {
+    let (board, cards) = full_and_protected();
+    board.failed_for(&lane(), &page(400));
+    board.making_for(&lane(), &page(401));
+    board.purge(&LaneGrants::default());
+    for (holder, artifact) in &cards {
+        assert_eq!(
+            board.known_for(holder, artifact),
+            *holder == Holder::Selected
+        );
+    }
+    assert!(!board.known_for(&lane(), &page(400)));
+    assert!(!board.known_for(&lane(), &page(401)));
 }

@@ -7,6 +7,8 @@ use super::*;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use event_bus::ToolEvent;
+use gui::core_client::card_snapshots::{CardView, Holder};
+use gui::core_client::tool_activity::Clock;
 use gui::core_client::web_shell::WebShell;
 use runtime::pull_requests::{FakePullRequestLogSource, FakePullRequestSource, FetchedPullRequest};
 use serde_json::{Value, json};
@@ -20,6 +22,7 @@ use workbench_protocol::lane_attention::LaneId;
 use workbench_protocol::lane_management::{
     LaneManagementAction, LaneManagementOperationId, LaneManagementRequest, ManageLane,
 };
+use workbench_protocol::namespaces::artifacts::ArtifactRef;
 use workbench_protocol::namespaces::lanes::LaneDetail;
 use workbench_protocol::namespaces::pull_requests::{
     LinkPullRequest, PullRequestsCommand, PullRequestsQuery, PullRequestsReply, ThreadPullRequest,
@@ -669,6 +672,14 @@ pub(super) async fn returned(
 }
 
 impl Desktop {
+    /// Lets the held reads reach the connection, and holds no more.
+    #[cfg(target_os = "linux")]
+    async fn send_held_snapshots(&mut self) {
+        for action in self.held_snapshots.take().into_iter().flatten() {
+            self.actions.send(action).await.unwrap();
+        }
+    }
+
     /// As [`Desktop::until`], and draws again when a frame was asked for from outside one, as a
     /// picture's decode does when it ends.
     #[track_caller]
@@ -749,10 +760,51 @@ impl Desktop {
     }
 }
 
+/// Whose picture of `page` the lead's board asks for: `None` while its lane is not granted.
+pub(super) fn board_holder(refs: &Refs, page: &ArtifactRef) -> Option<Holder> {
+    let shared = refs.world.shared.lock().unwrap();
+    let grant = shared.features.lanes()?.lane_grant(&page.thread)?;
+    Some(Holder::LaneBoard {
+        lead: ThreadId::new(LEAD).unwrap(),
+        grant,
+    })
+}
+
+fn lane_grant(refs: &Refs, page: &ArtifactRef) -> Option<u64> {
+    let shared = refs.world.shared.lock().unwrap();
+    shared.features.lanes()?.lane_grant(&page.thread)
+}
+
+/// The board holds a picture of `page` under its lane's grant, the conversation's cards nothing.
+#[cfg(target_os = "linux")]
+fn assert_board_pictures(refs: &Refs, ctx: &egui::Context, page: &ArtifactRef) {
+    let holder = board_holder(refs, page).expect("the expanded lane is granted");
+    let shared = refs.world.shared.lock().unwrap();
+    assert!(matches!(
+        shared.cache.card_snapshots.view_for(&holder, ctx, page),
+        CardView::Picture(_)
+    ));
+    assert!(!shared.cache.card_snapshots.known(page));
+}
+
+/// The board holds that `page` cannot be pictured here, under its lane's grant.
+pub(super) fn assert_board_holds_unavailable(refs: &Refs, ctx: &egui::Context, page: &ArtifactRef) {
+    let holder = board_holder(refs, page).expect("the expanded lane is granted");
+    let shared = refs.world.shared.lock().unwrap();
+    assert!(matches!(
+        shared.cache.card_snapshots.view_for(&holder, ctx, page),
+        CardView::Unavailable
+    ));
+    assert!(
+        !shared.cache.card_snapshots.known(page),
+        "no picture of the page was asked for the conversation"
+    );
+}
+
 // G1. Given: L1's report of eight references
 // When: the lead is selected and L1 is opened in the Lanes tab, then L1 itself is selected
-// Then: the image is a picture in both; the page has a picture and Open only where its own
-//       conversation is selected
+// Then: the image is a picture in both; the lead board pictures the page under the lane's grant;
+//       the page has Open only where its own conversation is selected
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lane_card_shows_another_lanes_picture_and_opens_only_the_selected_threads() {
     let mut refs = Refs::start().await;
@@ -784,7 +836,12 @@ async fn a_lane_card_shows_another_lanes_picture_and_opens_only_the_selected_thr
         .drawn(|d| d.shows("Preview of shot.png") && d.shows("page.html"))
         .await;
     assert!(desktop.count("text/html") >= 1);
-    assert!(desktop.shows("Picture shown in its own conversation"));
+    // The lead board pictures L1's page under L1's grant. This window has no renderer, so the
+    // board holds that it cannot be had; the conversation's cards hold nothing of it.
+    desktop
+        .drawn(|d| d.shows("Preview not available (page.html)"))
+        .await;
+    assert_board_holds_unavailable(&refs, &desktop.harness.ctx, &page);
     assert!(!desktop.shows("Open shot.png"));
     assert!(!desktop.shows("Open page.html"));
     assert!(
@@ -1302,6 +1359,213 @@ async fn the_selected_threads_page_gets_its_picture_from_the_real_helper() {
     desktop.show_reports().await;
     // The lane card's and the question card's.
     desktop.drawn(move |d| pictured(d) == 2).await;
+
+    let ending = refs
+        .world
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .browser_mut()
+        .and_then(|browser| browser.shutdown_preview());
+    if let Some(ending) = ending {
+        ending.join().unwrap();
+    }
+}
+
+// E-B2. Given: L1's report naming a page of its own, the lead selected on the board in a window
+//         that runs pages in the real helper
+// When: L1 is expanded and its picture pressed; then the page's read is held while L1 is
+//       collapsed, and again while L1's own thread is selected
+// Then: the picture is the board's under L1's grant and opens in its row; a revoked read is not
+//       live and leaves nothing; L1 expanded again is pictured under a later grant
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires actual CEF; the cef-e2e job supplies EVORCH_RENDERER_EXE and the guard bundle"]
+async fn a_lanes_page_gets_its_picture_on_the_lead_board_from_the_real_helper() {
+    let bundle = std::env::var_os("EVORCH_PROCESS_GUARD_BUNDLE").expect(
+        "EVORCH_PROCESS_GUARD_BUNDLE names the sealed guard bundle (scripts/guard-cargo.sh)",
+    );
+    let renderer = std::env::var_os("EVORCH_RENDERER_EXE")
+        .expect("EVORCH_RENDERER_EXE names the built evorch-renderer");
+    let mut refs = Refs::start().await;
+    let captured = refs.capture(refs.l1.root_run_id, &["page.html"]).await;
+    refs.report(json!([{"kind": "artifact", "id": captured[0]}]))
+        .await;
+    let page = refs
+        .detail()
+        .await
+        .latest_report
+        .expect("the report")
+        .artifact_refs
+        .into_iter()
+        .find_map(|item| match item.resolution {
+            Some(workbench_protocol::RefResolution::Artifact { metadata }) => {
+                Some(metadata.reference)
+            }
+            _ => None,
+        })
+        .expect("the page resolved");
+
+    let config = refs.root_dir().join("gui-config");
+    std::fs::create_dir_all(&config).unwrap();
+    let now = Clock::default().now();
+    {
+        let mut shared = refs.world.shared.lock().unwrap();
+        let changed = shared.changed.clone();
+        shared
+            .features
+            .browser_mut()
+            .expect("the browser feature")
+            .configure_preview_with_bundle(
+                config,
+                Arc::new(move || changed.notify_one()),
+                bundle.into(),
+                renderer.into(),
+            );
+        // The board's periodic read moves the rows a press is aimed at.
+        shared
+            .features
+            .lanes_mut()
+            .expect("the lanes feature")
+            .set_clock(Clock::from_fn(move || now));
+    }
+
+    let mut desktop = refs.page(LEAD);
+    desktop.harness.set_size(egui::vec2(1440.0, 1600.0));
+    desktop.drawn(|d| d.shows("Lanes board tab")).await;
+    desktop.click("Lanes board tab").await;
+    desktop.click_lane(OBJECTIVE).await;
+    let pictured = |d: &Desktop| {
+        // A given-up picture is never asked for again, so waiting on would not end.
+        for gone in ["Preview could not be shown", "Preview not available"] {
+            assert_eq!(d.count(gone), 0, "{gone}");
+        }
+        d.shows("Preview of page.html")
+    };
+    desktop.drawn(pictured).await;
+    let first = lane_grant(&refs, &page).expect("L1 is granted");
+    assert_board_pictures(&refs, &desktop.harness.ctx, &page);
+
+    // The picture opens in L1's row: no pane comes forward and the lead stays selected.
+    desktop
+        .press(|d| {
+            d.harness
+                .get_by_role_and_label(egui::accesskit::Role::Image, "Preview of page.html")
+                .rect()
+                .center()
+        })
+        .await;
+    desktop.drawn(|d| d.shows("Close page.html")).await;
+    assert!(desktop.shows_part("Lanes of “"));
+    assert!(!desktop.shows_part("Open in View"));
+    assert!(
+        !refs
+            .world
+            .shared
+            .lock()
+            .unwrap()
+            .cache
+            .card_snapshots
+            .known(&page),
+        "no picture of the page was asked for the conversation"
+    );
+
+    // Collapsed while its read is queued.
+    desktop.click_lane(OBJECTIVE).await;
+    desktop.held_snapshots = Some(Vec::new());
+    desktop.click_lane(OBJECTIVE).await;
+    let queued = |d: &Desktop| {
+        d.held_snapshots
+            .iter()
+            .flatten()
+            .filter_map(Action::snapshot_read)
+            .map(|(scope, artifact)| (scope, artifact.clone()))
+            .next()
+    };
+    desktop.drawn(move |d| queued(d).is_some()).await;
+    let (scope, asked) = queued(&desktop).expect("the board's read");
+    assert_eq!(asked, page);
+    let second = lane_grant(&refs, &page).expect("L1 is granted again");
+    assert!(second > first);
+    assert!(refs.world.shared.lock().unwrap().features.html_live(scope));
+    desktop.click_lane(OBJECTIVE).await;
+    assert!(!refs.world.shared.lock().unwrap().features.html_live(scope));
+    desktop.send_held_snapshots().await;
+
+    // Another thread selected while its read is queued.
+    desktop.held_snapshots = Some(Vec::new());
+    desktop.click_lane(OBJECTIVE).await;
+    desktop.drawn(move |d| queued(d).is_some()).await;
+    let (scope, asked) = queued(&desktop).expect("the board's read");
+    assert_eq!(asked, page);
+    let third = lane_grant(&refs, &page).expect("L1 is granted again");
+    assert!(third > second);
+    assert!(refs.world.shared.lock().unwrap().features.html_live(scope));
+    desktop.click_button("Open lane").await;
+    assert!(!refs.world.shared.lock().unwrap().features.html_live(scope));
+    assert_eq!(lane_grant(&refs, &page), None);
+    desktop.send_held_snapshots().await;
+
+    // Back on the lead, the lane expanded again is pictured under a later grant.
+    let lead_title = refs
+        .world
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .threads
+        .get(LEAD)
+        .expect("the lead's thread")
+        .title
+        .clone();
+    desktop.click(&lead_title).await;
+    desktop.click("Lanes board tab").await;
+    desktop.click_lane(OBJECTIVE).await;
+    desktop.drawn(pictured).await;
+    assert!(lane_grant(&refs, &page).expect("L1 is granted again") > third);
+    assert_board_pictures(&refs, &desktop.harness.ctx, &page);
+    {
+        let shared = refs.world.shared.lock().unwrap();
+        for grant in [first, second, third] {
+            let revoked = Holder::LaneBoard {
+                lead: ThreadId::new(LEAD).unwrap(),
+                grant,
+            };
+            assert!(
+                !shared.cache.card_snapshots.known_for(&revoked, &page),
+                "nothing is kept under a revoked grant"
+            );
+        }
+    }
+
+    // Screenshots for review of the page open in its row, where asked for.
+    if let Some(dir) = std::env::var_os("EVORCH_BOARD_CAPTURE") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if !desktop.shows("Close page.html") {
+            desktop
+                .press(|d| {
+                    d.harness
+                        .get_by_role_and_label(egui::accesskit::Role::Image, "Preview of page.html")
+                        .rect()
+                        .center()
+                })
+                .await;
+        }
+        gui::theme::style::install(&desktop.harness.ctx);
+        for width in [900.0_f32, 1440.0] {
+            desktop.harness.set_size(egui::vec2(width, 1200.0));
+            desktop.drawn(|d| d.shows("Close page.html")).await;
+            desktop.harness.run_steps(3);
+            desktop
+                .harness
+                .render()
+                .unwrap()
+                .save(dir.join(format!("board-page-in-place-{width}.png")))
+                .unwrap();
+        }
+    }
 
     let ending = refs
         .world

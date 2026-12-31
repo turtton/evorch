@@ -4,6 +4,10 @@
 //! browser's client.
 
 use serde_json::{Value, json};
+use workbench_protocol::ids::{ProjectId, ThreadId};
+use workbench_protocol::namespaces::artifacts::{ArtifactMetadata, ArtifactRef};
+use workbench_protocol::namespaces::lanes::LaneReportRefView;
+use workbench_protocol::{RefResolution, ReportRefView};
 
 /// A time ahead of any run, so that an age reads "just now" and its line keeps one width.
 pub const FUTURE: &str = "4102444800000";
@@ -66,6 +70,37 @@ pub fn lane(status: &str, reported_at: &str) -> Value {
         "delivery": {"held": false, "pending_count": 0},
         "attention": [],
     })
+}
+
+/// The page and the picture of the lane's own thread that [`lane_with_page`] names.
+pub const PAGE_ID: &str = "artifact-02020202020202020202020202020202";
+pub const IMAGE_ID: &str = "artifact-03030303030303030303030303030303";
+
+/// [`lane`], with a report that names a page and a picture of the lane's own thread.
+pub fn lane_with_page() -> Value {
+    let attached = |id: &str, title: &str, media_type: &str| ReportRefView {
+        claim: LaneReportRefView::Artifact { id: id.to_owned() },
+        resolution: Some(RefResolution::Artifact {
+            metadata: ArtifactMetadata {
+                reference: ArtifactRef {
+                    project: ProjectId::new("proj-1").unwrap(),
+                    thread: ThreadId::new("thr-1").unwrap(),
+                    artifact_id: id.to_owned(),
+                    digest: "02".repeat(32),
+                },
+                title: title.to_owned(),
+                media_type: media_type.to_owned(),
+                byte_len: 11,
+            },
+        }),
+    };
+    let mut detail = lane("ready", FUTURE);
+    detail["latest_report"]["artifact_refs"] = serde_json::to_value([
+        attached(PAGE_ID, "page.html", "text/html"),
+        attached(IMAGE_ID, "shot.png", "image/png"),
+    ])
+    .unwrap();
+    detail
 }
 
 /// The lead `thr-lead` of `thr-1`, its own question and an approval of the lane's run.

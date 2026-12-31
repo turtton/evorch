@@ -106,6 +106,7 @@ use std::collections::BTreeSet;
 use web_time::Instant;
 
 use super::cache::Cache;
+use super::card_snapshots::{CardBoard, Holder};
 use super::connection::html_artifact::{HtmlAction, HtmlReadError, HtmlReadKind, HtmlReadScope};
 use data::{DataAction, DataInbox, DataNotice, DataPayload, DataRequest, DataSource};
 use workbench_protocol::namespaces::artifacts::ArtifactRef;
@@ -306,6 +307,8 @@ pub struct FeatureFrame {
     /// What the reference chips a feature drew ask of the window, as the conversation's
     /// artifact cards do.
     pub cards: Vec<super::ref_chips::CardCandidate>,
+    /// The pages of lanes' threads the board drew in view, under their grants.
+    pub(in crate::core_client) lane_pages: Vec<lanes::grants::LanePage>,
     /// The verified HTML read the Browser pane asked for or gave up.
     pub html: Vec<HtmlAction>,
     pub observations: Vec<workbench_protocol::namespaces::browser::observation::ObservationTarget>,
@@ -425,6 +428,13 @@ impl FeatureContext<'_> {
     pub fn card_candidates(&mut self, asked: Vec<super::ref_chips::CardCandidate>) {
         if self.feature == FeatureId::Lanes {
             self.frame.cards.extend(asked);
+        }
+    }
+
+    /// Lanes only: the pages of lanes' threads the board drew in view, under their grants.
+    pub(in crate::core_client) fn lane_pages(&mut self, pages: Vec<lanes::grants::LanePage>) {
+        if self.feature == FeatureId::Lanes {
+            self.frame.lane_pages.extend(pages);
         }
     }
 
@@ -656,6 +666,11 @@ pub trait Feature: Send {
     }
 
     /// The workspace feature itself, for what observes the sidebar it holds.
+    /// The pictures in view changed: make again those that found no place (Browser only).
+    fn release_deferred(&mut self) -> bool {
+        false
+    }
+
     fn as_workspace(&self) -> Option<&workspace::WorkspaceFeature> {
         None
     }
@@ -764,6 +779,8 @@ struct Pins {
 /// The registration of every feature. A PR implementing a feature changes the
 /// feature's own file, not this.
 pub struct Features {
+    /// The lane board's grants: the lanes feature fills them, the browser feature reads them.
+    grants: lanes::grants::SharedGrants,
     features: Vec<Box<dyn Feature>>,
     selection: Option<Selection>,
     expanded: std::collections::HashMap<FeatureId, bool>,
@@ -773,7 +790,9 @@ pub struct Features {
 
 impl Default for Features {
     fn default() -> Self {
+        let grants = lanes::grants::SharedGrants::default();
         Self {
+            grants: grants.clone(),
             data: DataInbox::default(),
             selection: None,
             expanded: Default::default(),
@@ -782,7 +801,7 @@ impl Default for Features {
                 Box::<workspace::WorkspaceFeature>::default(),
                 Box::<mcp::McpFeature>::default(),
                 Box::<execution::ExecutionFeature>::default(),
-                Box::<lanes::LanesFeature>::default(),
+                Box::new(lanes::LanesFeature::with_grants(grants.clone())),
                 Box::new(settings::SettingsFeature::with_composer_shield()),
                 Box::<diagnostics::DiagnosticsFeature>::default(),
                 Box::<memory::MemoryFeature>::default(),
@@ -792,7 +811,7 @@ impl Default for Features {
                 Box::<maintenance::MaintenanceFeature>::default(),
                 Box::<artifacts::ArtifactsFeature>::default(),
                 #[cfg(not(target_arch = "wasm32"))]
-                Box::<browser::BrowserFeature>::default(),
+                Box::new(browser::BrowserFeature::with_grants(grants)),
             ],
         }
     }
@@ -1013,6 +1032,7 @@ impl Features {
         minimized: bool,
         view: FeatureView<'a>,
     ) -> DockPass<'a> {
+        self.purge_revoked(&view.cache.card_snapshots);
         let selection_changed = !minimized && self.observe_selection(view.selection);
         DockPass {
             features: &mut self.features,
@@ -1188,6 +1208,48 @@ impl Features {
             .is_some_and(|artifacts| artifacts.want_previews(egui_ctx, images, pages))
     }
 
+    /// The conversation the window shows, told as soon as it is selected: another one ends
+    /// every lane grant before anything can act under it.
+    pub(super) fn follow_selection(&self, project: Option<&ProjectId>, thread: Option<&ThreadId>) {
+        self.grants
+            .lock()
+            .follow(project.cloned().zip(thread.cloned()));
+    }
+
+    /// Drops the lane pictures whose grant ended, before this pass maintains anything. The
+    /// grants are copied: their lock is not held while the board's is.
+    fn purge_revoked(&self, board: &CardBoard) {
+        let grants = self.grants.lock().clone();
+        board.purge(&grants);
+    }
+
+    /// The pictures in view in the frame just drawn, the conversation's and the lane board's:
+    /// what a later picture does not push out. When the set changed, those that found no place
+    /// are made again, and true when there were any.
+    pub(super) fn confirm_pictures<'a>(
+        &mut self,
+        board: &CardBoard,
+        selected: impl IntoIterator<Item = &'a ArtifactRef>,
+        lanes: &[lanes::grants::LanePage],
+    ) -> bool {
+        let cards = selected
+            .into_iter()
+            .map(|artifact| (Holder::Selected, artifact.clone()))
+            .chain(
+                lanes
+                    .iter()
+                    .map(|page| (page.holder(), page.artifact.clone())),
+            );
+        board.protect(cards) && self.release_deferred()
+    }
+
+    /// Pictures that found no place are made again: true when there were any.
+    fn release_deferred(&mut self) -> bool {
+        self.features
+            .iter_mut()
+            .fold(false, |any, feature| feature.release_deferred() | any)
+    }
+
     /// The image cards in view in the frame last drawn, for the end-to-end tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn wanted_previews(&mut self) -> Vec<ArtifactRef> {
@@ -1257,6 +1319,7 @@ impl Features {
     /// The native App::logic path: no Ui/pass/painting exists when minimized.
     /// Reuse the last composed toggle state without touching egui's UI state.
     pub fn maintain_minimized(&mut self, view: FeatureView<'_>) -> FeatureFrame {
+        self.purge_revoked(&view.cache.card_snapshots);
         let selection_changed = self.observe_selection(view.selection);
         let mut frame = FeatureFrame::default();
         for feature in &mut self.features {
@@ -1279,6 +1342,7 @@ impl Features {
     /// Compose visible-window features. Minimized maintenance belongs exclusively
     /// to App::logic, even if eframe also runs a UI pass for a visible child viewport.
     pub fn render(&mut self, ui: &mut egui::Ui, view: FeatureView<'_>) -> FeatureFrame {
+        self.purge_revoked(&view.cache.card_snapshots);
         if ui.input(|input| input.viewport().minimized.unwrap_or(false)) {
             return FeatureFrame::default();
         }
@@ -2194,6 +2258,8 @@ impl<'a> DockPass<'a> {
                 compact,
             );
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let lane_pages = self.frame.lane_pages.clone();
         // The live page of the conversation has its turn once every area that could draw a card
         // has been drawn, whether or not the Browser tab was one of them.
         #[cfg(not(target_arch = "wasm32"))]
@@ -2211,6 +2277,7 @@ impl<'a> DockPass<'a> {
                     ui.ctx().request_repaint_after(wait);
                 }
                 browser.drive_external(&mut ctx);
+                browser.drive_lane_snapshots(&mut ctx, &lane_pages);
             }
         }
         // Thread usage has already had a chance to claim a read before the
@@ -2248,6 +2315,7 @@ impl FeatureFrame {
         self.previews.extend(other.previews);
         self.images.extend(other.images);
         self.cards.extend(other.cards);
+        self.lane_pages.extend(other.lane_pages);
         self.html.extend(other.html);
         self.lanes.extend(other.lanes);
         self.pull_requests.extend(other.pull_requests);

@@ -2627,6 +2627,7 @@ fn a_detached_lane_whose_report_cannot_be_read_is_badged_and_the_others_are_not(
 mod board;
 mod board_view;
 mod drag;
+mod pages;
 
 /// A page of lanes that also names the lanes the core could not read (#2002).
 fn lanes_with_warning(items: Vec<Value>, lane_ids: &[&str], omitted: u32) -> FeatureReply {

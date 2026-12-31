@@ -169,6 +169,11 @@ impl HtmlArtifactReader {
         });
     }
 
+    /// The scope of the read in the slot, finished or not.
+    pub fn held(&self) -> Option<HtmlReadScope> {
+        self.pending.as_ref().map(|active| active.scope)
+    }
+
     /// Invalidate a transfer on selection change, tab close or reconnect. A
     /// delayed cancellation for an old Open cannot cancel its replacement.
     /// The owner must also invalidate the live scope for any completion already
