@@ -651,32 +651,39 @@ impl View<'_, '_> {
         if waiting.stale {
             line.push_str(" · updating…");
         }
-        ui.push_id(("decisions-item", entry.id.as_str()), |ui| {
-            let response = row(
-                ui,
-                attention_tag_label(attention_tag(&entry.kind)),
-                false,
-                &name,
-                &line,
-                open,
-            );
-            if response.clicked() {
-                let state = &mut self.input.pane.decisions;
-                if open {
-                    state.close_item(&entry.id);
-                } else {
-                    let report = item::report_of(entry).map(|_| entry.lane.clone());
-                    state.open_item(entry.id.clone(), report);
+        ui.scope_builder(
+            egui::UiBuilder::new().scope_id(egui::Id::unique((
+                "core-client-decisions-item",
+                entry.lane.as_str(),
+                entry.id.as_str(),
+            ))),
+            |ui| {
+                let response = row(
+                    ui,
+                    attention_tag_label(attention_tag(&entry.kind)),
+                    false,
+                    &name,
+                    &line,
+                    open,
+                );
+                if response.clicked() {
+                    let state = &mut self.input.pane.decisions;
+                    if open {
+                        state.close_item(&entry.id);
+                    } else {
+                        let report = item::report_of(entry).map(|_| entry.lane.clone());
+                        state.open_item(entry.id.clone(), report);
+                    }
+                    ui.ctx().request_repaint();
                 }
-                ui.ctx().request_repaint();
-            }
-            if matches!(&self.resolved, Resolved::Item(id) if *id == entry.id) {
-                self.scroll_to(&response);
-            }
-            if open {
-                ui.indent("detail", |ui| self.item_detail(ui, waiting, &name));
-            }
-        });
+                if matches!(&self.resolved, Resolved::Item(id) if *id == entry.id) {
+                    self.scroll_to(&response);
+                }
+                if open {
+                    ui.indent("detail", |ui| self.item_detail(ui, waiting, &name));
+                }
+            },
+        );
     }
 
     fn item_detail(&mut self, ui: &mut Ui, waiting: &Waiting<'_>, name: &str) {

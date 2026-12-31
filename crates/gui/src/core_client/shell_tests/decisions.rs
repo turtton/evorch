@@ -619,6 +619,40 @@ impl Screen {
         (asked, others)
     }
 
+    /// Answers the next Decisions attention read without spending extra pointer time in frames.
+    fn serve_lanes_once(&mut self, core: &Core) -> Vec<LanesQuery> {
+        self.harness.run_steps(1);
+        let mut asked = Vec::new();
+        while let Ok(action) = self.actions.try_recv() {
+            let Action::Feature(FeatureAction {
+                feature: FeatureId::Lanes,
+                tag,
+                request: FeatureRequest::Query(Query::Lanes(query)),
+            }) = action
+            else {
+                panic!("unexpected action while refreshing attention");
+            };
+            let payload = match &query {
+                LanesQuery::ListLeadAttention(q) => {
+                    let page = &core.pages[usize::from(q.after.is_some())];
+                    json!({"type": "lead_attention", "payload": page})
+                }
+                LanesQuery::GetLane { .. } => json!({"type": "lane", "payload": core.detail}),
+                _ => json!({"type": "lanes", "payload": {"items": [],
+                    "snapshot_revision": "1"}}),
+            };
+            let reply = FeatureReply::Query(Ok(view(json!({"type": "lanes", "payload": payload}))));
+            self.shared
+                .lock()
+                .unwrap()
+                .features
+                .reply(FeatureId::Lanes, tag, reply);
+            asked.push(query);
+        }
+        self.harness.run_steps(1);
+        asked
+    }
+
     /// Asks Decisions to show what `lane` has for the person.
     fn jump_to(&mut self, lane: &str) {
         let target = Target::Lane(LaneId::new(lane).unwrap());
@@ -631,6 +665,24 @@ fn one_page(groups: Vec<serde_json::Value>) -> Core {
         pages: vec![json!({"groups": groups})],
         detail: detail(3),
     }
+}
+
+fn announce_lane(screen: &mut Screen, lane_id: &str, thread_id: &str) {
+    let mut summary = detail(3)["summary"].clone();
+    summary["lane_id"] = json!(lane_id);
+    summary["thread_id"] = json!(thread_id);
+    let lane = serde_json::from_value(summary).expect("a lane summary");
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .event(&UiEvent::Lanes(
+            workbench_protocol::namespaces::LanesEvent::LaneChanged {
+                lane,
+                also_for: vec![],
+            },
+        ));
 }
 
 // Given: a question of the lead, one of a lane, an approval of the lane, a lane that is
@@ -756,6 +808,74 @@ fn a_blocked_item_shows_only_its_own_report_and_closes_after_asking() {
         let lanes = CoreTab::Feature(FeatureId::Lanes);
         assert_eq!(screen.front_of_leaf(lanes), lanes);
     }
+}
+
+// Given: an expanded Decisions item whose Open lane button is pressed
+// When: a lane is added above it in a refreshed attention listing before the release
+// Then: the release still activates that item's button
+#[test]
+fn a_decisions_item_button_keeps_its_press_across_a_refresh_above_it() {
+    let mut screen = decisions(vec![]);
+    announce_lane(&mut screen, "lane-4", "thr-4");
+    let before = one_page(vec![attention_group(
+        "lane-4",
+        vec![blocked("lane-4", "i4", 3)],
+    )]);
+    screen.serve_lanes(&before);
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Auth regression tests")
+        .click();
+    screen.serve_lanes(&before);
+
+    let button_before = screen.harness.get_by_label("Open lane").rect();
+    let press = button_before.center();
+    screen.harness.event(egui::Event::PointerMoved(press));
+    screen.harness.run_steps(1);
+    screen.harness.event(egui::Event::PointerButton {
+        pos: press,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    screen.harness.run_steps(1);
+
+    announce_lane(&mut screen, "lane-2", "thr-2");
+    let after = one_page(vec![
+        attention_group("lane-2", vec![blocked("lane-2", "i2", 3)]),
+        attention_group("lane-4", vec![blocked("lane-4", "i4", 3)]),
+    ]);
+    let asked = screen.serve_lanes_once(&after);
+    assert!(
+        asked
+            .iter()
+            .any(|query| matches!(query, LanesQuery::ListLeadAttention(_))),
+        "the lane event should refresh Decisions attention: {asked:?}"
+    );
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Refactor storage writer");
+
+    let button_after = screen.harness.get_by_label("Open lane").rect();
+    assert_ne!(button_before.top(), button_after.top());
+    screen.harness.event(egui::Event::PointerButton {
+        pos: press,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    screen.harness.run_steps(2);
+
+    assert_eq!(
+        screen
+            .harness
+            .state()
+            .selected
+            .as_ref()
+            .map(|thread| thread.as_str()),
+        Some("thr-4"),
+        "the released button should navigate to the lane whose row was pressed"
+    );
 }
 
 // Given: a lane whose group is cut off and holds only questions of the lead, and a complete
