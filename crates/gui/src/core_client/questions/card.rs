@@ -7,7 +7,7 @@ use workbench_protocol::ids::{ProjectId, ThreadId};
 use workbench_protocol::namespaces::QuestionsCommand;
 use workbench_protocol::views::{QuestionContextPlacement, QuestionContextReport};
 
-use super::{GroupState, MAX_ANSWER_BYTES, QuestionGroup, QuestionsState, valid_answer};
+use super::{Drawn, GroupState, MAX_ANSWER_BYTES, QuestionGroup, QuestionsState, valid_answer};
 use crate::core_client::cache::{Cache, QuestionContext};
 use crate::core_client::click_ops::{self, Kind};
 use crate::core_client::connection::Action;
@@ -185,7 +185,12 @@ pub(in crate::core_client) fn group_card(
         );
     });
     let drawn = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
-    state.want_context(ui, drawn, view.cache, group, true, view.connected, effects);
+    let shown = if view.place == "decisions" {
+        Drawn::OpenRow
+    } else {
+        Drawn::Card
+    };
+    state.want_context(ui, drawn, view.cache, group, shown, view.connected, effects);
     frame
 }
 

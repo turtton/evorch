@@ -16,7 +16,7 @@ use crate::core_client::conversation::{self, ConversationPane};
 use crate::core_client::features::lanes::{AttentionSummary, LanesFeature};
 use crate::core_client::features::{Navigation, Selection};
 use crate::core_client::questions::{
-    self, GroupState, QuestionGroup,
+    self, Drawn, GroupState, QuestionGroup,
     card::{CardView, Fit, group_card},
 };
 use crate::core_client::ref_chips::{age, lane_name};
@@ -73,8 +73,10 @@ pub(super) fn show(ui: &mut Ui, input: Input<'_, '_>) -> Option<Navigation> {
         navigation: None,
     };
     view.resolve(ui, &listing, attention.as_ref());
-    // Items that left a complete listing are closed, so that their lanes are not held.
-    if listing.incomplete.is_none() {
+    // An expanded item that a settled listing no longer draws is closed, however incomplete
+    // the list is otherwise: it left its lane, or its page was dropped. Left open it would
+    // keep its lane's report read and one of the places for open reports.
+    if attention.as_ref().is_some_and(|a| a.listed && !a.loading) {
         let listed: Vec<_> = listing.waiting.iter().map(|w| w.item.id.clone()).collect();
         let gone: Vec<_> = view
             .input
@@ -514,7 +516,7 @@ impl View<'_, '_> {
                     response.rect,
                     cache,
                     group,
-                    false,
+                    Drawn::Folded,
                     self.input.connected,
                     self.input.effects,
                 );

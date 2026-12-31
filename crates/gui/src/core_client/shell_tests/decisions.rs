@@ -341,7 +341,8 @@ fn a_plan_change_reads_an_open_card_again_once() {
     assert_eq!(groups(&reads(&mut screen)), ["qgroup-a"]);
 }
 
-// Given: two groups in view and one folded away, one read of the first still in flight
+// Given: two groups in view and one folded away, one read of the first still in flight and the
+//        second open with what it was read to refer to
 // When: the projection is replaced, as after the core deletes a thread
 // Then: nothing of the old reads is drawn, their late answers are dropped, and each group in
 //       view is read once in the new projection, the folded one not
@@ -354,6 +355,21 @@ fn a_replaced_projection_drops_the_contexts_and_reads_the_groups_in_view_again()
     ]);
     let first = reads(&mut screen);
     let (_, late) = first.iter().find(|(g, _)| g == "qgroup-a").unwrap().clone();
+    let (_, shown) = first.iter().find(|(g, _)| g == "qgroup-b").unwrap().clone();
+    answer(&mut screen, "qgroup-b", shown, json!([]));
+    open_row(&screen, "About b");
+    let sent = reads(&mut screen);
+    assert_eq!(groups(&sent), ["qgroup-b"]);
+    answer(&mut screen, "qgroup-b", sent[0].1, plan_task("pending"));
+    assert_eq!(reads(&mut screen), []);
+    let task = "Plan: Ship the redirect";
+    assert!(
+        screen
+            .harness
+            .query_all_by_label_contains(task)
+            .next()
+            .is_some()
+    );
     let old = {
         let mut shared = screen.shared.lock().unwrap();
         let old = shared.projection;
@@ -370,6 +386,13 @@ fn a_replaced_projection_drops_the_contexts_and_reads_the_groups_in_view_again()
         .collect();
     assert_eq!(groups(&sent), in_view);
     assert_eq!(in_view, ["qgroup-a", "qgroup-b"]);
+    assert!(
+        screen
+            .harness
+            .query_all_by_label_contains(task)
+            .next()
+            .is_none()
+    );
     let group = QuestionGroupId::new("qgroup-a").unwrap();
     let mut shared = screen.shared.lock().unwrap();
     shared.question_context_answered(
@@ -1022,4 +1045,130 @@ fn capture_decisions() {
             save(&mut screen, "jump-later-page");
         }
     }
+}
+
+/// The clock of the lanes' tick, moved by hand.
+fn lanes_by_hand(screen: &mut Screen) -> Arc<Mutex<Duration>> {
+    let start = web_time::Instant::now();
+    let elapsed = Arc::new(Mutex::new(Duration::ZERO));
+    let clock = elapsed.clone();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .lanes_mut()
+        .expect("the lanes feature")
+        .set_clock(Clock::from_fn(move || start + *clock.lock().unwrap()));
+    elapsed
+}
+
+/// The lanes whose detail `asked` reads.
+fn details_read(asked: &[LanesQuery]) -> std::collections::BTreeSet<String> {
+    asked
+        .iter()
+        .filter_map(|query| match query {
+            LanesQuery::GetLane { lane_id } => Some(lane_id.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+// Given: the reports of four lanes open, on a first attention page that more lanes follow
+// When: one lane's report item leaves its group, with and without the group itself leaving the
+//       page, the ticks pass and a fifth report is opened
+// Then: that lane's detail is read no more, and the longest open report stays open
+#[test]
+fn an_item_gone_from_its_lane_gives_up_its_report_read_on_a_partial_list() {
+    let still_listed = item(
+        "lane-5",
+        "other",
+        json!({"type": "stop_pending",
+            "payload": {"destination_thread": "thr-1", "pending_count": "1"}}),
+    );
+    for left in [Some(still_listed), None] {
+        let page = |second: Option<serde_json::Value>| {
+            let mut groups: Vec<_> = ["lane-4", "lane-6", "lane-7", "lane-8"]
+                .iter()
+                .map(|lane| attention_group(lane, vec![blocked(lane, &format!("i-{lane}"), 3)]))
+                .collect();
+            groups.extend(second.map(|item| attention_group("lane-5", vec![item])));
+            Core {
+                pages: vec![json!({"groups": groups, "next_after": "lane-8"})],
+                detail: detail(3),
+            }
+        };
+        let mut screen = decisions(vec![]);
+        let elapsed = lanes_by_hand(&mut screen);
+        let before = page(Some(blocked("lane-5", "i-lane-5", 3)));
+        screen.serve_lanes(&before);
+        for lane in ["lane-4", "lane-5", "lane-6", "lane-7"] {
+            screen.harness.get_by_label(lane).click_accesskit();
+            screen.serve_lanes(&before);
+        }
+
+        let after = page(left.clone());
+        let tick = |screen: &mut Screen| {
+            *elapsed.lock().unwrap() += BOARD_TICK;
+            details_read(&screen.serve_lanes(&after).0)
+        };
+        tick(&mut screen);
+        let kept = ["lane-4", "lane-6", "lane-7"].map(str::to_owned);
+        assert_eq!(tick(&mut screen), kept.clone().into(), "{left:?}");
+
+        screen.harness.get_by_label("lane-8").click_accesskit();
+        screen.serve_lanes(&after);
+        let mut open: std::collections::BTreeSet<_> = kept.into();
+        open.insert("lane-8".to_owned());
+        assert_eq!(tick(&mut screen), open, "{left:?}");
+    }
+}
+
+// Given: a question of the selected thread, shown both as a card of the conversation and as a
+//        folded row of Decisions, with a read of it out
+// When: the row is opened, and folded and opened again, after and before a read is answered
+// Then: each opening reads once, one that finds a read out is followed by one read, and the
+//       card drawn every frame reads nothing by itself
+#[test]
+fn opening_a_row_reads_again_while_the_conversation_shows_the_card() {
+    let mut screen = decisions(vec![asked("a", "thr-1", 1)]);
+    by_hand(&mut screen);
+    let first = reads(&mut screen);
+    assert_eq!(groups(&first), ["qgroup-a"]);
+    screen.harness.get_by_label("Question for you");
+
+    let followed_once = |screen: &mut Screen, request: u64| {
+        answer(screen, "qgroup-a", request, json!([]));
+        let sent = reads(screen);
+        assert_eq!(groups(&sent), ["qgroup-a"]);
+        answer(screen, "qgroup-a", sent[0].1, json!([]));
+        assert_eq!(reads(screen), []);
+    };
+    open_row(&screen, "About a");
+    assert_eq!(reads(&mut screen), []);
+    assert_eq!(
+        screen.harness.get_all_by_label("Question for you").count(),
+        2
+    );
+    followed_once(&mut screen, first[0].1);
+
+    for _ in 0..2 {
+        open_row(&screen, "About a");
+        assert_eq!(reads(&mut screen), []);
+        open_row(&screen, "About a");
+        let sent = reads(&mut screen);
+        assert_eq!(groups(&sent), ["qgroup-a"]);
+        answer(&mut screen, "qgroup-a", sent[0].1, json!([]));
+        assert_eq!(reads(&mut screen), []);
+    }
+
+    open_row(&screen, "About a");
+    assert_eq!(reads(&mut screen), []);
+    open_row(&screen, "About a");
+    let out = reads(&mut screen);
+    open_row(&screen, "About a");
+    assert_eq!(reads(&mut screen), []);
+    open_row(&screen, "About a");
+    assert_eq!(reads(&mut screen), []);
+    followed_once(&mut screen, out[0].1);
 }

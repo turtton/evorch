@@ -18,6 +18,8 @@ pub(super) mod card;
 mod context;
 mod old_draft;
 
+pub(in crate::core_client) use context::Drawn;
+
 /// The longest answer the core stores (the protocol's own bound).
 pub(super) const MAX_ANSWER_BYTES: usize = workbench_protocol::limits::MAX_QUESTION_ANSWER_BYTES;
 

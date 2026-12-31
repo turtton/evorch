@@ -458,6 +458,12 @@ struct LinkAsk {
 }
 
 impl LanesFeature {
+    /// Moves the clock of the board's tick, for a test.
+    #[cfg(test)]
+    pub(crate) fn set_clock(&mut self, clock: Clock) {
+        self.clock = clock;
+    }
+
     /// The thread of `lane`, when the lane was listed or announced.
     pub fn thread_of_lane(&self, lane: &LaneId) -> Option<&ThreadId> {
         self.directory

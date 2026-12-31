@@ -114,7 +114,8 @@ impl Backend {
                             reason: "scripted refusal".to_owned(),
                         },
                     };
-                    self.asked.push("get_question_group_context".to_owned());
+                    self.asked
+                        .push(format!("get_question_group_context:{group}"));
                     screen
                         .shared
                         .lock()
@@ -237,10 +238,10 @@ fn the_points_of_a_leads_decisions() {
             backend.asked.iter().filter(|asked| *asked == name).count()
         };
         assert_eq!(asked(&backend, "list_lead_attention"), 1, "{size:?}");
-        assert!(
-            asked(&backend, "get_question_group_context") >= 2,
-            "{size:?}"
-        );
+        for group in ["g-lead", "g-1"] {
+            let read = format!("get_question_group_context:{group}");
+            assert!(asked(&backend, &read) >= 1, "{group} {size:?}");
+        }
         if let Some(collapse) = points.collapse_below {
             backend.tap(&mut screen, collapse, "Collapse leaf");
         }

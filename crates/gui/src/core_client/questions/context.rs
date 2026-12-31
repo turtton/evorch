@@ -18,6 +18,15 @@ use crate::core_client::connection::Action;
 use crate::core_client::features::lanes::BOARD_TICK;
 use crate::core_client::shell::Effect;
 
+/// How a group is drawn: a folded row of Decisions, the card of the conversation, or an open
+/// row of Decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::core_client) enum Drawn {
+    Folded,
+    Card,
+    OpenRow,
+}
+
 /// Where a group's context stands. Absent: never read in this projection.
 pub(super) struct ContextSlot {
     /// The number of the change log when the latest read was sent.
@@ -31,6 +40,12 @@ pub(super) struct ContextSlot {
     drawn_pass: u64,
     /// The pass it was last drawn in full; 0 before that.
     expanded_pass: u64,
+    /// The pass an open row of Decisions last drew it; 0 before that. Kept apart from the
+    /// above: a card of the conversation draws every pass, which would hide that the row was
+    /// opened.
+    open_row_pass: u64,
+    /// The pass the latest read was sent.
+    sent_pass: u64,
 }
 
 /// What a change to which makes the group's context due: the asking thread, the lanes and
@@ -68,8 +83,8 @@ fn watch(cache: &Cache, group: &QuestionGroup<'_>) -> (BTreeSet<ThreadId>, BTree
 }
 
 impl QuestionsState {
-    /// `group` is drawn in `rect`: read its context when one is due. `expanded` is whether it
-    /// is shown in full, which alone repeats the read on the tick.
+    /// `group` is drawn in `rect`: read its context when one is due. Only a group shown in
+    /// full repeats the read on the tick.
     #[allow(clippy::too_many_arguments)] // what one drawn group and its frame say
     pub(in crate::core_client) fn want_context(
         &mut self,
@@ -77,7 +92,7 @@ impl QuestionsState {
         rect: egui::Rect,
         cache: &Cache,
         group: &QuestionGroup<'_>,
-        expanded: bool,
+        drawn: Drawn,
         connected: bool,
         effects: &mut Vec<Effect>,
     ) {
@@ -88,6 +103,7 @@ impl QuestionsState {
         let pass = ctx.cumulative_pass_nr();
         let now = self.clock.now();
         let gid = group.id.as_str();
+        let expanded = drawn != Drawn::Folded;
         if let Some(slot) = self.contexts.get_mut(gid) {
             // Not drawn in the pass before this one: it has come back into view.
             slot.dirty |= pass > slot.drawn_pass + 1;
@@ -97,6 +113,11 @@ impl QuestionsState {
             if expanded {
                 slot.dirty |= pass > slot.expanded_pass + 1;
                 slot.expanded_pass = pass;
+            }
+            if drawn == Drawn::OpenRow {
+                // A read sent in this very pass is as new as the row.
+                slot.dirty |= pass > slot.open_row_pass + 1 && slot.sent_pass < pass;
+                slot.open_row_pass = pass;
             }
             if let Some(request) = slot.in_flight
                 && cache
@@ -117,10 +138,16 @@ impl QuestionsState {
         if due && connected && !crate::core_client::reads_held(ctx) {
             self.next_request += 1;
             let request = self.next_request;
+            let held = self.contexts.get(gid);
             let expanded_pass = if expanded {
                 pass
             } else {
-                self.contexts.get(gid).map_or(0, |slot| slot.expanded_pass)
+                held.map_or(0, |slot| slot.expanded_pass)
+            };
+            let open_row_pass = if drawn == Drawn::OpenRow {
+                pass
+            } else {
+                held.map_or(0, |slot| slot.open_row_pass)
             };
             self.contexts.insert(
                 gid.to_owned(),
@@ -131,6 +158,8 @@ impl QuestionsState {
                     read_at: now,
                     drawn_pass: pass,
                     expanded_pass,
+                    open_row_pass,
+                    sent_pass: pass,
                 },
             );
             effects.push(Effect::send(Action::QuestionContext {
