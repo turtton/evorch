@@ -10,8 +10,8 @@ use super::rows::{
 };
 use crate::model::role_settings::{
     Binding as CategoryBindingConfig, Binding as RoleBindingConfig, ChainEntry as ChainEntryConfig,
-    ChainPurpose, ChainRoutes, ROLES, RoleGroup, RoleInfo, RoleSettingsModel, parts, parts_mut,
-    review_route_overlap,
+    ChainPurpose, ChainRoutes, ImageInputNotes, ROLES, RoleGroup, RoleInfo, RoleSettingsModel,
+    parts, parts_mut, review_route_overlap,
 };
 use crate::panes::role_settings::{
     CHAT_ROUTES, IMAGE_GENERATION_DISABLED, IMAGE_ROUTES, effort_picker, generation, optional_text,
@@ -24,6 +24,7 @@ use crate::theme::{
 };
 use egui::{Rect, Sense, UiBuilder, vec2};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use workbench_protocol::namespaces::settings::ChainWhenUnavailable;
 
 /// What the pane asks of Model Settings beyond editing the draft.
@@ -56,6 +57,7 @@ struct Context {
     category_ids: BTreeMap<String, Vec<String>>,
     /// What each route resolves to now: its first candidate, `profile · model`.
     targets: BTreeMap<String, String>,
+    image_input: Option<Arc<ImageInputNotes>>,
 }
 
 impl Context {
@@ -71,6 +73,7 @@ impl Context {
                 .keys()
                 .filter_map(|route| Some((route.clone(), model.resolved_target(route)?)))
                 .collect(),
+            image_input: model.image_input.clone(),
         }
     }
 
@@ -197,6 +200,11 @@ fn role_table(ui: &mut egui::Ui, model: &mut RoleSettingsModel, context: &Contex
             named_row(&response, role.label);
             if response.clicked() {
                 model.selected = Some(role.address);
+            }
+            if role.key == "multimodal_looker"
+                && let Some(notes) = &context.image_input
+            {
+                image_input_warnings(ui, &notes.multimodal_looker, &notes.source);
             }
         }
     }
@@ -807,6 +815,12 @@ fn category_overrides(
         if edit || response.clicked() {
             state.editing = if editing { None } else { Some(id.to_owned()) };
         }
+        if role.key == "worker"
+            && id == "visual"
+            && let Some(notes) = &context.image_input
+        {
+            image_input_warnings(ui, &notes.visual, &notes.source);
+        }
         if reset {
             categories.remove(id);
         }
@@ -814,6 +828,18 @@ fn category_overrides(
             category_editor(ui, role, base, categories, id, context, action);
         }
     }
+}
+
+/// The image input warnings of the saved bindings under the row they belong to, followed by
+/// what was read to make them.
+fn image_input_warnings(ui: &mut egui::Ui, warnings: &[String], source: &str) {
+    if warnings.is_empty() {
+        return;
+    }
+    for warning in warnings {
+        ui.colored_label(palette().WARNING_FG, warning);
+    }
+    ui.label(muted(source));
 }
 
 fn override_summary(

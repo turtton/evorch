@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use workbench_protocol::namespaces::settings::{
     BindingSettingsView, BindingValue, CategoryBinding, ChainEntry as WireChainEntry,
-    ChainWhenUnavailable, GenerationOverrides, MAX_TEMPERATURE,
+    ChainWhenUnavailable, GenerationOverrides, ImageInputStatus, ImageInputWarning,
+    MAX_TEMPERATURE, RouteCandidateView,
 };
 
 /// One entry of a chain: a route and the effort sent to it.
@@ -245,6 +247,8 @@ pub struct RoleSettingsModel {
     /// The categories the screen offers for each role (by address).
     pub category_ids: BTreeMap<String, Vec<String>>,
     pub routes_empty: bool,
+    /// The image input warnings of the saved view, shared with each frame that draws them.
+    pub image_input: Option<Arc<ImageInputNotes>>,
     pub error: Option<String>,
     /// The role (see [`ROLES`]) whose detail is shown, and the one a save or discard is for.
     pub selected: Option<&'static str>,
@@ -256,20 +260,87 @@ pub struct RoleSettingsModel {
     pub profiles: super::role_profiles::RoleProfilePicker,
 }
 
+/// What the saved view warns about the image input of the bound models, worded for the screen.
+/// The names are taken from that view, so editing a draft does not change them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ImageInputNotes {
+    /// Which settings and which models.dev data the check read.
+    pub source: String,
+    pub multimodal_looker: Vec<String>,
+    /// The worker's `visual` category.
+    pub visual: Vec<String>,
+}
+
+fn image_input_notes(view: &BindingSettingsView) -> Option<Arc<ImageInputNotes>> {
+    let check = view.image_input.as_ref()?;
+    let fetched = check
+        .catalog_fetched_at
+        .and_then(|seconds| i64::try_from(seconds).ok())
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0));
+    let read = format!(
+        "Image input check of role profile \"{}\" in this file",
+        view.profile
+    );
+    let source = match fetched {
+        Some(at) => format!(
+            "{read}, using models.dev data fetched {}",
+            crate::format::utc_timestamp(at)
+        ),
+        None => format!("{read}; models.dev data not loaded"),
+    };
+    let lines = |warnings: &[ImageInputWarning]| {
+        warnings
+            .iter()
+            .filter_map(|warning| {
+                let candidate = view
+                    .routes
+                    .get(usize::from(warning.route))?
+                    .candidates
+                    .get(usize::from(warning.candidate))?;
+                let profile = &candidate.provider_profile;
+                let name = candidate_model(view, candidate)
+                    .map_or_else(|| profile.clone(), |model| format!("{profile}/{model}"));
+                let status = match warning.status {
+                    ImageInputStatus::Unknown => "image input unknown",
+                    ImageInputStatus::ModelsDevNoImage => "models.dev lists no image input",
+                    ImageInputStatus::SettingFalse => "image_input = false in this file",
+                };
+                Some(format!("{name}: {status}"))
+            })
+            .collect()
+    };
+    Some(Arc::new(ImageInputNotes {
+        source,
+        multimodal_looker: lines(&check.multimodal_looker),
+        visual: lines(&check.visual),
+    }))
+}
+
+/// The model `candidate` sends: its own, or the default of its provider.
+fn candidate_model<'a>(
+    view: &'a BindingSettingsView,
+    candidate: &'a RouteCandidateView,
+) -> Option<&'a str> {
+    candidate
+        .model
+        .as_deref()
+        .or_else(|| {
+            view.providers
+                .iter()
+                .find(|provider| provider.name == candidate.provider_profile)
+                .map(|provider| provider.default_model.as_str())
+        })
+        .filter(|model| !model.is_empty())
+}
+
 fn resolved_target(
     view: &BindingSettingsView,
     route: &workbench_protocol::namespaces::settings::RouteView,
 ) -> Option<String> {
     let candidate = route.candidates.first()?;
-    let model = candidate.model.clone().or_else(|| {
-        view.providers
-            .iter()
-            .find(|provider| provider.name == candidate.provider_profile)
-            .map(|provider| provider.default_model.clone())
-    });
-    Some(match model {
-        Some(model) if !model.is_empty() => format!("{} · {model}", candidate.provider_profile),
-        _ => candidate.provider_profile.clone(),
+    Some(match candidate_model(view, candidate) {
+        Some(model) => format!("{} · {model}", candidate.provider_profile),
+        None => candidate.provider_profile.clone(),
     })
 }
 
@@ -327,6 +398,7 @@ impl RoleSettingsModel {
                 .map(|route| (route.name.clone(), route.efforts.clone()))
                 .collect(),
             routes_empty: view.routes.is_empty(),
+            image_input: image_input_notes(view),
             category_ids,
             base_agents: agents.clone(),
             agents,
@@ -421,6 +493,7 @@ impl RoleSettingsModel {
         self.routes = fresh.routes;
         self.route_efforts = fresh.route_efforts;
         self.routes_empty = fresh.routes_empty;
+        self.image_input = fresh.image_input;
         self.category_ids = fresh.category_ids;
         self.logical_models = self.referenced_names();
     }

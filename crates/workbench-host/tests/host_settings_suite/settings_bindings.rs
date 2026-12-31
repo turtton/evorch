@@ -1971,3 +1971,299 @@ async fn custom_fast_in_routing_follows_the_layered_value_in_both_directions() {
     );
     assert_eq!(f.file(), before);
 }
+
+// ---- image input warnings ---------------------------------------------------
+
+/// models.dev data in a directory of its own, fetched `age` seconds ago.
+async fn image_catalog(age: u64, models: serde_json::Value) -> (tempfile::TempDir, u64, Catalog) {
+    let dir = tempfile::tempdir().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let fetched = now - age;
+    let data = serde_json::json!({"fetched_at": fetched, "api": {"acme": {"models": models}}});
+    std::fs::write(dir.path().join("models-dev.json"), data.to_string()).unwrap();
+    let catalog = catalog::ModelCatalog::load_or_refresh(dir.path())
+        .await
+        .unwrap();
+    (dir, fetched, Arc::new(catalog))
+}
+
+type Catalog = Arc<catalog::ModelCatalog>;
+
+fn listed(id: &str, input: &[&str]) -> (String, serde_json::Value) {
+    (
+        id.to_owned(),
+        serde_json::json!({"id": id, "modalities": {"input": input, "output": ["text"]}}),
+    )
+}
+
+fn image_models() -> serde_json::Value {
+    serde_json::Value::Object(
+        [
+            listed("textonly", &["text"]),
+            listed("switched-off", &["text", "image"]),
+            listed("switched-on", &["text"]),
+            listed("photo", &["text", "image"]),
+        ]
+        .into_iter()
+        .collect(),
+    )
+}
+
+fn pricing(catalog: Option<Catalog>) -> recorder::pricing::SharedUsagePricing {
+    Arc::new(std::sync::RwLock::new(
+        recorder::pricing::UsagePricing::new(Default::default(), catalog),
+    ))
+}
+
+const IMAGE_FILE: &str = r#"version = 3
+[providers.local]
+type = "openai-compatible"
+base_url = "http://localhost:1/v1"
+api_key_env = "KEY"
+models = [
+    "mystery",
+    "textonly",
+    { id = "switched-off", enabled = true, image_input = false },
+    { id = "switched-on", enabled = true, image_input = true },
+    "photo",
+]
+default_model = "textonly"
+
+[routing.routes]
+looks = [
+    { profile = "local", model = "mystery" },
+    { profile = "local" },
+    { profile = "local", model = "switched-off" },
+    { profile = "local", model = "switched-on" },
+    { profile = "local", model = "photo" },
+]
+again = [{ profile = "local", model = "textonly" }]
+work = [{ profile = "local", model = "mystery" }, { profile = "local" }]
+eyes = [{ profile = "local", model = "photo" }, { profile = "local", model = "switched-off" }]
+
+[agents.roles.multimodal_looker]
+models = [{ route = "looks" }, { route = "again" }]
+
+[agents.worker]
+models = [{ route = "work" }]
+"#;
+
+/// The warnings as (route name, candidate index, status).
+fn referenced<'a>(
+    view: &'a BindingSettingsView,
+    warnings: &[ImageInputWarning],
+) -> Vec<(&'a str, u16, ImageInputStatus)> {
+    warnings
+        .iter()
+        .map(|warning| {
+            let route = &view.routes[usize::from(warning.route)];
+            assert!(usize::from(warning.candidate) < route.candidates.len());
+            (route.name.as_str(), warning.candidate, warning.status)
+        })
+        .collect()
+}
+
+// Given: a looker chain of unknown, text-only, switched-off, switched-on and image models, and a
+// worker without a visual category / When: the view is read / Then: the models not known to take
+// images are listed once per binding by their place in the view, and visual follows the worker;
+// with a binding of its own, visual follows that
+#[tokio::test(flavor = "multi_thread")]
+async fn the_view_warns_about_bound_models_not_known_to_take_images() {
+    use ImageInputStatus::{ModelsDevNoImage, SettingFalse, Unknown};
+    let (_dir, fetched, catalog) = image_catalog(0, image_models()).await;
+    let looker = [
+        ("looks", 0, Unknown),
+        ("looks", 1, ModelsDevNoImage),
+        ("looks", 2, SettingFalse),
+    ];
+
+    let f = Fixture::new(IMAGE_FILE);
+    f.settings
+        .bind_image_catalog(pricing(Some(catalog.clone())));
+    let view = f.binding_view(None).unwrap();
+    view.validate().unwrap();
+    let check = view.image_input.as_ref().unwrap();
+    assert_eq!(check.catalog_fetched_at, Some(fetched));
+    assert_eq!(referenced(&view, &check.multimodal_looker), looker);
+    assert_eq!(
+        referenced(&view, &check.visual),
+        [("work", 0, Unknown), ("work", 1, ModelsDevNoImage)]
+    );
+
+    let own = format!(
+        "{IMAGE_FILE}\n[agents.worker.categories.visual]\nmodels = [{{ route = \"eyes\" }}]\n"
+    );
+    let f = Fixture::new(&own);
+    f.settings.bind_image_catalog(pricing(Some(catalog)));
+    let view = f.binding_view(None).unwrap();
+    let check = view.image_input.as_ref().unwrap();
+    assert_eq!(referenced(&view, &check.multimodal_looker), looker);
+    assert_eq!(
+        referenced(&view, &check.visual),
+        [("eyes", 1, SettingFalse)]
+    );
+}
+
+// Given: bound models that are all set to take images / When: the view is read
+// Then: it has no warning field at all
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_with_nothing_to_warn_about_is_sent_without_the_field() {
+    let text = r#"version = 3
+[providers.local]
+type = "openai-compatible"
+base_url = "http://localhost:1/v1"
+api_key_env = "KEY"
+models = [{ id = "m", enabled = true, image_input = true }]
+default_model = "m"
+
+[routing.routes]
+multimodal_looker = [{ profile = "local" }]
+worker = [{ profile = "local" }]
+"#;
+    let f = Fixture::new(text);
+    let view = f.binding_view(None).unwrap();
+    assert_eq!(view.problem, None);
+    let wire = serde_json::to_value(&view).unwrap();
+    let mut fields: Vec<_> = wire
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "profile",
+            "profiles",
+            "providers",
+            "revision",
+            "roles",
+            "routes"
+        ]
+    );
+}
+
+// Given: no models.dev data: none bound, or bound but not loaded / When: the view is read
+// Then: every member without a setting is unknown and no fetch time is named
+#[tokio::test(flavor = "multi_thread")]
+async fn without_models_dev_data_the_members_are_unknown() {
+    for bound in [None, Some(pricing(None))] {
+        let f = Fixture::new(IMAGE_FILE);
+        if let Some(pricing) = bound {
+            f.settings.bind_image_catalog(pricing);
+        }
+        let view = f.binding_view(None).unwrap();
+        let check = view.image_input.as_ref().unwrap();
+        assert_eq!(check.catalog_fetched_at, None);
+        assert_eq!(
+            referenced(&view, &check.multimodal_looker),
+            [
+                ("looks", 0, ImageInputStatus::Unknown),
+                ("looks", 1, ImageInputStatus::Unknown),
+                ("looks", 2, ImageInputStatus::SettingFalse),
+                ("looks", 4, ImageInputStatus::Unknown),
+            ]
+        );
+    }
+}
+
+// Given: two bindings that each reach 288 models / When: the view is read
+// Then: all 576 warnings are sent and the reply is valid
+#[tokio::test(flavor = "multi_thread")]
+async fn every_warning_is_sent_however_many_there_are() {
+    let models: Vec<String> = (0..18).map(|model| format!("\"m{model}\"")).collect();
+    let mut text = String::from("version = 3\n");
+    for profile in 0..32 {
+        text.push_str(&format!(
+            "[providers.p{profile:02}]\ntype = \"openai-compatible\"\n\
+             base_url = \"http://localhost:1/v1\"\napi_key_env = \"KEY\"\n\
+             models = [{}]\ndefault_model = \"m0\"\n",
+            models.join(", ")
+        ));
+    }
+    text.push_str("[routing.routes]\n");
+    // 576 distinct (provider, model) pairs in 18 routes of 32 candidates.
+    for route in 0..18 {
+        let candidates: Vec<String> = (route * 32..(route + 1) * 32)
+            .map(|member| {
+                format!(
+                    "{{ profile = \"p{:02}\", model = \"m{}\" }}",
+                    member % 32,
+                    member / 32
+                )
+            })
+            .collect();
+        text.push_str(&format!("r{route:02} = [{}]\n", candidates.join(", ")));
+    }
+    let chain = |routes: std::ops::Range<usize>| {
+        let entries: Vec<String> = routes
+            .map(|route| format!("{{ route = \"r{route:02}\" }}"))
+            .collect();
+        entries.join(", ")
+    };
+    text.push_str(&format!(
+        "[agents.roles.multimodal_looker]\nmodels = [{}]\n\
+         [agents.worker.categories.visual]\nmodels = [{}]\n",
+        chain(0..9),
+        chain(9..18)
+    ));
+    let f = Fixture::new(&text);
+    let view = f.binding_view(None).unwrap();
+    view.validate().unwrap();
+    let check = view.image_input.as_ref().unwrap();
+    assert_eq!(check.multimodal_looker.len(), 288);
+    assert_eq!(check.visual.len(), 288);
+}
+
+// Given: a view already read over one models.dev snapshot / When: the price data is replaced,
+// and then its files are removed / Then: the next read answers from what is in memory
+#[tokio::test(flavor = "multi_thread")]
+async fn the_warnings_follow_the_data_in_memory_not_the_files() {
+    let (_first_dir, first_at, first) = image_catalog(100, image_models()).await;
+    let (second_dir, second_at, second) = image_catalog(
+        10,
+        serde_json::Value::Object(
+            [listed("textonly", &["text", "image"])]
+                .into_iter()
+                .collect(),
+        ),
+    )
+    .await;
+    let f = Fixture::new(IMAGE_FILE);
+    let shared = pricing(Some(first));
+    f.settings.bind_image_catalog(shared.clone());
+    let read = || {
+        let view = f.binding_view(None).unwrap();
+        assert_eq!(view.problem, None);
+        let check = view.image_input.clone().unwrap();
+        let looker: Vec<_> = referenced(&view, &check.multimodal_looker)
+            .into_iter()
+            .map(|(_, candidate, status)| (candidate, status))
+            .collect();
+        (check.catalog_fetched_at, looker)
+    };
+    let before = read();
+    assert_eq!(before.0, Some(first_at));
+    assert_eq!(before.1[1], (1, ImageInputStatus::ModelsDevNoImage));
+
+    *shared.write().unwrap() =
+        recorder::pricing::UsagePricing::new(Default::default(), Some(second));
+    let after = read();
+    assert_eq!(after.0, Some(second_at));
+    // `textonly` now takes images, and `photo` is no longer listed.
+    assert_eq!(
+        after.1,
+        [
+            (0, ImageInputStatus::Unknown),
+            (2, ImageInputStatus::SettingFalse),
+            (4, ImageInputStatus::Unknown),
+        ]
+    );
+
+    drop(second_dir);
+    assert_eq!(read(), after);
+}

@@ -226,6 +226,7 @@ fn binding_settings() -> QueryReply {
                 role("orchestrator", &[]),
             ],
             problem: None,
+            image_input: None,
         },
     )))
 }

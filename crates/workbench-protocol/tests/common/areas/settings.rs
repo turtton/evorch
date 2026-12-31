@@ -389,6 +389,7 @@ pub fn binding_settings() -> BindingSettingsView {
             }],
         }],
         problem: None,
+        image_input: None,
     }
 }
 

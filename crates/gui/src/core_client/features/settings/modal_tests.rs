@@ -9,10 +9,11 @@ use super::tests::{
 use super::*;
 use crate::core_client::features::execution::tests::{Screen, answer, asked, query_of, screen};
 use crate::core_client::features::{FeatureError, FeatureRequest};
+use crate::model::bindings::Bindings;
 use crate::model::role_settings::{ChainEntry as DraftChain, ROLES, parts_mut};
 use crate::model::view_fixture::{
-    candidate, provider as view_provider, role as view_role, route as view_route,
-    view as binding_view,
+    candidate, category as view_category, provider as view_provider, role as view_role,
+    route as view_route, view as binding_view,
 };
 use egui::accesskit::Role;
 use egui_kittest::{
@@ -21,8 +22,8 @@ use egui_kittest::{
 };
 use workbench_protocol::namespaces::settings::{
     BindingSettingsView, CategoryBinding, CredentialRef, GeneratedRoute, GeneratedRouteCounts,
-    GeneratedRoutePreview, ModelKind, OpenaiCompatibleKind, ProviderInput, ProviderKind,
-    RouteCandidateView, SaveRouting,
+    GeneratedRoutePreview, ImageInputCheck, ImageInputStatus, ImageInputWarning, ModelKind,
+    OpenaiCompatibleKind, ProviderInput, ProviderKind, RouteCandidateView, SaveRouting,
 };
 
 const DOCUMENT: &str = "version = 3\n";
@@ -3619,4 +3620,170 @@ fn an_outdated_or_failed_preparation_offers_only_another_try() {
     );
     click(&mut screen, "Back to routes");
     screen.get_by_label(GENERATE);
+}
+
+// ---- image input warnings ---------------------------------------------------
+
+/// The check of the `default` profile with `fetched` and the given (route, candidate, status).
+fn image_check(
+    fetched: Option<u64>,
+    looker: &[(u16, u16, ImageInputStatus)],
+    visual: &[(u16, u16, ImageInputStatus)],
+) -> ImageInputCheck {
+    let warnings = |list: &[(u16, u16, ImageInputStatus)]| {
+        list.iter()
+            .map(|&(route, candidate, status)| ImageInputWarning {
+                route,
+                candidate,
+                status,
+            })
+            .collect()
+    };
+    ImageInputCheck {
+        catalog_fetched_at: fetched,
+        multimodal_looker: warnings(looker),
+        visual: warnings(visual),
+    }
+}
+
+/// `bindings_view` with `visual` offered for the Worker, a route reaching an explicit, a default
+/// and another provider's model, and a warning for each.
+fn warned_view(letter: char, fetched: Option<u64>) -> BindingSettingsView {
+    use ImageInputStatus::{ModelsDevNoImage, SettingFalse, Unknown};
+    let mut view = bindings_view(letter);
+    view.providers.push(view_provider(
+        "api",
+        ProviderKind::OpenaiCompatible,
+        "gpt",
+        &[("gpt", ModelKind::Chat)],
+        false,
+    ));
+    view.routes[0].candidates = vec![
+        candidate("local", None, ModelKind::Chat),
+        candidate("local", Some("m2"), ModelKind::Chat),
+        candidate("api", None, ModelKind::Chat),
+    ];
+    view.roles
+        .iter_mut()
+        .find(|role| role.role == "worker")
+        .expect("the worker")
+        .categories = vec![view_category("visual", &[])];
+    view.image_input = Some(image_check(
+        fetched,
+        &[
+            (0, 0, Unknown),
+            (0, 1, ModelsDevNoImage),
+            (0, 2, SettingFalse),
+        ],
+        &[(0, 1, Unknown)],
+    ));
+    view
+}
+
+const LOOKER_WARNINGS: [&str; 3] = [
+    "local/m: image input unknown",
+    "local/m2: models.dev lists no image input",
+    "api/gpt: image_input = false in this file",
+];
+const VISUAL_WARNING: &str = "local/m2: image input unknown";
+const IMAGE_CHECK_SOURCE: &str = "Image input check of role profile \"default\" in this file, \
+     using models.dev data fetched 1970-01-01 00:00 UTC";
+
+// Given: warnings for explicit, default and non-first candidates / When: Agent roles is shown and
+// the Worker is picked, then the drafts are edited / Then: the looker row and the visual row show
+// the fixed sentences with names from the saved view, whatever the drafts hold
+#[test]
+fn image_input_warnings_are_shown_under_the_looker_and_visual_rows() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Agent roles", warned_view('a', Some(0)));
+    for warning in LOOKER_WARNINGS {
+        screen.get_by_label(warning);
+    }
+    screen.get_by_label(IMAGE_CHECK_SOURCE);
+    assert!(screen.query_by_label(VISUAL_WARNING).is_none());
+
+    pick_role(&mut screen, "Worker");
+    screen.get_by_label(VISUAL_WARNING);
+    assert_eq!(screen.query_all_by_label(IMAGE_CHECK_SOURCE).count(), 2);
+
+    let modal = settings(&mut screen).modal.as_mut().expect("the modal");
+    let routing = modal.routing.as_mut().expect("the routing draft");
+    let candidates = routing.model.routes.get_mut("fast").expect("the route");
+    candidates[0].model = Some("drafted".into());
+    let roles = modal.roles.as_mut().expect("the roles draft");
+    parts_mut(&mut roles.model.agents, "roles.multimodal_looker")
+        .0
+        .models = vec![DraftChain::route("drafted")];
+    screen.run();
+    for warning in LOOKER_WARNINGS.into_iter().chain([VISUAL_WARNING]) {
+        screen.get_by_label(warning);
+    }
+}
+
+// Given: a check made without models.dev data / When: it is shown / Then: the source says so
+#[test]
+fn an_image_input_check_without_models_dev_data_says_so() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Agent roles", warned_view('a', None));
+    screen.get_by_label(
+        "Image input check of role profile \"default\" in this file; models.dev data not loaded",
+    );
+}
+
+// Given: a view without warnings / When: the looker and the Worker are shown
+// Then: nothing is said about image input
+#[test]
+fn a_view_without_warnings_says_nothing_about_image_input() {
+    let mut view = warned_view('a', Some(0));
+    view.image_input = None;
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Agent roles", view);
+    pick_role(&mut screen, "Worker");
+    screen.get_by_label("Category visual");
+    assert!(screen.query_by_label_contains("image input").is_none());
+    assert!(screen.query_by_label_contains("Image input").is_none());
+}
+
+// Given: as many warnings as one binding can have / When: Agent roles is shown
+// Then: every one is shown
+#[test]
+fn every_image_input_warning_is_shown() {
+    let mut view = bindings_view('a');
+    view.routes = (0..16)
+        .map(|route| {
+            let candidates = (0..32)
+                .map(|candidate_index| {
+                    let model = format!("m{}", route * 32 + candidate_index);
+                    candidate("local", Some(&model), ModelKind::Chat)
+                })
+                .collect();
+            view_route(&format!("r{route}"), candidates)
+        })
+        .collect();
+    let warnings: Vec<_> = (0..16)
+        .flat_map(|route| (0..32).map(move |index| (route, index, ImageInputStatus::Unknown)))
+        .collect();
+    view.image_input = Some(image_check(None, &warnings, &[]));
+    view.validate().expect("a view the core can send");
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Agent roles", view);
+    assert_eq!(
+        screen
+            .query_all_by_label_contains(": image input unknown")
+            .count(),
+        512
+    );
+    screen.get_by_label("local/m511: image input unknown");
+}
+
+// Given: a roles draft seeded from a view with warnings / When: a later view has none
+// Then: the draft holds none
+#[test]
+fn a_later_view_replaces_the_image_input_warnings() {
+    let mut model = Bindings::new(warned_view('a', None)).seed_roles();
+    assert!(model.image_input.is_some());
+    let mut later = warned_view('b', None);
+    later.image_input = None;
+    Bindings::new(later).adopt_roles(&mut model, &Default::default(), None);
+    assert_eq!(model.image_input, None);
 }
