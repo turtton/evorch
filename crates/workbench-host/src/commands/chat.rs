@@ -1,7 +1,7 @@
 //! Sending a message to a thread, and resuming one.
 
 use config::agent_categories::CategoryId;
-use runtime::{Role, RunConfig, RunId};
+use runtime::{IntakeKind, Role, RunConfig, RunId};
 
 use super::{
     ChatInput, CommandService, ComposerRole, HostEvent, NoticeOutcome, RejectKind, ReservedFork,
@@ -21,6 +21,21 @@ pub(super) enum SubmitOrigin {
 }
 
 impl CommandService {
+    /// The run the host would start or resume on `thread` as an intake, with its service.
+    /// `None`: the thread is not an intake the host holds now.
+    fn intake_config(&self, thread: &str) -> Option<(IntakeKind, RunConfig)> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(found) = self
+            .intake_override
+            .as_ref()
+            .and_then(|source| source(thread))
+        {
+            return Some(found);
+        }
+        let dir = self.sidebar_path.as_deref()?.parent()?;
+        crate::discord::host::intake_config(dir, thread).map(|config| (IntakeKind::Discord, config))
+    }
+
     /// Reject a known first-send role mismatch before committing attachments
     /// or saving the model choice. A bare binding is not a saved chat.
     pub(crate) fn preflight_fork_role(
@@ -227,13 +242,9 @@ impl CommandService {
                 }
             }
         }
-        let intake = self
-            .sidebar_path
-            .as_deref()
-            .and_then(std::path::Path::parent)
-            .and_then(|dir| crate::discord::host::intake_config(dir, &thread_id));
+        let intake = self.intake_config(&thread_id);
         let intake_thread = intake.is_some();
-        if let Some(mut authority) = intake {
+        if let Some((kind, mut authority)) = intake {
             // The intake is the owner's own conversation: typed input or an explicit
             // resume. Nothing else (an automatic continuation, a fork, attached skills)
             // starts or revives it, and the host, not the request, decides its shape.
@@ -244,7 +255,14 @@ impl CommandService {
                 return vec![HostEvent::chat_rejected(
                     &thread_id,
                     RejectKind::Fenced,
-                    "The Discord intake conversation is started or resumed by the owner only",
+                    match kind {
+                        IntakeKind::Discord => {
+                            "The Discord intake conversation is started or resumed by the owner only"
+                        }
+                        IntakeKind::Github => {
+                            "The GitHub intake conversation is started or resumed by the owner only"
+                        }
+                    },
                 )];
             }
             authority.initial_prompt_id = initial.initial_prompt_id.clone();
@@ -487,7 +505,12 @@ impl CommandService {
             let worker = saved_role.as_deref() == Some(Role::Worker.name());
             let authority = RunConfig {
                 conversation,
-                category: (worker && !setup).then(|| CategoryId::Conversation.to_string()),
+                // The host fixes an intake's category; it restores only with it.
+                category: if intake_thread {
+                    initial.category.clone()
+                } else {
+                    (worker && !setup).then(|| CategoryId::Conversation.to_string())
+                },
                 model_preference: if setup {
                     initial.model_preference.clone()
                 } else {
@@ -602,7 +625,11 @@ impl CommandService {
             submission.text,
             RunConfig {
                 conversation: true,
-                category: (worker && !setup).then(|| CategoryId::Conversation.to_string()),
+                category: if intake_thread {
+                    initial.category.clone()
+                } else {
+                    (worker && !setup).then(|| CategoryId::Conversation.to_string())
+                },
                 interactive: true,
                 keep_alive: true,
                 model_preference: if setup {

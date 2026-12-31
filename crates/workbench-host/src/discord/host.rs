@@ -38,6 +38,7 @@ use storage::discord_candidate::DiscordCandidateSource;
 use storage::discord_notice::{DiscordPageProgress, DiscordSourceEpoch};
 use storage::discord_reply::DiscordReplyPause;
 use storage::discord_role::DiscordRoleObservation;
+use storage::thread_root_start::StartKind;
 use tokio::sync::Notify;
 use workbench_protocol::envelope::{Provenance, Surface};
 use workbench_protocol::ids::{ClientId, ProjectId};
@@ -494,7 +495,7 @@ impl DiscordHost {
                     .flatten()
                     .flatten()
             },
-            |run| runtime.is_saved_discord_intake(run),
+            |run| saved_start_kind(&runtime, run),
             |thread| recorded_starts(&runtime, thread),
         )
         .into_iter()
@@ -2069,7 +2070,7 @@ impl DiscordHost {
                     .flatten()
                     .flatten()
             },
-            intake_run: &|run| runtime.is_saved_discord_intake(run),
+            intake_run: &|run| saved_start_kind(&runtime, run),
             started: &|thread| recorded_starts(&runtime, thread),
             observations: &self.observations,
             names: &self.names,
@@ -2285,7 +2286,7 @@ impl DiscordHost {
             &std::path::Path,
             &[workspace_state::ThreadRecord],
             &dyn Fn(&str) -> Option<storage::threads::ThreadRow>,
-            &dyn Fn(&str) -> bool,
+            &dyn Fn(&str) -> StartKind,
             &dyn Fn(&str) -> Option<crate::discord_binding::StartRecords>,
         ) -> R,
     ) -> Option<R> {
@@ -2306,7 +2307,7 @@ impl DiscordHost {
                 .flatten()
                 .flatten()
         };
-        let intake_run = |run: &str| runtime.is_saved_discord_intake(run);
+        let intake_run = |run: &str| saved_start_kind(&runtime, run);
         let started = |thread: &str| recorded_starts(&runtime, thread);
         Some(judge(
             project,
@@ -2440,9 +2441,19 @@ impl StatusSource for DiscordHost {
     }
 }
 
-/// The roots recorded for `thread` when each began, with whether it began as an intake
-/// conversation. No store records none; `None` when the record cannot be read.
-fn recorded_starts(
+/// How the run saved under `run` began, by its live or saved purpose: what judges a run no
+/// start record names. Anything unreadable is ordinary.
+pub(crate) fn saved_start_kind(runtime: &runtime::AgentRuntime, run: &str) -> StartKind {
+    match runtime.saved_intake_kind(run) {
+        Some(runtime::IntakeKind::Discord) => StartKind::DiscordIntake,
+        Some(runtime::IntakeKind::Github) => StartKind::GithubIntake,
+        None => StartKind::Ordinary,
+    }
+}
+
+/// The roots recorded for `thread` when each began, with how each began. No store records
+/// none; `None` when the record cannot be read.
+pub(crate) fn recorded_starts(
     runtime: &runtime::AgentRuntime,
     thread: &str,
 ) -> Option<crate::discord_binding::StartRecords> {
@@ -2452,8 +2463,8 @@ fn recorded_starts(
                 .unwrap_or_default()
                 .into_iter()
                 .map(|start| {
-                    let intake = start.is_intake();
-                    (start.run_id, intake)
+                    let kind = start.kind();
+                    (start.run_id, kind)
                 })
                 .collect(),
         ),

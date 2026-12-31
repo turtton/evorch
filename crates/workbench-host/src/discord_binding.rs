@@ -14,12 +14,12 @@ use config::{
     DiscordId, IntakeGeneration, PolicyVersion,
 };
 use runtime::discord_intake::{DiscordIntakeAuthority, IntakeClaim, IntakeSource};
+use storage::thread_root_start::StartKind;
 use storage::threads::ThreadRow;
 use workspace_state::{ProjectId, ProjectRecord, ThreadChatRole, ThreadRecord};
 
-/// The roots recorded for a thread when each began, each with whether it began as an intake
-/// conversation.
-pub type StartRecords = Vec<(String, bool)>;
+/// The roots recorded for a thread when each began, each with how it began.
+pub type StartRecords = Vec<(String, StartKind)>;
 
 /// Why a binding does not resolve. Deliberately coarse and free of secrets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,12 +82,12 @@ pub(crate) fn canonical(path: &Path) -> Option<PathBuf> {
 /// thread row. Only an enabled binding resolves.
 ///
 /// `epochs` is what the ledger issues for the binding's present content; without it the
-/// binding does not resolve. `intake_run` says whether a run saved in the thread was
-/// itself an intake run: a thread that holds any other run is a work thread, never an
-/// intake, so a new intake needs a thread with no history and a resumed one a history
-/// that is all intake. `started` gives the roots recorded for a thread when each began, with
-/// whether it began as an intake conversation; that record decides for its run, and
-/// `intake_run` only for runs it does not name. `None`: the record cannot be read.
+/// binding does not resolve. `intake_run` says how a run saved in the thread began: a
+/// thread that holds any run but a Discord intake's is a work thread or another service's,
+/// never this intake, so a new intake needs a thread with no history and a resumed one a
+/// history that is all Discord intake. `started` gives the roots recorded for a thread when
+/// each began, with how it began; that record decides for its run, and `intake_run` only
+/// for runs it does not name. `None`: the record cannot be read.
 ///
 /// # Errors
 /// [`BindingRejection`] naming the first missing or mismatched fact.
@@ -99,7 +99,7 @@ pub fn resolve_binding(
     projects: &[ProjectRecord],
     threads: &[ThreadRecord],
     stored_thread: impl FnOnce(&str) -> Option<ThreadRow>,
-    intake_run: impl Fn(&str) -> bool,
+    intake_run: impl Fn(&str) -> StartKind,
     started: impl Fn(&str) -> Option<StartRecords>,
 ) -> Result<ResolvedBinding, BindingRejection> {
     if !binding.enabled {
@@ -134,14 +134,14 @@ pub fn resolve_binding(
 
 /// The thread rules of an intake, for a binding that is being resolved and for one that is being
 /// saved: a thread of the project (the sidebar's and the stored row's word agree), a plain
-/// dedicated root conversation, and a history that is all intake.
+/// dedicated root conversation, and a history that is all Discord intake.
 pub(crate) fn intake_eligibility(
     thread: &str,
     project: &ProjectRecord,
     root: &Path,
     threads: &[ThreadRecord],
     stored_thread: impl FnOnce(&str) -> Option<ThreadRow>,
-    intake_run: impl Fn(&str) -> bool,
+    intake_run: impl Fn(&str) -> StartKind,
     started: impl FnOnce(&str) -> Option<StartRecords>,
 ) -> Result<(), BindingRejection> {
     let record = threads
@@ -180,13 +180,16 @@ pub(crate) fn intake_eligibility(
     // A thread whose start records cannot be read is not judged an intake.
     let kinds = history_kinds(thread, record, &row, started, intake_run)
         .ok_or(BindingRejection::ThreadNotFound)?;
-    if !kinds.into_iter().all(|intake| intake) {
+    if !kinds
+        .into_iter()
+        .all(|kind| kind == StartKind::DiscordIntake)
+    {
         return Err(BindingRejection::ThreadHasWorkHistory);
     }
     Ok(())
 }
 
-/// Whether each run of a thread's history began as an intake conversation, each run once: the
+/// How each run of a thread's history began, each run once: the
 /// sidebar's runs and roots, the stored root and the roots the thread's start records name. A
 /// recorded start decides for its run; `intake_run` judges only the others. `None` when the
 /// start records cannot be read.
@@ -195,14 +198,14 @@ fn history_kinds(
     record: &ThreadRecord,
     row: &ThreadRow,
     started: impl FnOnce(&str) -> Option<StartRecords>,
-    intake_run: impl Fn(&str) -> bool,
-) -> Option<Vec<bool>> {
+    intake_run: impl Fn(&str) -> StartKind,
+) -> Option<Vec<StartKind>> {
     let recorded = started(thread)?;
     let mut seen = std::collections::HashSet::new();
     let mut kinds = Vec::new();
-    for (run, intake) in &recorded {
+    for (run, kind) in &recorded {
         if seen.insert(run.as_str()) {
-            kinds.push(*intake);
+            kinds.push(*kind);
         }
     }
     let listed = record
@@ -229,7 +232,7 @@ pub enum LeadRejection {
     /// Not a conversation of the owner's: a lane, a branch, a setup or helper thread, an
     /// archived or replaced one, or one that is not an Orchestrator conversation.
     NotConversation,
-    /// The project's own intake, or any thread that holds intake runs.
+    /// The project's own intake, or any thread that holds intake runs of any service.
     Intake,
 }
 
@@ -262,7 +265,7 @@ pub fn lead_eligibility(
     root: &Path,
     threads: &[ThreadRecord],
     stored_thread: impl FnOnce(&str) -> Option<ThreadRow>,
-    intake_run: impl Fn(&str) -> bool,
+    intake_run: impl Fn(&str) -> StartKind,
     started: impl FnOnce(&str) -> Option<StartRecords>,
 ) -> Result<(), LeadRejection> {
     if thread == intake_thread {
@@ -302,7 +305,7 @@ pub fn lead_eligibility(
     }
     let kinds =
         history_kinds(thread, record, &row, started, intake_run).ok_or(LeadRejection::NotFound)?;
-    if kinds.into_iter().any(|intake| intake) {
+    if kinds.into_iter().any(|kind| kind != StartKind::Ordinary) {
         return Err(LeadRejection::Intake);
     }
     Ok(())
@@ -322,7 +325,7 @@ pub fn resolve_all(
     projects: &[ProjectRecord],
     threads: &[ThreadRecord],
     stored_thread: impl Fn(&str) -> Option<ThreadRow>,
-    intake_run: impl Fn(&str) -> bool,
+    intake_run: impl Fn(&str) -> StartKind,
     started: impl Fn(&str) -> Option<StartRecords>,
 ) -> Vec<(String, Result<ResolvedBinding, BindingRejection>)> {
     let mut resolved: Vec<_> = discord
@@ -573,7 +576,7 @@ mod tests {
                 &f.root,
                 std::slice::from_ref(&thread),
                 |_| Some(stored.clone()),
-                |_| true,
+                |_| StartKind::DiscordIntake,
                 |_| None,
             ),
             Err(BindingRejection::ThreadNotFound)
@@ -586,7 +589,7 @@ mod tests {
                 &f.root,
                 &[thread],
                 |_| Some(stored),
-                |_| false,
+                |_| StartKind::Ordinary,
                 |_| None,
             ),
             Err(LeadRejection::NotFound)
@@ -602,7 +605,7 @@ mod tests {
         let f = fixture();
         let (thread, stored) = with_runs(&f, &["run-a", "run-b", "run-a"]);
         let asked = std::cell::RefCell::new(Vec::new());
-        let judge = |records: Vec<(String, bool)>, predicate: bool| {
+        let judge = |records: StartRecords, predicate: StartKind| {
             asked.borrow_mut().clear();
             let verdict = intake_eligibility(
                 "thread-intake",
@@ -618,19 +621,34 @@ mod tests {
             );
             (verdict, asked.borrow().clone())
         };
-        let (verdict, asked_runs) = judge(vec![("run-a".into(), true)], true);
+        let (verdict, asked_runs) = judge(
+            vec![("run-a".into(), StartKind::DiscordIntake)],
+            StartKind::DiscordIntake,
+        );
         assert_eq!(verdict, Ok(()));
         assert_eq!(asked_runs, ["run-b"]);
-        let (verdict, asked_runs) = judge(vec![("run-a".into(), false)], true);
+        let (verdict, asked_runs) = judge(
+            vec![("run-a".into(), StartKind::Ordinary)],
+            StartKind::DiscordIntake,
+        );
         assert_eq!(verdict, Err(BindingRejection::ThreadHasWorkHistory));
         assert_eq!(
             asked_runs,
             ["run-b"],
             "the record wins over a true predicate"
         );
-        let (verdict, _) = judge(vec![("run-a".into(), true), ("run-b".into(), true)], false);
+        let (verdict, _) = judge(
+            vec![
+                ("run-a".into(), StartKind::DiscordIntake),
+                ("run-b".into(), StartKind::DiscordIntake),
+            ],
+            StartKind::Ordinary,
+        );
         assert_eq!(verdict, Ok(()), "the record wins over a false predicate");
-        let (verdict, asked_runs) = judge(vec![("run-c".into(), false)], true);
+        let (verdict, asked_runs) = judge(
+            vec![("run-c".into(), StartKind::Ordinary)],
+            StartKind::DiscordIntake,
+        );
         assert_eq!(
             verdict,
             Err(BindingRejection::ThreadHasWorkHistory),
@@ -646,7 +664,7 @@ mod tests {
     fn a_recorded_intake_start_makes_the_thread_an_intake_whatever_the_predicate_says() {
         let f = fixture();
         let (thread, stored) = with_runs(&f, &["run-a"]);
-        let judge = |records: Vec<(String, bool)>| {
+        let judge = |records: StartRecords| {
             lead_eligibility(
                 "thread-intake",
                 "other-intake",
@@ -654,19 +672,87 @@ mod tests {
                 &f.root,
                 std::slice::from_ref(&thread),
                 |_| Some(stored.clone()),
-                |_| false,
+                |_| StartKind::Ordinary,
                 |_| Some(records.clone()),
             )
         };
         assert_eq!(
-            judge(vec![("run-a".into(), true)]),
+            judge(vec![("run-a".into(), StartKind::DiscordIntake)]),
             Err(LeadRejection::Intake)
         );
         assert_eq!(
-            judge(vec![("run-z".into(), true)]),
+            judge(vec![("run-z".into(), StartKind::DiscordIntake)]),
             Err(LeadRejection::Intake)
         );
-        assert_eq!(judge(vec![("run-z".into(), false)]), Ok(()));
+        assert_eq!(judge(vec![("run-z".into(), StartKind::Ordinary)]), Ok(()));
+    }
+
+    // Given: a thread with a GitHub intake's start, named by a record or only by the saved run
+    // When: it is judged as a Discord intake
+    // Then: it is refused like any other history, also beside Discord starts
+    #[test]
+    fn discord_eligibility_rejects_thread_with_github_start() {
+        let f = fixture();
+        let (thread, stored) = with_runs(&f, &["run-a"]);
+        let judge = |records: StartRecords, unrecorded: StartKind| {
+            intake_eligibility(
+                "thread-intake",
+                &f.project,
+                &f.root,
+                std::slice::from_ref(&thread),
+                |_| Some(stored.clone()),
+                |_| unrecorded,
+                |_| Some(records.clone()),
+            )
+        };
+        let discord = StartKind::DiscordIntake;
+        let github = StartKind::GithubIntake;
+        for (records, unrecorded) in [
+            (vec![("run-a".into(), github)], discord),
+            (
+                vec![("run-a".into(), discord), ("run-z".into(), github)],
+                discord,
+            ),
+            (Vec::new(), github),
+        ] {
+            assert_eq!(
+                judge(records.clone(), unrecorded),
+                Err(BindingRejection::ThreadHasWorkHistory),
+                "{records:?} {unrecorded:?}"
+            );
+        }
+    }
+
+    // Given: a thread whose run is a GitHub intake by its start record, or by its saved run alone
+    // When: it is judged as a hand-off target
+    // Then: it is an intake and takes no work
+    #[test]
+    fn discord_lead_check_rejects_github_intake_by_start_record_and_by_saved_descriptor() {
+        let f = fixture();
+        let (thread, stored) = with_runs(&f, &["run-a"]);
+        let judge = |records: StartRecords, unrecorded: StartKind| {
+            lead_eligibility(
+                "thread-intake",
+                "other-intake",
+                &f.project,
+                &f.root,
+                std::slice::from_ref(&thread),
+                |_| Some(stored.clone()),
+                |_| unrecorded,
+                |_| Some(records.clone()),
+            )
+        };
+        assert_eq!(
+            judge(
+                vec![("run-a".into(), StartKind::GithubIntake)],
+                StartKind::Ordinary
+            ),
+            Err(LeadRejection::Intake)
+        );
+        assert_eq!(
+            judge(Vec::new(), StartKind::GithubIntake),
+            Err(LeadRejection::Intake)
+        );
     }
 
     fn ledger_for(binding: &DiscordBinding) -> DiscordEpochLedger {
@@ -691,7 +777,7 @@ mod tests {
         projects: &[ProjectRecord],
         threads: &[ThreadRecord],
         stored: Option<ThreadRow>,
-        intake_run: impl Fn(&str) -> bool,
+        intake_run: impl Fn(&str) -> StartKind,
     ) -> Result<ResolvedBinding, BindingRejection> {
         resolve_binding(
             "main",
@@ -711,7 +797,7 @@ mod tests {
         threads: &[ThreadRecord],
         stored: Option<ThreadRow>,
     ) -> Result<ResolvedBinding, BindingRejection> {
-        resolve_with(f, projects, threads, stored, |_| false)
+        resolve_with(f, projects, threads, stored, |_| StartKind::Ordinary)
     }
 
     #[test]
@@ -815,7 +901,7 @@ mod tests {
         let judge = |edit_record: fn(&mut ThreadRecord),
                      edit_row: fn(&mut ThreadRow),
                      owner: &ProjectRecord,
-                     intake_run: fn(&str) -> bool| {
+                     intake_run: fn(&str) -> StartKind| {
             let mut thread =
                 ThreadRecord::new(ThreadId::new("thread-lead"), owner.id.clone(), "Lead");
             thread.run_ids = vec!["run-1".into()];
@@ -834,8 +920,9 @@ mod tests {
                 no_starts,
             )
         };
-        let ok =
-            |a: fn(&mut ThreadRecord), b: fn(&mut ThreadRow)| judge(a, b, &f.project, |_| false);
+        let ok = |a: fn(&mut ThreadRecord), b: fn(&mut ThreadRow)| {
+            judge(a, b, &f.project, |_| StartKind::Ordinary)
+        };
         assert_eq!(ok(|_| {}, |_| {}), Ok(()));
         assert_eq!(
             ok(|t| t.chat_role = Some(ThreadChatRole::Worker), |_| {}),
@@ -862,11 +949,11 @@ mod tests {
             Err(LeadRejection::NotConversation)
         );
         assert_eq!(
-            judge(|_| {}, |_| {}, &f.other_project, |_| false),
+            judge(|_| {}, |_| {}, &f.other_project, |_| StartKind::Ordinary),
             Err(LeadRejection::OtherProject)
         );
         assert_eq!(
-            judge(|_| {}, |_| {}, &f.project, |_| true),
+            judge(|_| {}, |_| {}, &f.project, |_| StartKind::DiscordIntake),
             Err(LeadRejection::Intake),
             "a thread that holds intake runs is an intake"
         );
@@ -878,7 +965,7 @@ mod tests {
                 &f.root,
                 &[record(&f.project)],
                 |_| Some(row(&f.root)),
-                |_| false,
+                |_| StartKind::Ordinary,
                 no_starts,
             ),
             Err(LeadRejection::Intake),
@@ -892,7 +979,7 @@ mod tests {
                 &f.root,
                 &[],
                 |_| None,
-                |_| false,
+                |_| StartKind::Ordinary,
                 no_starts,
             ),
             Err(LeadRejection::NotFound)
@@ -953,7 +1040,10 @@ mod tests {
             stored.root_run_id = stored_root.map(str::to_owned);
             (thread, stored)
         };
-        let only_intake = |run: &str| run == "run-intake";
+        let only_intake = |run: &str| match run {
+            "run-intake" => StartKind::DiscordIntake,
+            _ => StartKind::Ordinary,
+        };
 
         // A new intake: a stored thread that has no history at all.
         let (empty, stored) = with_runs(&[], None, None);
@@ -990,7 +1080,7 @@ mod tests {
             std::slice::from_ref(&f.project),
             &[record(&f.project)],
             |_| Some(row(&f.root)),
-            |_| false,
+            |_| StartKind::Ordinary,
             no_starts,
         );
         assert_eq!(resolved, Err(BindingRejection::EpochNotRecorded));
@@ -1015,7 +1105,7 @@ mod tests {
             &[f.project.clone(), f.other_project.clone()],
             &[record(&f.project)],
             |_| Some(row(&f.root)),
-            |_| false,
+            |_| StartKind::Ordinary,
             no_starts,
         );
         assert_eq!(resolved[0].1, Err(BindingRejection::Disabled));
@@ -1051,7 +1141,7 @@ mod tests {
                 stored.thread_id = thread.to_owned();
                 Some(stored)
             },
-            |_| false,
+            |_| StartKind::Ordinary,
             no_starts,
         );
         assert!(
@@ -1074,7 +1164,7 @@ mod tests {
                 std::slice::from_ref(&f.project),
                 &[record(&f.project)],
                 |_| Some(row(&f.root)),
-                |_| false,
+                |_| StartKind::Ordinary,
                 no_starts,
             )
         };
@@ -1186,7 +1276,7 @@ mod tests {
             &projects,
             &[record(&f.project)],
             |_| Some(row(&f.root)),
-            |_| false,
+            |_| StartKind::Ordinary,
             no_starts,
         )
         .unwrap();

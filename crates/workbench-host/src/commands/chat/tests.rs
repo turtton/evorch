@@ -5,6 +5,8 @@ use providers::{ChatResponse, ContentBlock, FinishReason, Message, ToolSpec};
 use runtime::{AgentInvocationContext, AgentModel, AgentRuntime, RunStore, RuntimeError};
 use std::sync::Arc;
 
+mod github_intake;
+
 struct IdleModel;
 #[async_trait::async_trait]
 impl AgentModel for IdleModel {

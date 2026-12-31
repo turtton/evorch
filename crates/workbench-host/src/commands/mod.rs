@@ -114,7 +114,15 @@ pub struct CommandService {
     title_root: Option<PathBuf>,
     /// The model applied to that project when the root was created.
     title_model: Option<Arc<dyn runtime::AgentModel>>,
+    /// Stands in for a host intake that no build configures yet.
+    #[cfg(any(test, feature = "test-support"))]
+    intake_override: Option<IntakeConfigSource>,
 }
+
+/// The intake configuration a test's host holds for a thread.
+#[cfg(any(test, feature = "test-support"))]
+pub type IntakeConfigSource =
+    Arc<dyn Fn(&str) -> Option<(runtime::IntakeKind, RunConfig)> + Send + Sync>;
 
 impl CommandService {
     /// A service over `runtime`, spawning its async work on `handle`.
@@ -146,7 +154,15 @@ impl CommandService {
             lane_bindings: BindingTable::default(),
             title_root: None,
             title_model: None,
+            #[cfg(any(test, feature = "test-support"))]
+            intake_override: None,
         }
+    }
+
+    /// Answer for the intakes of a host before the host's own bindings do.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_intake_config_for_test(&mut self, source: IntakeConfigSource) {
+        self.intake_override = Some(source);
     }
 
     /// Bind delivery to this exact runtime and its authoritative host bindings.
