@@ -214,6 +214,27 @@ pub async fn assert_continued_with(
     start: &Start,
     unknown: bool,
 ) -> Vec<String> {
+    let (texts, listed, instructions) =
+        assert_continued_boundary(filter, rig, runtime, run, start, unknown);
+    runtime
+        .send_message(run, "the next normal turn".into())
+        .unwrap();
+    until_phase(events, run, AgentRunPhase::Waiting).await;
+    assert_next_turn(filter, rig, start, &listed, &instructions);
+    texts
+}
+
+/// The part of [`assert_continued_with`] about B, while it is the only request after the start.
+/// Returns B's host texts, the host tools of the new session and the instructions B carries, for
+/// [`assert_next_turn`].
+pub fn assert_continued_boundary(
+    filter: &str,
+    rig: &Rig,
+    runtime: &runtime::AgentRuntime,
+    run: RunId,
+    start: &Start,
+    unknown: bool,
+) -> (Vec<String>, Vec<Value>, Vec<String>) {
     let before = start.before;
     let requests = requests_with(rig, filter);
     assert_eq!(requests.len(), before + 1, "B is the only request");
@@ -266,12 +287,6 @@ pub async fn assert_continued_with(
     let listed = mcp_tools(&host_tools_in(runtime, run));
     assert!(listed.len() > 4, "the host tools and the runtime's own");
     assert_session_catalog(&copy, binding["session_id"].as_str().unwrap(), &listed, b);
-    runtime
-        .send_message(run, "the next normal turn".into())
-        .unwrap();
-    until_phase(events, run, AgentRunPhase::Waiting).await;
-    let requests = requests_with(rig, filter);
-    let (b, n) = (&requests[before], &requests[before + 1]);
     // The run's own instructions, which a lane root does not share with the fixture's chats.
     let instructions = instruction_blocks(&requests[before - 1]);
     assert_eq!(instructions.len(), 1, "{instructions:?}");
@@ -280,7 +295,20 @@ pub async fn assert_continued_with(
         instructions,
         "the boundary keeps the run's instructions"
     );
-    assert_next_turn_reuses_with(b, n, &instructions);
-    assert_wire_carries(n, &listed);
-    texts
+    (texts, listed, instructions)
+}
+
+/// The turn after B (the second request since the start), whatever input asked for it: it keeps
+/// the run's `instructions`, reuses B's input and carries the `listed` tools.
+pub fn assert_next_turn(
+    filter: &str,
+    rig: &Rig,
+    start: &Start,
+    listed: &[Value],
+    instructions: &[String],
+) {
+    let requests = requests_with(rig, filter);
+    let (b, n) = (&requests[start.before], &requests[start.before + 1]);
+    assert_next_turn_reuses_with(b, n, instructions);
+    assert_wire_carries(n, listed);
 }

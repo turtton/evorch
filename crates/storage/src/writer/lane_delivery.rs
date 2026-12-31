@@ -79,6 +79,16 @@ impl StorageHandle {
             crate::repo::lane_delivery::routing(conn, &question_id)
         })
     }
+    /// How a lead handed the question to the user (`route_to_user`), from the route's recorded
+    /// operation; `None` when that is not the operation or cannot be read as one. Read only.
+    pub fn lane_question_forwarding(
+        &self,
+        question_id: String,
+    ) -> Result<Option<LaneQuestionForwarding>, StorageError> {
+        self.lane_job(false, move |conn| {
+            crate::repo::lane_delivery::forwarding(conn, &question_id)
+        })
+    }
     /// Bounded current-lead inbox, not the lead run's 32-question inheritance set.
     pub fn lane_questions(
         &self,

@@ -444,6 +444,55 @@ fn receive(f: &Fixture, seq: u64) {
         .unwrap();
 }
 
+// Given: a lane's instructions that are received, acknowledged, withdrawn and still queued
+// When: the oldest queued one is read
+// Then: it is the first the delivery state calls queued, or none, also once the lane is gone
+#[test]
+fn the_oldest_queued_instruction_skips_received_acknowledged_and_withdrawn_ones() {
+    let f = Fixture::started();
+    let oldest = || {
+        let read = oldest_queued(f.c(), "lane")
+            .unwrap()
+            .map(|r| r.instruction_seq);
+        let queued = list(f.c(), "lane", 0, 10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.instruction_seq)
+            .find(|seq| {
+                delivery(f.c(), "lane", *seq).unwrap() == Some(LaneInstructionDelivery::Queued)
+            });
+        assert_eq!(read, queued);
+        read
+    };
+    let set_state = |seq: u64, state: &str| {
+        f.c()
+            .execute(
+                "UPDATE lane_notifications SET state=?2 WHERE notification_id=(SELECT notification_id FROM lane_instructions WHERE lane_id='lane' AND instruction_seq=?1)",
+                params![seq, state],
+            )
+            .unwrap();
+    };
+    assert_eq!(oldest(), None);
+    for (at, id) in [(10, "s1"), (11, "s2"), (12, "s3"), (13, "s4")] {
+        apply(f.c(), &request(id, 1, 1, supplement(id)), &lead(), at).unwrap();
+    }
+    assert_eq!(oldest(), Some(1));
+    receive(&f, 1);
+    assert_eq!(oldest(), Some(2));
+    set_state(2, "acked");
+    assert_eq!(oldest(), Some(3));
+    set_state(3, "obsolete");
+    assert_eq!(oldest(), Some(4));
+
+    f.c()
+        .execute(
+            "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('thread','family',20)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(oldest_queued(f.c(), "lane").unwrap(), None);
+}
+
 #[test]
 fn a_report_is_bound_to_the_brief_revision_the_lane_has_received() {
     let f = Fixture::started();

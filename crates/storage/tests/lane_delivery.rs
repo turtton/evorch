@@ -998,6 +998,64 @@ fn lead_answer_is_atomic_and_delivered_to_lane_by_the_same_outbox() {
         LaneClaimResult::Claimed(_)
     ));
 }
+// Given: routes with no operation, a lead's answer and a hand-over to the user
+// When: the forwarding of each question is read, also after the user answered and after the
+//       recorded operation is damaged
+// Then: only a readable `route_to_user` operation is a forwarding
+#[test]
+fn only_a_recorded_route_to_user_operation_is_a_forwarding() {
+    let f = Fixture::new();
+    f.lane(1, LanePolicy::Attached);
+    f.create(1, 0, LaneDeliveryBinding::Bound);
+    f.create(1, 1, LaneDeliveryBinding::Bound);
+    let answered = question(1, 0).id;
+    let forwarded = question(1, 1).id;
+    let read = |id: &str| f.h().lane_question_forwarding(id.into()).unwrap();
+    assert_eq!(read(&forwarded), None);
+    assert_eq!(read("question-unknown-0"), None);
+
+    f.h()
+        .mutate_lane_question(mutation(
+            0,
+            LaneQuestionAction::Answer {
+                text: "proceed".into(),
+                origin: AnswerOrigin::LaneLead {
+                    run_id: "lead-root".into(),
+                    thread_id: "lead".into(),
+                },
+            },
+        ))
+        .unwrap();
+    assert_eq!(read(&answered), None);
+
+    f.h()
+        .mutate_lane_question(mutation(1, LaneQuestionAction::RouteToUser))
+        .unwrap();
+    let expected = Some(LaneQuestionForwarding {
+        lead_thread_id: "lead".into(),
+        management_revision: 1,
+        routing_revision_before: 1,
+    });
+    assert_eq!(read(&forwarded), expected);
+    f.h()
+        .answer_user_question(
+            &forwarded,
+            "scope",
+            &AnswerOrigin::Host {
+                channel: Default::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(read(&forwarded), expected);
+
+    f.sql()
+        .execute(
+            "UPDATE lane_question_routes SET operation_json='not json' WHERE question_id=?1",
+            [&forwarded],
+        )
+        .unwrap();
+    assert_eq!(read(&forwarded), None);
+}
 #[test]
 fn lead_inbox_exceeds_32_without_inheritance_and_pages_all_40() {
     let f = Fixture::new();

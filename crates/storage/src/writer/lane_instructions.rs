@@ -37,6 +37,21 @@ impl crate::StorageHandle {
         })
     }
 
+    /// The lane's first instruction still queued: neither received nor withdrawn. `None` when
+    /// there is none or the lane is gone. Read only.
+    ///
+    /// # Errors
+    /// The ledger cannot be read.
+    pub fn lane_oldest_queued_instruction(
+        &self,
+        lane_id: &str,
+    ) -> Result<Option<LaneInstructionRecord>, StorageError> {
+        let lane_id = lane_id.to_owned();
+        self.lane_job(false, move |c| {
+            crate::repo::lane_instructions::oldest_queued(c, &lane_id)
+        })
+    }
+
     /// Accepted instructions after `after_seq` (at most 200), in sequence order.
     ///
     /// # Errors

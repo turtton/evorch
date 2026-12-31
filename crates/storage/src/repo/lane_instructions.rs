@@ -277,6 +277,22 @@ pub(crate) fn get(
     .optional()?)
 }
 
+/// The lane's first instruction that is still [`LaneInstructionDelivery::Queued`] (its notice
+/// is pending and not received), or `None` when there is none or its lane is gone.
+pub(crate) fn oldest_queued(
+    c: &Connection,
+    lane_id: &str,
+) -> Result<Option<LaneInstructionRecord>, StorageError> {
+    Ok(c.query_row(
+        &format!(
+            "SELECT {RECORD} FROM lane_instructions WHERE lane_id=?1 AND EXISTS(SELECT 1 FROM lane_notifications n WHERE n.notification_id=lane_instructions.notification_id AND n.state='pending' AND n.receipt_prompt_id IS NULL) AND lane_id IN (SELECT lane_id FROM lanes WHERE thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) ORDER BY instruction_seq LIMIT 1"
+        ),
+        [lane_id],
+        record_from_row,
+    )
+    .optional()?)
+}
+
 /// Accepted instructions after `after_seq` in sequence order.
 pub(crate) fn list(
     c: &Connection,
