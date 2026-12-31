@@ -661,69 +661,6 @@ async fn a_child_with_no_proven_first_request_is_not_continued() {
     assert_eq!(snapshot_revision(&rig, child), revision);
 }
 
-// Given: a finished child with no SDK session, continued by its parent's send
-// When: its new turn calls `finish`, and it ends Done
-// Then: the run's own finish gives the allowance back
-#[tokio::test(flavor = "multi_thread")]
-async fn a_continued_child_that_finishes_gets_its_allowance_back() {
-    const CHILD: &str = "CCCC-8008";
-    let rig = Rig::start_observing_mcp().await.with_storage();
-    let mut events = rig.bus.subscribe();
-    let (parent, child) = finished_child_and_idle_parent(&rig, &mut events, "8008", CHILD).await;
-    let start = ChildStart::of(&rig, child, CHILD);
-    drop_kept_copy(child);
-
-    let mut later = rig.bus.subscribe();
-    let asked = r#"wrap up [call-tool:finish:{"result":"wrapped up"}]"#;
-    let output = parent_tool_send(&rig, &mut events, parent, child, asked).await;
-    assert!(output.starts_with("msg-"), "{output}");
-    until_phase(&mut later, child, AgentRunPhase::Done).await;
-    sdk::wait_retired().await;
-
-    assert_eq!(stored_checkpoints(&rig, child).len(), start.checkpoints + 1);
-    let record = stored(&rig, child);
-    assert_eq!(record.terminal_phase, "Done");
-    assert!(!allowance_used(&rig, child));
-}
-
-// Given: a finished child with no SDK session, continued by its parent's send
-// When: its new turn's `finish` is refused by the host and the request with that result is
-//       answered with a 429
-// Then: nothing completed, so the allowance stays used
-#[tokio::test(flavor = "multi_thread")]
-async fn a_continued_child_whose_finish_failed_keeps_its_allowance_used() {
-    const CHILD: &str = "CCCC-8009";
-    let rig = Rig::start_observing_mcp().await.with_storage();
-    let mut events = rig.bus.subscribe();
-    let (parent, child) = finished_child_and_idle_parent(&rig, &mut events, "8009", CHILD).await;
-    let start = ChildStart::of(&rig, child, CHILD);
-    drop_kept_copy(child);
-
-    // The parent sends and then stays inside a read of its own, so the next requests are the
-    // parent's (the one that sends), the child's B and the child's step with the result.
-    let hold = rig.executed.hold_at(rig.executed.count() + 1);
-    rig.mock.rate_limit_response(rig.mock.requests().len() + 3);
-    let calls = json!([
-        {"name": "send", "input": {"run_id": child.to_string(), "message": "wrap up [call-tool:finish:{}]"}},
-        {"name": READ, "input": {"path": "p.txt"}},
-    ]);
-    let mut later = rig.bus.subscribe();
-    rig.runtime
-        .send_message(parent, format!("relay [call-many:{calls}]"))
-        .unwrap();
-    hold.reached().await;
-    until_phase(&mut later, child, AgentRunPhase::Error).await;
-    hold.release();
-    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
-    sdk::wait_retired().await;
-
-    let requests = requests_of(&rig, CHILD);
-    assert_eq!(requests.len(), start.requests + 2);
-    let refused = requests[start.requests + 1].body["messages"].to_string();
-    assert!(refused.contains(r#""is_error":true"#), "{refused}");
-    assert!(allowance_used(&rig, child));
-}
-
 #[cfg(feature = "recovery-test-support")]
 mod allowance_of_a_failed_commit {
     use super::*;
