@@ -8,6 +8,7 @@ use super::*;
 
 use egui::accesskit::{Role, Toggled};
 use gui::core_client::cache::{Cache, OldQuestions, QuestionContext};
+use gui::core_client::tool_activity::Clock;
 use gui::core_client::web_shell::{Route, WebShell};
 use sandbox::approval::{ApprovalOutcome, ApprovalRegistry, ApprovalRequest, ApprovalSurface};
 use serde_json::{Value, json};
@@ -325,6 +326,18 @@ async fn decisions_answers_and_follows_the_real_core_on_the_desktop_and_the_web(
         .clone();
     assert_eq!(refs.detail().await.latest_report.unwrap().seq.0, 1);
 
+    // A periodic attention read adds a line above the lane, changing its buttons' AccessKit
+    // IDs between finding one and delivering the click on the next frame. Keep the board
+    // clock still from the first frame; the real core's events still drive all updates.
+    let now = Clock::default().now();
+    refs.world
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .lanes_mut()
+        .expect("the lanes feature")
+        .set_clock(Clock::from_fn(move || now));
     let mut desktop = refs.page(LEAD);
     desktop.forward_answers = true;
     desktop.forward_approvals = true;
@@ -500,7 +513,9 @@ async fn decisions_answers_and_follows_the_real_core_on_the_desktop_and_the_web(
     // An approval, and the lane's close dialog.
     approve(&mut desktop, "shell-d").await;
     assert_eq!(approval_d.wait().await, ApprovalOutcome::Approved);
-    desktop.drawn(|d| d.shows("Approvals · 1")).await;
+    desktop
+        .drawn(|d| d.shows("Approvals · 1") && d.shows("Lanes waiting on you · 1"))
+        .await;
     press(&mut desktop, "Close lane…").await;
     desktop.drawn(|d| d.shows("Close lane")).await;
     desktop.click_button("Cancel").await;
