@@ -568,6 +568,19 @@ Only `ToolsApplied` is evidence: the execution that produced the results writes 
 
 **Not covered** (PR-1b of #2085): parent sends, runs without this evidence, `BeforeModelRequest` safe points, ended runs beyond case (5), and any trigger that is not the user's.
 
+### Non-human recovery allowance (#2085 PR-1b-i)
+
+Approval: entry rule qgroup-693f98e64ed6c48ed6e4ea13e8c4e95b (3); split question-26b0ff19f543f26c254c212d310ede1c-0 = (1); lane decisions DD-4 (every non-human commit uses the allowance) and OQ-1 (an answer the lead routed to the user is not human); qgroup-9ba0061ce5f2f5e51849d9b28c082ee6 (agent decision: an automatic activation only uses it, its bound is #2087); Advisor 9bd445cd and 53a8f3e6 (ownership moved to this unit).
+
+- State: `RunRestoreDescriptor.sdk_unattended_boundary`, written only when true. Who started a restore is kept for the incarnation only and never saved: a user's message, a retained wait's wake with or without input, and a user's Continue (deferred or not) are the user's.
+- Check: at the start of `compact_restart_with`, before a restart place is requested: refused when the allowance is used, the restore is not the user's and there is no restart activation.
+- Entries that refuse before writing: a parent's send (`finished_child_plan`, also reported by `continuation_availability`) and a lane input (`finished_plan`), before any reservation, record or receipt. Other wakes are refused only before the summary; ordinary admission and input receipt stay.
+- Use: a restart or finished summary the user did not start sets the flag in the snapshot that holds its checkpoint; it is rolled back only if the snapshot revision did not move.
+- Restore: a captured completed turn; a Done snapshot whose whole history ends in the run's own successful `finish` called after the latest checkpoint (`prove_finish_end`); new input of the user (in the loop or in the admitting write); the user's new direct answer on the default host channel, unless the lead routed it or its route cannot be read.
+- Not budgeted: resuming the same session, ordinary compaction, member switches, completion of a stopped boundary.
+- Compatibility: older records read as false. An older build cannot read a record holding true (`deny_unknown_fields`); it blocks that record's recovery component only (by code reading, not tested with an older binary).
+- Not covered: the bound of automatic activations and their retries (#2087); stopping the admission and input receipt that precede a case (4) refusal; treating a lead-routed answer as human; counting a lane refusal other than as a failed restore; whether an older record had already used the allowance; rolling back state other than the allowance after a failure past the commit; a parent's send to a child left at Checkpoint.
+
 ## Pin update and bounded live check (2026-12-24, PR #2023)
 
 PR #2023 updated the pin to Claude Agent SDK **0.3.355** / Claude Code **2.1.355** and was squash-merged as `ee453cf17002dfbd4d56e7e2f170fb5d8fdd0a2f`.
