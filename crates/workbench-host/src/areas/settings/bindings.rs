@@ -4,13 +4,15 @@
 //!
 //! * The view is answered from what the last read of the file found (the revision, the file's
 //!   own text composed over the built-in layer): the query handler never reads the disk, and
-//!   the revision it quotes is the hash of the very bytes the view was made from.
+//!   the revision it quotes is the hash of the very bytes the view was made from. The image
+//!   input warnings sent beside it use the models.dev data already in memory.
 //! * A save edits the text of `config.toml` as the file holds it, not the effective
 //!   configuration: what an included file or the environment says is never written into the file.
 //!   The layered configuration the edit composes is then checked by [`ConfigStore::save_edited`]
 //!   as for every settings save (revision, restart targets, strict load); this module adds no
 //!   rule of its own to that check, so an edit that a higher layer outranks still saves, and
 //!   one that makes the layered configuration invalid is refused.
+use super::image_input_check;
 use super::store::{SaveError, provider_kind};
 use super::*;
 use config::{
@@ -423,6 +425,7 @@ fn view_of(
         routes,
         roles,
         problem: None,
+        image_input: None,
     }
 }
 
@@ -480,7 +483,7 @@ impl SettingsArea {
                 RetryAdvice::Never,
             ));
         };
-        let view = view_of(
+        let mut view = view_of(
             saved.revision.clone(),
             &config,
             name,
@@ -489,6 +492,17 @@ impl SettingsArea {
         );
         let fits = fits(&view, MAX_VIEW_BYTES);
         Ok(if fits {
+            // The lock is held only to take the handle of the data.
+            let catalog = inner.image_catalog.get().and_then(|pricing| {
+                pricing
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .catalog()
+            });
+            // Attached after the size check: the warnings neither count against the view's
+            // bound nor decide whether it can be edited.
+            view.image_input =
+                image_input_check::check(&config, &selected, &view, catalog.as_deref());
             view
         } else {
             BindingSettingsView::unavailable(

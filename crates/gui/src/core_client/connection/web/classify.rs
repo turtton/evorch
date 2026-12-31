@@ -20,6 +20,7 @@ use workbench_protocol::{
     errors::{ErrorCode, WorkbenchError},
     handshake::{ProtocolVersion, ServerHello},
     ids::RequestId,
+    namespaces::settings::SettingsReply,
     queries::QueryReply,
 };
 
@@ -110,7 +111,17 @@ pub(super) fn query_outcome(
     reply: Result<HttpReply, NetworkError>,
 ) -> Result<QueryReply, ClientError> {
     match read(sent, reply) {
-        Answer::Success(ReplyPayload::Query(reply)) => Ok(reply),
+        Answer::Success(ReplyPayload::Query(reply)) => {
+            // The image input warnings point into the view by index, which the screen follows.
+            // The desktop validates every frame; here only the reply that carries them is.
+            if let QueryReply::Settings(SettingsReply::BindingSettings(view)) = &reply
+                && view.image_input.is_some()
+                && view.validate().is_err()
+            {
+                return Err(TransportError::Disconnected.into());
+            }
+            Ok(reply)
+        }
         Answer::Success(_) | Answer::Unreadable => Err(TransportError::Disconnected.into()),
         Answer::Error { request_id, error } => match request_id {
             Some(named) if &named != sent => Err(TransportError::Disconnected.into()),

@@ -112,5 +112,6 @@ pub fn view(
         routes,
         roles,
         problem: None,
+        image_input: None,
     }
 }

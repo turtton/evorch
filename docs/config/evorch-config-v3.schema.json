@@ -1986,7 +1986,7 @@
               "type": "string"
             },
             "image_input": {
-              "description": "Whether this model accepts image input, overriding models.dev. It does not change how images\nin history are sent, which still follows models.dev.",
+              "description": "Whether this model accepts image input, overriding models.dev. Currently shown by the Agent\nroles settings check for multimodal_looker and the worker `visual` category; how images in\nhistory are sent still follows models.dev.",
               "type": [
                 "boolean",
                 "null"

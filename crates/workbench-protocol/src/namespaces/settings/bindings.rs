@@ -8,6 +8,8 @@
 //!   and `config.toml`): included files and the environment are not part of it, and the core
 //!   checks every save in its layered configuration, except `providers[].attributes.fast_not_enabled`,
 //!   which follows the layered `supports_fast` of the same read (the value the provider screen shows).
+//!   [`BindingSettingsView::image_input`] is not part of the editable view: it also uses the
+//!   models.dev data the core holds.
 //! * A command changes **one item** of one profile: a route, a role with its categories, or a
 //!   whole profile (create, delete). Every command quotes the revision the view was read at
 //!   and ends as a settings operation, like the other saves; none of them applies anything
@@ -27,6 +29,7 @@ use crate::{
     validation::{ValidationError, check_count, check_line},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Most routes a profile view holds.
 pub const MAX_ROUTES: usize = 256;
@@ -44,6 +47,9 @@ pub const MAX_ROLE_CATEGORIES: usize = 32;
 pub const MAX_EFFORTS: usize = 32;
 /// Most roles and categories listed as users of a route.
 pub const MAX_ROUTE_USERS: usize = 64;
+/// Most image input warnings one of the two checked bindings holds: every candidate of every
+/// entry of its chain.
+pub const MAX_IMAGE_INPUT_WARNINGS_PER_TARGET: usize = MAX_CHAIN_ENTRIES * MAX_ROUTE_CANDIDATES;
 /// Longest preset reference or effort, in bytes.
 const MAX_REFERENCE: usize = MAX_NAME_BYTES;
 /// Longest decimal text of a temperature.
@@ -364,6 +370,74 @@ pub struct RoleBinding {
     pub categories: Vec<CategoryBinding>,
 }
 
+/// Why a candidate is warned about: it is not known to accept image input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageInputStatus {
+    /// Neither the model entry nor models.dev says.
+    Unknown,
+    /// models.dev lists no image input.
+    ModelsDevNoImage,
+    /// The model entry says `image_input = false`.
+    SettingFalse,
+}
+
+/// One warning, as a reference into [`BindingSettingsView::routes`] of the same view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageInputWarning {
+    /// Index into [`BindingSettingsView::routes`].
+    pub route: u16,
+    /// Index into the candidates of that route.
+    pub candidate: u16,
+    pub status: ImageInputStatus,
+}
+
+/// The image input of the models bound to the two roles that are given images. Each model is
+/// listed at most once per binding, and only when it is not known to accept images.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageInputCheck {
+    /// When the models.dev data used was fetched, in unix seconds; absent: none was loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_fetched_at: Option<u64>,
+    /// `roles.multimodal_looker`.
+    pub multimodal_looker: Vec<ImageInputWarning>,
+    /// The `visual` category of `worker`.
+    pub visual: Vec<ImageInputWarning>,
+}
+
+impl ImageInputCheck {
+    fn validate(&self, routes: &[RouteView]) -> Result<(), ValidationError> {
+        for warnings in [&self.multimodal_looker, &self.visual] {
+            check_count(
+                "image_input.warnings",
+                warnings.len(),
+                MAX_IMAGE_INPUT_WARNINGS_PER_TARGET,
+            )?;
+            let mut seen = BTreeSet::new();
+            for warning in warnings {
+                let route = routes
+                    .get(usize::from(warning.route))
+                    .ok_or_else(|| invalid("image_input.route", "names no route of the view"))?;
+                if usize::from(warning.candidate) >= route.candidates.len() {
+                    return Err(invalid(
+                        "image_input.candidate",
+                        "names no candidate of the route",
+                    ));
+                }
+                if !seen.insert((warning.route, warning.candidate)) {
+                    return Err(invalid(
+                        "image_input.warnings",
+                        "a candidate is listed twice",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One role profile of the saved file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -380,6 +454,10 @@ pub struct BindingSettingsView {
     /// Why there is nothing to edit: the lists above are then empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<SettingsProblem>,
+    /// Warnings about the image input of the bound models; absent when there is none. They are
+    /// sent beside the editable view and do not count against its size bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input: Option<ImageInputCheck>,
 }
 
 impl BindingSettingsView {
@@ -397,6 +475,7 @@ impl BindingSettingsView {
             routes: Vec::new(),
             roles: Vec::new(),
             problem: Some(problem),
+            image_input: None,
         }
     }
 
@@ -449,6 +528,9 @@ impl BindingSettingsView {
             check_line("role", &role.role, MAX_NAME_BYTES, false)?;
             role.binding.validate()?;
             validate_categories(&role.categories)?;
+        }
+        if let Some(check) = &self.image_input {
+            check.validate(&self.routes)?;
         }
         Ok(())
     }
@@ -782,6 +864,7 @@ mod tests {
                 categories: vec![],
             }],
             problem: None,
+            image_input: None,
         };
         let wire = serde_json::to_value(&view).unwrap();
         assert_eq!(
@@ -799,5 +882,89 @@ mod tests {
         );
         unavailable.validate().unwrap();
         assert!(unavailable.routes.is_empty() && unavailable.roles.is_empty());
+    }
+
+    #[test]
+    fn image_input_warnings_round_trip_and_point_only_into_the_view() {
+        // 17 routes of 32 candidates: more references than one binding can hold.
+        let candidate = RouteCandidateView {
+            provider_profile: "local".into(),
+            model: None,
+            auto: false,
+            kind: None,
+            speed: Default::default(),
+            daybreak: Default::default(),
+        };
+        let route = RouteView {
+            name: "fast".into(),
+            candidates: vec![candidate; MAX_ROUTE_CANDIDATES],
+            efforts: Vec::new(),
+            explicit_users: Vec::new(),
+            implicit_users: Vec::new(),
+            fits_conversation: true,
+            fits_image_generation: false,
+        };
+        let mut view = BindingSettingsView::unavailable(
+            revision(),
+            "default".into(),
+            SettingsProblem::InvalidConfig,
+        );
+        view.problem = None;
+        view.routes = vec![route; MAX_CHAIN_ENTRIES + 1];
+
+        // A view without the field, as it is sent when there is nothing to warn about.
+        let without = serde_json::to_value(&view).unwrap();
+        assert!(without.get("image_input").is_none());
+        assert_eq!(
+            serde_json::from_value::<BindingSettingsView>(without).unwrap(),
+            view
+        );
+
+        let warnings = |count: usize| -> Vec<ImageInputWarning> {
+            (0..count)
+                .map(|index| ImageInputWarning {
+                    route: u16::try_from(index / MAX_ROUTE_CANDIDATES).unwrap(),
+                    candidate: u16::try_from(index % MAX_ROUTE_CANDIDATES).unwrap(),
+                    status: ImageInputStatus::Unknown,
+                })
+                .collect()
+        };
+        let with = |multimodal_looker, visual| {
+            let mut view = view.clone();
+            view.image_input = Some(ImageInputCheck {
+                catalog_fetched_at: Some(1),
+                multimodal_looker,
+                visual,
+            });
+            view
+        };
+        let full = with(
+            warnings(MAX_IMAGE_INPUT_WARNINGS_PER_TARGET),
+            warnings(MAX_IMAGE_INPUT_WARNINGS_PER_TARGET),
+        );
+        full.validate().unwrap();
+        let wire = serde_json::to_value(&full).unwrap();
+        assert_eq!(wire["image_input"]["visual"][0]["status"], "unknown");
+        assert_eq!(
+            serde_json::from_value::<BindingSettingsView>(wire).unwrap(),
+            full
+        );
+
+        let at = |route, candidate| ImageInputWarning {
+            route,
+            candidate,
+            status: ImageInputStatus::SettingFalse,
+        };
+        let routes = u16::try_from(view.routes.len()).unwrap();
+        let candidates = u16::try_from(MAX_ROUTE_CANDIDATES).unwrap();
+        for refused in [
+            warnings(MAX_IMAGE_INPUT_WARNINGS_PER_TARGET + 1),
+            vec![at(routes, 0)],
+            vec![at(0, candidates)],
+            vec![at(0, 0), at(0, 0)],
+        ] {
+            assert!(with(refused.clone(), Vec::new()).validate().is_err());
+            assert!(with(Vec::new(), refused).validate().is_err());
+        }
     }
 }

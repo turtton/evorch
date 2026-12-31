@@ -352,8 +352,9 @@ pub struct ModelEntryConfig {
     /// after a switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_replay: Option<ReasoningReplay>,
-    /// Whether this model accepts image input, overriding models.dev. It does not change how images
-    /// in history are sent, which still follows models.dev.
+    /// Whether this model accepts image input, overriding models.dev. Currently shown by the Agent
+    /// roles settings check for multimodal_looker and the worker `visual` category; how images in
+    /// history are sent still follows models.dev.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_input: Option<bool>,
 }

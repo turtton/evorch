@@ -21,6 +21,7 @@ mod discord;
 pub mod draft;
 pub mod feature_options;
 mod generated_routes;
+mod image_input_check;
 pub(crate) mod initial_routing;
 pub(in crate::areas) mod operations;
 mod project_profile;
@@ -90,6 +91,14 @@ impl SettingsArea {
         Some(self.inner.as_ref()?.writer.clone())
     }
 
+    /// The models.dev data the image input warnings of the bindings view are made from; without
+    /// it they are made as with no data loaded.
+    pub fn bind_image_catalog(&self, pricing: recorder::pricing::SharedUsagePricing) {
+        if let Some(inner) = &self.inner {
+            let _ = inner.image_catalog.set(pricing);
+        }
+    }
+
     /// Where the sign-ins of providers that are not saved yet are kept (see [`auth::DraftSignIns`]).
     pub(super) fn bind_drafts(&self, drafts: Arc<auth::DraftSignIns>) {
         if let Some(inner) = &self.inner {
@@ -150,6 +159,9 @@ struct Inner {
     discord_editor: std::sync::OnceLock<Arc<crate::discord::editor::DiscordEditor>>,
     /// The running core's Web access; absent when this core cannot follow a saved `[web]` at once.
     web_access: std::sync::OnceLock<Arc<dyn web_access::WebAccessRuntime>>,
+    /// Holds the models.dev data for the image input warnings; see
+    /// [`SettingsArea::bind_image_catalog`].
+    image_catalog: std::sync::OnceLock<recorder::pricing::SharedUsagePricing>,
     /// The sign-ins kept for providers that are not saved yet, shared with the `auth` area.
     drafts: std::sync::OnceLock<Arc<super::auth::DraftSignIns>>,
     state: Mutex<State>,
@@ -515,6 +527,7 @@ impl SettingsArea {
                 discord_status: std::sync::OnceLock::new(),
                 discord_editor: std::sync::OnceLock::new(),
                 web_access: std::sync::OnceLock::new(),
+                image_catalog: std::sync::OnceLock::new(),
                 drafts: std::sync::OnceLock::new(),
                 state: Mutex::new(State {
                     operations: Operations::new(MAX_OPERATIONS),

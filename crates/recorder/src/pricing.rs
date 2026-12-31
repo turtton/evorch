@@ -192,6 +192,11 @@ impl UsagePricing {
         Self { entries, catalog }
     }
 
+    /// The models.dev data the prices come from, when it has been loaded.
+    pub fn catalog(&self) -> Option<Arc<ModelCatalog>> {
+        self.catalog.clone()
+    }
+
     /// Price schedule for one observed model, or `None` when every price is unknown.
     pub fn pricing(
         &self,

@@ -17,7 +17,13 @@ use workbench_protocol::{
         WireLimits,
     },
     ids::{CoreIdentity, PageCursor, ProjectId, RequestId, SnapshotId, SubscriptionId, ThreadId},
-    namespaces::{ProjectionEvent, ProjectionQuery, ProjectionReply, WorkspaceEvent},
+    namespaces::{
+        ProjectionEvent, ProjectionQuery, ProjectionReply, WorkspaceEvent,
+        settings::{
+            BindingSettingsView, ImageInputCheck, ImageInputStatus, ImageInputWarning,
+            RouteCandidateView, RouteView, SettingsProblem, SettingsReply, SettingsRevision,
+        },
+    },
     queries::{CommandReceipt, CommandReceiptState, Query, QueryReply, SnapshotPage},
     views::{Page, ThreadState, ThreadSummary},
     wire::{InstanceEpoch, Revision, Sequence, UnixMillis},
@@ -899,6 +905,64 @@ fn a_query_is_read_or_the_link_counts_as_disconnected() {
     ] {
         assert!(matches!(
             query_outcome(&sent, answer),
+            Err(ClientError::Transport(TransportError::Disconnected))
+        ));
+    }
+}
+
+// Given: a bindings reply with image input warnings / When: a warning points outside the view
+// Then: it is not an answer, as the desktop refuses such a frame; a sound one is read
+#[test]
+fn a_bindings_reply_is_read_only_when_its_warnings_point_into_the_view() {
+    let sent = rid("req-1");
+    let answer = |image_input: Option<ImageInputCheck>| {
+        let mut view = BindingSettingsView::unavailable(
+            SettingsRevision::from_bytes(&[1; 32]),
+            "default".into(),
+            SettingsProblem::InvalidConfig,
+        );
+        view.problem = None;
+        view.routes = vec![RouteView {
+            name: "fast".into(),
+            candidates: vec![RouteCandidateView {
+                provider_profile: "local".into(),
+                model: None,
+                auto: false,
+                kind: None,
+                speed: Default::default(),
+                daybreak: Default::default(),
+            }],
+            efforts: Vec::new(),
+            explicit_users: Vec::new(),
+            implicit_users: Vec::new(),
+            fits_conversation: true,
+            fits_image_generation: false,
+        }];
+        view.image_input = image_input;
+        let body = reply_body(
+            &sent,
+            ReplyPayload::Query(QueryReply::Settings(SettingsReply::BindingSettings(
+                Box::new(view),
+            ))),
+        );
+        query_outcome(&sent, Ok(HttpReply { status: 200, body }))
+    };
+    let warning = |route, candidate| {
+        Some(ImageInputCheck {
+            catalog_fetched_at: None,
+            multimodal_looker: vec![ImageInputWarning {
+                route,
+                candidate,
+                status: ImageInputStatus::Unknown,
+            }],
+            visual: Vec::new(),
+        })
+    };
+    assert!(answer(warning(0, 0)).is_ok());
+    assert!(answer(None).is_ok());
+    for outside in [warning(1, 0), warning(0, 1)] {
+        assert!(matches!(
+            answer(outside),
             Err(ClientError::Transport(TransportError::Disconnected))
         ));
     }

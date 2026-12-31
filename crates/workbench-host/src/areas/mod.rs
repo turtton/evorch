@@ -185,6 +185,9 @@ impl Areas {
         };
         // Capture the same store/owner now; F2 changes only the leaf provider.
         areas.bind_artifacts(handles.artifacts.clone());
+        areas
+            .settings
+            .bind_image_catalog(handles.usage_pricing.clone());
         areas.diagnostics.bind_quotas(handles, &areas.settings)?;
         let _ = areas.bind_sign_in(handles.tasks.clone());
         let _ = areas.bind_config_writer(&handles.evaluator);
