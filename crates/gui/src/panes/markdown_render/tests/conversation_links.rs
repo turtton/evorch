@@ -432,6 +432,7 @@ fn a_search_hit_on_an_id_is_painted() {
                 TextPiece::Text(text) => vec![egui_commonmark::TextMark {
                     range: 0..text.len(),
                     fill: egui::Color32::from_rgb(200, 30, 30),
+                    color: None,
                     reveal: false,
                 }],
                 _ => Vec::new(),

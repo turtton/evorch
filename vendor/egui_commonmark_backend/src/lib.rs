@@ -59,12 +59,13 @@ pub enum TextPiece<'a> {
     Break,
 }
 
-/// A byte range of a [`TextPiece`] to draw with a background, and whether the viewer
-/// should scroll it into view.
+/// A byte range of a [`TextPiece`] to draw with a background, the color of the text on it
+/// (`None` keeps the color the text has), and whether the viewer should scroll it into view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextMark {
     pub range: std::ops::Range<usize>,
     pub fill: egui::Color32,
+    pub color: Option<egui::Color32>,
     pub reveal: bool,
 }
 
