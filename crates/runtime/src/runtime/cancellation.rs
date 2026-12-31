@@ -623,6 +623,7 @@ pub(crate) enum HookPoint {
     RecoveryPublished,
     RecoveryGateOpened,
     SnapshotCommitted,
+    UnsavedHostInputsSettled,
     BeforeToolBatchValidation,
     BeforeNextDelegateValidation,
     BeforeLocalToolValidation,

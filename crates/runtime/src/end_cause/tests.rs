@@ -87,6 +87,44 @@ fn a_refused_tool_intent_keeps_the_class_of_the_remembered_failure() {
     );
 }
 
+// Given: the intent write that follows a committed snapshot failed, on storage or as invalid
+// When: the cause is made from it, with and without a remembered failure
+// Then: a storage failure is classed by its own type and an invalid write as a refused intent
+//       is, and both read exactly as a refused intent does
+#[test]
+fn an_intent_failure_after_the_commit_is_classed_by_its_cause_and_reads_as_before() {
+    use PersistenceClass::{Other, StorageBusy, StorageFull};
+    let sticky = EndCause::from_admission(&AdmissionError::Storage(real_full()));
+    let busy = EndCause::from_snapshot(
+        &SnapshotError::IntentAfterCommit {
+            cause: AdmissionError::Storage(sqlite(rusqlite::ffi::SQLITE_BUSY)),
+        },
+        Some(&sticky),
+    );
+    assert_eq!(busy.class, StorageBusy, "its own type, not the sticky one");
+
+    for (cause, class, remembered) in [
+        (
+            AdmissionError::Storage(real_full()),
+            StorageFull,
+            StorageFull,
+        ),
+        (
+            AdmissionError::Snapshot(SnapshotApiError::Storage(real_full())),
+            StorageFull,
+            StorageFull,
+        ),
+        (AdmissionError::Invalid("stale".into()), Other, StorageFull),
+    ] {
+        let before = SnapshotError::ResumeIntent(cause.to_string()).to_string();
+        let after = SnapshotError::IntentAfterCommit { cause };
+        let alone = EndCause::from_snapshot(&after, None);
+        assert_eq!((alone.class, alone.text), (class, before.clone()));
+        let with_sticky = EndCause::from_snapshot(&after, Some(&sticky));
+        assert_eq!((with_sticky.class, with_sticky.text), (remembered, before));
+    }
+}
+
 #[test]
 fn only_the_saved_form_is_redacted_flattened_and_bounded() {
     // Assembled here so that no credential-shaped literal sits in the source.
