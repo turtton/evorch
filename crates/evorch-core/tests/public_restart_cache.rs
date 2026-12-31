@@ -14,6 +14,9 @@
 #[path = "public_restart_cache/cold_graph.rs"]
 mod cold_graph;
 #[cfg(target_os = "linux")]
+#[path = "public_restart_cache/cold_turns.rs"]
+mod cold_turns;
+#[cfg(target_os = "linux")]
 #[path = "public_restart_cache/forced.rs"]
 mod forced;
 #[path = "../shared-test-support/product_exec.rs"]
@@ -105,7 +108,15 @@ impl RefusingProxy {
 
 #[cfg(target_os = "linux")]
 fn check(evidence: public_restart_product::Evidence) {
-    let requests = &evidence.requests;
+    assert!(
+        evidence.epoch_after > evidence.epoch_before,
+        "the second and third requests were made by the successor"
+    );
+    check_requests(&evidence.requests);
+}
+
+#[cfg(target_os = "linux")]
+fn check_requests(requests: &[Value]) {
     assert_eq!(
         requests.len(),
         3,
@@ -119,10 +130,6 @@ fn check(evidence: public_restart_product::Evidence) {
     assert!(
         messages(&requests[1]).len() > messages(&requests[0]).len(),
         "the successor's request extends the conversation instead of replacing it"
-    );
-    assert!(
-        evidence.epoch_after > evidence.epoch_before,
-        "the second and third requests were made by the successor"
     );
     // Chat Completions carries no wire affinity key; the same-build restart
     // must not introduce one.
@@ -432,6 +439,11 @@ fn a_dropped_follow_up_is_restorable_on_the_successor_of_a_public_restart() {
     );
     let queued = evidence.queued.expect("the scenario read the follow-up");
 
+    check_dropped(queued);
+}
+
+#[cfg(target_os = "linux")]
+fn check_dropped(queued: public_restart_product::QueuedAfter) {
     let receipt = queued.receipt.expect("the successor lists the follow-up");
     assert_eq!(receipt.state, InputReceiptState::Dropped);
     let preview = receipt.preview.expect("a dropped input shows its preview");
@@ -470,6 +482,17 @@ fn excluded_worker_is_observable_beside_an_adopted_component_and_restarts_only_o
 #[cfg(target_os = "linux")]
 #[test]
 fn waiting_setup_survives_public_restart_without_a_tools_boundary() {
+    waiting_setup(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cold_waiting_setup_survives_without_a_tools_boundary() {
+    waiting_setup(true);
+}
+
+#[cfg(target_os = "linux")]
+fn waiting_setup(cold: bool) {
     use mock_openai::{ResponseGate, ScriptedResponse};
     use product_exec::{
         env::IsolatedEnv,
@@ -578,13 +601,16 @@ context_window_tokens = 1000000
     );
     std::fs::write(&path, &provider_text).unwrap();
     let proxy = RefusingProxy::start();
-    let mut product = ProductLaunch::new(&artifact, &env)
-        .env("HTTPS_PROXY", proxy.url())
-        .env("https_proxy", proxy.url())
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("no_proxy", "127.0.0.1,localhost")
-        .start()
-        .unwrap();
+    let launch = || {
+        ProductLaunch::new(&artifact, &env)
+            .env("HTTPS_PROXY", proxy.url())
+            .env("https_proxy", proxy.url())
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .start()
+            .unwrap()
+    };
+    let mut product = launch();
     let ready = product.wait_ready_event().unwrap();
     let identity = core_instance::ConfigIdentity::new(&env.config_dir()).unwrap();
     let root = ready
@@ -598,7 +624,7 @@ context_window_tokens = 1000000
         .build()
         .unwrap();
     let thread = ThreadId::new("public-setup-thread").unwrap();
-    let (run, ordinary_run, project, epoch, clients, summary) = runtime.block_on(async {
+    let (run, ordinary_run, project, epoch, clients, summary, seal) = runtime.block_on(async {
         let desktop = connect(&ready.socket, "setup-desktop", LocalSurface::Desktop).await;
         assert!(
             desktop
@@ -669,17 +695,22 @@ context_window_tokens = 1000000
         assert!(root.read_dir().unwrap().next().is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), provider_text);
         let cli = connect(&ready.socket, "setup-admin", LocalSurface::Cli).await;
-        let admin = RestartAdmin::new(&cli);
-        let targets = admin.targets().await.unwrap();
-        let operation = AdminId::new("setup-planned-restart").unwrap();
-        let binding = plan_restart(&targets, &TargetSelector::Current, operation, false).unwrap();
-        admin
-            .send(request_restart(
-                binding,
-                confirm(false, true, false).unwrap(),
-            ))
-            .await
-            .unwrap();
+        let seal = if cold {
+            Some(public_clean_stop::stop_on_socket(&ready.socket, "setup-stop").await)
+        } else {
+            let admin = RestartAdmin::new(&cli);
+            let targets = admin.targets().await.unwrap();
+            let operation = AdminId::new("setup-planned-restart").unwrap();
+            let binding = plan_restart(&targets, &TargetSelector::Current, operation, false).unwrap();
+            admin
+                .send(request_restart(
+                    binding,
+                    confirm(false, true, false).unwrap(),
+                ))
+                .await
+                .unwrap();
+            None
+        };
         (
             run,
             ordinary_run,
@@ -687,14 +718,22 @@ context_window_tokens = 1000000
             desktop.server_hello().instance_epoch,
             (desktop, cli),
             summary,
+            seal,
         )
     });
+    let db =
+        || storage::Database::open_read_only(&env.config_dir().join("evorch-events.db")).unwrap();
+    if let Some(seal) = &seal {
+        public_clean_stop::observe_exit(product);
+        seal.check_before_boot(&db());
+        product = launch();
+    }
     let (line, _) = product
         .process
         .wait_for_event(ready_line)
         .unwrap_or_else(|error| {
             panic!(
-                "setup blocked planned restart: {error:?}\n{}",
+                "setup blocked restart: {error:?}\n{}",
                 product.process.stderr()
             );
         });
@@ -702,7 +741,13 @@ context_window_tokens = 1000000
     assert_eq!(line["socket"], ready.socket.to_string_lossy().as_ref());
     runtime.block_on(async {
         let desktop = connect(&ready.socket, "setup-successor", LocalSurface::Desktop).await;
-        assert!(desktop.server_hello().instance_epoch > epoch);
+        if let Some(seal) = &seal {
+            let after = desktop.server_hello().instance_epoch;
+            assert_ne!(after, epoch);
+            seal.check_adopted(&db(), after.0);
+        } else {
+            assert!(desktop.server_hello().instance_epoch > epoch);
+        }
         let QueryReply::Settings(SettingsReply::Settings(snapshot)) = desktop
             .query(Query::Settings(SettingsQuery::GetSettingsSnapshot {}))
             .await
@@ -921,7 +966,7 @@ context_window_tokens = 1000000
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         panic!(
-            "missing planned tool comparison: {dispositions:?}\n{}",
+            "missing tool comparison: {dispositions:?}\n{}",
             product.process.stderr()
         );
     }

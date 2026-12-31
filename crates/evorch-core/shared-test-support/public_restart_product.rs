@@ -312,54 +312,7 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool, resolved: bo
         }
         eprintln!("public restart: first turn observed (in_flight={in_flight})");
         if queued {
-            // Uploads are conversation commands, which a client asks for explicitly.
-            let mut config = client_config("scenario-uploader", LocalSurface::Desktop);
-            config
-                .optional_capabilities
-                .push(workbench_protocol::handshake::Capability::Conversation);
-            let uploader = WorkbenchClient::connect(
-                UnixTransport::connect(&ready.socket).await.unwrap(),
-                config,
-            )
-            .await
-            .expect("the uploader's handshake");
-            let image = upload(&uploader, "shot.png", "image/png", PNG_1X1, 70).await;
-            let notes = upload(&uploader, "notes.txt", "text/plain", "ZGF0YQ==", 4).await;
-            let mut follow_up = chat("queued", "words to edit later");
-            if let Command::Conversation(ConversationCommand::SendChat(send)) = &mut follow_up {
-                send.attachments = vec![image, notes];
-            }
-            let queued_reply = desktop
-                .command(follow_up)
-                .await
-                .expect("the core accepts the follow-up");
-            assert_eq!(queued_reply.disposition, CommandDisposition::Accepted);
-        }
-        if queued {
-            // The run ends with the follow-up unread: the core drops it, which is the state
-            // a person restores it from. The wait is for the core's own events.
-            desktop
-                .command(Command::Execution(ExecutionCommand::StopChat(
-                    workbench_protocol::commands::StopChat::root_only(
-                        ThreadId::new("restart-thread").unwrap(),
-                        workbench_protocol::ids::RunId::new(run.clone()).unwrap(),
-                    ),
-                )))
-                .await
-                .expect("the core stops the run");
-            let (thread, id) = (
-                ThreadId::new("restart-thread").unwrap(),
-                SubmissionId::new("queued").unwrap(),
-            );
-            while receipt_of(&desktop, &thread, &id)
-                .await
-                .is_none_or(|r| r.state != InputReceiptState::Dropped)
-            {
-                events
-                    .next()
-                    .await
-                    .expect("the subscription lasts until the follow-up is dropped");
-            }
+            drop_follow_up(&ready.socket, &desktop, &mut events, &run).await;
         }
 
         let admin_client = connect(&ready.socket, "scenario-cli", LocalSurface::Cli).await;
@@ -491,26 +444,7 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool, resolved: bo
     assert!(report.success(), "{:?} {}", report.status, report.stderr);
     assert!(report.orphans.is_empty());
     if resolved {
-        // Read only the stopped fixture DB: cache usage is what the provider
-        // reported, separate from the test's append-only HTTP assertions.
-        let db = rusqlite::Connection::open_with_flags(
-            env.config_dir().join("evorch-events.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        let usage = db.prepare(
-            "SELECT input_tokens, cache_read_tokens FROM usage_requests WHERE run_id=?1 ORDER BY at_ns, rowid"
-        ).unwrap().query_map([&run], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)))
-            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
-        assert_eq!(usage.len(), 3);
-        assert_eq!(usage[0].1, 0);
-        for pair in usage.windows(2) {
-            assert!(pair[0].0 > 0);
-            assert_eq!(
-                pair[1].1, pair[0].0,
-                "the mock reused the entire previous request"
-            );
-        }
+        check_turn_usage(&env, &run);
     }
     drop(env);
     assert!(footprint.remains().is_empty());
@@ -586,9 +520,84 @@ async fn upload(
     reference.id
 }
 
+pub(super) fn check_turn_usage(env: &IsolatedEnv, run: &str) {
+    // Read only the stopped fixture DB: cache usage is what the provider
+    // reported, separate from the test's append-only HTTP assertions.
+    let db = rusqlite::Connection::open_with_flags(
+        env.config_dir().join("evorch-events.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let usage = db.prepare(
+            "SELECT input_tokens, cache_read_tokens FROM usage_requests WHERE run_id=?1 ORDER BY at_ns, rowid"
+        ).unwrap().query_map([run], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)))
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(usage.len(), 3);
+    assert_eq!(usage[0].1, 0);
+    for pair in usage.windows(2) {
+        assert!(pair[0].0 > 0);
+        assert_eq!(
+            pair[1].1, pair[0].0,
+            "the mock reused the entire previous request"
+        );
+    }
+}
+
+pub(super) async fn drop_follow_up(
+    socket: &Path,
+    desktop: &WorkbenchClient,
+    events: &mut Subscription,
+    run: &str,
+) {
+    // Uploads are conversation commands, which a client asks for explicitly.
+    let mut config = client_config("scenario-uploader", LocalSurface::Desktop);
+    config
+        .optional_capabilities
+        .push(workbench_protocol::handshake::Capability::Conversation);
+    let uploader = WorkbenchClient::connect(UnixTransport::connect(socket).await.unwrap(), config)
+        .await
+        .expect("the uploader's handshake");
+    let image = upload(&uploader, "shot.png", "image/png", PNG_1X1, 70).await;
+    let notes = upload(&uploader, "notes.txt", "text/plain", "ZGF0YQ==", 4).await;
+    let mut follow_up = chat("queued", "words to edit later");
+    if let Command::Conversation(ConversationCommand::SendChat(send)) = &mut follow_up {
+        send.attachments = vec![image, notes];
+    }
+    let queued_reply = desktop
+        .command(follow_up)
+        .await
+        .expect("the core accepts the follow-up");
+    assert_eq!(queued_reply.disposition, CommandDisposition::Accepted);
+    drop(uploader);
+    // The run ends with the follow-up unread: the core drops it, which is the state
+    // a person restores it from. The wait is for the core's own events.
+    desktop
+        .command(Command::Execution(ExecutionCommand::StopChat(
+            workbench_protocol::commands::StopChat::root_only(
+                ThreadId::new("restart-thread").unwrap(),
+                workbench_protocol::ids::RunId::new(run.to_owned()).unwrap(),
+            ),
+        )))
+        .await
+        .expect("the core stops the run");
+    let (thread, id) = (
+        ThreadId::new("restart-thread").unwrap(),
+        SubmissionId::new("queued").unwrap(),
+    );
+    while receipt_of(desktop, &thread, &id)
+        .await
+        .is_none_or(|r| r.state != InputReceiptState::Dropped)
+    {
+        events
+            .next()
+            .await
+            .expect("the subscription lasts until the follow-up is dropped");
+    }
+}
+
 /// The follow-up dropped before the restart, as the successor lists it and gives its words
 /// back, asked over the successor's wire only.
-async fn observe_queued(client: &WorkbenchClient) -> QueuedAfter {
+pub(super) async fn observe_queued(client: &WorkbenchClient) -> QueuedAfter {
     let thread = ThreadId::new("restart-thread").unwrap();
     let submission = SubmissionId::new("queued").unwrap();
     let receipt = receipt_of(client, &thread, &submission).await;
