@@ -25,6 +25,7 @@ use storage::discord_delete::DiscordDeletePause as StoredDeletePause;
 use storage::discord_notice::DiscordScanState;
 use storage::discord_reply::DiscordReplyPause as StoredPause;
 use storage::discord_role::DiscordRolePause as StoredRolePause;
+use storage::thread_root_start::StartKind;
 use storage::threads::ThreadRow;
 use tokio::sync::Notify;
 use workbench_protocol::ids::ProjectId;
@@ -257,8 +258,8 @@ pub(super) struct Facts<'a> {
     pub projects: &'a [ProjectRecord],
     pub threads: &'a [ThreadRecord],
     pub stored_thread: &'a dyn Fn(&str) -> Option<ThreadRow>,
-    pub intake_run: &'a dyn Fn(&str) -> bool,
-    /// The roots recorded for a thread, each with whether it began as an intake conversation.
+    pub intake_run: &'a dyn Fn(&str) -> StartKind,
+    /// The roots recorded for a thread, each with how it began.
     pub started: &'a dyn Fn(&str) -> Option<crate::discord_binding::StartRecords>,
     pub observations: &'a ObservationBook,
     /// Display names for the owner's screen; never read by a judgement.
