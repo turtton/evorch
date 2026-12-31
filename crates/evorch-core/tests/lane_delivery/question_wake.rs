@@ -6,11 +6,42 @@ use workbench_protocol::QuestionWakeView;
 
 const REPORTS: u64 = 12;
 
+/// Returns once `run` has ended the turn that answers a prompt sent here, and so every turn for
+/// what was sent before. [`Core::call`] returns when the tool has completed, while its turn is
+/// still open; a run stopped there restores an unfinished turn and its period reads incomplete.
+async fn end_turns(core: &mut Core, run: RunId) {
+    const PROMPT: &str = "end your turn";
+    core.boot.runtime.send_message(run, PROMPT.into()).unwrap();
+    loop {
+        let EventKind::Lifecycle(LifecycleEvent::TurnCompleted {
+            run_id,
+            context_len,
+        }) = core.next_event().await.kind
+        else {
+            continue;
+        };
+        if run_id != run.to_string() {
+            continue;
+        }
+        // An earlier turn's event may still be queued: its history ends before the prompt.
+        let sent = core.model.texts.lock().unwrap()[&run_id].last().cloned();
+        let sent: Vec<Value> = serde_json::from_str(&sent.unwrap()).unwrap();
+        let asked = sent
+            .iter()
+            .filter(|message| message["role"] != "system")
+            .position(|message| message.to_string().contains(PROMPT));
+        if asked.is_some_and(|at| context_len > at as u64 + 1) {
+            return;
+        }
+    }
+}
+
 /// Stops the lead, has L1 report [`REPORTS`] times and continues it, so that one delivery
 /// brings it every report; it asks with `input` once it reads them. Returns the group.
 async fn ask_after_reports(world: &mut World, input: Value) -> String {
     let lead = world.lead;
     let root = world.l1.root_run_id;
+    end_turns(&mut world.core, lead).await;
     world
         .core
         .boot
