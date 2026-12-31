@@ -14,7 +14,7 @@ use workbench_protocol::{
 
 use crate::core_client::cache::Cache;
 use crate::core_client::conversation::layout_probe;
-use crate::core_client::ref_chips::{CardCandidate, age, report_refs};
+use crate::core_client::ref_chips::{BoardLane, CardCandidate, age, board_report_refs};
 use crate::panes::lane_widgets::{
     ABOUT_ROUTING, CONTINUE_LEAD, CONTINUE_LEAD_HOVER, RESUME_HOVER, RESUME_NOTIFICATIONS,
     attention_tag_label, brief_body, close_record_badge, held_line, held_short, needs_you_badge,
@@ -45,6 +45,8 @@ pub struct LaneRefs<'a> {
     pub asked: &'a mut Vec<CardCandidate>,
     /// The pictures opened in place on the board; `None` where a picture does not open.
     pub in_place: Option<&'a mut Vec<ArtifactRef>>,
+    /// The board row drawn, where the lane's own pages get a picture; `None` elsewhere.
+    pub lane: Option<BoardLane<'a>>,
 }
 
 pub struct LaneCardView<'a> {
@@ -240,14 +242,16 @@ pub fn lane_body(
                 }
             } else {
                 let mut in_place = refs.in_place;
+                let mut lane = refs.lane;
                 let mut draw = |ui: &mut Ui| {
-                    report_refs(
+                    board_report_refs(
                         ui,
                         refs.cache,
                         &report.artifact_refs,
                         report.unreadable_refs,
                         refs.selected,
                         in_place.as_deref_mut(),
+                        lane.as_mut(),
                         refs.asked,
                     );
                 };

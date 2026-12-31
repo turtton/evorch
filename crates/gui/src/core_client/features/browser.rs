@@ -65,6 +65,7 @@ use std::{
 
 use super::{
     Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility, data::DataNotice,
+    lanes::grants::SharedGrants,
 };
 use crate::core_client::{
     connection::html_artifact::{HtmlReadError, HtmlReadKind, HtmlReadScope},
@@ -173,6 +174,8 @@ pub struct BrowserFeature {
     next_preview: PreviewId,
     local: Local,
     snapshots: snapshot::Snapshots,
+    /// The lane board's grants, filled by the lanes feature (see [`super::lanes::grants`]).
+    grants: SharedGrants,
     /// Asks the window for another frame (a result of a background thread is ready).
     repaint: Option<Wake>,
     /// A session of the core is installed (between `reset` and `disconnected`).
@@ -229,6 +232,19 @@ fn is_unavailable(error: &local_preview::Error) -> bool {
 }
 
 impl BrowserFeature {
+    /// The feature reads the lane board's grants from `grants`, shared with the lanes feature.
+    pub(in crate::core_client) fn with_grants(grants: SharedGrants) -> Self {
+        Self {
+            grants,
+            ..Self::default()
+        }
+    }
+
+    /// Pictures that found no place are made again: what is in view changed.
+    pub(super) fn release_deferred(&mut self) -> bool {
+        self.snapshots.release_deferred()
+    }
+
     fn with_clock(clock: Clock) -> Self {
         Self {
             observation: observation::ObservationFeature::with_clock(clock.clone()),
@@ -245,6 +261,7 @@ impl BrowserFeature {
             next_preview: 0,
             local: Local::Unconfigured,
             snapshots: snapshot::Snapshots::default(),
+            grants: SharedGrants::default(),
             repaint: None,
             online: false,
             connection: 1,
@@ -884,7 +901,7 @@ impl Feature for BrowserFeature {
     }
 
     fn html_snapshot_scope(&self) -> Option<HtmlReadScope> {
-        self.snapshots.scope()
+        self.snapshot_read()
     }
 
     fn html_read(

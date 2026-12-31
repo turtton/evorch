@@ -887,6 +887,9 @@ impl CoreClientScreen {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             shared.selected_thread.clone_from(&selected);
+            shared
+                .features
+                .follow_selection(project.as_ref(), selected.as_ref());
             shared.web_outbox.set_desktop(true);
         }
         Self {
@@ -1634,6 +1637,9 @@ fn apply_navigation(
         shared.conversation_selection_epoch += 1;
     }
     shared.selected_thread.clone_from(selected);
+    shared
+        .features
+        .follow_selection(project.as_ref(), selected.as_ref());
     conversation::queue_selected(shared, selected.as_ref());
     opened
 }
@@ -2647,6 +2653,9 @@ impl CoreClientScreen {
                 .into_iter()
                 .map(shell::Effect::Settings),
         );
+        // The board's lane pages leave the frame here: they are not effects, and only say what
+        // the next pictures' evictions spare.
+        let lane_pages = std::mem::take(&mut frame.lane_pages);
         effects.extend(
             std::mem::take(&mut frame.cards)
                 .into_iter()
@@ -2723,6 +2732,20 @@ impl CoreClientScreen {
                 && !images.contains(artifact)
             {
                 images.push(artifact.clone());
+            }
+        }
+        if !minimized {
+            let cards = images
+                .iter()
+                .chain(&shown)
+                .map(|artifact| (card_snapshots::Holder::Selected, artifact.clone()))
+                .chain(
+                    lane_pages
+                        .iter()
+                        .map(|page| (page.holder(), page.artifact.clone())),
+                );
+            if shared.cache.card_snapshots.protect(cards) && shared.features.release_deferred() {
+                ui.ctx().request_repaint();
             }
         }
         if shared
@@ -3533,6 +3556,7 @@ mod navigation_tests {
         let (id, thread) = ids();
         let (mut project, mut selected) = (None, None);
         let frame = |navigation| FeatureFrame {
+            lane_pages: Vec::new(),
             data: Vec::new(),
             html: Vec::new(),
             previews: Vec::new(),

@@ -1013,6 +1013,12 @@ pub async fn serve(
                 }
             };
             loop {
+                if html.held().is_some() {
+                    let shared = shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    reclaim_html(&shared, &mut html);
+                }
                 let upload = if stream.end().is_none() {
                     next_upload(&shared, &uncertain)
                 } else {
@@ -1155,12 +1161,7 @@ pub async fn serve(
                                     }
                                 }
                                 html_artifact::HtmlAction::Snapshot(scope, artifact) => {
-                                    let live = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).features.html_live(scope);
-                                    if live
-                                        && html.try_start_snapshot(&client, scope, artifact) == html_artifact::SnapshotStart::Busy
-                                    {
-                                        update(&shared, &ctx, |s| s.features.html_read(scope, Err(html_artifact::HtmlReadError::Busy)));
-                                    }
+                                    update(&shared, &ctx, |s| start_html_snapshot(s, &mut html, &client, scope, artifact));
                                 }
                                 html_artifact::HtmlAction::Cancel(scope) => html.cancel(scope),
                             },
@@ -1828,6 +1829,37 @@ async fn feature_query(client: &impl CoreLink, query: Query) -> Result<QueryRepl
         reply.await
     };
     result.map_err(|error| feature_error(&error))
+}
+
+/// Registers a card snapshot's read while its scope is still the one waited for. The check and
+/// the registration are one step on the shared state, so a revocation cannot fall between them.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_html_snapshot(
+    s: &mut Shared,
+    html: &mut html_artifact::HtmlArtifactReader,
+    client: &WorkbenchClient,
+    scope: html_artifact::HtmlReadScope,
+    artifact: workbench_protocol::namespaces::artifacts::ArtifactRef,
+) {
+    reclaim_html(s, html);
+    if !s.features.html_live(scope) {
+        return;
+    }
+    if html.try_start_snapshot(client, scope, artifact) == html_artifact::SnapshotStart::Busy {
+        s.features
+            .html_read(scope, Err(html_artifact::HtmlReadError::Busy));
+    }
+}
+
+/// Cancels the read in the reader's slot once nothing waits for it: a Cancel that found the
+/// action queue full is not sent again.
+#[cfg(not(target_arch = "wasm32"))]
+fn reclaim_html(s: &Shared, html: &mut html_artifact::HtmlArtifactReader) {
+    if let Some(scope) = html.held()
+        && !s.features.html_live(scope)
+    {
+        html.cancel(scope);
+    }
 }
 
 /// The outcome of the read reaches the Browser pane only while it is still the read it waits for.

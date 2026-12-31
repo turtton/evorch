@@ -490,6 +490,16 @@ impl LanesFeature {
         &self.board.expanded
     }
 
+    /// The threads of the expanded lanes whose relation the board holds.
+    pub(super) fn expanded_threads(&self) -> BTreeSet<ThreadId> {
+        self.board
+            .expanded
+            .iter()
+            .filter_map(|lane| self.board.relations.get(lane))
+            .map(|(thread, _)| thread.clone())
+            .collect()
+    }
+
     /// Whether the board may ask about `lane`: its row shows the relation held.
     pub(super) fn row_member(&self, lane: &LaneId) -> bool {
         let relation = self.board.relations.get(lane);
@@ -544,11 +554,13 @@ impl LanesFeature {
             }
         }
         board.repaint();
+        self.publish_grants();
     }
 
     pub fn collapse_lane(&mut self, lane: &LaneId) {
         self.board.expanded.retain(|held| held != lane);
         self.board.trees.remove(lane);
+        self.publish_grants();
     }
 
     /// Read the next page of lanes.

@@ -818,6 +818,7 @@ mod flow {
                 .attach_test_preview(LocalPreview::detached());
             let state = CompState {
                 features: Features {
+                    grants: Default::default(),
                     features: vec![Box::new(Forward(feature.clone()))],
                     data: DataInbox::default(),
                     selection: None,
