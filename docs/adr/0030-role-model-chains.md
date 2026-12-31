@@ -11,6 +11,9 @@ candidates come from the opposing candidate list in the binding of the Worker un
 Amended on 2026-12-23: the cache contract for a role-chain switch to another provider or model was relaxed (see
 "Amendment (2026-12-23): a switch to another model may rebuild the provider request").
 
+Amended on 2026-12-31: how provider save adds models to routes, and route generation from the catalog grouping, were
+specified (see "Amendment (2026-12-31): automatic additions and generated routes").
+
 ## Context
 
 Routes were lists of candidates (profile, model, reasoning effort), and each role pointed to one route. In practice a
@@ -187,3 +190,34 @@ switch that applies a user's new thread model selection.
   replayed to another profile, account or endpoint).
 - The rule permits a rebuild; it does not require one. Runtime behaviour does not change with this amendment. The Claude Agent SDK
   host-summary boundaries of [ADR 0048](0048-claude-subscription-agent-sdk.md) are separate and unchanged.
+
+## Amendment (2026-12-31): automatic additions and generated routes
+
+This specifies "Automatic grouping of the same model" (#1989). Both features use the identity (canonical model ID, tier, model
+kind), where the tier comes from the model ID, and read only the cached models.dev catalog.
+
+### Additions on provider save
+
+- Only models that the save newly enables trigger an addition. In `default` and every named role profile, each route that some
+  role uses, has the same identity and does not yet have this provider gets the model at its end with `auto = true`. The
+  candidate must be valid for every role that uses the route. Existing candidates keep their order, attributes and comments.
+- Several matching models are judged over all enabled models of the provider: if a match includes a new one, none is added.
+- An addition never fails the provider save, and included files are never written. A matching route is skipped with a reason
+  when an include owns it, another layer changes it, its TOML form cannot be extended, several models match, it has 32
+  candidates, the file or the Routing view would exceed its bound, or an included routing, role profile or agent file changed
+  during the save. No atomicity across files is claimed.
+- Without a cached catalog the provider is saved and the routes are not checked.
+- The GUI notifies the counts and shows the details until dismissed. The report is kept in memory only.
+
+### Generated routes
+
+- Settings → Routing → "Generate from models.dev…" proposes, for one role profile, a route per identity that two or more
+  providers serve, named `{canonical}:{tier}` (`:standard` included). Its candidates are not `auto`.
+- Nothing is written until the user selects proposals. Only those are appended as new tables after the existing file, whose
+  bytes are kept. They may be routes no role uses yet: the rule that such pools are not created applies to automatic changes.
+- A group is not offered, and is counted with its reason, when a route already pools it, its name is taken or shared by two
+  proposals, a provider has several matching models, a name cannot be shown safely, or it exceeds the candidate or preview
+  limit.
+- Nothing is added when a selected route was not shown or is selected twice, the configuration or an included routing, role
+  profile or agent file changed since the preview, an include owns the role profile, the TOML form cannot take new tables, or
+  the result would exceed 256 routes, 128 KiB or the Routing view bound.
