@@ -17,6 +17,7 @@ use super::{
     Dialog, Intent, Requests, SidebarModel, THREAD_RENAME_FIELD, ThreadRename, WorkspaceFeature,
 };
 use crate::core_client::cache::Cache;
+use crate::core_client::features::execution::learning_stage_label;
 use crate::core_client::features::lanes::{LaneIntent, LaneMenu, LaneMenuEntry, LaneObserved};
 use crate::core_client::features::pull_requests::{PullRequestIntent, PullRequestMenu};
 use crate::core_client::features::{FeatureContext, Navigation, Selection};
@@ -667,6 +668,7 @@ fn draw_tree(
                             ui,
                             TrailingView {
                                 status: row.status,
+                                learning: row.learning.map(learning_stage_label),
                                 own: row.own,
                                 hidden,
                                 own_controls: row.own_controls,
@@ -780,7 +782,7 @@ fn draw_tree(
                 let label = format!("Thread attention: {note}");
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
             }
-            // Only a Done row in sight asks for its learning: the hidden pass that only
+            // Only an Idle or Done row in sight asks for its learning: the hidden pass that only
             // collects requests, a row scrolled away and an archived row do not.
             if !archived
                 && ui.is_visible()

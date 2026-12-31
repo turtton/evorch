@@ -2790,6 +2790,25 @@ fn a_learning_stage_follows_the_core_across_changes_and_belongs_to_its_thread() 
     assert!(learning_of(&screen, "t1").is_empty());
 }
 
+// Given: the thread's execution names a learning job in progress and the run has no subagents
+// When: the Agents list is drawn
+// Then: it has no line about the learning, which the sidebar shows, and still says there are
+//       no subagents
+#[test]
+fn the_list_has_no_learning_line_and_still_says_there_are_no_subagents() {
+    let mut screen = rooted();
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        execution_tag(&first),
+        thread_execution_learning("extracting"),
+    );
+    answer(&mut screen, runs_tag(&first), runs_reply(vec![], false));
+    assert_eq!(learning_of(&screen, "t1").len(), 1);
+    screen.get_by_label("No subagents of this run");
+    assert!(screen.query_by_label_contains("Learning").is_none());
+}
+
 /// Saves the frame to `EVORCH_CORE_CLIENT_CAPTURE` with `-{name}` on the stem, when it is set
 /// (for a person to look at the layout).
 pub(crate) fn capture(screen: &mut Harness<'_, Screen>, name: &str) {

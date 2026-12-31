@@ -873,15 +873,6 @@ impl ExecutionFeature {
         if !self.path.is_empty() {
             self.draw_path(ui);
         }
-        if self.path.is_empty() {
-            let learning = self.learning_stages(thread);
-            if learning
-                .iter()
-                .any(|job| job.stage != LearningStage::Failed)
-            {
-                draw_learning(ui, learning);
-            }
-        }
         let read_once = self.loaded_pages > 0;
         if self.runs.is_empty() && (read_once || (!self.runs_stale && self.runs_read.is_none())) {
             ui.label(muted("No subagents of this run"));
@@ -1648,21 +1639,5 @@ pub fn learning_stage_label(stage: LearningStage) -> &'static str {
         LearningStage::Reviewing => "reviewing",
         LearningStage::Done => "done",
         LearningStage::Failed => "failed or interrupted",
-    }
-}
-
-/// One line per learning job above the subagents. A stage only: there is nothing to open or stop.
-/// A job that failed or was interrupted has no line here: the sidebar marks the Done row of the
-/// thread whose root it learned from instead.
-fn draw_learning(ui: &mut egui::Ui, learning: &[LearningStageView]) {
-    for job in learning
-        .iter()
-        .filter(|job| job.stage != LearningStage::Failed)
-    {
-        ui.label(muted(format!(
-            "Learning from {}: {}",
-            job.source_run.as_str(),
-            learning_stage_label(job.stage)
-        )));
     }
 }
