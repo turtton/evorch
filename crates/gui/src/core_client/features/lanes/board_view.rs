@@ -483,17 +483,18 @@ impl Draw<'_> {
         row: &RowView<'_>,
         entries: &LaneEntries,
     ) {
-        // The actions keep the right edge; a long title wraps in the space they leave.
+        // The actions keep the right edge of the badges' line, so that the title has the whole
+        // width below them.
         ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+            status(ui, row.lane);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.actions(ui, row.lane);
                 self.caret(ui, row);
-                ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    status(ui, row.lane);
-                    self.title(ui, row, false);
-                });
             });
+        });
+        ui.scope(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            self.title(ui, row, false);
         });
         ui.horizontal_wrapped(|ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -922,7 +923,11 @@ fn bar(ui: &mut Ui, done: u32, total: u32, width: f32) {
     } else {
         done as f32 / total as f32
     };
-    ui.add(egui::ProgressBar::new(fraction).desired_width(width));
+    ui.add(
+        egui::ProgressBar::new(fraction)
+            .desired_width(width)
+            .desired_height(7.0),
+    );
 }
 
 /// Draws one part of a wide row in at most `width`.

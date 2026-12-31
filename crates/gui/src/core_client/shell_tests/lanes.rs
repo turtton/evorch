@@ -1367,3 +1367,234 @@ fn a_phone_lane_has_no_attention_for_a_question_and_a_stall() {
         );
     }
 }
+
+/// Answers the board's reads with three lanes in different states, for the screenshots.
+fn answer_board(query: &Query) -> QueryReply {
+    let recent = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .saturating_sub(300_000)
+        .to_string();
+    let lane = |id: &str, thread: &str, status: &str, objective: &str| {
+        let mut lane = lane_summary();
+        for (key, value) in [
+            ("lane_id", id),
+            ("thread_id", thread),
+            ("latest_report_status", status),
+            ("objective_preview", objective),
+            (
+                "latest_report_preview",
+                "Redirect tests written; running the suite",
+            ),
+            ("latest_report_seq", "3"),
+            ("last_activity_at", &recent),
+        ] {
+            lane[key] = json!(value);
+        }
+        lane
+    };
+    let working = lane(
+        "lane-4",
+        "thr-4",
+        "working",
+        "Cover the redirect with tests",
+    );
+    match query {
+        Query::Lanes(LanesQuery::ListLanes(list)) if list.detached => {
+            lanes_reply(json!({"type": "lanes", "payload": {"items": [
+                lane("lane-9", "thr-9", "waiting", "Try the cache in another crate")],
+                "snapshot_revision": "1"}}))
+        }
+        Query::Lanes(LanesQuery::ListLanes(_)) => {
+            lanes_reply(json!({"type": "lanes", "payload": {"items": [working,
+                lane("lane-7", "thr-7", "blocked", "Move the session store"),
+                lane("lane-8", "thr-8", "ready", "Write the migration guide")],
+                "snapshot_revision": "1"}}))
+        }
+        Query::Lanes(LanesQuery::ListLeadAttention(_)) => {
+            let group = |lane: &str, items: usize| {
+                let items: Vec<_> = (0..items)
+                    .map(|index| {
+                        json!({"id": format!("{lane}-{index}"), "lane": lane,
+                            "lead_thread": "thr-1", "management_revision": "5", "revision": "1",
+                            "kind": {"type": "wake_suppressed",
+                                "payload": {"guard_revision": "1"}},
+                            "since": "1", "summary": "s", "evidence_refs": [],
+                            "available_actions": []})
+                    })
+                    .collect();
+                json!({"lane": lane, "management_revision": "5", "items": items})
+            };
+            lanes_reply(json!({"type": "lead_attention", "payload": {"groups": [
+                group("lane-4", 0), group("lane-7", 2), group("lane-8", 1)]}}))
+        }
+        Query::Lanes(LanesQuery::GetLane { .. }) => {
+            let refs: Vec<serde_json::Value> =
+                serde_json::from_str(include_str!("../ref_chips/h1_refs.json")).unwrap();
+            let mut detail = held_detail();
+            detail["summary"] = working;
+            detail["latest_report"]["artifact_refs"] = json!(&refs[..2]);
+            detail["latest_report"]["created_at"] = json!(recent);
+            lanes_reply(json!({"type": "lane", "payload": detail}))
+        }
+        Query::Execution(ExecutionQuery::GetConversationPlan(q)) => {
+            let mut progress = plan_progress();
+            progress["node_count"] = json!(5);
+            progress["leaf_count"] = json!(5);
+            progress["leaf_counts"]["completed"] = json!(2);
+            view(
+                json!({"type": "execution", "payload": {"type": "conversation_plan",
+                "payload": {"thread": q.thread, "plan_id": "plan-1", "revision": "1",
+                "progress": progress, "updated_at_unix_ms": null, "lane_leaves": 2}}}),
+            )
+        }
+        Query::Execution(ExecutionQuery::ReadConversationPlanTree(_)) => {
+            let zeros = plan_progress()["weighted_ppm"].clone();
+            let node = |id: &str, status: &str| {
+                json!({"task_id": id, "position": 0, "depth": 0, "title": id, "weight": 1,
+                    "status": status, "child_count": 0, "progress_ppm": zeros})
+            };
+            view(
+                json!({"type": "execution", "payload": {"type": "conversation_plan_tree",
+                "payload": {"plan_id": "plan-1", "revision": "1", "progress": plan_progress(),
+                "nodes": [node("Read the redirect rules", "completed"),
+                    node("Write the tests", "in_progress"),
+                    node("Run the suite", "pending")], "next_cursor": null}}}),
+            )
+        }
+        other => answer_lanes(other, &held_detail()),
+    }
+}
+
+impl Screen {
+    fn serve_board(&mut self) {
+        for _ in 0..12 {
+            for (tag, query) in HELD_LANE_QUERIES.take() {
+                let reply = FeatureReply::Query(Ok(answer_board(&query)));
+                let mut shared = self.shared.lock().unwrap();
+                shared.features.reply(FeatureId::Lanes, tag, reply);
+            }
+            self.settle();
+        }
+    }
+
+    fn save_board(&mut self, dir: &std::path::Path, name: &str) {
+        self.harness.run_steps(3);
+        self.harness
+            .render()
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+    }
+}
+
+// Given: a lead with three lanes, one of them with a report that names a picture
+// When: the board is drawn collapsed, expanded and with the picture in place, at two widths by
+//       the desktop and in one column and in the dock by the Web
+// Then: each is saved into EVORCH_BOARD_CAPTURE
+#[test]
+#[ignore = "screenshots for review; set EVORCH_BOARD_CAPTURE to a directory"]
+fn capture_board() {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("EVORCH_BOARD_CAPTURE").expect("EVORCH_BOARD_CAPTURE"),
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    let board = CoreTab::Feature(FeatureId::Lanes);
+    let patch = |shared: &mut Shared| {
+        for run in [
+            json!({"id": "run-4", "thread": "thr-4", "role": "orchestrator",
+                "phase": "running", "revision": "1"}),
+            json!({"id": "run-4a", "thread": "thr-4", "role": "explorer",
+                "parent_run": "run-4", "phase": "done", "revision": "1"}),
+            json!({"id": "run-4b", "thread": "thr-4", "role": "worker",
+                "parent_run": "run-4", "phase": "running", "revision": "1"}),
+        ] {
+            let id = run["id"].as_str().unwrap().to_owned();
+            shared
+                .cache
+                .runs
+                .insert(id, serde_json::from_value(run).unwrap());
+        }
+        shared
+            .cache
+            .threads
+            .get_mut("thr-4")
+            .expect("thr-4")
+            .plan_progress = Some(workbench_protocol::views::ThreadPlanProgress {
+            completed: 1,
+            total: 3,
+        });
+    };
+    for (width, web) in [
+        (400.0, false),
+        (900.0, false),
+        (400.0, true),
+        (1280.0, true),
+    ] {
+        // Tall enough for an expanded row with its report.
+        let size = egui::vec2(width, 1500.0);
+        let mut screen = if web {
+            super::web_shell::web_screen_from(size, Default::default(), patch)
+        } else {
+            let local = super::super::local::LocalPanes::new(
+                Arc::new(crate::diff::FixtureDiffSource::empty()),
+                None,
+            );
+            screen_from(size, local, patch)
+        };
+        screen.settle();
+        if web {
+            let window = screen.harness.state_mut();
+            let shell = window.web_shell_mut().expect("the Web shell");
+            shell.apply_hash("#/t/thr-1");
+            screen.harness.run_steps(3);
+            let window = screen.harness.state_mut();
+            window
+                .web_shell_mut()
+                .expect("the Web shell")
+                .apply_hash("#/t/thr-1/lanes");
+        } else {
+            screen.harness.state_mut().dock = egui_dock::DockState::new(vec![board]);
+        }
+        screen.serve_board();
+        let renderer = if web { "web" } else { "desktop" };
+        screen.save_board(&dir, &format!("board-collapsed-{renderer}-{width}"));
+        screen
+            .harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::Button,
+                "Cover the redirect with tests",
+            )
+            .click();
+        screen.serve_board();
+        if !web {
+            let refs: Vec<serde_json::Value> =
+                serde_json::from_str(include_str!("../ref_chips/h1_refs.json")).unwrap();
+            let reference =
+                serde_json::from_value(refs[0]["resolution"]["metadata"]["reference"].clone())
+                    .unwrap();
+            let picture = egui::ColorImage::filled([640, 360], egui::Color32::from_gray(128));
+            assert!(screen.shared.lock().unwrap().cache.card_snapshots.ready(
+                &reference,
+                picture,
+                &[]
+            ));
+        }
+        screen.save_board(&dir, &format!("board-expanded-{renderer}-{width}"));
+        if !web {
+            screen.harness.get_by_label("Preview of shot.png").click();
+            screen.serve_board();
+            screen.save_board(&dir, &format!("board-picture-{renderer}-{width}"));
+        }
+    }
+    let local = super::super::local::LocalPanes::new(
+        Arc::new(crate::diff::FixtureDiffSource::empty()),
+        None,
+    );
+    let mut screen = screen_from(egui::vec2(1440.0, 900.0), local, patch);
+    screen.settle();
+    shell::focus(&mut screen.harness.state_mut().dock, board);
+    screen.serve_board();
+    screen.save_board(&dir, "board-window-desktop-1440");
+}
