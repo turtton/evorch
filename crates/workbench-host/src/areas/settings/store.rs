@@ -139,6 +139,8 @@ pub(super) enum SaveError {
     IssueSubmission,
     /// The Discord bindings would change without a verified local human.
     DiscordBinding,
+    /// The `github` section would change without a verified local human.
+    GithubBinding,
     /// The include list would change without a verified local human.
     IncludeList,
     /// The file could not be read or written.
@@ -455,9 +457,10 @@ impl ConfigStore {
         self.strict_check(text)?;
         self.guard_issue_submission(&current_text, text, &effective, verified)?;
         self.guard_discord(&current_text, text, &effective, verified)?;
+        guard_github(&current_text, text, verified)?;
         let discord_before = crate::discord::host::effective_before(&self.dir);
         let discord = Self::discord_proof(&current_text, text, verified);
-        self.write(text, expected, restart, discord)?;
+        self.write(text, expected, restart, discord, verified)?;
         crate::discord::host::owner_saved(&self.dir, discord_before.as_ref(), verified);
         Ok(self.revision_for(text.as_bytes()))
     }
@@ -635,7 +638,7 @@ impl ConfigStore {
                 self.strict_check(text).map_err(|_| changed())?;
                 self.guard_issue_submission(&current, text, save.config(), None)?;
                 self.guard_discord(&current, text, save.config(), None)?;
-                self.write(text, expected, None, None)?;
+                self.write(text, expected, None, None, None)?;
                 Ok(self.revision_for(text.as_bytes()))
             },
         )
@@ -698,6 +701,7 @@ impl ConfigStore {
         if text != current_text {
             self.guard_issue_submission(&current_text, &text, &effective, verified)?;
             self.guard_discord(&current_text, &text, &effective, verified)?;
+            guard_github(&current_text, &text, verified)?;
             let discord_before = crate::discord::host::effective_before(&self.dir);
             let discord = Self::discord_proof(&current_text, &text, verified);
             self.write_guarded(
@@ -705,6 +709,7 @@ impl ConfigStore {
                 expected,
                 restart,
                 discord,
+                verified,
                 Some(&|| unchanged(&text)),
             )?;
             crate::discord::host::owner_saved(&self.dir, discord_before.as_ref(), verified);
@@ -1247,7 +1252,7 @@ impl ConfigStore {
             }
             _ => Ok(()),
         };
-        self.write_guarded(&text, expected, None, None, Some(&unchanged_layers))?;
+        self.write_guarded(&text, expected, None, None, None, Some(&unchanged_layers))?;
         Ok(self.revision_for(text.as_bytes()))
     }
 
@@ -1483,14 +1488,19 @@ impl ConfigStore {
     /// A save that changes the restart targets passes the `restart` proof that allowed it. The
     /// connection may have gone while the save waited for the lock or for the disk, so the
     /// proof is checked again right before the rename, and a lapsed one leaves the file as it is.
+    ///
+    /// `github` is the proof the caller holds, whatever the save changes: whether the `github`
+    /// section changes is judged here, against the bytes the revision was read from, and a
+    /// change without a live proof is refused after every other check.
     fn write(
         &self,
         text: &str,
         expected: &SettingsRevision,
         restart: Option<&crate::issue_submission::VerifiedLocal>,
         discord: Option<&crate::issue_submission::VerifiedLocal>,
+        github: Option<&crate::issue_submission::VerifiedLocal>,
     ) -> Result<(), SaveError> {
-        self.write_guarded(text, expected, restart, discord, None)
+        self.write_guarded(text, expected, restart, discord, github, None)
     }
 
     /// [`Self::write`] with one more check after the revision's, just before the rename.
@@ -1500,6 +1510,7 @@ impl ConfigStore {
         expected: &SettingsRevision,
         restart: Option<&crate::issue_submission::VerifiedLocal>,
         discord: Option<&crate::issue_submission::VerifiedLocal>,
+        github: Option<&crate::issue_submission::VerifiedLocal>,
         precondition: Option<&dyn Fn() -> Result<(), SaveError>>,
     ) -> Result<(), SaveError> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1535,9 +1546,17 @@ impl ConfigStore {
         {
             hook();
         }
-        if &self.revision().map_err(remove)? != expected {
+        let current = self.read().map_err(remove)?;
+        if &self.revision_for(&current) != expected {
             return Err(remove(SaveError::Stale));
         }
+        let github_changed = !github_sections_equal(
+            std::str::from_utf8(&current)
+                .ok()
+                .and_then(raw_github)
+                .as_ref(),
+            raw_github(text).as_ref(),
+        );
         if restart.is_some_and(|proof| !proof.is_live()) {
             return Err(remove(SaveError::RestartTargets));
         }
@@ -1547,8 +1566,13 @@ impl ConfigStore {
         if let Some(precondition) = precondition {
             precondition().map_err(remove)?;
         }
+        // Last, right before the rename: the precondition reads files and may take a while.
+        if github_changed && !github.is_some_and(crate::issue_submission::VerifiedLocal::is_live) {
+            return Err(remove(SaveError::GithubBinding));
+        }
         std::fs::rename(&temporary, &path).map_err(|error| remove(io(error)))?;
         crate::discord::host::observe_saved(&self.dir);
+        crate::github::designation::saved(&self.dir, text);
         // Best effort: the file is replaced already, so a directory that cannot be synced
         // does not fail the save.
         #[cfg(unix)]
@@ -1570,6 +1594,62 @@ fn raw_restart_targets(text: &str) -> Option<Option<toml::Value>> {
         level = found.and_then(toml::Value::as_table);
     }
     Some(found.cloned())
+}
+
+/// The `github` value of a text as it is written: `None` when the text is not TOML,
+/// `Some(None)` when it holds none.
+fn raw_github(text: &str) -> Option<Option<toml::Value>> {
+    let mut table: toml::Table = toml::from_str(text).ok()?;
+    Some(table.remove("github"))
+}
+
+/// Whether two [`raw_github`] results hold the same section. A text that could not be read
+/// counts as a change.
+fn github_sections_equal(
+    current: Option<&Option<toml::Value>>,
+    candidate: Option<&Option<toml::Value>>,
+) -> bool {
+    match (current, candidate) {
+        (Some(None), Some(None)) => true,
+        (Some(Some(current)), Some(Some(candidate))) => same_value(current, candidate),
+        _ => false,
+    }
+}
+
+/// `==`, except that floats compare by their bits: an unchanged `nan` is not a change.
+fn same_value(left: &toml::Value, right: &toml::Value) -> bool {
+    use toml::Value::{Array, Float, Table};
+    match (left, right) {
+        (Table(left), Table(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| {
+                    right.get(key).is_some_and(|other| same_value(value, other))
+                })
+        }
+        (Array(left), Array(right)) => {
+            left.len() == right.len() && left.iter().zip(right).all(|(a, b)| same_value(a, b))
+        }
+        (Float(left), Float(right)) => left.to_bits() == right.to_bits(),
+        _ => left == right,
+    }
+}
+
+/// Only a verified local human may change the `github` section. This refuses early;
+/// [`ConfigStore::write_guarded`] judges again right before the rename.
+fn guard_github(
+    current_text: &str,
+    candidate_text: &str,
+    verified: Option<&crate::issue_submission::VerifiedLocal>,
+) -> Result<(), SaveError> {
+    if verified.is_some_and(crate::issue_submission::VerifiedLocal::is_live)
+        || github_sections_equal(
+            raw_github(current_text).as_ref(),
+            raw_github(candidate_text).as_ref(),
+        )
+    {
+        return Ok(());
+    }
+    Err(SaveError::GithubBinding)
 }
 
 /// A new temporary file next to `path`, named after this process and the next number of
@@ -2434,6 +2514,217 @@ mod tests {
             *store.before_replace.lock().unwrap() = Some(Box::new(move || lease.revoke()));
             let unrelated = "version = 3\n# a comment\n";
             assert!(save_as(&store, typed, unrelated, Some(&proof)).is_ok());
+        }
+    }
+
+    const GITHUB: &str = "version = 3\n[github]\ncomments_per_hour = 2\n[github.bindings.app]\nproject_root = \"/work/app\"\nintake_thread = \"intake-app\"\nrepos = [\"octo/app\"]\n";
+
+    fn github_store(text: &str) -> (tempfile::TempDir, ConfigStore) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE), text).unwrap();
+        let store = store(dir.path());
+        (dir, store)
+    }
+
+    fn assert_untouched(dir: &tempfile::TempDir, store: &ConfigStore, text: &str) {
+        assert_eq!(store.read().unwrap(), text.as_bytes());
+        assert_eq!(files_of(dir.path()), [CONFIG_FILE]);
+    }
+
+    // Given: a file with a `[github]` section
+    // When: every writer is asked to change or remove it without a live verified-local proof
+    // Then: each refuses with the GitHub error and leaves the file; a live proof is accepted
+    #[test]
+    fn github_change_without_live_proof_refused_at_every_write_path() {
+        let changed = GITHUB.replace("comments_per_hour = 2", "comments_per_hour = 3");
+        for next in [changed.as_str(), "version = 3\n"] {
+            let (dir, store) = github_store(GITHUB);
+            let (dead, lease) = local_proof();
+            lease.revoke();
+            let revision = store.revision().unwrap();
+            for proof in [None, Some(&dead)] {
+                for typed in [false, true] {
+                    assert!(matches!(
+                        save_as(&store, typed, next, proof),
+                        Err(SaveError::GithubBinding)
+                    ));
+                }
+            }
+            // The write of an initial routing, which carries no proof.
+            assert!(matches!(
+                store.write(next, &revision, None, None, None),
+                Err(SaveError::GithubBinding)
+            ));
+            // The typed save that the route edit uses.
+            assert!(matches!(
+                store.typed_save(&revision, |_, path| {
+                    std::fs::write(path, next).unwrap();
+                    Ok(())
+                }),
+                Err(SaveError::GithubBinding)
+            ));
+            assert_untouched(&dir, &store, GITHUB);
+            let (proof, _lease) = local_proof();
+            assert!(save_as(&store, false, next, Some(&proof)).is_ok());
+            assert_eq!(store.read().unwrap(), next.as_bytes());
+        }
+    }
+
+    // Given: the edit a Discord editor save makes, which also changes `[github]`
+    // When: the connection is not verified, or goes while the save reads included files
+    // Then: neither change is written
+    #[test]
+    fn a_discord_edit_that_also_changes_github_is_refused() {
+        const BINDING: &str = "[discord.bindings.mine]\nproject_root = \"/work/project\"\nbot_user_id = \"300\"\nintake_thread = \"thread-1\"\ncredential = { type = \"keyring\", service = \"evorch\", account = \"discord\" }\n[discord.bindings.mine.guilds.100.channels.200]\n";
+        let next = format!(
+            "{}{BINDING}",
+            GITHUB.replace("comments_per_hour = 2", "comments_per_hour = 3")
+        );
+        let (dir, store) = github_store(GITHUB);
+        assert!(save_as(&store, true, &next, None).is_err());
+        assert_untouched(&dir, &store, GITHUB);
+
+        let (proof, lease) = local_proof();
+        let revision = store.revision().unwrap();
+        assert!(matches!(
+            store.save_edited_guarded(
+                &revision,
+                Some(&proof),
+                |_, _| Ok(next.clone()),
+                |_| Ok(()),
+                &|_| {
+                    lease.revoke();
+                    Ok(())
+                },
+            ),
+            Err(SaveError::GithubBinding)
+        ));
+        assert_untouched(&dir, &store, GITHUB);
+    }
+
+    #[test]
+    fn github_proof_lapsing_inside_precondition_leaves_file_and_removes_temporary() {
+        let (dir, store) = github_store(GITHUB);
+        let changed = GITHUB.replace("octo/app", "octo/other");
+        let (proof, lease) = local_proof();
+        let revision = store.revision().unwrap();
+        let result = store.write_guarded(
+            &changed,
+            &revision,
+            None,
+            None,
+            Some(&proof),
+            Some(&|| {
+                lease.revoke();
+                Ok(())
+            }),
+        );
+        assert!(matches!(result, Err(SaveError::GithubBinding)));
+        assert_untouched(&dir, &store, GITHUB);
+    }
+
+    #[test]
+    fn unchanged_github_ignores_a_proof_lapsing_inside_precondition() {
+        let (dir, store) = github_store(GITHUB);
+        let unrelated = format!("{GITHUB}[core]\nidle_grace_secs = 5\n");
+        let (proof, lease) = local_proof();
+        let revision = store.revision().unwrap();
+        store
+            .write_guarded(
+                &unrelated,
+                &revision,
+                None,
+                None,
+                Some(&proof),
+                Some(&|| {
+                    lease.revoke();
+                    Ok(())
+                }),
+            )
+            .unwrap();
+        assert_untouched(&dir, &store, &unrelated);
+    }
+
+    #[test]
+    fn github_proof_lapsing_before_rename_leaves_file() {
+        let changed = GITHUB.replace("octo/app", "octo/other");
+        for typed in [false, true] {
+            let (dir, store) = github_store(GITHUB);
+            let (proof, lease) = local_proof();
+            *store.before_replace.lock().unwrap() = Some(Box::new(move || lease.revoke()));
+            assert!(matches!(
+                save_as(&store, typed, &changed, Some(&proof)),
+                Err(SaveError::GithubBinding)
+            ));
+            assert_untouched(&dir, &store, GITHUB);
+        }
+    }
+
+    #[test]
+    fn first_save_creating_github_needs_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        for typed in [false, true] {
+            assert!(matches!(
+                save_as(&store, typed, GITHUB, None),
+                Err(SaveError::GithubBinding)
+            ));
+        }
+        assert!(files_of(dir.path()).is_empty());
+        let (proof, _lease) = local_proof();
+        save_as(&store, false, GITHUB, Some(&proof)).unwrap();
+        assert_untouched(&dir, &store, GITHUB);
+    }
+
+    #[test]
+    fn unrelated_save_with_unchanged_github_needs_no_proof() {
+        for typed in [false, true] {
+            let (dir, store) = github_store(GITHUB);
+            let unrelated = format!("# a comment\n{GITHUB}[core]\nidle_grace_secs = 5\n");
+            save_as(&store, typed, &unrelated, None).unwrap();
+            assert_untouched(&dir, &store, &unrelated);
+        }
+    }
+
+    #[test]
+    fn include_with_github_needs_no_github_proof_and_changes_nothing() {
+        const MAIN: &str = "include = ['extra.toml']\nversion = 3\n";
+        let (dir, store) = github_store(MAIN);
+        let included = dir.path().join("extra.toml");
+        std::fs::write(&included, GITHUB).unwrap();
+        let unrelated = format!("{MAIN}[core]\nidle_grace_secs = 5\n");
+        for typed in [false, true] {
+            save_as(&store, typed, &unrelated, None).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&included).unwrap(), GITHUB);
+        assert_eq!(
+            config::read_github(dir.path()),
+            config::GithubRead::Observed(config::GithubSettings::default())
+        );
+    }
+
+    const GITHUB_NAN: &str = "version = 3\n[github]\ncomments_per_hour = nan\n[github.bindings.app]\nproject_root = \"/work/app\"\nrepos = [\"octo/app\"]\npoll_interval_minutes = 5\nweights = [nan, -nan, 1.5]\n";
+
+    #[test]
+    fn unchanged_github_holding_nan_needs_no_proof() {
+        for typed in [false, true] {
+            let (dir, store) = github_store(GITHUB_NAN);
+            let unrelated = format!("{GITHUB_NAN}[core]\nidle_grace_secs = 5\n");
+            save_as(&store, typed, &unrelated, None).unwrap();
+            assert_untouched(&dir, &store, &unrelated);
+        }
+    }
+
+    #[test]
+    fn github_change_beside_nan_needs_proof() {
+        let changed = GITHUB_NAN.replace("poll_interval_minutes = 5", "poll_interval_minutes = 6");
+        for typed in [false, true] {
+            let (dir, store) = github_store(GITHUB_NAN);
+            assert!(matches!(
+                save_as(&store, typed, &changed, None),
+                Err(SaveError::GithubBinding)
+            ));
+            assert_untouched(&dir, &store, GITHUB_NAN);
         }
     }
 

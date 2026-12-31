@@ -114,6 +114,52 @@ fn generated_schema_covers_all_config_sections() {
     }
 }
 
+fn holds_ref(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(object) => {
+            object.contains_key("$ref") || object.values().any(holds_ref)
+        }
+        serde_json::Value::Array(items) => items.iter().any(holds_ref),
+        _ => false,
+    }
+}
+
+// Given: the generated schema / When: `[github]` is looked up from its root
+// Then: the subtree resolves without any reference, down to a binding's repositories
+#[test]
+fn github_schema_is_inline_and_resolvable_from_root() {
+    let schema: serde_json::Value =
+        serde_json::from_str(&config::json_schema()).expect("valid JSON schema");
+    let github = &schema["properties"]["github"];
+    assert!(github.is_object());
+    assert!(!holds_ref(github), "{github}");
+    assert!(
+        github["properties"]["bindings"]["additionalProperties"]["properties"]["repos"].is_object(),
+        "{github}"
+    );
+
+    let validator = jsonschema::validator_for(&schema).expect("usable schema");
+    let binding = serde_json::json!({ "project_root": "/work/app", "repos": ["octo/app"] });
+    let document = |binding: &serde_json::Value| serde_json::json!({ "github": { "bindings": { "app": binding } } });
+    assert!(validator.is_valid(&document(&binding)));
+    let mut unknown = binding.clone();
+    unknown["surprise"] = serde_json::json!(1);
+    assert!(!validator.is_valid(&document(&unknown)));
+}
+
+// Given: the generated editor catalog / When: its root keys are listed
+// Then: `github` is not offered
+#[test]
+fn editor_catalog_leaves_out_github() {
+    let catalog: serde_json::Value =
+        serde_json::from_str(&config::editor_catalog_json()).expect("catalog is JSON");
+    assert!(
+        !catalog_keys(&catalog, &[])
+            .iter()
+            .any(|key| key == "github")
+    );
+}
+
 /// GUI が同梱する補完カタログのパス。
 fn editor_catalog_path() -> PathBuf {
     PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))

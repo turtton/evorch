@@ -152,6 +152,102 @@
         "clusters": []
       }
     },
+    "github": {
+      "description": "The GitHub intake settings. They are read only from the main config.toml; a `[github]` table\nin an included file or in a project's configuration is ignored.",
+      "type": "object",
+      "properties": {
+        "bindings": {
+          "description": "Bindings by name. A binding with an invalid value or an unknown key is closed.",
+          "type": "object",
+          "additionalProperties": {
+            "description": "One binding: a project's connection to GitHub repositories.",
+            "type": "object",
+            "properties": {
+              "blocked": {
+                "description": "Logins, `name[bot]` or `@me`.",
+                "type": "array",
+                "default": [],
+                "items": {
+                  "type": "string"
+                }
+              },
+              "conversation_thread": {
+                "description": "The evorch conversation that is offered the proposed work.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128,
+                "minLength": 1
+              },
+              "enabled": {
+                "description": "Off until the owner turns it on.",
+                "type": "boolean",
+                "default": false
+              },
+              "ignore": {
+                "description": "Logins, `name[bot]` or `@me`.",
+                "type": "array",
+                "default": [],
+                "items": {
+                  "type": "string"
+                }
+              },
+              "intake_thread": {
+                "description": "The dedicated evorch thread of the intake. It is reserved: it takes no ordinary input.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128,
+                "minLength": 1
+              },
+              "intake_wakes_per_hour": {
+                "type": "integer",
+                "format": "uint8",
+                "default": 6,
+                "maximum": 6,
+                "minimum": 1
+              },
+              "poll_interval_minutes": {
+                "type": "integer",
+                "format": "uint8",
+                "default": 5,
+                "maximum": 60,
+                "minimum": 1
+              },
+              "project_root": {
+                "description": "Absolute path of the registered project's repository root.",
+                "type": "string"
+              },
+              "repos": {
+                "description": "Repositories of github.com as owner/name, compared without case.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "minItems": 1
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "project_root",
+              "repos"
+            ]
+          }
+        },
+        "comments_per_hour": {
+          "description": "Comments of all bindings together, per hour. An invalid value reads as 0.",
+          "type": "integer",
+          "format": "uint8",
+          "default": 5,
+          "maximum": 5,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "include": {
       "description": "Further user files merged after this one, in list order (a later file wins). Only the user config.toml may have it; an included file may not. A relative path is relative to this file's directory; an absolute path and a leading ~/ are accepted. Only the file name may be a pattern (* and ?). Files not listed here, including a config.d directory, are not read.",
       "type": "array",

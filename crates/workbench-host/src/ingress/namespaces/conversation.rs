@@ -152,6 +152,7 @@ impl CommandHost {
                 let review = goal.thread_review.take();
                 crate::ingress::review_permission(review.as_ref(), provenance)?;
                 self.goal_input(&goal)?;
+                self.refuse_reserved(goal.thread.as_str())?;
                 self.reserve_new_thread(
                     &goal.project,
                     &goal.thread,

@@ -244,6 +244,22 @@ impl CommandService {
         }
         let intake = self.intake_config(&thread_id);
         let intake_thread = intake.is_some();
+        // Judged on the one resolution above, never on a second one that could answer otherwise.
+        if !intake_thread
+            && self
+                .sidebar_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .is_some_and(|dir| {
+                    crate::github::designation::is_designated(dir, &self.runtime, &thread_id)
+                })
+        {
+            return vec![HostEvent::chat_rejected(
+                &thread_id,
+                RejectKind::Fenced,
+                crate::github::designation::REFUSAL,
+            )];
+        }
         if let Some((kind, mut authority)) = intake {
             // The intake is the owner's own conversation: typed input or an explicit
             // resume. Nothing else (an automatic continuation, a fork, attached skills)

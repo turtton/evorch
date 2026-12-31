@@ -319,6 +319,105 @@ fn drive_archive(artifact: &ProductArtifact, cold: bool) {
     assert!(footprint.remains().is_empty());
 }
 
+/// A retained wait of a thread reserved for a GitHub intake takes no explicit input, and takes it
+/// again once `[github]` no longer names the thread.
+#[test]
+fn explicit_send_or_continue_to_designated_retained_wait_is_refused_before_publish() {
+    let artifact = ProductArtifact::require();
+    let env = IsolatedEnv::new();
+    let (gate, arrivals) = ResponseGate::new();
+    let provider = MockProvider::scripted(vec![
+        ScriptedResponse::text_stream("before-reservation", "mock-model", ["before-reservation"]),
+        ScriptedResponse::text_stream("after-release", "mock-model", ["after-release"])
+            .with_gate(gate.clone()),
+    ]);
+    let _release = common::ReleaseOnDrop(gate.clone());
+    env.write_product_config(&provider.base_url(), KEY_ENV);
+    let config = env.config_dir().join("config.toml");
+    let undesignated = std::fs::read_to_string(&config).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut product = ProductLaunch::new(&artifact, &env).start().unwrap();
+    let ready = product.wait_ready_event().unwrap();
+    let (run, clients) = rt.block_on(async {
+        let client =
+            common::connect(&ready.socket, "reserved-desktop", LocalSurface::Desktop).await;
+        let mut events = events(&client).await;
+        let run = client
+            .command(common::chat("original", "Remember this conversation."))
+            .await
+            .unwrap()
+            .run_id
+            .unwrap();
+        common::until_waiting(&client, &mut events, run.as_str()).await;
+        archive(&client, true).await;
+        let transition = restart(true, &ready.socket, "reserved-restart").await;
+        (run, (client, transition, events))
+    });
+    let (product, successor) = clients.1.successor(&rt, &artifact, &env, product);
+    drop(clients);
+    verify_retained(true, &env, 1, &product.process.stderr());
+    let client = rt.block_on(async {
+        let client = common::connect(
+            &successor.socket,
+            "reserved-successor",
+            LocalSurface::Desktop,
+        )
+        .await;
+        archive(&client, false).await;
+        std::fs::write(
+            &config,
+            format!(
+                "{undesignated}\n[github.bindings.main]\nintake_thread = \"restart-thread\"\n\
+                 project_root = \"/reserved\"\nrepos = [\"owner/name\"]\n"
+            ),
+        )
+        .unwrap();
+        for command in [
+            common::chat("refused-reserved-send", "Do not deliver this."),
+            Command::Conversation(ConversationCommand::ContinueChat(ContinueChat {
+                project: ProjectId::new("p").unwrap(),
+                thread: ThreadId::new("restart-thread").unwrap(),
+                composer_role: Default::default(),
+                model_preference: None,
+            })),
+        ] {
+            let refused = client.command(command).await.unwrap_err();
+            assert!(
+                refused.to_string().contains("reserved for a GitHub intake"),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(provider.chat_requests().len(), 1);
+        let adopted: i64 = rusqlite::Connection::open(env.config_dir().join("evorch-events.db"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM host_chat_submissions WHERE submission_id = ?1",
+                ["refused-reserved-send"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(adopted, 0);
+        std::fs::write(&config, &undesignated).unwrap();
+        let reply = client
+            .command(common::chat("released", "Continue this same conversation."))
+            .await
+            .unwrap();
+        assert_eq!(reply.run_id.as_ref(), Some(&run), "{reply:?}");
+        common::finish_turn(&client, run.as_str(), &gate, &arrivals).await;
+        client
+    });
+    drop(client);
+    let (report, _) = product.stop_on_exit_event();
+    assert!(report.success(), "{:?}\n{}", report.status, report.stderr);
+    let requests = provider.chat_requests();
+    assert_eq!(requests.len(), 2);
+    assert_append_only(CacheProtocol::OpenAi, &requests[0].body, &requests[1].body).unwrap();
+}
+
 pub enum RetainedStop {
     Explicit,
     ColdCarry,

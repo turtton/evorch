@@ -8,6 +8,7 @@ mod answers;
 mod compaction;
 mod conversation;
 mod durable_receipts;
+mod github_designation;
 mod input_draft;
 mod invocation;
 mod list_skills;

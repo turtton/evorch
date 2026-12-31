@@ -8,6 +8,7 @@ mod chain_migration_precedence;
 mod discord;
 mod eval_overlay;
 mod explicit_include;
+mod github;
 mod github_intake_production;
 mod intake_category;
 mod issue_submission;

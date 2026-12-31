@@ -936,6 +936,8 @@ fn upgrade_v2_document(doc: &mut DocumentMut) -> Result<(), ConfigError> {
         .map_err(|error| ConfigError::Migration(format!("failed to parse config: {error}")))?;
     // A loader instruction, not part of the configuration being migrated.
     table.remove(crate::include::KEY);
+    // Read by `read_github` alone; the document keeps it.
+    table.remove(crate::types::github::KEY);
     let original = toml::Value::Table(table);
     let migrated = crate::migrate::run(original.clone())?;
     let config: Config = migrated.clone().try_into().map_err(|error| {
@@ -1348,6 +1350,7 @@ pub(crate) fn check_file_structure(text: &str) -> Result<(), ConfigError> {
     // file it names is opened.
     let mut value = toml::Value::Table(table);
     crate::include::take_directive(&mut value)?;
+    crate::types::github::take_key(&mut value);
     let checked = crate::migrate::run(value)?;
     crate::strict::validate_strict(&checked)?;
     let config: Config = checked.try_into().map_err(|error| {

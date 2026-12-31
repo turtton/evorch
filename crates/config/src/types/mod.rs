@@ -12,6 +12,7 @@ pub mod discord_file;
 pub mod edit_tool;
 pub mod eval;
 pub mod federation;
+pub mod github;
 pub mod idle_compaction;
 pub mod issue_submission;
 pub mod misc;
@@ -67,6 +68,7 @@ pub use eval::{EvalBudgetConfig, EvalConfig};
 pub use federation::{
     FederationCluster, FederationClusterKind, FederationConfig, FederationProject,
 };
+pub use github::{ClosedGithubBinding, GithubBinding, GithubClosedReason, GithubSettings};
 pub use idle_compaction::{
     IDLE_DELAY_MAX_MINUTES, IDLE_DELAY_MIN_MINUTES, IDLE_LATE_TOLERANCE_SECS,
     IDLE_THRESHOLD_PERCENT_DEFAULT, IDLE_THRESHOLD_PERCENT_MAX, IDLE_THRESHOLD_PERCENT_MIN,

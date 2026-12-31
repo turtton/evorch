@@ -250,6 +250,8 @@ impl CommandHost {
                 }),
             )
         } else {
+            // Starting a root does not pass `send_chat`.
+            self.refuse_reserved(thread.as_str())?;
             if start.thread.is_none()
                 && let Some(project) = self.project_for_root(&root)
             {

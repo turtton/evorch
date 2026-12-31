@@ -360,6 +360,10 @@ impl From<SaveError> for Failure {
                 code: ErrorCode::PermissionDenied,
                 message: "Discord integration settings require a verified local human".into(),
             },
+            SaveError::GithubBinding => Self {
+                code: ErrorCode::PermissionDenied,
+                message: "GitHub integration settings require a verified local human".into(),
+            },
             SaveError::IncludeList => Self {
                 code: ErrorCode::PermissionDenied,
                 message: "Changing the include list of config.toml requires a verified local human"
@@ -1538,6 +1542,27 @@ impl Inner {
             self.publish(SettingsEvent::SettingsOperationCompleted { operation: view });
         }
     }
+}
+
+/// Saves `text` as the configuration file of `dir` through the settings writer, as a verified
+/// local human.
+#[cfg(test)]
+pub(crate) fn save_as_owner_for_test(dir: &std::path::Path, text: &str) {
+    use workbench_protocol::{
+        envelope::{Provenance, Surface},
+        ids::ClientId,
+    };
+    let (authority, _lease) = workbench_authority::test_support::local();
+    let person = Provenance::human(Surface::Desktop, ClientId::new("owner").unwrap());
+    let proof = crate::issue_submission::verified_local(&workbench_authority::IngressContext::new(
+        person, authority,
+    ))
+    .expect("a local proof");
+    let store = ConfigStore::new(dir.to_path_buf(), Arc::new(config::Config::default()));
+    let revision = store.revision().expect("revision");
+    store
+        .save_document(&revision, text, Some(&proof))
+        .expect("save");
 }
 
 #[cfg(test)]
