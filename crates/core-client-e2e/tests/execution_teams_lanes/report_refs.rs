@@ -1539,6 +1539,34 @@ async fn a_lanes_page_gets_its_picture_on_the_lead_board_from_the_real_helper() 
         }
     }
 
+    // Screenshots for review of the page open in its row, where asked for.
+    if let Some(dir) = std::env::var_os("EVORCH_BOARD_CAPTURE") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if !desktop.shows("Close page.html") {
+            desktop
+                .press(|d| {
+                    d.harness
+                        .get_by_role_and_label(egui::accesskit::Role::Image, "Preview of page.html")
+                        .rect()
+                        .center()
+                })
+                .await;
+        }
+        gui::theme::style::install(&desktop.harness.ctx);
+        for width in [900.0_f32, 1440.0] {
+            desktop.harness.set_size(egui::vec2(width, 1200.0));
+            desktop.drawn(|d| d.shows("Close page.html")).await;
+            desktop.harness.run_steps(3);
+            desktop
+                .harness
+                .render()
+                .unwrap()
+                .save(dir.join(format!("board-page-in-place-{width}.png")))
+                .unwrap();
+        }
+    }
+
     let ending = refs
         .world
         .shared
