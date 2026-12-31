@@ -135,10 +135,13 @@ fn start_recovery<'a>(
                 if inputs.runtime.has_planned_restart_handoff() {
                     return Err("planned proof in cold bootstrap".into());
                 }
+                // The learning cleanup requires the old graphs to be quarantined. A
+                // product cold start does that in `clean_cold::classify`, so its
+                // cleanup runs after the classification.
                 if cold_instance.is_none() {
                     inputs.runtime.quarantine_cold_restarts()?;
+                    inputs.runtime.quarantine_cold_learning_from_proc()?;
                 }
-                inputs.runtime.quarantine_cold_learning_from_proc()?;
             }
             workbench_host::bootstrap::core_startup::CoreBootMode::PlannedHandoff => {
                 if cold_instance.is_some() || !inputs.runtime.has_planned_restart_handoff() {
@@ -198,6 +201,10 @@ fn start_recovery<'a>(
                 };
                 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                 if product_cold {
+                    if let Err(error) = first_pass(product_cold, || inputs.runtime.quarantine_cold_learning_from_proc()) {
+                        let _ = ready.send(Err(format!("cold learning cleanup: {error}")));
+                        return Ok(());
+                    }
                     // The one rebuild of a product cold start: the seal is adopted
                     // and every classify write is acknowledged, no attempt has run.
                     if let Err(error) = first_pass(product_cold, || inputs.runtime.rebuild_graph_observation()) {
