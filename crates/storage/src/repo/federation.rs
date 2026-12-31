@@ -239,7 +239,17 @@ fn journal_event(
     body["kind"] = json!(kind);
     body["lane_id"] = json!(remote_lane_id);
     body["local_lane_id"] = json!(relation.local_lane_id);
-    let body_json = fit(&mut body);
+    // The lead's side cuts the tail of a longer body when it presents it, which could drop the
+    // count of withdrawn instructions: a body that reports one is made to fit that limit here.
+    let limit = if body["withdrawn_instructions"]
+        .as_u64()
+        .is_some_and(|count| count > 0)
+    {
+        crate::federation_link::PRESENTED_BODY_MAX_BYTES
+    } else {
+        JOURNAL_BODY_MAX_BYTES
+    };
+    let body_json = fit(&mut body, limit);
     crate::entity::SecretGuard::from_env().check_text("federation_journal", "body", &body_json)?;
     let seq = head_seq(conn, &peer)? + 1;
     conn.execute(
@@ -273,12 +283,12 @@ fn journal_event(
 }
 
 /// Serialize a body, cutting its longest strings until it fits a row. A cut body says so.
-fn fit(body: &mut Value) -> String {
+fn fit(body: &mut Value, limit: usize) -> String {
     let mut text = body.to_string();
     let mut rounds = 0;
-    while text.len() > JOURNAL_BODY_MAX_BYTES && rounds < 64 {
+    while text.len() > limit && rounds < 64 {
         body["truncated"] = json!(true);
-        let excess = text.len() - JOURNAL_BODY_MAX_BYTES;
+        let excess = text.len() - limit;
         if !shorten_longest(body, excess + 256) {
             break;
         }
@@ -460,6 +470,7 @@ fn notice_body(
                 "artifact_revision",
                 "closed_revision",
                 "at_ns",
+                "withdrawn_instructions",
             ] {
                 body[key] = close.get(key).cloned().unwrap_or(Value::Null);
             }
@@ -1007,6 +1018,7 @@ pub fn close_lane(
                 "close_id": result.close_id,
                 "ready_seq": result.ready_seq,
                 "closed_revision": result.closed_revision,
+                "withdrawn_instructions": result.withdrawn_instructions,
             });
             Ok((
                 body,

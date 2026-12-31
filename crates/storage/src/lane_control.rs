@@ -60,6 +60,15 @@ pub struct CloseLane {
     pub verification_id: Option<VerificationId>,
     pub at_ns: i64,
 }
+/// What a stored close record says about the undelivered instructions it withdrew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseWithdrawal {
+    /// Recorded before withdrawals were counted, or by a maintenance close.
+    NotCounted,
+    Count(u64),
+    /// The record is missing or cannot be decoded.
+    Unreadable,
+}
 /// The revisions a close compares, as they are now. Returned so a closer whose
 /// observation went stale can look again; it is not an authority to close.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

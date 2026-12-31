@@ -296,6 +296,10 @@ pub struct LaneCloseResult {
     #[serde(default)]
     pub at_ns: i64,
     pub outcome: LaneCloseOutcome,
+    /// How many undelivered instructions this close withdrew. Absent on a close recorded before
+    /// it was counted and on a maintenance close, which withdraws nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn_instructions: Option<u64>,
 }
 /// Why a Ready is still waiting for the lead's decision. Informative only: none of
 /// these blocks a close, and none of them is a stall of the work.

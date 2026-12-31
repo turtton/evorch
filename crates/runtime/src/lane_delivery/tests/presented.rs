@@ -42,10 +42,10 @@ impl LaneDeliveryHost for Threads {
 }
 
 /// Takes the delivery host away, so that nothing is delivered until a test drives it.
-fn unbind(f: &Fixture) -> Option<Arc<dyn LaneDeliveryHost>> {
+pub(super) fn unbind(f: &Fixture) -> Option<Arc<dyn LaneDeliveryHost>> {
     f.runtime.shared.lanes.delivery.host.lock().unwrap().take()
 }
-fn bind(f: &Fixture, host: Option<Arc<dyn LaneDeliveryHost>>) {
+pub(super) fn bind(f: &Fixture, host: Option<Arc<dyn LaneDeliveryHost>>) {
     *f.runtime.shared.lanes.delivery.host.lock().unwrap() = host;
 }
 
@@ -66,7 +66,7 @@ fn rows(events: &mut EventReceiver, run: RunId) -> Vec<(PresentedInput, String)>
 }
 
 /// The newest batch of the newest model request that holds one.
-fn batch(f: &Fixture) -> String {
+pub(super) fn batch(f: &Fixture) -> String {
     let requests = f.model.requests.lock().unwrap();
     requests
         .iter()
@@ -87,7 +87,7 @@ fn batch(f: &Fixture) -> String {
 }
 
 /// Drives `thread` and returns once `root` has taken the batch and waits again.
-async fn deliver(f: &mut Fixture, thread: &str, root: RunId, count: usize) {
+pub(super) async fn deliver(f: &mut Fixture, thread: &str, root: RunId, count: usize) {
     let _ = f.events.drain_pending_snapshot();
     assert_eq!(
         f.runtime.drive_lane_deliveries(thread).await.unwrap(),
@@ -98,7 +98,7 @@ async fn deliver(f: &mut Fixture, thread: &str, root: RunId, count: usize) {
     f.phase(root, AgentRunPhase::Waiting).await;
 }
 
-fn inbox(f: &Fixture, thread: &str) -> Vec<LaneNotification> {
+pub(super) fn inbox(f: &Fixture, thread: &str) -> Vec<LaneNotification> {
     f.storage
         .handle()
         .lane_inbox(thread.into(), String::new())
@@ -117,7 +117,7 @@ fn row(notice: &LaneNotification, topic: &str, summary: &str) -> PresentedInput 
     }
 }
 
-fn instruct(
+pub(super) fn instruct(
     f: &Fixture,
     lead: RunId,
     lane: &crate::lanes::LaneOpened,

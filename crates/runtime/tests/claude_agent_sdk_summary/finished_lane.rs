@@ -1376,15 +1376,66 @@ async fn judged_again_at_the_receipt(change: impl FnOnce(&Lane), reason: &str) -
 }
 
 // Given: a woken lane root paused before the receipt
-// When: a person closes the lane
-// Then: the receipt judges the input again and receives nothing; the close stands to the end
+// When: a person closes the lane, which withdraws the input, and the user then presses Continue
+// Then: nothing is received or sent for it, the next drive has nothing to deliver, Continue
+//       sends only its own input, and a later brief revision arrives on the turn after the boundary
 #[tokio::test(flavor = "multi_thread")]
 async fn a_close_before_the_receipt_is_judged_again_and_receives_nothing() {
-    let lane = judged_again_at_the_receipt(Lane::close_by_person, LANE_CLOSED).await;
-    assert!(
-        lane.listed().closed,
-        "an instruction does not reopen the lane"
+    let lane = finished_lane().await;
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    lane.gate.arm(FinishedLaneBoundary::FinishedLaneRestored);
+    let drive = lane.spawn_drive();
+    lane.gate
+        .reached(FinishedLaneBoundary::FinishedLaneRestored)
+        .await;
+    lane.close_by_person();
+    assert_eq!(lane.withdrawn_by_current_close(), Some(1));
+    let mut events = lane.rig.bus.subscribe();
+    lane.gate
+        .release(FinishedLaneBoundary::FinishedLaneRestored);
+    error_reason(&mut events, lane.root).await;
+    assert_eq!(
+        drive.await.unwrap(),
+        LaneDeliveryOutcome::Nacked(LaneDeliveryNack::BindingConflict)
     );
+    sdk::wait_retired().await;
+    lane.assert_report(NOT_RECEIVED);
+    lane.assert_nothing_continued(&start, &id);
+    let reserved = lane.pending();
+    assert_eq!(reserved.input.prompt_id, format!("lane-notification:{id}"));
+    assert_eq!(reserved.input.text_digest, "");
+    assert_eq!(
+        lane.delivery(1),
+        Some(runtime::lane_instructions::LaneInstructionDelivery::Withdrawn)
+    );
+
+    lane.advance();
+    let report_seq = lane.latest_report().map(|report| report.report_seq);
+    assert_eq!(lane.drive().await, LaneDeliveryOutcome::Empty);
+    assert_eq!(
+        lane.latest_report().map(|report| report.report_seq),
+        report_seq
+    );
+    lane.assert_nothing_continued(&start, &id);
+
+    let mut events = lane.rig.bus.subscribe();
+    press_continue_on(&lane.rig.runtime, lane.root);
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    lane.instruct(
+        "r1",
+        LaneInstructionAction::ReviseBrief {
+            brief: brief(format!("{LANE_TOKEN} REVISION-AFTER-CLOSE")),
+        },
+    );
+    let texts = lane.continued_then_delivered(&start, false, 1).await;
+    assert_eq!(occurrences(&texts, CONTINUE_TEXT), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 0, "{texts:?}");
+    let wire = lane.latest_wire();
+    assert_eq!(wire.matches("REVISION-AFTER-CLOSE").count(), 1, "{wire}");
+    assert_eq!(wire.matches("SUPPLEMENT-ONE").count(), 0, "{wire}");
+    assert_eq!(lane.receipts(&id), 0);
+    assert!(!lane.listed().closed, "a changed brief lifts the close");
 }
 
 // Given: a woken lane root paused before the receipt
@@ -1438,13 +1489,53 @@ async fn a_stale_queued_instruction_refuses_the_wake_until_continue_delivers_in_
 
 // Given: a finished lane root whose lane a person closed, and then an instruction of its lead
 // When: the delivery is driven, and the user then presses Continue
-// Then: the wake is refused as closed; after Continue the instruction arrives once and the close
-//       still stands
+// Then: the instruction is withdrawn at acceptance, so nothing wakes the root; Continue sends
+//       only its own input, the instruction never arrives and the close still stands
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_lane_root_is_not_woken_by_its_lead_until_continue() {
     let lane = finished_lane().await;
     lane.close_by_person();
-    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let id = lane.supplement_withdrawn_at_acceptance("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    let report_seq = lane.latest_report().map(|report| report.report_seq);
+    assert_eq!(lane.drive().await, LaneDeliveryOutcome::Empty);
+    assert_eq!(
+        lane.latest_report().map(|report| report.report_seq),
+        report_seq
+    );
+    lane.assert_nothing_continued(&start, &id);
+
+    let mut events = lane.rig.bus.subscribe();
+    press_continue_on(&lane.rig.runtime, lane.root);
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    // Before the turn after the boundary: that one is a message of the user, which reopens
+    // the lane like any user input.
+    assert!(lane.listed().closed, "Continue leaves the close standing");
+    let texts = lane.assert_continued(&start, false).await;
+    assert_eq!(occurrences(&texts, CONTINUE_TEXT), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 0, "{texts:?}");
+    assert_eq!(lane.latest_wire().matches("SUPPLEMENT-ONE").count(), 0);
+    assert_eq!(lane.receipts(&id), 0);
+}
+
+// Given: an instruction left pending on a closed lane, as a close made before closes withdrew
+//        instructions would leave it
+// When: the delivery is driven, and the user then presses Continue
+// Then: the wake is refused as closed; after Continue the instruction arrives once and the close
+//       still stands
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_lane_root_with_a_pre_update_pending_instruction_is_not_woken_until_continue() {
+    let lane = finished_lane().await;
+    lane.close_by_person();
+    let id = lane.supplement_withdrawn_at_acceptance("s1", "SUPPLEMENT-ONE keep going");
+    let restored = rusqlite::Connection::open(lane.rig.dir.path().join("sdk-e2e.db"))
+        .unwrap()
+        .execute(
+            "UPDATE lane_notifications SET state='pending' WHERE notification_id=?1",
+            [&id],
+        )
+        .unwrap();
+    assert_eq!(restored, 1);
     let start = lane.start();
 
     lane.drive_refused(&start, &id).await;
@@ -1676,6 +1767,48 @@ impl Lane {
             )
             .unwrap();
         assert!(self.listed().closed);
+    }
+
+    fn withdrawn_by_current_close(&self) -> Option<u64> {
+        self.store()
+            .current_lane_close(self.lane_id.clone())
+            .unwrap()
+            .expect("a close stands")
+            .withdrawn_instructions
+    }
+
+    fn delivery(&self, seq: u64) -> Option<runtime::lane_instructions::LaneInstructionDelivery> {
+        self.store()
+            .lane_instruction_delivery(&self.lane_id, seq)
+            .unwrap()
+    }
+
+    /// The lead's `lane_send` to a closed lane. The notice never enters the pending inbox, so
+    /// its ID comes from the accepted operation.
+    fn supplement_withdrawn_at_acceptance(&self, operation: &str, message: &str) -> String {
+        let lane = self.record();
+        let outcome = self
+            .rig
+            .runtime
+            .send_lane_instruction(
+                self.lead,
+                LaneInstructionRequest {
+                    operation_id: operation.into(),
+                    lane_id: self.lane_id.clone(),
+                    expected_management_revision: lane.management_revision,
+                    expected_brief_revision: lane.brief_revision,
+                    action: LaneInstructionAction::Supplement {
+                        message: message.into(),
+                    },
+                },
+            )
+            .unwrap();
+        assert!(outcome.operation.withdrawn_by_close.is_some());
+        assert_eq!(
+            outcome.delivery,
+            Some(runtime::lane_instructions::LaneInstructionDelivery::Withdrawn)
+        );
+        outcome.operation.notification_id.expect("a stored notice")
     }
 
     fn detach_by_person(&self) {

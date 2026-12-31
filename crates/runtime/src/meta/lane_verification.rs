@@ -114,27 +114,35 @@ pub(super) fn close(state: &LoopState, runtime: &AgentRuntime, input: Value) -> 
             verification_id,
         },
     ) {
-        Ok(result) => serialize(&json!({
-            "lane_id": result.lane_id,
-            "close_id": result.close_id,
-            "kind": result.kind,
-            "outcome": result.outcome,
-            "ready_seq": result.ready_seq,
-            "closed_revision": result.closed_revision,
-            "management_revision": result.management_revision,
-            "brief_revision": result.brief_revision,
-            "artifact_revision": result.artifact_revision,
-            "review": result.review.as_ref().map(|r| json!({
-                "verification_ref": r.verification_id.to_string(),
-                "state": r.state,
-                "verdict": r.verdict,
-                "targets_this_ready": r.targets_this_ready,
-                "caveats": r.caveats.len(),
-                "artifact_rechecked_at_close": r.artifact_rechecked_at_close,
-            })),
-        })),
+        Ok(result) => serialize(&close_body(&result)),
         Err(e) => failure(e),
     }
+}
+fn close_body(result: &event_bus::lane::LaneCloseResult) -> Value {
+    let mut body = json!({
+        "lane_id": result.lane_id,
+        "close_id": result.close_id,
+        "kind": result.kind,
+        "outcome": result.outcome,
+        "ready_seq": result.ready_seq,
+        "closed_revision": result.closed_revision,
+        "management_revision": result.management_revision,
+        "brief_revision": result.brief_revision,
+        "artifact_revision": result.artifact_revision,
+        "review": result.review.as_ref().map(|r| json!({
+            "verification_ref": r.verification_id.to_string(),
+            "state": r.state,
+            "verdict": r.verdict,
+            "targets_this_ready": r.targets_this_ready,
+            "caveats": r.caveats.len(),
+            "artifact_rechecked_at_close": r.artifact_rechecked_at_close,
+        })),
+        "withdrawn_instructions": result.withdrawn_instructions,
+    });
+    if result.withdrawn_instructions.is_some_and(|count| count > 0) {
+        body["note"] = crate::lane_delivery::WITHDRAWN_BY_CLOSE_NOTE.into();
+    }
+    body
 }
 /// `body` for the terminal text, with decoded keys and strings protected. A body
 /// with nothing to protect is kept byte for byte.

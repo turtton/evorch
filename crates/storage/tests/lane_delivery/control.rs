@@ -25,6 +25,8 @@ mod typed_refs;
 mod unreadable_report;
 #[path = "waiting_report.rs"]
 mod waiting_report;
+#[path = "withdrawal.rs"]
+mod withdrawal;
 use storage::lane_control::*;
 fn rejected<T: std::fmt::Debug>(r: Result<T, StorageError>, reason: LaneOperationError) {
     assert!(

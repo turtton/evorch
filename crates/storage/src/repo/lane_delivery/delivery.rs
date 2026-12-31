@@ -545,9 +545,16 @@ impl OutboxNotice for LaneNotification {
         conn: &Connection,
         destination: &str,
     ) -> Result<usize, StorageError> {
+        let close_withdrawal = match self.kind {
+            LaneNotificationKind::Closed { .. } => {
+                crate::lane_delivery::LANE_CLOSE_WITHDRAWAL_RESERVE_BYTES
+            }
+            _ => 0,
+        };
         Ok(
             super::user_answers::presentation_reservation(conn, destination, self)?
-                + super::question_groups::presentation_reservation(conn, destination, self)?,
+                + super::question_groups::presentation_reservation(conn, destination, self)?
+                + close_withdrawal,
         )
     }
     fn provenance(&self) -> crate::HostInputProvenance {

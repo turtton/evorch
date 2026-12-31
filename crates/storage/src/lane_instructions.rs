@@ -52,6 +52,10 @@ pub struct LaneInstructionResult {
     pub brief_revision: u64,
     pub changed: bool,
     pub replayed: bool,
+    /// The close that stood on the lane when this instruction was accepted. The instruction
+    /// was stored and withdrawn in the same transaction, so the lane never receives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn_by_close: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

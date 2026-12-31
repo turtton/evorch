@@ -595,6 +595,14 @@ pub(crate) fn close_lane_in(
             r.ready_seq
         ))?
     );
+    // Only an explicit close ends the lane for good. A maintenance close leaves its
+    // instructions queued and records no count.
+    let withdrawn_instructions = match archive {
+        CloseArchive::Explicit => Some(crate::repo::lane_instructions::withdraw_undelivered(
+            tx, &l.lane_id,
+        )?),
+        CloseArchive::Maintenance => None,
+    };
     let result = LaneCloseResult {
         lane_id: l.lane_id.clone(),
         close_id,
@@ -615,6 +623,7 @@ pub(crate) fn close_lane_in(
         closed_by: Some(closed_by),
         at_ns: r.at_ns,
         outcome: LaneCloseOutcome::Closed,
+        withdrawn_instructions,
     };
     tx.execute(
         "INSERT INTO lane_closes(close_id,lane_id,verification_id,kind,payload) VALUES (?1,?2,?3,?4,?5)",
@@ -678,6 +687,39 @@ pub(crate) fn close_lane_in(
     )?;
     Ok(result)
 }
+/// How many instructions the named close withdrew, as its record says. A record that cannot
+/// answer is [`CloseWithdrawal::Unreadable`] rather than an error, so that the notice naming it
+/// is still delivered. Only a failure of the database itself is an error.
+pub(crate) fn close_withdrawal(
+    conn: &Connection,
+    close_id: &str,
+) -> Result<CloseWithdrawal, StorageError> {
+    let read = conn
+        .query_row(
+            "SELECT payload FROM lane_closes WHERE close_id=?1",
+            [close_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(StorageError::from);
+    let payload = match read {
+        Ok(payload) => payload,
+        Err(e) if e.is_data_decode_error() => None,
+        Err(e) => return Err(e),
+    };
+    // Read as a JSON value: SQLite's json_extract would turn `true` into 1.
+    let record = payload.and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok());
+    let Some(serde_json::Value::Object(record)) = record else {
+        return Ok(CloseWithdrawal::Unreadable);
+    };
+    Ok(match record.get("withdrawn_instructions") {
+        None | Some(serde_json::Value::Null) => CloseWithdrawal::NotCounted,
+        Some(count) => count
+            .as_u64()
+            .map_or(CloseWithdrawal::Unreadable, CloseWithdrawal::Count),
+    })
+}
+
 /// Questions raised by the lane's own runs (its root and every run under it) that nobody has
 /// answered and nobody cancelled. Unlike the attention list this does not wait for a question to be forwarded to
 /// the lead: a person ending the lane needs to know about every one of them. A question whose

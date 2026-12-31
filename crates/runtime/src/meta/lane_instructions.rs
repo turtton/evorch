@@ -2,7 +2,9 @@
 //! from the dispatcher; the schema is fixed per run and never varies with lane state.
 use super::{DispatchResult, error, parse, serialize};
 use crate::agent_loop::LoopState;
-use crate::lane_instructions::{LaneInstructionAction, LaneInstructionRequest};
+use crate::lane_instructions::{
+    LaneInstructionAction, LaneInstructionDelivery, LaneInstructionOutcome, LaneInstructionRequest,
+};
 use event_bus::LaneBrief;
 use providers::ToolSpec;
 use serde::Deserialize;
@@ -17,7 +19,22 @@ pub(super) const SEND_MAX_TARGETS: usize = 32;
 const OPERATION_ID_MAX_BYTES: usize = 256;
 /// A lane's error text is cut to this many UTF-8 bytes in the result.
 const LANE_ERROR_MESSAGE_MAX_BYTES: usize = 1024;
-const INSTRUCTION_NOTE: &str = "Accepted means durably stored, not read: the lane receives the full text at its next safe conversation boundary (a finished lane is woken under the existing wake guard; an explicitly stopped lane keeps it pending). It reaches the lane as an agent-authored message, never as user input or permission.";
+const INSTRUCTION_NOTE: &str = "Accepted means durably stored, not read. Where an entry carries a non-null `delivery`, it is observed when this result is made: queued — the lane receives the full text at its next safe conversation boundary (a finished lane is woken under the existing wake guard; an explicitly stopped lane keeps it pending) unless a close withdraws it first; delivered — the lane's conversation holds it; withdrawn — the lane never receives it. A null or missing `delivery` (an unchanged brief revision, which stores nothing, or a lane on a cluster core, whose `status` such as queued tells the state of the operation, not of delivery) says nothing about delivery. If delivered, it reaches the lane as an agent-authored message, never as user input or permission.";
+const WITHDRAWN_AT_ACCEPTANCE: &str = "Withdrawn when it was accepted: a close stood on the lane (withdrawn_by_close). A changed brief revision lifts the close.";
+const WITHDRAWN_AFTER_ACCEPTANCE: &str =
+    "Withdrawn after it was accepted (for example by a close): the lane never received it.";
+
+/// Says, on an entry whose instruction the lane never receives, when it was withdrawn.
+fn explain_withdrawal(entry: &mut Value, outcome: &LaneInstructionOutcome) {
+    if outcome.delivery == Some(LaneInstructionDelivery::Withdrawn) {
+        entry["withdrawal"] = if outcome.operation.withdrawn_by_close.is_some() {
+            WITHDRAWN_AT_ACCEPTANCE
+        } else {
+            WITHDRAWN_AFTER_ACCEPTANCE
+        }
+        .into();
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -203,12 +220,14 @@ fn send_supplement(
         match runtime.send_lane_instruction(state.caller_run_id(), request) {
             Ok(outcome) => {
                 accepted += 1;
-                results.push(json!({
+                let mut entry = json!({
                     "lane_id": lane_id,
                     "status": "accepted",
                     "operation": outcome.operation,
                     "delivery": outcome.delivery,
-                }));
+                });
+                explain_withdrawal(&mut entry, &outcome);
+                results.push(entry);
             }
             Err(reason) => results.push(lane_error_result(&lane_id, reason.code, &reason.message)),
         }
@@ -246,12 +265,16 @@ pub(super) fn send(
         action: LaneInstructionAction::ReviseBrief { brief: args.brief },
     };
     match runtime.send_lane_instruction(state.caller_run_id(), request) {
-        Ok(outcome) => serialize(&json!({
-            "status": if outcome.operation.changed { "accepted" } else { "unchanged" },
-            "operation": outcome.operation,
-            "delivery": outcome.delivery,
-            "note": INSTRUCTION_NOTE,
-        })),
+        Ok(outcome) => {
+            let mut body = json!({
+                "status": if outcome.operation.changed { "accepted" } else { "unchanged" },
+                "operation": outcome.operation,
+                "delivery": outcome.delivery,
+                "note": INSTRUCTION_NOTE,
+            });
+            explain_withdrawal(&mut body, &outcome);
+            serialize(&body)
+        }
         Err(reason) => error(json!({"code":reason.code,"message":reason.message}).to_string()),
     }
 }
@@ -482,6 +505,8 @@ mod tests {
     fn the_largest_accepted_batch_stays_within_the_bound() {
         let lane = "l".repeat(OPERATION_ID_MAX_BYTES);
         let operation_id = "o".repeat(OPERATION_ID_MAX_BYTES);
+        // The largest accepted entry: withdrawn, with the close it stood on and the sentence
+        // that says so.
         let results = (0..SEND_MAX_TARGETS)
             .map(|_| {
                 json!({
@@ -496,8 +521,10 @@ mod tests {
                         brief_revision: u64::MAX,
                         changed: true,
                         replayed: true,
+                        withdrawn_by_close: Some(format!("lc-{}", "f".repeat(64))),
                     },
-                    "delivery": LaneInstructionDelivery::Queued,
+                    "delivery": LaneInstructionDelivery::Withdrawn,
+                    "withdrawal": WITHDRAWN_AT_ACCEPTANCE,
                 })
             })
             .collect::<Vec<_>>();
