@@ -1300,15 +1300,18 @@ fn cancelled_tool_calls(
     messages: &[providers::Message],
     cloud: Option<&std::collections::HashSet<String>>,
 ) -> Vec<InterruptedToolCall> {
-    // Only an environment call of a cloud run's own ledger is told the fixed cloud text;
-    // the same words from any other call are an ordinary error.
+    // Only an environment call of a cloud run's own ledger, or a `run_js` call of it whose
+    // program calls ran there, is told the fixed cloud text; the same words from any other
+    // call are an ordinary error.
     let environment: std::collections::HashSet<&str> = cloud.map_or_else(Default::default, |ids| {
         messages
             .iter()
             .flat_map(|message| &message.content)
             .filter_map(|block| match block {
                 providers::ContentBlock::ToolUse { id, name, .. }
-                    if ids.contains(id) && crate::cloud_exec::is_environment_tool(name) =>
+                    if ids.contains(id)
+                        && (crate::cloud_exec::is_environment_tool(name)
+                            || name == tools::tools::run_js::NAME) =>
                 {
                     Some(id.as_str())
                 }
@@ -1350,6 +1353,48 @@ fn cancelled_tool_calls(
 mod tests {
     use super::safe_context_end;
     use providers::{ContentBlock, Message, Role, ToolResultContent};
+
+    #[test]
+    fn the_fixed_cloud_text_marks_a_run_js_call_of_the_runs_own_ledger() {
+        let calls = [
+            ("program", "run_js"),
+            ("other-run", "run_js"),
+            ("core", "web_search"),
+        ];
+        let messages = [
+            Message {
+                role: Role::Assistant,
+                content: calls
+                    .map(|(id, name)| ContentBlock::ToolUse {
+                        id: id.into(),
+                        name: name.into(),
+                        input: serde_json::json!({}),
+                    })
+                    .into(),
+            },
+            Message {
+                role: Role::User,
+                content: calls
+                    .map(|(id, _)| ContentBlock::ToolResult {
+                        tool_call_id: id.into(),
+                        content: vec![ToolResultContent::Text {
+                            text: crate::cloud_exec::ENVIRONMENT_INTERRUPTED.into(),
+                        }],
+                        is_error: true,
+                    })
+                    .into(),
+            },
+        ];
+        let ledger = ["program", "core"].map(str::to_owned).into();
+
+        let interrupted: Vec<_> = super::cancelled_tool_calls(&messages, Some(&ledger))
+            .into_iter()
+            .map(|call| call.call_id)
+            .collect();
+
+        assert_eq!(interrupted, ["program"]);
+        assert_eq!(super::cancelled_tool_calls(&messages, None), []);
+    }
 
     #[test]
     fn an_unfinished_reserved_video_call_has_no_side_effects_and_a_real_tool_may() {

@@ -70,6 +70,7 @@ impl LoopState {
                         storage,
                         interruptions,
                         self.policy.scratch_confined,
+                        Arc::clone(&self.run_js_unconfirmed),
                     ))))
                 }
                 Err(error) => {
@@ -91,6 +92,12 @@ impl LoopState {
     /// Whether this call of the run executes in its environment.
     pub(super) fn runs_in_environment(&self, tool: &str) -> bool {
         self.cloud_routed && crate::cloud_exec::is_environment_tool(tool)
+    }
+
+    /// Whether this call of the run stays on this machine but its own calls execute in its
+    /// environment.
+    pub(super) fn makes_environment_calls(&self, tool: &str) -> bool {
+        self.cloud_routed && tool == tools::tools::run_js::NAME
     }
 
     /// The ids of every call in a response, before any of them is set aside. Empty unless
@@ -135,6 +142,12 @@ impl LoopState {
                 calls
                     .iter()
                     .filter(|(_, name, _)| self.runs_in_environment(name))
+                    .map(|(id, ..)| id.as_str()),
+            );
+            ledger.arm_parents(
+                calls
+                    .iter()
+                    .filter(|(_, name, _)| self.makes_environment_calls(name))
                     .map(|(id, ..)| id.as_str()),
             );
         }

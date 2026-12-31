@@ -147,9 +147,15 @@ fn cut_to(text: &str, max: usize) -> (&str, usize) {
 /// What the model is told when the time limit ended the call. The limit and how to
 /// raise it are in it, and where long work belongs, so the next attempt does not
 /// repeat the same call.
-fn timeout_message(timeout_ms: u64, limits: &config::RunJsConfig) -> String {
+fn timeout_message(timeout_ms: u64, limits: &config::RunJsConfig, confirmed: bool) -> String {
+    // Without confirmation the message does not say that what the program started stopped.
+    let started = if confirmed {
+        ", together with the commands it had started"
+    } else {
+        ""
+    };
     format!(
-        "run_js timed out after {timeout_ms} ms and was stopped, together with the commands it had started. \
+        "run_js timed out after {timeout_ms} ms and was stopped{started}. \
 The limit is {} ms unless timeout_ms is given (at most {}). Builds, tests and other long work belong in normal shell calls; \
 run them there, with the output going to a file if run_js should read it afterwards",
         limits.default_timeout_ms, limits.max_timeout_ms
@@ -307,7 +313,7 @@ fn finish_parts(
                 }
                 // The engine's own timeout message is replaced by the same, fuller one.
                 let message = if expired {
-                    timeout_message(timeout_ms, limits)
+                    timeout_message(timeout_ms, limits, state.drain_error.is_none())
                 } else {
                     error.message
                 };
@@ -323,7 +329,11 @@ fn finish_parts(
                 };
                 failure = Some(bounded_failure(failed, &mut display));
             } else if timed_out {
-                failure = Some(timeout_message(timeout_ms, limits));
+                failure = Some(timeout_message(
+                    timeout_ms,
+                    limits,
+                    state.drain_error.is_none(),
+                ));
             } else if !value.is_null() {
                 let text = match value {
                     Value::String(text) => display.before_cut(text, RETURN_BYTES),
@@ -1881,5 +1891,44 @@ wrote: /w/b.rs; warnings: write #2: comment checker flagged /w/b.rs]"
         );
         let detail = result.detail.unwrap();
         assert!(detail.to_string().len() <= DETAIL_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn a_timeout_says_the_commands_stopped_only_when_that_was_confirmed() {
+        for drain_error in [None, Some("a call may still be running".to_owned())] {
+            let confirmed = drain_error.is_none();
+            let state = Run {
+                drain_error,
+                ..Run::default()
+            };
+
+            let result = finish(
+                state,
+                Ending::Done {
+                    value: Value::Null,
+                    error: None,
+                    timed_out: true,
+                },
+                "",
+                1000,
+                &config::RunJsConfig::default(),
+            );
+
+            let text = &result.content;
+            assert!(
+                text.contains("timed out after 1000 ms and was stopped"),
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("together with the commands it had started"),
+                confirmed,
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("treat their effects as unknown"),
+                !confirmed,
+                "{text}"
+            );
+        }
     }
 }

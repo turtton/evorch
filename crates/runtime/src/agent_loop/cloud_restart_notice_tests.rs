@@ -11,7 +11,7 @@ use crate::cloud_exec::recovery::test_hooks::{AFTER_RESTORE_COMMIT, RECEIPT_READ
 use crate::cloud_exec::recovery::{Assessment, assess};
 
 /// The texts of `messages` that are recovery notices.
-fn notices_in(messages: &[Message]) -> Vec<&str> {
+pub(super) fn notices_in(messages: &[Message]) -> Vec<&str> {
     texts(messages)
         .filter(|text| text.starts_with(NOTICE_HEADER))
         .collect()
@@ -44,7 +44,7 @@ fn snapshot(harness: &Harness, run: RunId) -> (RunContextRecord, u64) {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Receipt {
+pub(super) struct Receipt {
     status: String,
     text: String,
     evidence: Option<String>,
@@ -76,11 +76,11 @@ fn human_receipts(saved: &Saved, text: &str) -> Vec<Receipt> {
     receipts
 }
 
-fn notice_receipts(saved: &Saved) -> Vec<Receipt> {
+pub(super) fn notice_receipts(saved: &Saved) -> Vec<Receipt> {
     receipts_of_kind(saved, "cloud_recovery_notice")
 }
 
-fn delivered_bodiless() -> Receipt {
+pub(super) fn delivered_bodiless() -> Receipt {
     Receipt {
         status: "delivered".into(),
         text: String::new(),

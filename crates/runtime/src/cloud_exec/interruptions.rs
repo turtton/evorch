@@ -41,6 +41,19 @@ struct Inner {
     issued: BTreeMap<String, String>,
     /// The calls of the current batch that may be sent, each once. Never saved.
     sendable: HashMap<String, String>,
+    /// The `run_js` calls of the current batch whose programs may make calls that are sent.
+    /// Never saved.
+    parents: HashMap<String, String>,
+    /// The calls of those programs that took their permission. Never saved.
+    children: HashSet<String>,
+}
+
+impl Inner {
+    fn expire(&mut self) {
+        self.sendable.clear();
+        self.parents.clear();
+        self.children.clear();
+    }
 }
 
 impl CloudInterruptions {
@@ -66,7 +79,7 @@ impl CloudInterruptions {
     /// Gives every call of an adopted response its id. Permission to send is not part of it.
     pub(crate) fn issue(&self, call_ids: &[String]) {
         let mut inner = self.lock();
-        inner.sendable.clear();
+        inner.expire();
         for call_id in call_ids {
             inner
                 .issued
@@ -86,14 +99,40 @@ impl CloudInterruptions {
         }
     }
 
+    /// Lets the programs of these issued `run_js` calls have their calls sent. Only for a
+    /// batch whose ids are saved.
+    pub(crate) fn arm_parents<'a>(&self, call_ids: impl IntoIterator<Item = &'a str>) {
+        let mut inner = self.lock();
+        for call_id in call_ids {
+            if let Some(interruption) = inner.issued.get(call_id).cloned() {
+                inner.parents.insert(call_id.to_owned(), interruption);
+            }
+        }
+    }
+
     /// The interruption id to send `call_id` under, at most once.
     pub(crate) fn take_sendable(&self, call_id: &str) -> Option<String> {
         self.lock().sendable.remove(call_id)
     }
 
+    /// The interruption id to send the call `child` of the program `parent` under, at most
+    /// once. It is the parent's: the child has no id of its own in the ledger.
+    pub(crate) fn take_child_sendable(&self, parent: &str, child: &str) -> Option<String> {
+        let seq = child.strip_prefix(parent)?.strip_prefix('/')?;
+        if seq.is_empty() || !seq.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let mut inner = self.lock();
+        let interruption = inner.parents.get(parent)?.clone();
+        inner
+            .children
+            .insert(child.to_owned())
+            .then_some(interruption)
+    }
+
     /// Ends the permissions of a batch that is over.
     pub(crate) fn expire_sendable(&self) {
-        self.lock().sendable.clear();
+        self.lock().expire();
     }
 
     pub(crate) fn call_ids(&self) -> HashSet<String> {
@@ -114,7 +153,7 @@ impl CloudInterruptions {
         Self {
             inner: Mutex::new(Inner {
                 issued: ledger.calls.clone(),
-                sendable: HashMap::new(),
+                ..Inner::default()
             }),
         }
     }

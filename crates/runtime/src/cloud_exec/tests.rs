@@ -4,7 +4,9 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use remote_exec::protocol::{BlockedReason, CancelCause, RejectReason, WireImage, WireResult};
+use remote_exec::protocol::{
+    BlockedReason, CancelCause, MAX_WHOLE_TEXT, RejectReason, WireImage, WireResult,
+};
 use remote_exec::session::{
     BlockedNotice, JournalError, JournalErrorKind, NotSent, Refusal, RemoteOutcome, Resolution,
     UnknownReason,
@@ -29,7 +31,14 @@ async fn route_of(confined: bool, ledger: Arc<CloudInterruptions>) -> CloudRoute
     let Ok(Resolution::Cloud(target)) = execution.resolve("run-1", "thread").await else {
         panic!("the fixed resolver answers cloud");
     };
-    execution.route("run-1".into(), target, None, ledger, confined)
+    execution.route(
+        "run-1".into(),
+        target,
+        None,
+        ledger,
+        confined,
+        Arc::default(),
+    )
 }
 
 #[tokio::test]
@@ -60,20 +69,21 @@ async fn calls_are_classified_by_name_and_permissions() {
 }
 
 #[tokio::test]
-async fn a_child_call_and_a_confined_planner_reach_no_environment_tool() {
+async fn a_child_call_goes_where_a_direct_one_does_and_a_confined_planner_nowhere() {
     let plain = route_of(false, Arc::default()).await;
     let confined = route_of(true, Arc::default()).await;
     for tool in ENVIRONMENT_TOOLS {
-        for (route, child, words) in [
-            (&plain, true, "cannot be called from run_js"),
-            (&confined, false, "scratch-only limits"),
-            (&confined, true, "scratch-only limits"),
-        ] {
-            let Route::Refused(reason) = route.route(tool, &Permissions::read_only(), child) else {
+        assert_eq!(
+            plain.route(tool, &Permissions::read_only(), true),
+            Route::Remote
+        );
+        for child in [false, true] {
+            let Route::Refused(reason) = confined.route(tool, &Permissions::read_only(), child)
+            else {
                 panic!("{tool} must be refused");
             };
             assert!(reason.starts_with(&format!("tools.{tool} ")), "{reason}");
-            assert!(reason.contains(words), "{reason}");
+            assert!(reason.contains("scratch-only limits"), "{reason}");
         }
     }
     assert_eq!(
@@ -186,7 +196,7 @@ fn no_outcome_is_worded_more_strongly_than_it_was_proven() {
             "May have run; outcome unknown (no answer arrived in time). It is not sent again.",
         ),
     ] {
-        let returned = to_remote_result("shell", outcome);
+        let returned = to_remote_result("shell", outcome, false);
         assert_eq!(returned.result.content, text);
         assert!(returned.result.is_error);
         // Only what is not proven stopped must survive an omitted output.
@@ -203,8 +213,8 @@ fn a_result_without_a_proven_stop_is_an_error_that_keeps_its_note() {
     let header = ["-----BEGIN ", "PRIVATE ", "KEY-----"].concat();
     let body = format!("output\n{header}\nkeymaterial");
 
-    let settled = to_remote_result("read", completed(wire("output"), true));
-    let unsettled = to_remote_result("read", completed(wire(&body), false));
+    let settled = to_remote_result("read", completed(wire("output"), true), false);
+    let unsettled = to_remote_result("read", completed(wire(&body), false), false);
 
     assert!(!settled.result.is_error);
     assert_eq!(settled.result.content, "output");
@@ -248,7 +258,7 @@ fn only_a_checked_image_is_taken_over() {
         },
     ];
 
-    let rebuilt = to_remote_result("read", completed(result, true)).result;
+    let rebuilt = to_remote_result("read", completed(result, true), false).result;
 
     assert_eq!(rebuilt.images.len(), 1);
     assert_eq!(rebuilt.images[0].media_type, "image/png");
@@ -287,11 +297,87 @@ fn only_typed_shell_fields_of_the_detail_are_kept() {
         result.detail = Some(detail.clone());
         result.whole_text = Some("whole".into());
 
-        let shell = to_remote_result("shell", completed(result.clone(), true)).result;
-        let read = to_remote_result("read", completed(result, true)).result;
+        let shell = to_remote_result("shell", completed(result.clone(), true), false).result;
+        let read = to_remote_result("read", completed(result, true), false).result;
 
         assert_eq!(shell.detail, kept, "{detail}");
         assert_eq!(read.detail, None);
         assert_eq!(shell.whole_text(), None);
     }
+}
+
+#[test]
+fn only_a_settled_child_call_takes_over_its_whole_text() {
+    let mut result = wire("preview");
+    result.whole_text = Some("whole".into());
+    let whole = |result: WireResult, settled, child| {
+        to_remote_result("shell", completed(result, settled), child)
+            .result
+            .whole_text()
+            .map(str::to_owned)
+    };
+
+    assert_eq!(whole(result.clone(), true, true).as_deref(), Some("whole"));
+    assert_eq!(whole(result.clone(), true, false), None);
+    assert_eq!(whole(result.clone(), false, true), None);
+    let mut dropped = result.clone();
+    dropped.images = vec![image_of("image/png", b"not a png")];
+    assert_eq!(whole(dropped, true, true), None);
+    for (length, kept) in [(MAX_WHOLE_TEXT, true), (MAX_WHOLE_TEXT + 1, false)] {
+        result.whole_text = Some("x".repeat(length));
+        assert_eq!(
+            whole(result.clone(), true, true).is_some(),
+            kept,
+            "{length}"
+        );
+    }
+}
+
+#[test]
+fn a_child_read_keeps_only_the_typed_positions_of_its_page() {
+    let read = |detail| {
+        let mut result = wire("page");
+        result.detail = Some(detail);
+        to_remote_result("read", completed(result, true), true)
+            .result
+            .detail
+    };
+
+    assert_eq!(
+        read(
+            json!({"path": "/remote/file", "offset": 1, "byte_offset": 0, "bytes_returned": 4,
+                    "truncated": true, "next_offset": 2, "next_byte_offset": 3, "extra": 1})
+        ),
+        Some(json!({"offset": 1, "byte_offset": 0, "bytes_returned": 4,
+                    "truncated": true, "next_offset": 2, "next_byte_offset": 3}))
+    );
+    assert_eq!(
+        read(
+            json!({"truncated": "yes", "offset": -1, "next_offset": "2", "next_byte_offset": null,
+                    "byte_offset": 5})
+        ),
+        Some(json!({"byte_offset": 5}))
+    );
+    assert_eq!(read(json!({"media_type": "image/png"})), None);
+}
+
+#[test]
+fn a_child_call_is_not_given_the_artifact_of_the_environment() {
+    let path = "/remote/artifacts/out.txt";
+    let content = format!("tail\n[Output artifact: {path}; captured 9 of 9 bytes; complete]");
+    let mut result = wire(&content);
+    result.detail = Some(json!({"output_artifact": {"path": path}}));
+
+    let child = to_remote_result("shell", completed(result.clone(), true), true).result;
+    let direct = to_remote_result("shell", completed(result.clone(), true), false).result;
+    let unsettled = to_remote_result("shell", completed(result, false), true).result;
+
+    assert_eq!(child.content, format!("tail{OUTPUT_LEFT_THERE}"));
+    assert_eq!(child.detail, None);
+    assert_eq!(direct.content, content);
+    // The note of the unproven stop stays in front of the one `run_js` cuts from.
+    assert_eq!(
+        unsettled.content,
+        format!("tail\n{UNCONFIRMED_STOP_NOTE}{OUTPUT_LEFT_THERE}")
+    );
 }

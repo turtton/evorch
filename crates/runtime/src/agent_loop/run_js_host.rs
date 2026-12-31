@@ -331,7 +331,18 @@ impl RunJsHost for RuntimeRunJsHost {
         self.executor
             .drain_child_shell_jobs(&self.base.run_id, parent_call_id)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // Calls still unfinished were dropped before this, which left their mark.
+        let unconfirmed = self
+            .unconfirmed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match unconfirmed.as_deref() {
+            Some(crate::cloud_exec::CLOUD_CHILD_UNCONFIRMED) => {
+                Err(crate::cloud_exec::CLOUD_CHILD_UNCONFIRMED.to_owned())
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn call(&self, call: ChildCall) -> ChildOutcome {
