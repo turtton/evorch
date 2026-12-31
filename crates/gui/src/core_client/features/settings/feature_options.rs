@@ -11,7 +11,7 @@ use super::*;
 use crate::core_client::features::{FeatureError, pull_requests::PullRequestIntent};
 use crate::theme::{
     text::h3,
-    widgets::{badge, copy_id_button, icon_button, info_mark, surface_frame, switch},
+    widgets::{badge, copy_id_button, icon_button, info_mark, radio, surface_frame, switch},
 };
 use workbench_protocol::handshake::ToolSandbox;
 use workbench_protocol::namespaces::settings::{
@@ -889,7 +889,7 @@ pub(in crate::core_client) fn review_choices(
         } else {
             egui::RichText::new(text)
         };
-        if ui.radio(value.mode == mode, text).clicked() {
+        if ui.add(radio(value.mode == mode, text)).clicked() {
             value.mode = mode;
             changed = true;
         }

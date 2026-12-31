@@ -20,7 +20,7 @@ use crate::theme::{
     icons,
     text::{h3, medium, muted},
     tokens::*,
-    widgets::{accessible, ghost, icon_button, reason_label},
+    widgets::{accessible, ghost, icon_button, radio, radio_value, reason_label},
 };
 use egui::{Rect, Sense, UiBuilder, vec2};
 use std::collections::{BTreeMap, BTreeSet};
@@ -656,7 +656,8 @@ fn chain_editor(
 fn stage_choice(ui: &mut egui::Ui, name: &str, entry: &mut ChainEntryConfig, last: bool) {
     ui.horizontal_wrapped(|ui| {
         ui.add_space(SP_4);
-        let wait = ui.radio_value(
+        let wait = radio_value(
+            ui,
             &mut entry.when_unavailable,
             ChainWhenUnavailable::Wait,
             "Wait until a candidate is available",
@@ -668,7 +669,7 @@ fn stage_choice(ui: &mut egui::Ui, name: &str, entry: &mut ChainEntryConfig, las
         let moves = ui
             .add_enabled(
                 !last,
-                egui::RadioButton::new(
+                radio(
                     entry.when_unavailable == ChainWhenUnavailable::NextPool,
                     "Move to next pool",
                 ),

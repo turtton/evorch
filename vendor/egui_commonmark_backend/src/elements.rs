@@ -348,7 +348,9 @@ impl egui::Widget for ImmutableCheckbox<'_> {
                 big_icon_rect.expand(visuals.expansion),
                 visuals.corner_radius,
                 visuals.bg_fill,
-                visuals.bg_stroke,
+                // The muted text colour: `bg_stroke` also draws rules and tables, and a theme may
+                // keep it too close to the box's fill for the empty box to be seen.
+                egui::Stroke::new(visuals.bg_stroke.width, ui.visuals().weak_text_color()),
                 egui::StrokeKind::Inside,
             ));
 

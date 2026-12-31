@@ -4,7 +4,7 @@
 //! gets back what was pressed. Installing the preset and saving it stay with the owner.
 use crate::theme::style::ThemePreset;
 use crate::theme::tokens::{PROVIDER_MODAL_MAX_WIDTH, SP_2, SP_4, palette};
-use crate::theme::widgets::surface_frame;
+use crate::theme::widgets::{radio, surface_frame};
 
 pub const PRESETS: [(&str, &str, ThemePreset); 4] = [
     ("graphite", "Graphite", ThemePreset::Graphite),
@@ -48,7 +48,7 @@ pub fn theme_settings_modal(
             ui.label(crate::theme::text::h3("Theme settings"));
             for (id, label, preset) in PRESETS {
                 ui.push_id(id, |ui| {
-                    let radio = ui.radio(current == preset, label);
+                    let radio = ui.add(radio(current == preset, label));
                     if preset == ThemePreset::HighContrast {
                         radio.clone().on_hover_text(HIGH_CONTRAST_HINT);
                     }
