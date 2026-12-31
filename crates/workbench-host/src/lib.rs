@@ -26,6 +26,7 @@ pub mod connections;
 pub mod discord;
 pub mod discord_binding;
 pub mod discord_epoch_store;
+mod github;
 pub mod ingress;
 pub mod invocations;
 pub mod issue_submission;

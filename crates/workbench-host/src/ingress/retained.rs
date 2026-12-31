@@ -66,6 +66,7 @@ pub(super) struct RetainedChat {
     project: PathBuf,
     workspace: WorkspaceArea,
     setup_authority: Option<runtime::RunConfig>,
+    config_dir: Option<PathBuf>,
 }
 
 impl CommandHost {
@@ -128,6 +129,11 @@ impl CommandHost {
                 .contains_key(thread.as_str()),
             workspace: self.areas.workspace.retained_send_workspace(),
             setup_authority,
+            config_dir: self
+                .lane_sidebar_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .map(std::path::Path::to_owned),
         }))
     }
 }
@@ -202,6 +208,12 @@ impl RetainedChat {
                     Ok(self.project.clone())
                 })?;
             }
+        }
+        // Before the binding is published and anything is delivered.
+        if let Some(reason) =
+            crate::github::designation::refusal(self.config_dir.as_deref(), runtime, thread)
+        {
+            return Err(reject_error(RejectKind::Fenced, reason));
         }
         let revision = self
             .needs_binding

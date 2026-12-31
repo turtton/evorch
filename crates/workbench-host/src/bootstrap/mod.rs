@@ -1078,6 +1078,7 @@ impl BootstrappedHost {
             handle.clone(),
             Arc::new(crate::discord::KeyringConnector),
         );
+        crate::github::designation::seed(&options.config_dir);
         {
             let (identity, keyring): (
                 Arc<dyn crate::discord::identity::BotIdentity>,

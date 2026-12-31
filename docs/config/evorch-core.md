@@ -448,6 +448,8 @@ The project layer reads only `<project_dir>/.agents/evorch/config.toml`. The old
 
 `sandbox.auto_review_prompt` is the exception to this order: only the user main file sets it, and the same key in an included file or any later layer is discarded (see [Custom guidance for `auto` review](#custom-guidance-for-auto-review)).
 
+`[github]` (GitHub intake; no release enables it yet) is read only from the user's main `config.toml` and is not part of the merged configuration. A `[github]` table in an included file (reported in the log) or in a project's configuration is ignored, so an include that sets a binding to `enabled = false` does not turn off a binding of the main file. A mistake in the section never fails loading or saving. Changing the section through a settings save needs a verified local human, and an intake thread that a binding names is reserved: it refuses new input.
+
 The files are deep-merged in order (later wins) (`deep_merge` in `merge.rs`). A key with the same name is overwritten by the layer read later, tables are merged recursively, and arrays and scalars are replaced.
 
 #### Include (additional files of the user layer)

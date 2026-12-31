@@ -420,7 +420,25 @@ impl CommandHost {
             .restart_gate()
             .enter(self.chat_access(send.thread.as_str()))
             .map_err(|_| restart::busy())?;
+        self.refuse_reserved(send.thread.as_str())?;
         self.reserve_chat_after_gate(send, None)
+    }
+
+    /// Refuses input to a thread reserved for a GitHub intake that is not current, before the
+    /// request writes anything.
+    fn refuse_reserved(&self, thread: &str) -> Result<(), WorkbenchError> {
+        match crate::github::designation::refusal(self.config_dir(), self.service.runtime(), thread)
+        {
+            Some(reason) => Err(reject_error(RejectKind::Fenced, reason)),
+            None => Ok(()),
+        }
+    }
+
+    /// The core's configuration directory, where the sidebar file is.
+    fn config_dir(&self) -> Option<&std::path::Path> {
+        self.lane_sidebar_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
     }
 
     fn reserve_chat_after_gate(
@@ -1193,6 +1211,21 @@ impl CommandHost {
                 }
             }
         }
+        // A wire chat was judged in `send_chat`, before it registered the thread.
+        if wire_chat.is_none()
+            && let HostCommand::SendChat(chat) = &command
+            && let Some(reason) = crate::github::designation::refusal(
+                self.config_dir(),
+                self.service.runtime(),
+                &chat.thread_id,
+            )
+        {
+            return Executed::Events(vec![HostEvent::chat_rejected(
+                chat.thread_id.clone(),
+                RejectKind::Fenced,
+                reason,
+            )]);
+        }
         if let Some(wire) = &wire_chat
             && let HostCommand::SendChat(chat) = &mut command
         {
@@ -1448,6 +1481,7 @@ impl CommandHost {
                 run_id,
             );
         }
+        self.refuse_reserved(send.thread.as_str())?;
         let reserved_fork = self.validate_wire_fork(send)?;
         // Invalid attachments must not leave a new thread reserved.
         let command = HostCommand::SendChat(self.chat_input(send)?);

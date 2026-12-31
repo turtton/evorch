@@ -17,6 +17,7 @@ mod editor_catalog;
 mod env;
 pub mod error;
 mod github_generation;
+mod github_read;
 mod include;
 pub mod load;
 mod main_file_identity;
@@ -64,6 +65,7 @@ pub use discord_trust::{
 pub use editor_catalog::editor_catalog_json;
 pub use error::ConfigError;
 pub use github_generation::GithubGeneration;
+pub use github_read::{GithubRead, GithubUnobservable, parse_github_text, read_github};
 pub use include::{IncludeReport, legacy_step as legacy_include_step};
 pub use load::{
     LoadOptions, PROJECT_CONFIG_DIR, discord_binding_defining_files, inspect_includes,
@@ -143,6 +145,7 @@ pub use types::{
     DiscordVisibility, MAX_CHANNELS_PER_BINDING, MAX_GUILDS_PER_BINDING, PolicyFingerprint,
     binding_of_source, source_name,
 };
+pub use types::{ClosedGithubBinding, GithubBinding, GithubClosedReason, GithubSettings};
 pub use types::{
     CoreConfig, DEFAULT_UPDATE_HOLD_SECS, RestartConfig, RestartTargetConfig,
     UPDATE_OUT_LINK_PLACEHOLDER, reject_restart_target_changes, validate_restart_target_id,

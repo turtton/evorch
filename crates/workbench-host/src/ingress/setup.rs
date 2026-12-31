@@ -105,6 +105,8 @@ impl CommandHost {
         if !matches!(status, Seen::New) {
             return Err(setup::denied());
         }
+        // Before the workspace is prepared and the thread registered.
+        self.refuse_reserved(cmd.thread.as_str())?;
         let document = SidebarStore::new(sidebar)
             .read_unlocked()
             .map_err(|_| setup::unavailable())?;

@@ -151,6 +151,65 @@ fn cold_existing_thread_invocations_reject_a_different_project() {
 }
 
 #[test]
+fn cli_invocation_on_designated_unstarted_thread_refused_without_root() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, _storage) = runtime_with_store(dir.path());
+    let sidebar = dir.path().join("sidebar.json");
+    let service =
+        workbench_host::commands::CommandService::new(runtime.clone(), rt.handle().clone())
+            .with_sidebar_path(sidebar.clone());
+    let mut host = CommandHost::new(service).with_lane_sidebar_path(
+        sidebar.clone(),
+        workbench_host::archive_grace::ArchiveGrace::immediate(),
+    );
+    let _connection = host.connections().open(ClientId::new("cli-1").unwrap());
+    let mut document = workspace_state::SidebarDocument::default();
+    document
+        .sidebar
+        .add_project(
+            workspace_state::ProjectId::new("project-1"),
+            "Current project",
+            dir.path(),
+        )
+        .unwrap();
+    std::fs::write(&sidebar, serde_json::to_vec(&document).unwrap()).unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[github.bindings.app]\nproject_root = \"/work/app\"\nintake_thread = \"thread-reserved\"\nrepos = [\"octo/app\"]\n",
+    )
+    .unwrap();
+
+    let error = host
+        .handle_command(
+            start("reserved", dir.path(), Some("thread-reserved")),
+            cli(),
+        )
+        .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::PermissionDenied, "{error:?}");
+    assert!(runtime.list_agents().is_empty());
+    assert_eq!(host.service().restart_gate().running_invocations(), 0);
+    let database = rusqlite::Connection::open(dir.path().join("host.db")).unwrap();
+    for table in ["thread_root_starts", "host_input_receipts"] {
+        let rows: i64 = database
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
+    let roots: i64 = database
+        .query_row(
+            "SELECT COUNT(*) FROM threads WHERE thread_id = 'thread-reserved' AND root_run_id IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(roots, 0);
+}
+
+#[test]
 fn a_new_cli_thread_still_starts_without_an_existing_sidebar_trust_record() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();

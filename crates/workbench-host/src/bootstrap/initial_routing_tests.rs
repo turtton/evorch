@@ -1730,3 +1730,210 @@ async fn verify_setup_reuse(
     core_instance::prepare_support_workspace(&independent_root).unwrap();
     independent.shutdown().await.unwrap();
 }
+
+/// Runs an ignored fixture of this module in a child process that holds the fixture credential.
+fn run_setup_designation_fixture(fixture: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("bootstrap::initial_routing_tests::{fixture}"),
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(KEY, "fixture-token")
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("XDG_CACHE_HOME", dir.path())
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/evorch-test-bus",
+        )
+        .env("NO_PROXY", "127.0.0.1")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{fixture}\n{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
+fn start_setup_on_designated_thread_refused_before_registration() {
+    run_setup_designation_fixture("designated_setup_refused_fixture");
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
+)]
+fn start_setup_duplicate_after_designation_keeps_its_reply() {
+    run_setup_designation_fixture("designated_setup_duplicate_fixture");
+}
+
+const RESERVED_SETUP: &str = "reserved-setup";
+const RESERVED_SETUP_SECTION: &str = r#"
+[github.bindings.main]
+intake_thread = "reserved-setup"
+project_root = "/reserved"
+repos = ["owner/name"]
+"#;
+
+struct SetupDesignation {
+    options: BootstrapOptions,
+    mock: mock_openai::StreamingMockOpenAi,
+    guide: Arc<setup_guide_seam::CountingGuide>,
+    _dir: test_socket_dir::SplitDir,
+}
+
+/// A configuration on which `StartSetup` is accepted, with `section` appended to it.
+fn setup_designation(section: &str) -> SetupDesignation {
+    let mock = mock_openai::StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        vec![mock_openai::ScriptedResponse::text_stream(
+            "reserved",
+            MODEL,
+            ["Ready."],
+        )],
+        vec![MODEL.into()],
+    );
+    let dir = test_socket_dir::SplitDir::new();
+    let project = dir.path().join("project");
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&config_dir).unwrap();
+    let options = BootstrapOptions {
+        project_root: project.canonicalize().unwrap(),
+        config_dir,
+        ownership_root: dir.sockets().into(),
+    };
+    std::fs::write(
+        options.config_dir.join("config.toml"),
+        format!(
+            r#"version = 3
+[providers.local]
+type = "openai-compatible"
+base_url = "{}"
+api_key_env = "{KEY}"
+models = ["{MODEL}"]
+default_model = "{MODEL}"
+{section}"#,
+            mock.base_url()
+        ),
+    )
+    .unwrap();
+    SetupDesignation {
+        options,
+        mock,
+        guide: Arc::new(setup_guide_seam::CountingGuide::default()),
+        _dir: dir,
+    }
+}
+
+fn start_reserved_setup(
+    core: &BootstrappedHost,
+    revision: SettingsRevision,
+) -> Result<workbench_protocol::commands::CommandReply, workbench_protocol::errors::WorkbenchError>
+{
+    use workbench_protocol::{
+        conversation::{ConversationCommand, StartSetup},
+        ids::{SubmissionId, ThreadId},
+    };
+    core.host.lock().unwrap().handle_command(
+        Command::Conversation(ConversationCommand::StartSetup(StartSetup {
+            summary_ref: None,
+            thread: ThreadId::new(RESERVED_SETUP).unwrap(),
+            submission_id: SubmissionId::new("reserved-start").unwrap(),
+            expected_revision: revision,
+            provider: "local".into(),
+            model: MODEL.into(),
+        })),
+        crate::provenance::local_desktop(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "invoked with an isolated fixture credential by the parent test"]
+async fn designated_setup_refused_fixture() {
+    let fixture = setup_designation(RESERVED_SETUP_SECTION);
+    let mut core = boot_guided(&fixture.options, &fixture.guide).await;
+    let sidebar = fixture.options.config_dir.join("sidebar.json");
+    let before = std::fs::read(&sidebar).ok();
+    let workspace = core.runtime.setup_workspace().unwrap().to_owned();
+    let prepared = workspace.exists();
+
+    let refused = start_reserved_setup(&core, snapshot(&core).revision).unwrap_err();
+
+    assert!(
+        refused.message.contains("reserved for a GitHub intake"),
+        "{refused:?}"
+    );
+    assert!(
+        crate::setup::binding(&sidebar, RESERVED_SETUP)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read(&sidebar).ok(), before);
+    assert_eq!(workspace.exists(), prepared);
+    assert!(core.runtime.list_agents().is_empty());
+    assert!(
+        core.runtime
+            .with_storage_reader(|db| db.thread(RESERVED_SETUP))
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert!(fixture.mock.recorded_requests().is_empty());
+    assert_eq!(fixture.guide.calls(), 0);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "invoked with an isolated fixture credential by the parent test"]
+async fn designated_setup_duplicate_fixture() {
+    use workbench_protocol::commands::CommandDisposition;
+
+    let fixture = setup_designation("");
+    let mut core = boot_guided(&fixture.options, &fixture.guide).await;
+    let mut events = core.runtime.event_bus().subscribe();
+    let revision = snapshot(&core).revision;
+    let accepted = start_reserved_setup(&core, revision.clone()).unwrap();
+    let run = accepted.run_id.clone().unwrap();
+    let id = run.as_str().to_owned();
+    loop {
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to,
+            ..
+        }) = events.recv().await.unwrap().kind
+            && run_id == id
+        {
+            assert!(!matches!(
+                to,
+                event_bus::AgentRunPhase::Done | event_bus::AgentRunPhase::Error
+            ));
+            if to == event_bus::AgentRunPhase::Waiting {
+                break;
+            }
+        }
+    }
+    let path = fixture.options.config_dir.join("config.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{config}{RESERVED_SETUP_SECTION}")).unwrap();
+
+    let duplicate = start_reserved_setup(&core, revision).unwrap();
+
+    assert_eq!(duplicate.disposition, CommandDisposition::AlreadyApplied);
+    assert_eq!(duplicate.run_id, Some(run));
+    assert_eq!(duplicate.result, accepted.result);
+    core.shutdown().await.unwrap();
+}

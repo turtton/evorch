@@ -20,7 +20,7 @@ use crate::migrate;
 use crate::types::Config;
 
 /// ユーザ層のメイン設定ファイル名。
-const USER_MAIN_FILE: &str = "config.toml";
+pub(crate) const USER_MAIN_FILE: &str = "config.toml";
 
 /// The `[sandbox]` key whose value only the main user file may set.
 const AUTO_REVIEW_PROMPT_KEY: &str = "auto_review_prompt";
@@ -1164,7 +1164,9 @@ fn read_layer_with_id(
     read_id: Option<&mut Option<(u64, u64)>>,
 ) -> Result<Option<migrate::Layer>, ConfigError> {
     if let Some(value) = file_overrides.get(path) {
-        return Ok(Some(migrate::Layer::current(value.clone())));
+        let mut value = value.clone();
+        drop_github(&mut value, path, included);
+        return Ok(Some(migrate::Layer::current(value)));
     }
     let content = if let Some((_, text)) = source.replacement.filter(|(target, _)| *target == path)
     {
@@ -1197,10 +1199,12 @@ fn read_layer_with_id(
             });
         }
     };
+    let mut table = toml::Value::Table(table);
+    drop_github(&mut table, path, included);
     let migrated = if included {
-        migrate::run_included_layer(toml::Value::Table(table))
+        migrate::run_included_layer(table)
     } else {
-        migrate::run_layer(toml::Value::Table(table))
+        migrate::run_layer(table)
     };
     migrated.map(Some).map_err(|error| match error {
         ConfigError::Migration(message) if included => {
@@ -1208,6 +1212,14 @@ fn read_layer_with_id(
         }
         other => other,
     })
+}
+
+/// `[github]` is no part of the configuration: [`crate::read_github`] alone reads it, from the
+/// main file's text.
+fn drop_github(layer: &mut toml::Value, path: &Path, included: bool) {
+    if crate::types::github::take_key(layer) && included {
+        tracing::warn!(path = %path.display(), "ignoring [github] outside the main config.toml");
+    }
 }
 
 /// The 1-based line and column of byte offset `offset` of `text`.

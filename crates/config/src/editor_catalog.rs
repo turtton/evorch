@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 /// カタログから外すキーの経路。`core.restart.targets` は GUI からの編集を host が拒否するため、
-/// 補完でも勧めない。
-const EXCLUDED: &[&[&str]] = &[&["core", "restart", "targets"]];
+/// 補完でも勧めない。`github` はまだ有効化していないため勧めない。
+const EXCLUDED: &[&[&str]] = &[&["core", "restart", "targets"], &["github"]];
 
 /// 再帰する型や極端に深い schema で止まるための上限。
 const MAX_DEPTH: usize = 24;

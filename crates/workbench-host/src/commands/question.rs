@@ -54,6 +54,19 @@ impl CommandService {
                     .into(),
             );
         }
+        // A new answer is input to the thread, and the call below both saves and delivers it. An
+        // answered group keeps its idempotent reply.
+        if !members.iter().all(event_bus::UserQuestion::is_answered)
+            && let Some(reason) = crate::github::designation::refusal(
+                self.sidebar_path
+                    .as_deref()
+                    .and_then(std::path::Path::parent),
+                &self.runtime,
+                &thread_id,
+            )
+        {
+            return reject(RejectKind::Fenced, reason.into());
+        }
         let items: Vec<storage::GroupAnswerItem> = answers
             .into_iter()
             .map(|answer| storage::GroupAnswerItem {
