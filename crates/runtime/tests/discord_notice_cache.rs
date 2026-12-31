@@ -1187,6 +1187,31 @@ async fn resume_after_restart(exhausted: bool) {
 }
 
 #[tokio::test]
+async fn an_allowed_directory_change_tells_an_intake_nothing_and_the_prefix_is_reused() {
+    let mut w = World::new().await;
+    let extra = tempfile::tempdir().unwrap();
+    let extra = extra.path().canonicalize().unwrap();
+    w.runtime
+        .set_project_allowed_directories(w.binding.project_root.clone(), vec![extra.clone()]);
+    for input in ["after the change", "and once more"] {
+        w.mock.enqueue(vec![text("noted")]);
+        w.runtime.send_message(w.run, input.into()).unwrap();
+        w.phase(AgentRunPhase::Waiting).await;
+    }
+    let requests = w.requests();
+    assert_eq!(requests.len(), 3);
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+    }
+    for request in &requests {
+        let wire = request.to_string();
+        assert!(!wire.contains(extra.to_str().unwrap()), "{wire}");
+    }
+    assert!(w.cached.iter().skip(1).all(|n| *n > 0), "{:?}", w.cached);
+    w.finish().await;
+}
+
+#[tokio::test]
 async fn a_new_core_holds_notices_until_the_owner_resumes_the_saved_intake() {
     resume_after_restart(false).await;
 }
