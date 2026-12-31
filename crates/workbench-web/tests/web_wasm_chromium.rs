@@ -2742,6 +2742,106 @@ async fn a_leads_decisions_are_read_and_answered_at_a_desktops_width() {
     check_a_leads_decisions(&decisions::LEAD_WIDE).await;
 }
 
+/// [`with_a_lead_and_its_lane`], with the lane's thread half way through its plan.
+fn with_a_lead_board(world: &mut World) {
+    with_a_lead_and_its_lane(world);
+    // The first item is the core's status.
+    world.items.truncate(1);
+    world.items.extend(decisions::board_snapshot());
+}
+
+/// The Lanes board of the lead of [`with_a_lead_board`] at `points`' size, loaded at its own
+/// address, which selects the lead. The lane's row is only there for the selected lead, so the
+/// press on it fails on a page that shows nothing of it.
+async fn check_a_leads_board(points: &decisions::BoardPoints) {
+    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+    let fixture = Fixture::start_with(|_| {}, false, with_a_lead_board).await;
+    let (width, height) = points.size;
+    // A phone's page is the browser's own size.
+    let wide = (points.size != decisions::BOARD_PHONE.size).then(|| {
+        SetDeviceMetricsOverrideParams::new(i64::from(width), i64::from(height), 1.0, false)
+    });
+    let page = fixture.browser.new_page("about:blank").await.unwrap();
+    if let Some(size) = wide.clone() {
+        page.execute(size).await.unwrap();
+    }
+    page.evaluate_on_new_document(PROBE).await.unwrap();
+    page.evaluate_on_new_document(COUNT_DRAWS).await.unwrap();
+    page.evaluate_on_new_document(REPLY_PROBE).await.unwrap();
+    page.goto(format!("{}/#/t/thr-lead/lanes", fixture.base))
+        .await
+        .unwrap();
+    until_connected(&page, &fixture.glue()).await;
+    fixture
+        .until("the board reads the lead's lanes and plan", |backend| {
+            // The managed and the detached list.
+            backend.count("query:list_lanes") >= 2
+                && backend.count("query:list_run_details") >= 1
+                && backend.count("query:list_lead_attention") >= 1
+                && backend.count("query:get_conversation_plan") >= 1
+        })
+        .await;
+    until_painted_replies(
+        &page,
+        &[
+            ("lanes", 2),
+            ("run_details", 1),
+            ("lead_attention", 1),
+            ("conversation_plan", 1),
+        ],
+    )
+    .await;
+    let blank = fixture.browser.new_page("about:blank").await.unwrap();
+    if let Some(size) = wide {
+        blank.execute(size).await.unwrap();
+    }
+    until_shown(blank, &fixture.base, &page).await;
+    page.bring_to_front().await.unwrap();
+    assert_eq!(problems(&page).await, json!([]));
+    save(&page, &format!("board-collapsed-{width}x{height}.png")).await;
+
+    assert_eq!(fixture.backend.count("query:get_lane"), 0);
+    tap(&page, points.row_title.0, points.row_title.1).await;
+    fixture
+        .until("the expanded lane is read", |backend| {
+            backend.count("query:get_lane") >= 1
+                && backend.count("query:read_conversation_plan_tree") >= 1
+        })
+        .await;
+    until_painted_replies(&page, &[("lane", 1), ("conversation_plan_tree", 1)]).await;
+    next_frame(&page).await;
+    assert_eq!(problems(&page).await, json!([]));
+    save(&page, &format!("board-expanded-{width}x{height}.png")).await;
+
+    if let Some((x, y)) = points.needs_you {
+        tap(&page, x, y).await;
+        until_hash(&page, "#/decisions").await;
+        next_frame(&page).await;
+        assert_eq!(problems(&page).await, json!([]));
+        save(&page, &format!("board-jump-decisions-{width}x{height}.png")).await;
+    }
+    fixture.shutdown().await;
+}
+
+// Given: a lead with a plan and one lane ready to close, on a phone
+// When: the person opens the address of the lead's board, expands the lane and taps its
+//       "Needs you"
+// Then: the board draws the lane, the lane is read when expanded, and Decisions comes forward
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_leads_board_is_read_and_opened_on_a_phone() {
+    check_a_leads_board(&decisions::BOARD_PHONE).await;
+}
+
+// Given: the same, on the dock of a wider window
+// When: the person opens the address of the lead's board and expands the lane
+// Then: the board draws the lane, and the lane is read when expanded
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
+async fn a_leads_board_is_read_at_a_tablets_width() {
+    check_a_leads_board(&decisions::BOARD_WIDE).await;
+}
+
 /// "Done" of the edit sheet. The points of the canvas are [`decisions`]'.
 const SHEET_DONE: (f64, f64) = (353.0, 806.0);
 
