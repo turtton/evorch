@@ -199,11 +199,11 @@ impl ProtocolVersion {
     /// Version 82 adds `SettingsOperationView::route_append`,
     /// `SettingsQuery::GetRouteAppendReport` and `SettingsReply::RouteAppendReport`, which an earlier
     /// peer cannot decode (it denies unknown fields and variants).
-    /// Version 84 adds `SettingsCommand::{PrepareGeneratedRoutes, AddGeneratedRoutes}` with their
+    /// Version 83 adds `SettingsCommand::{PrepareGeneratedRoutes, AddGeneratedRoutes}` with their
     /// `SettingsOperationKind` values, `SettingsQuery::GetGeneratedRoutePreview` and
     /// `SettingsReply::GeneratedRoutePreview`, which an earlier peer cannot decode (it denies unknown
     /// variants).
-    pub const CURRENT: Self = Self(84);
+    pub const CURRENT: Self = Self(83);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
