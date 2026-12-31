@@ -1287,6 +1287,19 @@ impl Undelivered {
         });
         let lead = w.lead;
         w.core.call(lead, "send-a", "lane_send", send.clone()).await;
+        let queued: serde_json::Value =
+            serde_json::from_str(&tool_result_text(&w.core.conversation(lead), "send-a")).unwrap();
+        // A lane on a cluster tells the state of the operation, not of delivery, and the note
+        // under it says that a missing `delivery` says nothing about delivery.
+        assert_eq!(queued["results"][0]["status"], "queued", "{queued}");
+        assert!(queued["results"][0].get("delivery").is_none(), "{queued}");
+        assert!(
+            queued["note"]
+                .as_str()
+                .unwrap()
+                .contains("Where an entry carries a non-null `delivery`"),
+            "{queued}"
+        );
         w.settle().await;
         assert_eq!(
             w.cluster.applied_ops(&format!("op-a:{}", w.lane)),
