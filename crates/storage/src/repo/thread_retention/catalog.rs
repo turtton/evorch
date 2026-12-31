@@ -746,6 +746,16 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
     ),
     ("run_tombstones", Tombstone, "the fence"),
     ("task_tombstones", Tombstone, "the fence"),
+    (
+        "github_intake_state",
+        Keep,
+        "issued GitHub intake counters; a deleted intake thread must not reset a generation",
+    ),
+    (
+        "github_binding_state",
+        Keep,
+        "binding identity and generation, not thread content; kept when its intake thread is deleted",
+    ),
 ];
 
 #[cfg(test)]
