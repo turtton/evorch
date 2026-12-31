@@ -3,7 +3,7 @@
 //! Decisions.
 
 use super::decisions::{WebPage, count_in_decisions};
-use super::report_refs::{Refs, fetched};
+use super::report_refs::{Refs, assert_board_holds_unavailable, board_holder, fetched};
 use super::*;
 
 use egui::accesskit::Role;
@@ -40,7 +40,8 @@ async fn planned(refs: &mut Refs, run: runtime::RunId, title: &str) -> String {
 //       on the desktop and on the Web
 // Then: the board is beside the conversation and its row reads runs, report and milestones; X
 //       opens in place with the lead still selected, the picture is drawn there and the page
-//       is named only; Decisions comes forward with X's report; the Web asks for no picture
+//       gets its picture place under X's grant (F2b); Decisions comes forward with X's report,
+//       the page named only there; the Web asks for no picture
 #[tokio::test(flavor = "multi_thread")]
 async fn the_board_shows_a_lanes_work_in_place_and_leads_to_decisions() {
     let mut refs = Refs::start().await;
@@ -125,14 +126,21 @@ async fn the_board_shows_a_lanes_work_in_place_and_leads_to_decisions() {
         })
         .await;
 
-    // X opens in place; the lead stays selected.
+    // X opens in place; the lead stays selected. Its page is asked for only once X is expanded.
+    assert_eq!(board_holder(&refs, &page), None);
     desktop.click_lane(OBJECTIVE).await;
     desktop
-        .drawn(|d| d.shows("1 run") && d.shows("Preview of shot.png") && d.count(TOTALS) == 1)
+        .drawn(|d| {
+            d.shows("1 run")
+                && d.shows("Preview of shot.png")
+                && d.shows("Preview not available (page.html)")
+                && d.count(TOTALS) == 1
+        })
         .await;
     assert!(desktop.shows_part("Lanes of “"));
     assert!(desktop.shows("page.html"));
-    assert!(desktop.shows("Picture shown in its own conversation"));
+    // X's page is pictured for the board under X's grant; this window has no renderer.
+    assert_board_holds_unavailable(&refs, &desktop.harness.ctx, &page);
     assert!(!desktop.shows("Open shot.png"));
     assert!(!desktop.shows("Open page.html"));
     // Only the stored totals count anything.
@@ -165,6 +173,9 @@ async fn the_board_shows_a_lanes_work_in_place_and_leads_to_decisions() {
     desktop
         .drawn(|d| count_in_decisions(d, "text/html") >= 1)
         .await;
+    // Outside the board the page stays with its own conversation.
+    assert_eq!(count_in_decisions(&desktop, "(page.html)"), 0);
+    assert_eq!(count_in_decisions(&desktop, "Preview of page.html"), 0);
 
     // The Web: the same board, without pictures.
     let mut web = WebPage::open_at(

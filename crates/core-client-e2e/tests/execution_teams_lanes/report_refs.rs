@@ -7,6 +7,7 @@ use super::*;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use event_bus::ToolEvent;
+use gui::core_client::card_snapshots::{CardView, Holder};
 use gui::core_client::web_shell::WebShell;
 use runtime::pull_requests::{FakePullRequestLogSource, FakePullRequestSource, FetchedPullRequest};
 use serde_json::{Value, json};
@@ -20,6 +21,7 @@ use workbench_protocol::lane_attention::LaneId;
 use workbench_protocol::lane_management::{
     LaneManagementAction, LaneManagementOperationId, LaneManagementRequest, ManageLane,
 };
+use workbench_protocol::namespaces::artifacts::ArtifactRef;
 use workbench_protocol::namespaces::lanes::LaneDetail;
 use workbench_protocol::namespaces::pull_requests::{
     LinkPullRequest, PullRequestsCommand, PullRequestsQuery, PullRequestsReply, ThreadPullRequest,
@@ -749,10 +751,34 @@ impl Desktop {
     }
 }
 
+/// Whose picture of `page` the lead's board asks for: `None` while its lane is not granted.
+pub(super) fn board_holder(refs: &Refs, page: &ArtifactRef) -> Option<Holder> {
+    let shared = refs.world.shared.lock().unwrap();
+    let grant = shared.features.lanes()?.lane_grant(&page.thread)?;
+    Some(Holder::LaneBoard {
+        lead: ThreadId::new(LEAD).unwrap(),
+        grant,
+    })
+}
+
+/// The board holds that `page` cannot be pictured here, under its lane's grant.
+pub(super) fn assert_board_holds_unavailable(refs: &Refs, ctx: &egui::Context, page: &ArtifactRef) {
+    let holder = board_holder(refs, page).expect("the expanded lane is granted");
+    let shared = refs.world.shared.lock().unwrap();
+    assert!(matches!(
+        shared.cache.card_snapshots.view_for(&holder, ctx, page),
+        CardView::Unavailable
+    ));
+    assert!(
+        !shared.cache.card_snapshots.known(page),
+        "no picture of the page was asked for the conversation"
+    );
+}
+
 // G1. Given: L1's report of eight references
 // When: the lead is selected and L1 is opened in the Lanes tab, then L1 itself is selected
-// Then: the image is a picture in both; the page has a picture and Open only where its own
-//       conversation is selected
+// Then: the image is a picture in both; the lead board pictures the page under the lane's grant;
+//       the page has Open only where its own conversation is selected
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lane_card_shows_another_lanes_picture_and_opens_only_the_selected_threads() {
     let mut refs = Refs::start().await;
@@ -784,7 +810,12 @@ async fn a_lane_card_shows_another_lanes_picture_and_opens_only_the_selected_thr
         .drawn(|d| d.shows("Preview of shot.png") && d.shows("page.html"))
         .await;
     assert!(desktop.count("text/html") >= 1);
-    assert!(desktop.shows("Picture shown in its own conversation"));
+    // The lead board pictures L1's page under L1's grant. This window has no renderer, so the
+    // board holds that it cannot be had; the conversation's cards hold nothing of it.
+    desktop
+        .drawn(|d| d.shows("Preview not available (page.html)"))
+        .await;
+    assert_board_holds_unavailable(&refs, &desktop.harness.ctx, &page);
     assert!(!desktop.shows("Open shot.png"));
     assert!(!desktop.shows("Open page.html"));
     assert!(
