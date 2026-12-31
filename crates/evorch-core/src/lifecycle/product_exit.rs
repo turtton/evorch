@@ -83,6 +83,11 @@ impl ProductExitContext {
         &self.options
     }
 
+    #[cfg(test)]
+    pub(crate) fn description_cached(&self) -> bool {
+        self.description.get().is_some()
+    }
+
     pub(crate) fn description(
         &self,
     ) -> Result<

@@ -286,23 +286,7 @@ impl workbench_host::bootstrap::core_startup::CoreStartupHook for ProbeHook {
     ) -> workbench_host::bootstrap::core_startup::CoreStartupFuture<'a> {
         use runtime::RecoveryActivationBoundary as Boundary;
         if !self.0.starts_with("cold") && self.0 != "observe" {
-            if self.0 == "restore_twice" {
-                inputs
-                    .runtime
-                    .install_planned_recovery_fixture_with_metadata(
-                        "fixture-before-artifact",
-                        "fixture-build",
-                        inputs
-                            .runtime
-                            .restart_builtin_tool_names()
-                            .into_iter()
-                            .filter(|name| name != "inspect_artifact")
-                            .collect(),
-                    )
-                    .unwrap();
-            } else {
-                inputs.runtime.install_planned_recovery_fixture().unwrap();
-            }
+            inputs.runtime.install_planned_recovery_fixture().unwrap();
             // This fixture exercises post-Ready graph recovery, not physical
             // bootstrap. Its explicit mode must agree with its injected proof;
             // planned_bootstrap.rs covers the real pre-Adopt/claim pipeline.
@@ -571,9 +555,6 @@ async fn startup_subprocess_worker() {
             );
         }
         emit(json!({"phase":"bootstrapped", "pid":std::process::id(), "report":report}));
-        if mode == "restore_twice" {
-            assert_eq!(report["components"][0]["state"], "activated", "{report}");
-        }
         if mode == "catalog_failure" {
             assert_eq!(report["components"][0]["state"], "quarantined");
             assert_eq!(report["components"][0]["reason"], "needs_attention");
@@ -737,10 +718,6 @@ async fn startup_subprocess_worker() {
             ordinary_send(&host, run, "Continue after the real process restart");
         }
         turn(&mut events, run).await;
-        if mode == "restore_twice" {
-            ordinary_send(&host, run, "And once more after the boundary");
-            turn(&mut events, run).await;
-        }
         let cached = if waiting_model.is_some() {
             0
         } else {
@@ -1062,68 +1039,6 @@ async fn process_cache_with_catalog_location(xdg_only: bool) {
     });
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
-)]
-async fn startup_recovery_of_a_conversation_from_before_the_artifact_tool_gets_one_tools_only_boundary()
- {
-    let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![
-        ScriptedResponse::text_stream("before", "mock-model", ["Waiting for the user"]),
-        ScriptedResponse::text_stream("after", "mock-model", ["Restored in another process"]),
-        ScriptedResponse::text_stream("again", "mock-model", ["The next turn"]),
-    ]);
-    let dir = fixture(&mock);
-    let mut first = Process::spawn(&dir, "capture_old");
-    first.checkpoint("captured").await;
-    first.kill().await;
-    let mut second = Process::spawn(&dir, "restore_twice");
-    second.checkpoint("bootstrapped").await;
-    second.checkpoint("restored").await;
-    assert!(second.child.wait().await.unwrap().success());
-    let requests = mock
-        .recorded_requests()
-        .into_iter()
-        .filter(|r| r.path == "/v1/chat/completions")
-        .map(|r| r.body)
-        .collect::<Vec<_>>();
-    assert_eq!(requests.len(), 3);
-    let names = |request: &Value| -> Vec<String> {
-        request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    let offers = |request: &Value| {
-        names(request)
-            .iter()
-            .filter(|name| name.ends_with("inspect_artifact"))
-            .count()
-    };
-    assert_eq!(
-        offers(&requests[0]),
-        0,
-        "the old core sent no artifact tool"
-    );
-    // The boundary: the resumed run sees the current catalog, which differs
-    // from the stored one by `inspect_artifact` alone ...
-    assert_eq!(offers(&requests[1]), 1);
-    let before = names(&requests[0]);
-    let after = names(&requests[1]);
-    assert_eq!(after.len(), before.len() + 1);
-    assert!(before.iter().all(|name| after.contains(name)));
-    // ... and nothing else changed: with the old array put back, the request
-    // is an ordinary append to the stored conversation.
-    let mut as_before = requests[1].clone();
-    as_before["tools"] = requests[0]["tools"].clone();
-    assert_append_only(CacheProtocol::OpenAi, &requests[0], &as_before).unwrap();
-    // The turn after the boundary reuses the new prefix.
-    assert_eq!(requests[1]["tools"], requests[2]["tools"]);
-    assert_append_only(CacheProtocol::OpenAi, &requests[1], &requests[2]).unwrap();
-}
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(
     not(target_os = "linux"),

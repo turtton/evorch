@@ -175,20 +175,9 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_lane_list_closed_boundary_keeps_history_and_reuses_prefix() {
+async fn planned_lane_list_closed_change_from_the_same_build_is_refused() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        // A same-build restart cannot change the catalog; only a new build may.
-        for different_build in [false, true] {
-            recover_case(
-                false,
-                true,
-                different_build,
-                false,
-                wire,
-                SchemaCase::LaneListClosed,
-            )
-            .await;
-        }
+        recover_case(false, true, false, false, wire, SchemaCase::LaneListClosed).await;
     }
 }
 

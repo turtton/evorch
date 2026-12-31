@@ -1,6 +1,6 @@
 //! The Evaluator's `eval_report` (`run`, `report_offset`, `shell_offset`) and `eval_save_sample`
 //! (`successful_shell_commands`) definitions change in one build, on the resident Claude Agent
-//! SDK backend: a planned handoff of an Evaluator chat onto that build is a tools-only boundary
+//! SDK backend: a cold boot of an Evaluator chat onto that build is a tools-only boundary
 //! on the SDK path as on the others. The pinned bundle runs in the product sandbox against the
 //! input-derived loopback mock; the Evaluator's tools are the real ones (the stopped build's
 //! words written out in `evaluator_report_fixture`, the successor's the code under test) and read
@@ -117,30 +117,6 @@ fn first_prompt() -> String {
     format!("go [call-tool:{REPORT}:{}]", json!({"dir": EVALUATION}))
 }
 
-/// An Evaluator chat that called `eval_report` under the stopped build's words, planned-restarted
-/// onto the build under test. Returns once the run is active again in the new process.
-async fn planned_evaluator_handoff(setup: Setup) -> Restarted {
-    let rig = setup.stopped_build().await;
-    let change = setup.change();
-    let mut restarted = planned_handoff_of(
-        rig,
-        Handoff {
-            role: runtime::Role::Evaluator,
-            run_config: run_config(),
-            prompt: first_prompt(),
-            changed: true,
-            executed: 0,
-            next_process: &|rig| setup.successor(rig),
-            change: &change,
-            lane: None,
-        },
-        Ack::Seen,
-    )
-    .await;
-    restarted._keep.push(Box::new(setup));
-    restarted
-}
-
 /// The same chat, its core stopped cleanly and a new one cold-booted onto the build under test,
 /// with the tools-only evidence of the catalog change consumed before the run is activated.
 async fn cold_evaluator_boot(setup: Setup) -> Restarted {
@@ -189,20 +165,6 @@ fn wire_entry<'a>(catalog: &'a [Value], name: &str) -> &'a Value {
         .iter()
         .find(|tool| tool["name"] == wire.as_str())
         .unwrap_or_else(|| panic!("{wire} is not in the catalog"))
-}
-
-// Given: an Evaluator chat that read an evaluation with the stopped build's `eval_report`, and a
-// restart onto the build whose `eval_report` takes `run`, `report_offset` and `shell_offset` and
-// whose `eval_save_sample` offers `successful_shell_commands`, planned or cold
-// When: the run reads the stored final report page by page and takes one more normal turn
-// Then: the same SDK session resumes with the new catalog, which differs from the old one in
-// those two definitions only (host input, MCP list and wire each say so); each page's call and
-// result are paired under their own ID and are the pages the tool returned; the earlier history
-// stays a prefix from the first request after the boundary on; and every request after the
-// boundary, the page reads included, reuses the whole input of the one before it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_planned_handoff_onto_the_new_eval_report_definitions_pages_a_report_on_the_sdk() {
-    assert_resumed(planned_evaluator_handoff(Setup::new()).await, "planned").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

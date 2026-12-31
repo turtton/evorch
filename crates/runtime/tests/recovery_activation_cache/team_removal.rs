@@ -3,9 +3,7 @@
 use super::*;
 use providers::ToolSpec;
 use std::path::{Path, PathBuf};
-use storage::recovery::restart::RestartMutation;
 
-const RESTART: &str = "routed-wire";
 const WIRES: [Wire; 3] = [Wire::ChatCompletions, Wire::Responses, Wire::Codex];
 mod retired;
 
@@ -278,126 +276,5 @@ async fn previous_build_snapshot_migrates_and_resumes_with_expected_tool_catalog
         let saved = db.run_context(&run.to_string()).unwrap().unwrap();
         let written: Value = serde_json::from_str(&saved.config_json).unwrap();
         assert!(written.get("renewable_team").is_none());
-    }
-}
-
-#[tokio::test]
-async fn protocol_matched_planned_capture_accepts_the_old_null_recipe_and_consumes_tools_once() {
-    for wire in WIRES {
-        let h = harness_for(
-            wire,
-            vec![text_response("boundary"), text_response("reuse")],
-        );
-        let config = copy_db(&h, "planned");
-        let captured = sql_value(&config.db_path, "SELECT record_json FROM recovery_members");
-        let captured: Value = serde_json::from_str(&captured).unwrap();
-        assert_eq!(captured["recipe"].get("team"), Some(&Value::Null));
-        let storage = storage::Storage::open(config.clone()).unwrap();
-        let db = storage::Database::open(&config).unwrap();
-        let tx = db.restart_transaction(RESTART).unwrap().unwrap();
-        let [member] = tx.expected.as_slice() else {
-            panic!("one captured root")
-        };
-        let run: RunId = member.run_id.parse().unwrap();
-        let evidence = || {
-            db.restart_tools_evidence(RESTART, &member.run_id, &member.incarnation)
-                .unwrap()
-                .unwrap()
-        };
-        let old_snapshot = db
-            .restart_tool_snapshot(RESTART, &member.run_id, &member.incarnation)
-            .unwrap()
-            .unwrap();
-        let (runtime, _, mut events) =
-            successor_process_with_read(&h, &settings(&h), &storage, &config, Arc::new(BulkRead));
-        let proof = support::inherited_fixture_proof(&db, &storage.handle())
-            .unwrap()
-            .unwrap();
-        runtime.adopt_restart_handoff(proof).unwrap();
-        let adopted = db.restart_transaction(RESTART).unwrap().unwrap();
-        storage
-            .handle()
-            .mutate_restart(
-                RESTART.into(),
-                Some(adopted.revision),
-                RestartMutation::Ready { at_ms: 123 },
-            )
-            .unwrap();
-        let ownership = h._directory.path().join("ownership");
-        let leases =
-            storage::shared_with_wait(&config.db_path, &ownership, std::time::Duration::ZERO)
-                .unwrap();
-        let startup = leases
-            .recovery_startup_complete(&config.db_path, &ownership)
-            .unwrap();
-        let plan = runtime.recovery_plan().unwrap();
-        assert_eq!(plan.components.len(), 1, "{plan:?}");
-        let mut paused = runtime
-            .prepare_component(&plan.components[0], startup, &ownership)
-            .unwrap();
-        runtime
-            .restore_relations_and_continuations(&mut paused)
-            .unwrap();
-        let authority = CurrentRecoveryAuthority {
-            members: BTreeMap::from([(run, resume_config())]),
-        };
-        let models = runtime.pin_recovery_models(&authority);
-        runtime
-            .prepare_planned_component_tool_evidence(&paused, &authority, &models)
-            .unwrap();
-        let (prepared, consumed) = evidence();
-        assert!(
-            prepared.boundary && consumed,
-            "{}: old effective {}, new effective {}, boundary {}, consumed {consumed}",
-            h.wire.path(),
-            prepared.old_effective_fingerprint,
-            prepared.new_effective_fingerprint,
-            prepared.boundary
-        );
-        assert_eq!(prepared.old, old_snapshot);
-        assert_eq!(prepared.old_build, tx.metadata.old_build);
-        assert_eq!(
-            prepared.new_build,
-            tx.metadata.planned_target().unwrap().successor_build
-        );
-        assert_ne!(prepared.old_build, prepared.new_build);
-        assert_ne!(
-            prepared.old_catalog_fingerprint,
-            prepared.new_catalog_fingerprint
-        );
-        assert_ne!(
-            prepared.old_effective_fingerprint,
-            prepared.new_effective_fingerprint
-        );
-        assert_eq!(prepared.old.stable_context, prepared.new.stable_context);
-        let reservation = runtime
-            .reserve_automatic_activation(&paused.claim().manifest_id)
-            .unwrap();
-        let (activated, publication) = runtime
-            .activate_component(paused, authority, reservation)
-            .unwrap();
-        assert_eq!(activated, [run]);
-        publication.release();
-        let mut all_events = through_phase(&mut events, run, AgentRunPhase::Waiting).await;
-        runtime
-            .send_message(run, "consume the planned tools boundary".into())
-            .unwrap();
-        all_events.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
-        assert_eq!(evidence(), (prepared.clone(), true));
-        runtime
-            .send_message(run, "reuse the new prefix".into())
-            .unwrap();
-        all_events.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
-        assert_eq!(evidence(), (prepared, true));
-        assert_wire(&h, "planned", &all_events, run);
-        let diagnoses = support::agent_diagnoses(&all_events);
-        assert_eq!(
-            diagnoses[0].as_ref().unwrap().boundaries,
-            [event_bus::CacheBoundary::HandoffTools]
-        );
-        assert!(diagnoses[1].as_ref().unwrap().boundaries.is_empty());
-        support::assert_no_unexpected_input(&all_events);
-        runtime.cancel(run).unwrap();
-        runtime.wait(run).await.unwrap();
     }
 }

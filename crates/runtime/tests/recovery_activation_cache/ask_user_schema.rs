@@ -288,10 +288,8 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_ask_user_boundary_and_unchanged_build_reuse() {
+async fn planned_ask_user_unchanged_build_reuse() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(false, true, true, false, wire, SchemaCase::AskUser).await;
-        recover_case(false, true, true, false, wire, SchemaCase::AskUserLaneRoot).await;
         for different_build in [false, true] {
             recover_case(
                 false,

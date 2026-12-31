@@ -3,9 +3,8 @@
 //! own, observe it from outside, and take it back completely.
 //!
 //! What this fixture is: a way to run a *separately built* binary through its
-//! real arguments, config and public wire. What it is not: evidence that two
-//! products hand over to each other. A harness that execs into the product
-//! (see `tests/f4_product_fixture.rs`) measures the product's side only.
+//! real arguments, config and public wire. It is not evidence about a planned
+//! restart, which the product does not offer (todo 43).
 //!
 //! The product gains nothing for this: no flag, no environment variable, no
 //! feature. `CARGO_MANIFEST_DIR` and `CARGO_BIN_EXE_*` are read at run time
@@ -15,7 +14,7 @@
 //! observation have darwin modules: there is no subreaper, no pidfd and no
 //! `/proc`, so the reaper passes the leader's pipes over a Unix socket and takes
 //! the family back as one process group (`test_support::darwin_family`). The
-//! old-core exec stand-in and the interval measurements stay Linux-only.
+//! interval measurements stay Linux-only.
 #![allow(dead_code)]
 
 #[path = "product_exec/artifact.rs"]

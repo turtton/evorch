@@ -20,13 +20,82 @@ use workbench_web::{WebSession, WorkbenchBackend};
 pub(super) mod composed;
 use crate::admin_composition::recovery::support;
 use composed::{ComposedCore, masked_child};
+use std::sync::Arc;
 use support::{Conn, error_of, id, serve};
 
+/// The product composition: status-only restart, clean stop and Update.
 fn compose(core: &ComposedCore) -> Publication {
     crate::admin_composition::install(
         &Inputs::new(&core.host, &core.backend)
-            .with_finalization(core.driver.finalization(), &core.context),
+            .with_exit_context(&core.context)
+            .with_stop(core.driver.stop_handle()),
     )
+}
+
+fn compose_planned(core: &ComposedCore) -> Publication {
+    install_planned_for_test(
+        &Inputs::new(&core.host, &core.backend)
+            .with_exit_context(&core.context)
+            .with_stop(core.driver.stop_handle()),
+    )
+}
+
+/// The composition of the in-process planned coordinator, which the product no longer installs:
+/// the same order as the product, with the planned restart leaf in place of the status-only one.
+/// No test that composes it reaches finalization.
+fn install_planned_for_test(inputs: &Inputs<'_>) -> Publication {
+    use crate::restart::public::{
+        LiveUndisposedAdmission, PublicRestartCoordinator, RestartSettings,
+    };
+    crate::admin_composition::recovery::install(inputs);
+    let context = inputs.exit_context().unwrap();
+    let core = inputs.stop.as_ref().unwrap().coordinator().clone();
+    let description = context.description().unwrap();
+    let settings = Arc::new(RestartSettings::new(
+        context.options().config_dir().to_path_buf(),
+    ));
+    let epoch = inputs.host.admin.epoch();
+    inputs
+        .host
+        .admin
+        .install_restart(Arc::new(PublicRestartCoordinator::new(
+            core.clone(),
+            epoch,
+            super::targets::build(
+                settings.clone(),
+                Arc::new(core_launcher::handoff::CurrentElf::record().unwrap()),
+                description,
+            ),
+            Arc::new(super::recipes::HostRecipeSource::new(inputs.host)),
+            Arc::new(LiveUndisposedAdmission {
+                collector: inputs.graph_collector().clone(),
+                core,
+                epoch,
+            }),
+            Arc::new(NoFinalization),
+        )));
+    super::install_stop(inputs);
+    inputs
+        .backend
+        .install_update(Arc::new(super::update_service(
+            inputs,
+            settings,
+            description,
+        )));
+    crate::admin_composition::capability::publish(&inputs.host.admin, inputs.backend)
+}
+
+struct NoFinalization;
+impl crate::restart::public::FinalizationOwner for NoFinalization {
+    fn finalize(
+        &self,
+        _: crate::restart::RestartCoordinator,
+        _: crate::restart::RestartId,
+        _: Arc<core_launcher::handoff::CurrentElf>,
+        _: core_launcher::handoff::targets::CaptureCheckedTarget,
+    ) -> workbench_host::admin::AdminContinuation {
+        panic!("these tests stop before finalization")
+    }
 }
 fn query(name: &str, query: RestartQuery) -> RequestEnvelope {
     envelope(
@@ -219,6 +288,131 @@ async fn installed_restart_is_published_and_unauthenticated_changes_never_reach_
 }
 
 #[tokio::test]
+async fn startup_composition_computes_the_description_the_stop_and_update_reuse() {
+    if masked_child().await {
+        return;
+    }
+    let mut core = ComposedCore::new().await;
+    assert!(!core.context.description_cached());
+    assert_eq!(compose(&core), Publication::Published);
+    // The clean-stop metadata reads this cache on the lifecycle loop: no later ELF read.
+    assert!(core.context.description_cached());
+    assert_eq!(
+        core.context.description().unwrap().handoff_format,
+        core_instance::HANDOFF_FORMAT_VERSION
+    );
+    core.host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn composition_without_the_exit_context_or_the_stop_owner_stays_unpublished() {
+    if masked_child().await {
+        return;
+    }
+    for with_context in [false, true] {
+        let mut core = ComposedCore::new().await;
+        let inputs = Inputs::new(&core.host, &core.backend);
+        let inputs = if with_context {
+            inputs.with_exit_context(&core.context)
+        } else {
+            inputs.with_stop(core.driver.stop_handle())
+        };
+        assert!(matches!(
+            crate::admin_composition::install(&inputs),
+            Publication::Blocked(installed) if !installed.restart
+        ));
+        assert!(!core.backend.update_installed());
+        // A second registration panics, so this proves no clean-stop ingress was installed.
+        core.host
+            .admin
+            .install_clean_stop(Arc::new(core.driver.stop_handle()));
+        core.host.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn product_restart_leaf_answers_status_and_refuses_every_planned_operation() {
+    if masked_child().await {
+        return;
+    }
+    let mut core = ComposedCore::new().await;
+    target(&core).await;
+    support::seed(&core.host, core.host.storage_config(), true);
+    assert_eq!(compose(&core), Publication::Published);
+    assert!(core.host.admin.installed_facades().all());
+    let epoch = core.host.admin.epoch();
+    let before = untouched(&core);
+    let socket = core.dir.sockets().join("wire");
+    let (stop, server) = serve(
+        tokio::net::UnixListener::bind(&socket).unwrap(),
+        core.backend.clone(),
+    );
+    let mut conn = Conn::open(&socket, "restart-status-only").await;
+    assert!(conn.hello.has(Capability::SafeRestart));
+    let planned = command(
+        "planned",
+        RestartCommand::Request(RestartRequest::Planned(RequestRestart {
+            binding: RestartBinding {
+                target_id: id("target"),
+                expected_core_epoch: epoch,
+                target_revision: Revision(1),
+                operation_id: id("planned"),
+                interrupt_on_timeout: false,
+            },
+            confirmed: true,
+        })),
+    );
+    let cancel = command(
+        "cancel",
+        RestartCommand::Cancel(CancelRestart {
+            restart_id: id("no-restart"),
+            expected_core_epoch: epoch,
+            expected_revision: Revision(1),
+            operation_id: id("cancel"),
+        }),
+    );
+    let interrupt = command(
+        "interrupt",
+        RestartCommand::Interrupt(InterruptShell {
+            binding: InterruptBinding {
+                restart_id: id("no-restart"),
+                core_epoch: epoch,
+                connection_epoch: epoch,
+                run_incarnation: id("incarnation"),
+                blocker_identity: id("blocker"),
+                revision: Revision(1),
+                phase: RestartPhase::WaitingSafePoint,
+            },
+            operation_id: id("interrupt"),
+            confirmed: true,
+        }),
+    );
+    for request in [
+        query("targets", RestartQuery::Targets),
+        planned,
+        cancel,
+        interrupt,
+    ] {
+        let reply = conn.call(&request).await;
+        assert_eq!(
+            error_of(&reply).0,
+            ErrorCode::UnsupportedCapability,
+            "{reply:?}"
+        );
+    }
+    let RestartReply::Status(status) =
+        view(conn.call(&query("status", RestartQuery::Status)).await)
+    else {
+        panic!("status")
+    };
+    assert_eq!(status.core_epoch, epoch);
+    assert_eq!(untouched(&core), before);
+    stop.send(true).unwrap();
+    server.abort();
+    core.host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn management_bindings_remain_fixed_when_hello_projection_is_invalidated() {
     if masked_child().await {
         return;
@@ -228,7 +422,7 @@ async fn management_bindings_remain_fixed_when_hello_projection_is_invalidated()
     core.backend.projection.invalidate();
     assert_ne!(core.backend.projection.instance_epoch(), epoch);
     target(&core).await;
-    compose(&core);
+    compose_planned(&core);
     core.host.admin.publish_for_test();
     let evaluations = core.host.restart_preparing_services().evaluations;
     let (release, held) = tokio::sync::oneshot::channel();
@@ -278,7 +472,7 @@ async fn public_wire_request_deduplicates_and_cancel_before_capture_leaves_no_tr
     }
     let mut core = ComposedCore::new().await;
     target(&core).await;
-    compose(&core);
+    compose_planned(&core);
     core.host.admin.publish_for_test();
     let evaluations = core.host.restart_preparing_services().evaluations;
     let (release, held) = tokio::sync::oneshot::channel();
@@ -424,8 +618,10 @@ async fn live_undisposed_in_the_composed_physical_host_refuses_before_gate_or_tr
         driver.control_drain(),
         crate::lifecycle::product_exit::ProductOptions::new(root, false),
     );
-    crate::admin_composition::install(
-        &Inputs::new(&host, &backend).with_finalization(driver.finalization(), &context),
+    install_planned_for_test(
+        &Inputs::new(&host, &backend)
+            .with_exit_context(&context)
+            .with_stop(driver.stop_handle()),
     );
     assert!(host.admin.installed_facades().all());
     host.admin.publish_for_test();
@@ -476,7 +672,7 @@ async fn changed_binding_during_preparing_drains_cancels_before_park_or_create()
     let mut core = ComposedCore::new().await;
     target(&core).await;
     let root = chat(&core).await;
-    compose(&core);
+    compose_planned(&core);
     core.host.admin.publish_for_test();
     let evaluations = core.host.restart_preparing_services().evaluations;
     let (release, held) = tokio::sync::oneshot::channel();

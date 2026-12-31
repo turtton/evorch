@@ -14,8 +14,6 @@ use workbench_host::bootstrap::{BootstrapError, BootstrapOptions, BootstrappedHo
 use workbench_protocol::handshake::StartupStep;
 
 mod args;
-#[cfg(target_os = "linux")]
-mod planned_entry;
 fn main() -> std::process::ExitCode {
     let result = run();
     evorch_core::logging::flush();
@@ -79,22 +77,18 @@ fn run() -> Result<(), BootstrapError> {
         .then(evorch_core::lifecycle::signals::BlockedShutdownSignals::at_entry)
         .transpose()?
         .map(Arc::new);
-    // Before the planned/cold split and before any thread exists; the exec'd image re-enters here.
+    // Before any thread exists.
     evorch_core::allocator::configure_at_entry();
     // The running image is pinned before anything could replace its path (ADR 0054 D1).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     core_instance::platform::darwin::image::running()?;
     #[cfg(target_os = "linux")]
     let entry = core_instance::handoff::entry::EntryOptions::parse(std::env::args_os().skip(1))?;
-    // Inspect before config/DB/runtime/any new ShutdownInbox. Never fall back to Cold.
+    // Refused before any descriptor, guard, config, DB or runtime work. Never fall back to Cold.
     #[cfg(target_os = "linux")]
-    let inherited = match entry.mode {
-        core_instance::handoff::entry::BootMode::Cold => None,
-        core_instance::handoff::entry::BootMode::PlannedHandoff(handoff) => {
-            // SAFETY: exclusive OS FDs at single-threaded process entry.
-            Some(unsafe { handoff.inspect()? })
-        }
-    };
+    if !matches!(entry.mode, core_instance::handoff::entry::BootMode::Cold) {
+        return Err("a planned handoff is not available".into());
+    }
     #[cfg(target_os = "linux")]
     let args = args::parse(
         entry
@@ -105,14 +99,6 @@ fn run() -> Result<(), BootstrapError> {
     )?;
     #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
     let args = args::parse(std::env::args().skip(1))?;
-    #[cfg(target_os = "linux")]
-    if let Some(inherited) = inherited {
-        if args.mode != args::Mode::Serve || args.launch_fd.is_some() {
-            return Err("invalid planned handoff mode".into());
-        }
-        evorch_core::logging::init();
-        return planned_entry::run(args, mask, inherited);
-    }
     if args.mode == args::Mode::Help {
         args::write_read_only(
             &args.mode,
@@ -139,7 +125,7 @@ fn run() -> Result<(), BootstrapError> {
         let sha256 = _caller_sha256.ok_or("missing verified caller digest")?;
         serde_json::to_writer(
             std::io::stdout(),
-            &evorch_core::handoff_description::describe_with_verified_identity(format!(
+            &evorch_core::handoff_description::describe_for_external_probe(format!(
                 "sha256:{sha256}"
             ))?,
         )?;
@@ -203,7 +189,7 @@ fn run() -> Result<(), BootstrapError> {
         .block_on(serve(identity.config_dir().to_path_buf(), args.web, launch))
 }
 /// Whether entry blocks SIGINT and SIGTERM for the clean stop. On darwin only the serving core
-/// does; on Linux every mode does, because the planned handoff entry needs the mask first.
+/// does; on Linux every mode takes the mask at entry, before the options are parsed.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn masks_shutdown_signals(mode: &args::Mode) -> bool {
     *mode == args::Mode::Serve
@@ -259,7 +245,7 @@ async fn serve(
     )
     .await?;
     timeline.mark("open_cold_product");
-    // This serve path is cold-only; planned entry must not start collection before Ready.
+    // Orphan collection starts only after the cold host is open.
     if let Err(error) = sandbox::scratch::request_orphan_scratch_cleanup() {
         tracing::warn!(%error, "orphan scratch collection request failed");
     }
@@ -366,7 +352,7 @@ async fn serve(
     lifecycle.adopt_connections(adopted);
     let inputs = evorch_core::admin_composition::Inputs::new(&host, &backend);
     #[cfg(target_os = "linux")]
-    let inputs = inputs.with_finalization(lifecycle.finalization(), &exit);
+    let inputs = inputs.with_exit_context(&exit);
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     let inputs = inputs.with_stop(lifecycle.stop_handle());
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -453,14 +439,36 @@ mod tests {
         assert_eq!(production.matches(request).count(), 1);
         let (entry, cold) = production.split_once("async fn serve(").unwrap();
         assert!(!entry.contains(request));
-        assert!(entry.contains("return planned_entry::run("));
         assert!(
             cold.find("BootstrappedHost::open_for_core_with_identity(")
                 .unwrap()
                 < cold.find(request).unwrap()
         );
         assert!(cold.find(".await?;").unwrap() < cold.find(request).unwrap());
-        assert!(!include_str!("planned_entry.rs").contains(request));
+    }
+
+    #[test]
+    fn a_planned_handoff_is_refused_before_any_entry_effect() {
+        let source = include_str!("main.rs");
+        let (production, _) = source.split_once("#[cfg(all(test").unwrap();
+        let position = |needle: &str| {
+            production
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} is missing"))
+        };
+        let parse = position(
+            "#[cfg(target_os = \"linux\")]\n    let entry = core_instance::handoff::entry::EntryOptions::parse(",
+        );
+        let refusal = position("return Err(\"a planned handoff is not available\".into());");
+        assert!(parse < refusal);
+        for effect in [
+            "sandbox::owned::bind_installed(",
+            "#[cfg(target_os = \"linux\")]\n    let args = args::parse(",
+            "open_cold_product(",
+        ] {
+            assert!(refusal < position(effect), "{effect}");
+        }
+        assert!(!production.contains(".inspect()"));
     }
 
     #[test]
@@ -479,7 +487,9 @@ mod tests {
                     "#[cfg(target_os = \"linux\")]\n    let entry = core_instance::handoff::entry::EntryOptions::parse("
                 )
         );
-        assert!(position(call) < position("planned_entry::run("));
+        assert!(
+            position(call) < position("return Err(\"a planned handoff is not available\".into());")
+        );
     }
 }
 

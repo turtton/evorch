@@ -12,71 +12,6 @@ pub(super) use crate::evaluator_report_fixture::old_tools;
 use crate::evaluator_report_fixture::{
     EVALUATION, PREDECESSOR_REPORT, REPORT, SAVE, evaluation, evaluator_tools,
 };
-use providers::ToolSpec;
-
-/// Only `eval_report` and `eval_save_sample` changed, to the words of this build, and nothing
-/// but the tool definitions differs across the boundary.
-pub(super) fn assert_transition(
-    wire: Wire,
-    requests: &[Value],
-    boundary: usize,
-    old: &[ToolSpec],
-    new: &[ToolSpec],
-) {
-    let previous = &requests[boundary - 1];
-    let current = &requests[boundary];
-    assert_eq!(previous["tools"], wait_schema::wire_tools(wire, old));
-    assert_eq!(current["tools"], wait_schema::wire_tools(wire, new));
-    let mut expected = super::nullable_oracle::predecessor(old_tools(new));
-    assert_eq!(old, expected);
-    let mut changed = Vec::new();
-    for (old, new) in expected.iter_mut().zip(new) {
-        if old.description != new.description || old.input_schema != new.input_schema {
-            changed.push(old.name.clone());
-            old.description.clone_from(&new.description);
-            old.input_schema.clone_from(&new.input_schema);
-        }
-    }
-    changed.sort_unstable();
-    assert_eq!(changed, [REPORT, SAVE]);
-    // Only the expectation carries the mark the current build gives these tools.
-    assert_eq!(super::nullable_oracle::expected_all(&expected), new);
-    let report = new.iter().find(|tool| tool.name == REPORT).unwrap();
-    for word in ["report_offset", "shell_offset", "run"] {
-        assert!(
-            report.input_schema["properties"][word].is_object(),
-            "{word}"
-        );
-    }
-    let save = new.iter().find(|tool| tool.name == SAVE).unwrap();
-    assert!(
-        save.input_schema["properties"]["checks"]["items"]["oneOf"]
-            .to_string()
-            .contains("successful_shell_commands")
-    );
-    assert!(
-        !previous["tools"]
-            .to_string()
-            .contains("successful_shell_commands")
-    );
-    let history = if matches!(wire, Wire::ChatCompletions) {
-        "messages"
-    } else {
-        "input"
-    };
-    let stable = |request: &Value| {
-        let mut request = request.as_object().unwrap().clone();
-        request.remove(history);
-        request.remove("tools");
-        request
-    };
-    let prefix = previous[history].as_array().unwrap();
-    assert_eq!(
-        &current[history].as_array().unwrap()[..prefix.len()],
-        prefix
-    );
-    assert_eq!(stable(current), stable(previous));
-}
 
 /// The wire definition of `name` among the request's tools, on any wire.
 fn definition<'a>(request: &'a Value, name: &str) -> &'a Value {
@@ -93,18 +28,6 @@ fn description(definition: &Value) -> &str {
         .as_str()
         .or_else(|| definition["function"]["description"].as_str())
         .unwrap()
-}
-
-/// A call as the previous build could make it, kept in the history the successor resumes.
-pub(super) fn legacy_call() -> ScriptedResponse {
-    ScriptedResponse::tool_call(
-        "legacy-report",
-        MODEL,
-        0,
-        "legacy-report",
-        REPORT,
-        ["{}".to_owned()],
-    )
 }
 
 fn page(id: &str, offset: usize) -> ScriptedResponse {
@@ -126,10 +49,8 @@ async fn evaluator_report_definitions_are_one_tools_only_boundary_and_pages_are_
 }
 
 #[tokio::test]
-async fn planned_evaluator_report_definitions_are_one_tools_only_boundary_and_unchanged_catalog_is_not_one()
- {
+async fn planned_unchanged_evaluator_report_catalog_is_not_a_boundary() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(false, true, true, false, wire, SchemaCase::EvaluatorReport).await;
         recover_case(
             false,
             true,

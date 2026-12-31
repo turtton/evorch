@@ -51,12 +51,9 @@ pub(super) fn legacy_call() -> ScriptedResponse {
 }
 
 #[tokio::test]
-async fn planned_plan_schema_boundary_keeps_history_defers_notice_and_reuses_prefix() {
+async fn a_same_build_plan_catalog_change_is_refused_before_any_request() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        // Same-build catalog mutation remains forbidden.
-        for different_build in [false, true] {
-            recover_case(false, true, different_build, false, wire, SchemaCase::Plan).await;
-        }
+        recover_case(false, true, false, false, wire, SchemaCase::Plan).await;
     }
 }
 
@@ -294,13 +291,6 @@ async fn non_handoff_plan_catalog_restart_keeps_history_and_reuses_the_new_prefi
 async fn same_build_plan_restart_appends_the_pending_notice_without_a_schema_boundary() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
         recover_case(false, true, false, false, wire, SchemaCase::PlanUnchanged).await;
-    }
-}
-
-#[tokio::test]
-async fn interrupted_plan_schema_boundary_retries_exactly_then_delivers_the_durable_notice() {
-    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(false, true, true, false, wire, SchemaCase::PlanRetry).await;
     }
 }
 

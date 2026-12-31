@@ -1,24 +1,21 @@
 #![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-//! The published restart must not disturb what the provider has already been
-//! sent. The product is driven from outside (a desktop client's run, then a
-//! management client's restart, then follow-ups on the successor) and the
+//! A core restart must not disturb what the provider has already been sent.
+//! The product is driven from outside (a desktop client's run, then a clean
+//! stop or a signal, then follow-ups on the cold-booted successor) and the
 //! assertions are made on the HTTP the product sent its provider, with the
 //! checks of `mock_openai::cache_contract` and nothing the product reports about
 //! itself. The provider derives its cache accounting from the input it receives.
 //!
 //! Same build: no cache boundary exists, so every request must extend the one
 //! before it, settings and instructions unchanged, across the restart too. A
-//! different build with changed tools may use a tools-only boundary once,
-//! including on a cold adoption without planned exec.
+//! different build with changed tools may use a tools-only boundary once, on
+//! the cold adoption.
 #[cfg(target_os = "linux")]
 #[path = "public_restart_cache/cold_graph.rs"]
 mod cold_graph;
 #[cfg(target_os = "linux")]
 #[path = "public_restart_cache/cold_turns.rs"]
 mod cold_turns;
-#[cfg(target_os = "linux")]
-#[path = "public_restart_cache/forced.rs"]
-mod forced;
 #[path = "../shared-test-support/product_exec.rs"]
 mod product_exec;
 // On macOS only the two cold cache scenarios use these (ADR 0054 step 3).
@@ -107,15 +104,6 @@ impl RefusingProxy {
 }
 
 #[cfg(target_os = "linux")]
-fn check(evidence: public_restart_product::Evidence) {
-    assert!(
-        evidence.epoch_after > evidence.epoch_before,
-        "the second and third requests were made by the successor"
-    );
-    check_requests(&evidence.requests);
-}
-
-#[cfg(target_os = "linux")]
 fn check_requests(requests: &[Value]) {
     assert_eq!(
         requests.len(),
@@ -144,15 +132,6 @@ fn check_requests(requests: &[Value]) {
         assert_eq!(request["model"], requests[0]["model"]);
         assert_eq!(messages(request)[0], messages(&requests[0])[0]);
     }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_same_build_public_restart_preserves_the_sent_prefix_and_settings() {
-    check(public_restart_product::drive_with(
-        &ProductArtifact::require(),
-        false,
-    ));
 }
 
 #[cfg(target_os = "linux")]
@@ -231,18 +210,6 @@ fn a_core_started_without_providers_cold_resumes_a_run_after_its_first_provider(
     public_cold_cache::drive_first_provider_after_boot(&ProductArtifact::require());
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn a_planned_successor_publicly_stops_and_cold_activates_only_its_captured_graph() {
-    public_cold_cache::drive_from_planned_successor(&ProductArtifact::require());
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_core_that_cold_activated_a_clean_stop_accepts_a_planned_restart_and_continues_the_run() {
-    public_cold_cache::drive_cold_then_planned_restart(&ProductArtifact::require());
-}
-
 #[test]
 fn cold_adoption_after_build_update_has_one_tools_only_wire_boundary() {
     public_cold_cache::drive(&ProductArtifact::require(), true);
@@ -281,64 +248,6 @@ fn measure_interrupted_lane_cycles() {
     );
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "measurement only: serial lane and shell planned-exec cycles"]
-fn measure_planned_lane_cycles() {
-    public_restart_lanes::measure(
-        &ProductArtifact::require_for_measurement(),
-        public_restart_lanes::Exit::Planned,
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_restart_asked_during_a_turn_preserves_the_sent_prefix_and_settings() {
-    check(public_restart_product::drive_with(
-        &ProductArtifact::require(),
-        true,
-    ));
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_command_resolved_public_restart_preserves_the_sent_prefix_and_settings() {
-    check(public_restart_product::drive_resolved(
-        &ProductArtifact::require(),
-    ));
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn archived_waiting_survives_two_public_restarts_without_repeating_provider_input() {
-    public_restart_archive::drive(&ProductArtifact::require());
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn archived_waiting_explicit_stop_retires_without_wake_but_clean_stop_carries_it() {
-    let artifact = ProductArtifact::require();
-    use public_restart_archive::RetainedStop;
-    public_restart_archive::stop_retained(&artifact, RetainedStop::Explicit);
-    public_restart_archive::stop_retained(&artifact, RetainedStop::ColdCarry);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn failed_retained_retirement_is_rejected_and_cold_boot_does_not_wake() {
-    let artifact = ProductArtifact::require();
-    public_restart_archive::stop_retained(
-        &artifact,
-        public_restart_archive::RetainedStop::FailedRetirement,
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn an_unopened_lane_graph_survives_public_restart_with_its_cache_and_report_close_authority() {
-    public_restart_lanes::drive(&ProductArtifact::require(), false);
-}
-
 // Given: a lane with a live background child and a second child the lane cancelled
 // When: the core is stopped cold
 // Then: the cancelled child does not exclude the lane graph, the successor restores the lane with
@@ -346,23 +255,7 @@ fn an_unopened_lane_graph_survives_public_restart_with_its_cache_and_report_clos
 #[cfg(target_os = "linux")]
 #[test]
 fn a_lane_with_a_cancelled_child_survives_a_cold_stop() {
-    public_restart_lanes::drive_cancelled_child(
-        &ProductArtifact::require(),
-        public_restart_lanes::Exit::Cold,
-    );
-}
-
-// Given: the same graph stopped by a public (planned) restart
-// When: the successor restores it
-// Then: the restored cancelled child (with the lane identity its siblings carry) is a finished
-//       endpoint that is never asked again, and the lane resumes
-#[cfg(target_os = "linux")]
-#[test]
-fn a_lane_with_a_cancelled_child_survives_a_public_restart() {
-    public_restart_lanes::drive_cancelled_child(
-        &ProductArtifact::require(),
-        public_restart_lanes::Exit::Planned,
-    );
+    public_restart_lanes::drive_cancelled_child(&ProductArtifact::require());
 }
 
 // Given: a restored lane graph with a cancelled child (restored by a cold stop)
@@ -372,74 +265,13 @@ fn a_lane_with_a_cancelled_child_survives_a_public_restart() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_lane_with_a_cancelled_child_survives_two_cold_stops_in_a_row() {
-    public_restart_lanes::drive_cancelled_child_then_second_stop(
-        &ProductArtifact::require(),
-        public_restart_lanes::Exit::Cold,
-        public_restart_lanes::Exit::Cold,
-    );
-}
-
-// Given: the same graph restored by a public restart
-// When: the successor is stopped cold
-// Then: the second stop captures the restored graph as well
-#[cfg(target_os = "linux")]
-#[test]
-fn a_lane_with_a_cancelled_child_survives_a_public_restart_then_a_cold_stop() {
-    public_restart_lanes::drive_cancelled_child_then_second_stop(
-        &ProductArtifact::require(),
-        public_restart_lanes::Exit::Planned,
-        public_restart_lanes::Exit::Cold,
-    );
-}
-
-// Given: the same graph restored by a cold stop
-// When: a public restart is requested of the restored core
-// Then: the restart is admitted (recovery left no goal mark) and handed off, and the successor
-//       restores the lane, its lead and its live child
-#[cfg(target_os = "linux")]
-#[test]
-fn a_lane_with_a_cancelled_child_survives_a_cold_stop_then_a_public_restart() {
-    public_restart_lanes::drive_cancelled_child_then_second_stop(
-        &ProductArtifact::require(),
-        public_restart_lanes::Exit::Cold,
-        public_restart_lanes::Exit::Planned,
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn planned_restart_preserves_the_lane_and_child_after_oversize_event() {
-    public_restart_lanes::drive_planned_oversize(&ProductArtifact::require());
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_lane_waiting_on_its_child_and_shell_resumes_once_in_the_same_public_restart() {
-    public_restart_lanes::drive(&ProductArtifact::require(), true);
+    public_restart_lanes::drive_cancelled_child_then_second_stop(&ProductArtifact::require());
 }
 
 #[test]
 #[ignore = "role: the reaper of one supervised family (product_exec::reaper)"]
 fn f4p_family_reaper() {
     product_exec::reaper::run();
-}
-
-// A person's follow-up that the run ended without reading is dropped, and the person can
-// restore its words. That must still hold on the successor of a planned restart, which is
-// told nothing by the test: the receipt, its preview and the words come from the successor's
-// own storage and wire.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_dropped_follow_up_is_restorable_on_the_successor_of_a_public_restart() {
-    let artifact = ProductArtifact::require();
-    let evidence = public_restart_product::drive_queued_input(&artifact);
-    assert!(
-        evidence.epoch_after > evidence.epoch_before,
-        "the follow-up was read from the successor"
-    );
-    let queued = evidence.queued.expect("the scenario read the follow-up");
-
-    check_dropped(queued);
 }
 
 #[cfg(target_os = "linux")]
@@ -481,18 +313,7 @@ fn excluded_worker_is_observable_beside_an_adopted_component_and_restarts_only_o
 
 #[cfg(target_os = "linux")]
 #[test]
-fn waiting_setup_survives_public_restart_without_a_tools_boundary() {
-    waiting_setup(false);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
 fn cold_waiting_setup_survives_without_a_tools_boundary() {
-    waiting_setup(true);
-}
-
-#[cfg(target_os = "linux")]
-fn waiting_setup(cold: bool) {
     use mock_openai::{ResponseGate, ScriptedResponse};
     use product_exec::{
         env::IsolatedEnv,
@@ -500,11 +321,6 @@ fn waiting_setup(cold: bool) {
         wire::MockProvider,
     };
     use public_restart_product::{ReleaseOnDrop, connect, finish_turn, ready_line};
-    use workbench_client::restart::{
-        confirmation::confirm,
-        intent::{TargetSelector, plan_restart, request_restart},
-        session::RestartAdmin,
-    };
     use workbench_protocol::{
         commands::{Command, CommandResult, ComposerRole, SendChat},
         conversation::{ConversationCommand, ConversationResult, StartSetup},
@@ -515,7 +331,6 @@ fn waiting_setup(cold: bool) {
                 DiagnosticsQuery, DiagnosticsReply, GetSetupSummary, SetupFailureScope,
                 SetupFailureSelection,
             },
-            lifecycle::AdminId,
             settings::{SettingsQuery, SettingsReply},
         },
         queries::{Query, QueryReply},
@@ -694,40 +509,22 @@ context_window_tokens = 1000000
         finish_turn(&desktop, ordinary_run.as_str(), &ordinary_next, &ordinary_next_arrived).await;
         assert!(root.read_dir().unwrap().next().is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), provider_text);
-        let cli = connect(&ready.socket, "setup-admin", LocalSurface::Cli).await;
-        let seal = if cold {
-            Some(public_clean_stop::stop_on_socket(&ready.socket, "setup-stop").await)
-        } else {
-            let admin = RestartAdmin::new(&cli);
-            let targets = admin.targets().await.unwrap();
-            let operation = AdminId::new("setup-planned-restart").unwrap();
-            let binding = plan_restart(&targets, &TargetSelector::Current, operation, false).unwrap();
-            admin
-                .send(request_restart(
-                    binding,
-                    confirm(false, true, false).unwrap(),
-                ))
-                .await
-                .unwrap();
-            None
-        };
+        let seal = public_clean_stop::stop_on_socket(&ready.socket, "setup-stop").await;
         (
             run,
             ordinary_run,
             project.clone(),
             desktop.server_hello().instance_epoch,
-            (desktop, cli),
+            desktop,
             summary,
             seal,
         )
     });
     let db =
         || storage::Database::open_read_only(&env.config_dir().join("evorch-events.db")).unwrap();
-    if let Some(seal) = &seal {
-        public_clean_stop::observe_exit(product);
-        seal.check_before_boot(&db());
-        product = launch();
-    }
+    public_clean_stop::observe_exit(product);
+    seal.check_before_boot(&db());
+    product = launch();
     let (line, _) = product
         .process
         .wait_for_event(ready_line)
@@ -741,13 +538,9 @@ context_window_tokens = 1000000
     assert_eq!(line["socket"], ready.socket.to_string_lossy().as_ref());
     runtime.block_on(async {
         let desktop = connect(&ready.socket, "setup-successor", LocalSurface::Desktop).await;
-        if let Some(seal) = &seal {
-            let after = desktop.server_hello().instance_epoch;
-            assert_ne!(after, epoch);
-            seal.check_adopted(&db(), after.0);
-        } else {
-            assert!(desktop.server_hello().instance_epoch > epoch);
-        }
+        let after = desktop.server_hello().instance_epoch;
+        assert_ne!(after, epoch);
+        seal.check_adopted(&db(), after.0);
         let QueryReply::Settings(SettingsReply::Settings(snapshot)) = desktop
             .query(Query::Settings(SettingsQuery::GetSettingsSnapshot {}))
             .await
@@ -773,7 +566,7 @@ context_window_tokens = 1000000
                 .is_err()
         );
         assert_eq!(mock.0.recorded_requests().len(), requests);
-        // A quiet conversation is retained across exec. Its first explicit
+        // A quiet conversation is retained across the cold boot. Its first explicit
         // input claims the retained wait; there is no live run to wait for yet.
         for (id, text, gate, arrived) in [
             (

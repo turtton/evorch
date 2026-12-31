@@ -1,14 +1,14 @@
 //! Local allowlist composition; target validation remains exclusively in #710.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 use crate::restart::public::{LocalTargets, Requirements, RestartSettings};
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 use core_launcher::handoff::{CurrentElf, HandoffDescription, ProbeLimits};
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 use std::sync::Arc;
 
 /// The caller shares the recorded current ELF with finalization and the settings with the Update
 /// targets. No wire field supplies a directory, target path, argv, environment or probe limits.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub fn build(
     settings: Arc<RestartSettings>,
     current: Arc<CurrentElf>,

@@ -778,33 +778,6 @@ fn write_measurement_manifest_for_built_artifact() {
     eprintln!("wrote {}", out.join("manifest.json").display());
 }
 
-// ------------------------------------------- harness -> product (exec)
-
-/// Entered by `exec_cycle` in a child of this binary: the OLD core stand-in.
-#[test]
-#[ignore = "worker of the harness->product exec tests; needs EVORCH_MASKED_TEST_CHILD"]
-fn f4p_old_core_worker() {
-    product_exec::old_core::run_worker();
-}
-
-/// EVIDENCE CLASS: harness -> product. The old side is this test binary, not a
-/// product. It shows that the fixture can observe a real `execve` (same PID,
-/// image replaced by the artifact) and the successor's Ready and owner claim,
-/// synchronized by the exec pipe EOF and the readiness line.
-#[test]
-fn harness_exec_into_the_product_is_observed_without_a_clock_guess() {
-    let artifact = ProductArtifact::require();
-    let cycle = product_exec::old_core::exec_cycle(&artifact, &std::env::current_exe().unwrap())
-        .unwrap_or_else(|(e, after)| panic!("exec cycle failed after {after:?}: {e}"));
-    assert!(
-        cycle.exe_replaced,
-        "the same PID now runs the artifact image"
-    );
-    assert!(cycle.exec_to_ready > Duration::ZERO);
-    assert!(cycle.old_epoch >= 1);
-    eprintln!("F4P cycle: {cycle:?}");
-}
-
 // ------------------------------------------------------------ measurement
 
 /// The measurement of `measurements/f4-product/conditions.md`: 5 first samples
@@ -824,12 +797,6 @@ fn measure_f4_product_intervals() {
     let artifact = ProductArtifact::require_for_measurement();
     let profile = artifact.manifest.profile.clone();
     std::fs::create_dir_all(&out).unwrap();
-    let harness = std::env::current_exe().unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let current = intervals::current_elf();
     let mut rec = intervals::Recorder::new(&profile, "first");
     // Saved after every round: a failure or hang keeps what was measured so far.
     let csv = out.join(format!("samples-{profile}-{label}.csv"));
@@ -839,7 +806,7 @@ fn measure_f4_product_intervals() {
             .tempdir()
             .unwrap();
         let copy = intervals::fresh_copy(&artifact, dir.path());
-        runtime.block_on(intervals::one_round(&mut rec, n, &copy, &current, &harness));
+        intervals::one_round(&mut rec, n, &copy);
         eprintln!("first {n}/5 done");
         measure::write_csv(&csv, &rec.samples).unwrap();
     }
@@ -847,9 +814,7 @@ fn measure_f4_product_intervals() {
     artifact.describe().expect("probe before the warm series");
     rec.condition = "warm";
     for n in 1..=20 {
-        runtime.block_on(intervals::one_round(
-            &mut rec, n, &artifact, &current, &harness,
-        ));
+        intervals::one_round(&mut rec, n, &artifact);
         eprintln!("warm {n}/20 done");
         measure::write_csv(&csv, &rec.samples).unwrap();
     }

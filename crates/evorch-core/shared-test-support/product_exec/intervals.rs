@@ -6,15 +6,9 @@ use super::{
     env::IsolatedEnv,
     launch::ProductLaunch,
     measure::{Outcome, Sample, ms},
-    old_core,
-};
-use core_launcher::handoff::{
-    CurrentElf, ProbeLimits,
-    targets::{RestartTarget, TargetRequirements, TargetSelection},
 };
 use std::{
     path::Path,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -59,70 +53,6 @@ fn outcome<T, E: std::fmt::Display>(r: &Result<T, E>) -> Outcome {
         Ok(_) => Outcome::Ok,
         Err(e) => Outcome::Failed(e.to_string()),
     }
-}
-
-/// `preflight`, `reprobe_before_capture`, `before_exec_check` for a target that
-/// is not the current binary, in the order the coordinator runs them. The
-/// `current` argument is only passed through: with a non-`current` target the
-/// launcher never reads it.
-pub async fn launcher_chain(
-    rec: &mut Recorder,
-    n: usize,
-    artifact: &ProductArtifact,
-    current: &CurrentElf,
-) {
-    let description = artifact.describe().expect("describe for requirements");
-    let schema = *storage::supported_schema_versions().unwrap().end();
-    let limits = ProbeLimits::default();
-    let start = Instant::now();
-    let preflight = RestartTarget::preflight(
-        TargetSelection {
-            id: "target",
-            configured_path: Some(&artifact.path),
-            timeout: Duration::from_secs(300),
-        },
-        current,
-        TargetRequirements {
-            handoff: core_instance::HANDOFF_FORMAT_VERSION,
-            restart: storage::recovery::restart::RESTART_FORMAT_VERSION,
-            snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
-            storage_schema: schema,
-            protocol: description.protocol,
-            platform: &description.platform,
-        },
-        limits,
-        std::future::pending(),
-    )
-    .await;
-    rec.push(
-        n,
-        "preflight",
-        start.elapsed(),
-        outcome(&preflight),
-        String::new(),
-    );
-    let Ok(target) = preflight else { return };
-    let start = Instant::now();
-    let checked = target
-        .before_capture(current, limits, std::future::pending())
-        .await;
-    rec.push(
-        n,
-        "reprobe_before_capture",
-        start.elapsed(),
-        outcome(&checked),
-        String::new(),
-    );
-    let Ok(checked) = checked else { return };
-    let start = Instant::now();
-    let before_exec = checked.before_exec(current).map(|_| ());
-    rec.push(
-        n,
-        "before_exec_check",
-        start.elapsed(),
-        outcome(&before_exec),
-        String::new(),
-    );
 }
 
 pub fn describe_probe_run(rec: &mut Recorder, n: usize, artifact: &ProductArtifact) {
@@ -178,34 +108,6 @@ pub fn cold_spawn_to_ready(rec: &mut Recorder, n: usize, artifact: &ProductArtif
     assert!(footprint.remains().is_empty());
 }
 
-/// One harness old-core -> exec -> product readiness cycle.
-pub fn exec_cycle(rec: &mut Recorder, n: usize, artifact: &ProductArtifact, harness: &Path) {
-    match old_core::exec_cycle(artifact, harness) {
-        Ok(c) => rec.push(
-            n,
-            "exec_to_ready",
-            c.exec_to_ready,
-            Outcome::Ok,
-            format!("exe_replaced={}", c.exe_replaced),
-        ),
-        Err((error, elapsed)) => {
-            // A failure retains the measured readiness interval as a failure.
-            let why = if matches!(error, old_core::CycleError::Invalid(_)) {
-                format!("invalid: {error}")
-            } else {
-                error.to_string()
-            };
-            rec.push(
-                n,
-                "exec_to_ready",
-                elapsed,
-                Outcome::Failed(why),
-                format!("after_ms={:.3}", ms(elapsed)),
-            );
-        }
-    }
-}
-
 /// A byte-identical copy of the artifact at a new path (new inode), verified
 /// like any artifact. A sealed product is copied as its whole closure (the core
 /// is never copied alone). A measurement-only artifact is copied as a core
@@ -229,21 +131,9 @@ pub fn fresh_copy(artifact: &ProductArtifact, dir: &Path) -> ProductArtifact {
 }
 
 /// One position of the fixed order of conditions.md.
-pub async fn one_round(
-    rec: &mut Recorder,
-    n: usize,
-    artifact: &ProductArtifact,
-    current: &CurrentElf,
-    harness: &Path,
-) {
+pub fn one_round(rec: &mut Recorder, n: usize, artifact: &ProductArtifact) {
     rec.seq = 0;
-    launcher_chain(rec, n, artifact, current).await;
     describe_probe_run(rec, n, artifact);
     hash_unit(rec, n, artifact);
     cold_spawn_to_ready(rec, n, artifact);
-    exec_cycle(rec, n, artifact, harness);
-}
-
-pub fn current_elf() -> Arc<CurrentElf> {
-    Arc::new(CurrentElf::record().expect("record the harness ELF"))
 }

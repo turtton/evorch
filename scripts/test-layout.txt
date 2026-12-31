@@ -75,7 +75,6 @@ evorch-core standalone mcp_services global-tracing
 evorch-core standalone namespaces pinned
 evorch-core standalone ownerless_exclusion contract-filter
 evorch-core standalone ownerless_stop contract-filter
-evorch-core standalone planned_exec global-tracing
 evorch-core standalone planned_exec_cache contract-filter
 evorch-core standalone planned_shutdown_watchdog pinned
 evorch-core standalone planned_shutdown_watchdog_composition harness-false
@@ -83,9 +82,7 @@ evorch-core standalone public_restart_cache contract-filter
 evorch-core standalone public_restart_contracts ci-named
 evorch-core standalone public_restart_coordinator exact-reexec
 evorch-core standalone public_restart_deny exact-reexec
-evorch-core standalone public_restart_exec exact-reexec
 evorch-core standalone public_restart_product ci-named
-evorch-core standalone public_retained_restart_cache contract-filter
 evorch-core standalone recovery_disposal contract-filter
 evorch-core standalone renderer_authorization process-env
 evorch-core standalone renderer_authorization_uds process-env

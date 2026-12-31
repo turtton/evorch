@@ -80,24 +80,21 @@ pub(super) fn assert_sent_unchanged(before: &Value, after: &Value) {
 
 // H1. Given: a Chat Completions run whose first response carries a reasoning, with the setting
 // `preserve` for its model, stopped at a verified planned handoff
-// When: the successor continues it, with the same tools and with a changed tool schema
+// When: the successor continues it with the same tools
 // Then: the saved intent holds the reasoning with its `{model, preserve}` marker, the request
 // before the handoff and the first one after it send it as `reasoning_content`, the sent
-// messages and the affinity are unchanged (the changed schema is the only permitted
-// difference), and the following requests reuse the new prefix.
+// messages and the affinity are unchanged, and the following requests reuse the prefix.
 #[tokio::test]
 async fn a_planned_handoff_keeps_the_recorded_reasoning_in_the_sent_prefix() {
-    for (different_build, changed_tool) in [(false, false), (true, true)] {
-        recover_case(
-            false,
-            true,
-            different_build,
-            changed_tool,
-            Wire::ChatCompletions,
-            SchemaCase::ReasoningReplay,
-        )
-        .await;
-    }
+    recover_case(
+        false,
+        true,
+        false,
+        false,
+        Wire::ChatCompletions,
+        SchemaCase::ReasoningReplay,
+    )
+    .await;
 }
 
 // Given: a Chat Completions run whose first response carries a reasoning, with the setting

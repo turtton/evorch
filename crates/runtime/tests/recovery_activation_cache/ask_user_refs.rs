@@ -115,15 +115,6 @@ pub(super) fn assert_question_kept(config: &storage::StorageConfig, run: RunId, 
 }
 
 #[tokio::test]
-async fn planned_ask_user_refs_boundary_reuses_the_new_prefix() {
-    for wire in WIRES {
-        for case in [SchemaCase::AskUserRefs, SchemaCase::AskUserRefsLane] {
-            recover_case(false, true, true, false, wire, case).await;
-        }
-    }
-}
-
-#[tokio::test]
 async fn ask_user_refs_unchanged_catalog_has_no_boundary_and_reuses_the_prefix() {
     for wire in WIRES {
         for different_build in [false, true] {

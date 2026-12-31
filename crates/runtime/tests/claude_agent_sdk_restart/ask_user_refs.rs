@@ -1,8 +1,7 @@
 //! `ask_user` gained `refs` and `supersedes`, on the resident Claude Agent SDK backend: a
 //! conversation root and the real root of a lane keep their SDK session, System and saved input
 //! across a restart onto this build. Only the `ask_user` the model is shown changes, once, and the
-//! question the previous build asked is not asked again. Planned handoff and cold boot are both
-//! covered.
+//! question the previous build asked is not asked again. The restart is a cold boot.
 //!
 //! The lane is created under a lead thread, and a delivery host is bound before the old call, so
 //! the lane root's question is routed to that lead. The delivery is driven by hand and nothing is
@@ -141,7 +140,7 @@ fn assert_predecessor(rig: &Rig, intent: &ResumeIntent) {
     assert!(lists.iter().all(|list| *list == mcp_tools(saved)));
 }
 
-async fn ask_user_change(cold: bool, lane: bool) {
+async fn ask_user_change(lane: bool) {
     let instructions = fixture::production_prompts(None);
     let role = Role::Orchestrator;
     // The SDK rig sets no compaction, so the host adds no compaction guidance.
@@ -206,46 +205,21 @@ async fn ask_user_change(cold: bool, lane: bool) {
         }
         process
     };
-    let mut restarted = if cold {
-        turn_of(&rig, &mut events, run, &legacy_prompt()).await;
-        turn_of(&rig, &mut events, run, "second question").await;
-        let original = rig.mock.requests().last().unwrap().clone();
-        assert_eq!(rig.mock.requests().len(), 4);
-        let session =
-            binding_of(&rig.copy_of(run).expect("the run has a copy"))["session_id"].clone();
-        let opts = Cold {
-            run_config: Some(config.clone()),
-            consume_evidence: true,
-            next_process: Some(&next_process),
-            change: Some(&change_catalog),
-            lane_thread: lane.then_some(thread.as_str()),
-            ..Default::default()
-        };
-        let mut restarted = cold_boot_of(rig, run, original, session, opts, || {}).await;
-        until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
-        restarted
-    } else {
-        drop(events);
-        planned_handoff_of(
-            rig,
-            Handoff {
-                role,
-                run_config: config.clone(),
-                prompt: legacy_prompt(),
-                changed: true,
-                executed: 0,
-                next_process: &next_process,
-                change: &change_catalog,
-                lane: Some(LaneRoot {
-                    run,
-                    thread: &thread,
-                    lane_scope: lane,
-                }),
-            },
-            Ack::Seen,
-        )
-        .await
+    turn_of(&rig, &mut events, run, &legacy_prompt()).await;
+    turn_of(&rig, &mut events, run, "second question").await;
+    let original = rig.mock.requests().last().unwrap().clone();
+    assert_eq!(rig.mock.requests().len(), 4);
+    let session = binding_of(&rig.copy_of(run).expect("the run has a copy"))["session_id"].clone();
+    let opts = Cold {
+        run_config: Some(config.clone()),
+        consume_evidence: true,
+        next_process: Some(&next_process),
+        change: Some(&change_catalog),
+        lane_thread: lane.then_some(thread.as_str()),
+        ..Default::default()
     };
+    let mut restarted = cold_boot_of(rig, run, original, session, opts, || {}).await;
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
     assert!(restarted.boundary_applied);
     let evidence = restarted.catalog_evidence.as_ref().unwrap();
     assert_ne!(
@@ -404,23 +378,12 @@ async fn a_refused_ref_of_an_sdk_call_is_named_by_position_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_planned_handoff_of_a_conversation_root_onto_typed_question_refs_resumes_the_same_sdk_session()
- {
-    ask_user_change(false, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_cold_boot_of_a_conversation_root_onto_typed_question_refs_resumes_the_same_sdk_session()
 {
-    ask_user_change(true, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_planned_handoff_of_a_lane_root_onto_typed_question_refs_resumes_the_same_sdk_session() {
-    ask_user_change(false, true).await;
+    ask_user_change(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_boot_of_a_lane_root_onto_typed_question_refs_resumes_the_same_sdk_session() {
-    ask_user_change(true, true).await;
+    ask_user_change(true).await;
 }

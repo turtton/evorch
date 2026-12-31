@@ -74,13 +74,6 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_lane_report_refs_boundary_reuses_the_new_prefix() {
-    for wire in WIRES {
-        recover_case(false, true, true, false, wire, SchemaCase::LaneReportRefs).await;
-    }
-}
-
-#[tokio::test]
 async fn lane_report_refs_unchanged_catalog_has_no_boundary_and_reuses_the_prefix() {
     for wire in WIRES {
         for different_build in [false, true] {

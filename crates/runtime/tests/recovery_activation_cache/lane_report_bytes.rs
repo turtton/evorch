@@ -79,13 +79,6 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_lane_report_bytes_boundary_reuses_the_new_prefix() {
-    for wire in WIRES {
-        recover_case(false, true, true, false, wire, SchemaCase::LaneReportBytes).await;
-    }
-}
-
-#[tokio::test]
 async fn the_same_build_claiming_a_lane_report_bytes_difference_is_refused_without_a_request() {
     for wire in WIRES {
         recover_case(false, true, false, false, wire, SchemaCase::LaneReportBytes).await;

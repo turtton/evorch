@@ -91,17 +91,8 @@ pub(super) fn assert_tools_only(
 }
 
 #[tokio::test]
-async fn planned_output_attachment_schema_boundary_and_unchanged_build_reuse() {
+async fn planned_output_attachment_schema_unchanged_build_reuse() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(
-            false,
-            true,
-            true,
-            false,
-            wire,
-            SchemaCase::OutputAttachments,
-        )
-        .await;
         recover_case(
             false,
             true,

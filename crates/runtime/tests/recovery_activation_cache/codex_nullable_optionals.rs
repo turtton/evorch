@@ -314,12 +314,9 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_codex_nullable_boundary_keeps_history_and_reuses_the_new_prefix() {
+async fn planned_codex_nullable_change_from_the_same_build_is_refused() {
     for case in [SchemaCase::CodexNullable, SchemaCase::CodexNullableLite] {
-        // The same build cannot change its catalog; only a different build carries the boundary.
-        for different_build in [false, true] {
-            recover_case(false, true, different_build, false, Wire::Codex, case).await;
-        }
+        recover_case(false, true, false, false, Wire::Codex, case).await;
     }
 }
 

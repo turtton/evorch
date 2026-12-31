@@ -183,14 +183,9 @@ pub(super) fn run(
         let instance = Arc::new(Instance::acquire(&launch, &ipc)?);
         drop(launch);
         if product_case {
-            let idle = if case == "product_planned_idle" {
-                0
-            } else {
-                3600
-            };
             std::fs::write(
                 config.join("config.toml"),
-                format!("[core]\nidle_grace_secs = {idle}\n"),
+                "[core]\nidle_grace_secs = 3600\n",
             )?;
         }
         let inbox = mask.inbox()?;
@@ -202,8 +197,7 @@ pub(super) fn run(
                 )
                 .await?;
                 let listener = instance.bind()?;
-                let expires = !case.starts_with("planned_")
-                    && !matches!(case.as_str(), "product_exec" | "product_planned_idle");
+                let expires = !case.starts_with("planned_");
                 operate(
                     host, instance, listener, inbox, observer, mask, expires, block, seen, release,
                     case,
@@ -304,12 +298,7 @@ async fn operate(
     } else {
         None
     };
-    let product_exec = matches!(case.as_str(), "product_exec" | "product_planned_idle");
-    let target_path = if product_exec {
-        test_support::product_artifact::require_from_env().exe
-    } else {
-        std::env::current_exe()?
-    };
+    let target_path = std::env::current_exe()?;
     let current = Arc::new(core_launcher::handoff::CurrentElf::record()?);
     let description = evorch_core::handoff_description::describe()?;
     let schema = *storage::supported_schema_versions()?.end();
@@ -344,16 +333,7 @@ async fn operate(
             mask,
             signals.clone(),
             driver.control_drain(),
-            if product_exec {
-                vec![
-                    "--config-dir".into(),
-                    PathBuf::from(std::env::var_os("EVORCH_WATCHDOG_ROOT").unwrap())
-                        .join("config")
-                        .into_os_string(),
-                ]
-            } else {
-                vec!["--watchdog-child".into()]
-            },
+            vec!["--watchdog-child".into()],
         ));
     let web = if case == "cold_control_web" {
         let config = workbench_web::WebServerConfig {
@@ -413,7 +393,7 @@ async fn operate(
         RestartMutation::Create(Box::new(metadata)),
     )?;
     block.active.store(expires, Ordering::Release);
-    if product_exec || expiry.as_deref() == Some("expiry_signal_first") {
+    if expiry.as_deref() == Some("expiry_signal_first") {
         say("PREEXEC");
         tokio::task::spawn_blocking(|| {
             use std::io::BufRead;

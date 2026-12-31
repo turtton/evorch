@@ -78,10 +78,8 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_child_completion_description_change_is_tools_only_and_unchanged_catalog_is_not_a_boundary()
- {
+async fn planned_unchanged_child_completion_catalog_is_not_a_boundary() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(false, true, true, false, wire, SchemaCase::ChildCompletion).await;
         recover_case(
             false,
             true,

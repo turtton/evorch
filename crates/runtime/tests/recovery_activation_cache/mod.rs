@@ -77,71 +77,40 @@ mod web_tools_settings;
 enum SchemaCase {
     None,
     Wait,
-    WaitLiveness,
     WaitLivenessUnchanged,
-    WaitUnion,
-    ChildCompletion,
     ChildCompletionUnchanged,
-    EvaluationWait,
     EvaluationWaitUnchanged,
-    /// The Evaluator's catalog, where `eval_start` and `eval_report` change with `wait`.
-    EvaluationWaitEvaluator,
     EvaluationWaitEvaluatorUnchanged,
-    EvaluatorReport,
     EvaluatorReportUnchanged,
     Plan,
     PlanUnchanged,
-    PlanRetry,
-    OutputAttachments,
     OutputAttachmentsUnchanged,
-    ReviewOf,
     ReviewOfUnchanged,
     PlanReviewVerdict,
     PlanReviewVerdictUnchanged,
-    QuestionListing,
-    AskUser,
     AskUserUnchanged,
-    /// The catalog of a lane root, which has `lane_forward_question` and not the lead's lane tools.
-    AskUserLaneRoot,
     AskUserLaneRootUnchanged,
     QuestionListingUnchanged,
     LaneSend,
     LaneSendUnchanged,
-    LaneRevisions,
     LaneRevisionsUnchanged,
-    /// The `delegate` description of the Planner branch changed (#1550).
-    PlannerDelegate,
     PlannerDelegateUnchanged,
-    /// The lane lead's `lane_answer` description changed (#1641).
-    LaneAnswer,
     LaneAnswerUnchanged,
-    /// The lane lead's `lane_close` description changed: an explicit close starts a grace period.
-    LaneClose,
     LaneCloseUnchanged,
-    /// The lane lead's `lane_detach` description changed: a person can move a lane to another lead.
-    LaneDetach,
     LaneDetachUnchanged,
-    /// The `send` of a conversation root gained the Discord candidate note (ADR 0049, P5/P6).
-    CandidateSend,
     CandidateSendUnchanged,
     /// The Worker branch of `delegate` gained the `module-fix` category.
     ModuleFix,
     /// The same on a GPT-family model, whose `delegate` also carries the subagent context note.
     ModuleFixGpt,
-    /// The same on the catalog of a lane root.
-    ModuleFixLaneRoot,
     ModuleFixUnchanged,
     /// A `delegate` without `plan_task_id` stopped creating a plan leaf: two strings of `delegate` changed.
     PlanOmit,
     /// The same on a GPT-family model, whose `delegate` also carries the subagent context note.
     PlanOmitGpt,
-    /// The same on the catalog of a lane root.
-    PlanOmitLaneRoot,
     PlanOmitUnchanged,
     /// `ask_user` gained `refs` and `supersedes`, on a conversation root.
     AskUserRefs,
-    /// The same on the catalog of a lane root.
-    AskUserRefsLane,
     AskUserRefsUnchanged,
     /// The `lane_report` of a lane root took typed `artifact_refs` instead of strings.
     LaneReportRefs,
@@ -151,14 +120,8 @@ enum SchemaCase {
     LaneListClosed,
     Categories,
     CategoriesUnchanged,
-    ApplyPatchDescription,
     ApplyPatchDescriptionUnchanged,
-    ShellPoll,
-    ShellWake,
     PlanDescription,
-    /// The plan-description boundary of a root whose plan reminder is already due when it
-    /// is restored.
-    PlanReminderDue,
     PlanLink,
     CodeSymbols,
     CodeSymbolsUnchanged,
@@ -443,7 +406,7 @@ async fn recover(changed_settings: bool) {
 }
 
 #[tokio::test]
-async fn planned_tool_schema_boundary_preserves_sent_history_and_reuses_the_new_prefix() {
+async fn a_planned_handoff_never_grants_a_tool_schema_boundary() {
     for (different_build, changed_tool) in
         [(false, false), (true, false), (true, true), (false, true)]
     {
@@ -501,65 +464,35 @@ async fn recover_case(
     schema_case: SchemaCase,
 ) {
     let wait_schema = matches!(schema_case, SchemaCase::Wait);
-    let wait_liveness = matches!(schema_case, SchemaCase::WaitLiveness);
     let codex_nullable = matches!(
         schema_case,
         SchemaCase::CodexNullable | SchemaCase::CodexNullableLite
     );
     let lite = matches!(schema_case, SchemaCase::CodexNullableLite);
-    let wait_union = matches!(schema_case, SchemaCase::WaitUnion);
-    let child_completion = matches!(schema_case, SchemaCase::ChildCompletion);
-    let evaluation_wait = matches!(
-        schema_case,
-        SchemaCase::EvaluationWait | SchemaCase::EvaluationWaitEvaluator
-    );
-    let evaluator_report = matches!(schema_case, SchemaCase::EvaluatorReport);
     let evaluator = matches!(
         schema_case,
-        SchemaCase::EvaluationWaitEvaluator
-            | SchemaCase::EvaluationWaitEvaluatorUnchanged
-            | SchemaCase::EvaluatorReport
-            | SchemaCase::EvaluatorReportUnchanged
+        SchemaCase::EvaluationWaitEvaluatorUnchanged | SchemaCase::EvaluatorReportUnchanged
     );
     let code_symbols = matches!(schema_case, SchemaCase::CodeSymbols);
     let code_symbols_registered = matches!(
         schema_case,
         SchemaCase::CodeSymbols | SchemaCase::CodeSymbolsUnchanged
     );
-    let output_attachments = matches!(schema_case, SchemaCase::OutputAttachments);
-    let review_of = matches!(schema_case, SchemaCase::ReviewOf);
     let plan_review_verdict = matches!(schema_case, SchemaCase::PlanReviewVerdict);
-    let question_listing = matches!(schema_case, SchemaCase::QuestionListing);
-    let ask_user = matches!(
-        schema_case,
-        SchemaCase::AskUser | SchemaCase::AskUserLaneRoot
-    );
     let lane_scope = matches!(
         schema_case,
-        SchemaCase::AskUserLaneRoot
-            | SchemaCase::AskUserLaneRootUnchanged
-            | SchemaCase::ModuleFixLaneRoot
-            | SchemaCase::PlanOmitLaneRoot
+        SchemaCase::AskUserLaneRootUnchanged
             | SchemaCase::LaneReportRefs
             | SchemaCase::LaneReportRefsUnchanged
             | SchemaCase::LaneReportBytes
-            | SchemaCase::AskUserRefsLane
     )
     .then_some(event_bus::LaneScope::Lane);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
-    let lane_revisions = matches!(schema_case, SchemaCase::LaneRevisions);
-    let planner_delegate = matches!(schema_case, SchemaCase::PlannerDelegate);
-    let lane_answer = matches!(schema_case, SchemaCase::LaneAnswer);
-    let lane_close = matches!(schema_case, SchemaCase::LaneClose);
     let lane_report_refs = matches!(schema_case, SchemaCase::LaneReportRefs);
     let lane_report_bytes = matches!(schema_case, SchemaCase::LaneReportBytes);
-    let ask_user_refs = matches!(
-        schema_case,
-        SchemaCase::AskUserRefs | SchemaCase::AskUserRefsLane
-    );
+    let ask_user_refs = matches!(schema_case, SchemaCase::AskUserRefs);
     let ask_user_refs_scenario =
         ask_user_refs || matches!(schema_case, SchemaCase::AskUserRefsUnchanged);
-    let ask_user_refs_root = matches!(schema_case, SchemaCase::AskUserRefs);
     let lane_report_refs_scenario = matches!(
         schema_case,
         SchemaCase::LaneReportRefs
@@ -574,16 +507,11 @@ async fn recover_case(
     } else {
         module_fix_category::AUDITED
     };
-    let lane_detach = matches!(schema_case, SchemaCase::LaneDetach);
-    let candidate_send = matches!(schema_case, SchemaCase::CandidateSend);
     let module_fix_change = matches!(
         schema_case,
-        SchemaCase::ModuleFix | SchemaCase::ModuleFixGpt | SchemaCase::ModuleFixLaneRoot
+        SchemaCase::ModuleFix | SchemaCase::ModuleFixGpt
     );
-    let plan_omit_change = matches!(
-        schema_case,
-        SchemaCase::PlanOmit | SchemaCase::PlanOmitGpt | SchemaCase::PlanOmitLaneRoot
-    );
+    let plan_omit_change = matches!(schema_case, SchemaCase::PlanOmit | SchemaCase::PlanOmitGpt);
     // Both change only `delegate`, and the call the old build made is not made again by either.
     let module_fix = module_fix_change
         || plan_omit_change
@@ -602,64 +530,33 @@ async fn recover_case(
     let model_id = module_fix_category::model_id(module_fix_family);
     let lane_list_closed = matches!(schema_case, SchemaCase::LaneListClosed);
     let categories = matches!(schema_case, SchemaCase::Categories);
-    let apply_patch_description = matches!(
-        schema_case,
-        SchemaCase::ApplyPatchDescription | SchemaCase::ApplyPatchDescriptionUnchanged
-    );
-    let apply_patch_description_change = matches!(schema_case, SchemaCase::ApplyPatchDescription);
+    let apply_patch_description = matches!(schema_case, SchemaCase::ApplyPatchDescriptionUnchanged);
     let reasoning_replay = matches!(schema_case, SchemaCase::ReasoningReplay);
-    let plan_schema = matches!(
-        schema_case,
-        SchemaCase::Plan | SchemaCase::PlanUnchanged | SchemaCase::PlanRetry
-    );
-    let retry_boundary = matches!(schema_case, SchemaCase::PlanRetry);
-    let shell_wake = matches!(schema_case, SchemaCase::ShellWake);
-    let shell_poll = shell_wake || matches!(schema_case, SchemaCase::ShellPoll);
+    let plan_schema = matches!(schema_case, SchemaCase::Plan | SchemaCase::PlanUnchanged);
     let plan_link = matches!(schema_case, SchemaCase::PlanLink);
     let lane_open_link = matches!(schema_case, SchemaCase::LaneOpenPlanLink);
-    let plan_description = matches!(
-        schema_case,
-        SchemaCase::PlanDescription | SchemaCase::PlanReminderDue
-    ) || plan_link
-        || lane_open_link;
-    let reminder_due = matches!(schema_case, SchemaCase::PlanReminderDue);
+    let plan_description =
+        matches!(schema_case, SchemaCase::PlanDescription) || plan_link || lane_open_link;
     // Both plan scenarios need a conversation root with its trusted thread binding.
     let plan_conversation =
-        plan_schema || plan_description || lane_scope.is_some() || ask_user_refs_root;
-    let schema_change = child_completion
-        || evaluation_wait
-        || evaluator_report
-        || codex_nullable
-        || shell_poll
+        plan_schema || plan_description || lane_scope.is_some() || ask_user_refs;
+    let schema_change = codex_nullable
         || plan_description
-        || wait_liveness
-        || wait_union
         || wait_schema
-        || output_attachments
-        || review_of
         || plan_review_verdict
-        || question_listing
-        || ask_user
         || lane_send
-        || planner_delegate
-        || lane_close
         || lane_report_refs
         || lane_report_bytes
         || ask_user_refs
-        || lane_detach
-        || lane_answer
-        || candidate_send
         || module_fix_change
         || plan_omit_change
-        || lane_revisions
         || lane_list_closed
         || categories
         || code_symbols
-        || apply_patch_description_change
-        || matches!(schema_case, SchemaCase::Plan | SchemaCase::PlanRetry);
+        || matches!(schema_case, SchemaCase::Plan);
     // lane_send is offered to a lane-external root Orchestrator only, so its unchanged
     // control must run as one too or it would not carry the tool at all.
-    let orchestrator = (schema_change && !apply_patch_description && !shell_poll)
+    let orchestrator = (schema_change && !apply_patch_description)
         || matches!(
             schema_case,
             SchemaCase::LaneSendUnchanged
@@ -699,19 +596,11 @@ async fn recover_case(
     if apply_patch_description {
         script.insert(0, apply_patch_description::legacy_call());
     }
-    if shell_poll {
-        script.insert(0, shell_poll_schema::legacy_call());
-    }
     if code_symbols {
         script.insert(0, code_symbols::sent_call());
     }
     if plan_description {
         script.insert(0, plan_description::sent_call());
-    }
-    if reminder_due {
-        // 26 responses before the restart, 24 of them after the plan was made: due at the
-        // first request of the successor, which must not carry it.
-        script.splice(1..1, plan_reminder_due::predecessor_responses());
     }
     // Retain all original turns, then read the same path on the successor and
     // check reuse on one more turn after that read.
@@ -720,47 +609,20 @@ async fn recover_case(
         text_response("attachment read"),
         text_response("reuse after read"),
     ]);
-    if wait_liveness || child_completion || evaluation_wait || wait_union || codex_nullable {
+    if codex_nullable {
         script.insert(0, wait_liveness::legacy_call());
     }
-    if output_attachments || review_of || plan_review_verdict {
+    if plan_review_verdict {
         script.insert(0, output_attachment_schema::legacy_call());
-    }
-    if evaluator_report {
-        script.insert(0, evaluator_report::legacy_call());
-    }
-    if question_listing {
-        script.insert(0, question_listing_schema::legacy_call());
-    }
-    if ask_user {
-        script.insert(0, ask_user_schema::legacy_call());
     }
     if lane_send {
         script.insert(0, lane_send_schema::legacy_call());
-    }
-    if lane_revisions {
-        script.insert(0, lane_revision_description::legacy_call());
-    }
-    if planner_delegate {
-        script.insert(0, planner_delegate_description::legacy_call());
-    }
-    if lane_answer {
-        script.insert(0, lane_answer_description::legacy_call());
-    }
-    if lane_close {
-        script.insert(0, lane_close_archive_description::legacy_call());
     }
     if ask_user_refs_scenario {
         script.insert(0, ask_user_refs::legacy_call());
     }
     if lane_report_refs_scenario {
         script.insert(0, lane_report_refs::legacy_call());
-    }
-    if lane_detach {
-        script.insert(0, lane_detach_description::legacy_call());
-    }
-    if candidate_send {
-        script.insert(0, candidate_send_description::legacy_call());
     }
     if module_fix {
         script.insert(0, module_fix_category::legacy_call());
@@ -786,19 +648,12 @@ async fn recover_case(
             ),
         );
     }
-    let (response_gate, response_arrived) = mock_openai::ResponseGate::new();
     if plan_schema {
         if schema_change {
             script.insert(0, plan_schema::legacy_call());
         }
-        let boundary = if schema_change { 3 } else { 2 };
-        script[boundary] = super::plan_cache::read("boundary-plan-read");
-        if retry_boundary {
-            script.insert(
-                boundary,
-                super::plan_cache::read("boundary-plan-read").with_gate(response_gate.clone()),
-            );
-        }
+        let after_restart = if schema_change { 3 } else { 2 };
+        script[after_restart] = super::plan_cache::read("boundary-plan-read");
     }
     let h = harness_with_catalog(
         wire,
@@ -809,8 +664,6 @@ async fn recover_case(
         Arc::new(BulkRead),
         if apply_patch_description {
             vec![Arc::new(tools::ApplyPatch::new())]
-        } else if shell_poll {
-            vec![shell_poll_schema::shell()]
         } else if code_symbols_registered {
             vec![Arc::new(tools::CodeSymbols::default())]
         } else {
@@ -831,11 +684,7 @@ async fn recover_case(
         current.agents.roles.evaluator.generation.max_tokens = Some(321);
     }
     if apply_patch_description {
-        if apply_patch_description_change {
-            apply_patch_description::configure(&mut current);
-        } else {
-            apply_patch_description::configure_default(&mut current);
-        }
+        apply_patch_description::configure_default(&mut current);
     }
     let config = storage::StorageConfig {
         db_path: h._directory.path().join("activation.db"),
@@ -845,36 +694,18 @@ async fn recover_case(
     let predecessor = (schema_change || apply_patch_description).then(|| {
         Arc::new(wait_schema::PredecessorCatalog {
             plan: plan_schema,
-            output_attachments,
-            review_of,
             plan_review_verdict,
-            question_listing,
-            ask_user,
             lane_send,
-            lane_revisions,
-            planner_delegate,
-            lane_answer,
-            lane_close,
             lane_report_refs,
             lane_report_bytes,
             ask_user_refs,
-            lane_detach,
-            candidate_send,
             module_fix: module_fix_change.then_some(module_fix_family),
             plan_omit: plan_omit_change.then_some(module_fix_family),
             lane_list_closed,
             categories,
-            wait_liveness,
-            wait_union,
-            child_completion,
-            evaluation_wait,
-            evaluator_report,
             codex_nullable,
             code_symbols,
             apply_patch_description,
-            apply_patch_description_override: apply_patch_description_change,
-            shell_poll: shell_poll && !shell_wake,
-            shell_wake,
             plan_description: plan_description && !plan_link && !lane_open_link,
             plan_link,
             lane_open_plan_link: lane_open_link,
@@ -885,8 +716,6 @@ async fn recover_case(
         evaluation_wait::evaluator_tools(&h, &storage, &config)
     } else if apply_patch_description {
         vec![Arc::new(tools::ApplyPatch::new()) as Arc<dyn Tool>]
-    } else if shell_poll {
-        vec![shell_poll_schema::shell()]
     } else if code_symbols_registered {
         vec![Arc::new(tools::CodeSymbols::default()) as Arc<dyn Tool>]
     } else {
@@ -1080,7 +909,7 @@ async fn recover_case(
             .unwrap();
         assert_eq!(
             patch["description"],
-            apply_patch_description::predecessor_tool_description(apply_patch_description_change)
+            apply_patch_description::predecessor_tool_description(false)
         );
         assert!(
             patch.get("description_overridden").is_none(),
@@ -1105,9 +934,7 @@ async fn recover_case(
         .collect::<Vec<_>>();
     assert_eq!(
         before.len(),
-        if reminder_due {
-            plan_reminder_due::PREDECESSOR_REQUESTS
-        } else if schema_change
+        if schema_change
             || apply_patch_description
             || module_fix
             || lane_report_refs_scenario
@@ -1135,7 +962,7 @@ async fn recover_case(
     if changed_settings {
         current.agents.worker.base.generation.temperature = Some(0.75);
     }
-    let (mut restarted, model, mut events) = process_with_prompts(
+    let (restarted, model, mut events) = process_with_prompts(
         &h,
         &current,
         &storage,
@@ -1157,11 +984,6 @@ async fn recover_case(
         .unwrap();
     restarted.adopt_restart_handoff(proof).unwrap();
     let mut expected_wire_tools = original["tools"].clone();
-    let mut tools_boundary_applied = false;
-    // A Codex request built before this change has no strict-compatible tool schemas, so
-    // the handoff to this build is a boundary there even when apply_patch is unchanged.
-    let marks_boundary =
-        apply_patch_description && !apply_patch_description_change && matches!(h.wire, Wire::Codex);
     if tools_case {
         let tx = fixture_db
             .restart_transaction("routed-wire")
@@ -1216,63 +1038,14 @@ async fn recover_case(
             return;
         }
         let evidence = comparison.unwrap();
-        tools_boundary_applied = evidence.boundary;
-        assert_eq!(
-            evidence.boundary,
-            changed_tool || schema_change || marks_boundary
-        );
-        if wait_schema
-            || wait_liveness
-            || wait_union
-            || child_completion
-            || evaluation_wait
-            || evaluator_report
-            || codex_nullable
-            || code_symbols
-            || question_listing
-            || ask_user
-            || lane_send
-            || lane_revisions
-            || planner_delegate
-            || lane_answer
-            || lane_close
-            || lane_report_refs
-            || lane_report_bytes
-            || lane_detach
-            || candidate_send
-            || module_fix_change
-            || plan_omit_change
-            || lane_list_closed
-            || categories
-            || review_of
-            || plan_review_verdict
-            || shell_poll
-            || plan_description
-        {
-            wait_schema::assert_evidence(&evidence);
-        }
-        if plan_schema && schema_change {
-            plan_schema::assert_evidence(&evidence);
-        }
+        assert_eq!(evidence.boundary, changed_tool);
         if apply_patch_description {
-            if apply_patch_description_change {
-                assert_ne!(
-                    evidence.old_effective_fingerprint, evidence.new_effective_fingerprint,
-                    "effective fingerprint must reflect the custom Responses tool text"
-                );
-            } else if marks_boundary {
-                assert_ne!(
-                    evidence.old_effective_fingerprint, evidence.new_effective_fingerprint,
-                    "the strict-compatible Codex schemas are the boundary"
-                );
-            } else {
-                assert_eq!(
-                    evidence.old_effective_fingerprint, evidence.new_effective_fingerprint,
-                    "the legacy freeform tool projection is unchanged"
-                );
-            }
+            assert_eq!(
+                evidence.old_effective_fingerprint, evidence.new_effective_fingerprint,
+                "the legacy freeform tool projection is unchanged"
+            );
         }
-        if changed_tool || schema_change || marks_boundary {
+        if changed_tool {
             assert!(
                 restarted
                     .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
@@ -1292,68 +1065,40 @@ async fn recover_case(
                 RestartMutation::Ready { at_ms: 123 },
             )
             .unwrap();
-        let boundary = restarted
-            .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
-            .unwrap();
-        let permitted = if changed_tool || schema_change || marks_boundary {
-            let permitted = boundary.unwrap().apply(&old_input).unwrap();
-            assert_eq!(permitted, candidate);
+        if changed_tool {
+            // A planned handoff never grants a tool-schema boundary.
             assert!(
                 restarted
-                    .consume_restart_tool_boundary(evidence, candidate.clone())
+                    .consume_restart_tool_boundary(evidence, candidate)
+                    .is_err()
+            );
+            assert!(
+                fixture_db
+                    .restart_tools_evidence("routed-wire", &run.to_string(), incarnation)
                     .unwrap()
                     .is_none()
             );
-            permitted
-        } else {
-            assert!(boundary.is_none());
-            candidate.clone()
-        };
-        expected_wire_tools = if apply_patch_description {
-            apply_patch_description::wire_tools(h.wire, &permitted.request.tools)
-        } else {
-            wait_schema::wire_tools(h.wire, &permitted.request.tools)
-        };
-        if schema_change {
-            let (saved, consumed) = fixture_db
-                .restart_tools_evidence("routed-wire", &run.to_string(), incarnation)
-                .unwrap()
-                .unwrap();
-            if wait_schema
-                || wait_liveness
-                || wait_union
-                || child_completion
-                || evaluation_wait
-                || evaluator_report
-                || code_symbols
-                || question_listing
-                || ask_user
-                || lane_send
-                || lane_revisions
-                || planner_delegate
-                || lane_answer
-                || lane_close
-                || lane_report_refs
-                || lane_report_bytes
-                || lane_detach
-                || candidate_send
-                || module_fix_change
-                || plan_omit_change
-                || lane_list_closed
-                || categories
-                || shell_poll
-                || plan_description
-            {
-                wait_schema::assert_evidence(&saved);
-            }
-            if plan_schema {
-                plan_schema::assert_evidence(&saved);
-            }
-            assert!(
-                consumed,
-                "schema boundary evidence must be durably consumed"
+            assert_eq!(
+                h.mock
+                    .recorded_requests()
+                    .iter()
+                    .filter(|r| r.path == h.wire.path())
+                    .count(),
+                before.len()
             );
+            return;
         }
+        assert!(
+            restarted
+                .consume_restart_tool_boundary(evidence, candidate.clone())
+                .unwrap()
+                .is_none()
+        );
+        expected_wire_tools = if apply_patch_description {
+            apply_patch_description::wire_tools(h.wire, &candidate.request.tools)
+        } else {
+            wait_schema::wire_tools(h.wire, &candidate.request.tools)
+        };
         let mut changed_permissions = candidate.clone();
         changed_permissions.request.temperature = Some(0.99);
         assert!(
@@ -1452,43 +1197,6 @@ async fn recover_case(
     restarted
         .send_message(run, "Actual followup".into())
         .unwrap();
-    if retry_boundary {
-        tokio::task::spawn_blocking(move || response_arrived.recv().unwrap())
-            .await
-            .unwrap();
-        restarted.stop(run, runtime::StopScope::SelfOnly).unwrap();
-        all_events.extend(through_phase(&mut events, run, AgentRunPhase::Stopped).await);
-        restarted.wait(run).await.unwrap();
-        response_gate.release();
-        let saved = storage::Database::open(&config)
-            .unwrap()
-            .run_context(&run.to_string())
-            .unwrap()
-            .unwrap();
-        let descriptor: Value = serde_json::from_str(&saved.config_json).unwrap();
-        assert_eq!(descriptor["plan_notice"], "deferred");
-        let (fresh, _, fresh_events) = successor_process_with_read(
-            &h,
-            &current,
-            &storage,
-            &config,
-            Arc::new(RecoveryRead {
-                path: attachment.path.clone(),
-                changed: changed_tool,
-            }),
-        );
-        restarted = fresh;
-        events = fresh_events;
-        restarted
-            .resume_chat(
-                run,
-                RunConfig {
-                    conversation: true,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
     all_events.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
     if tools_case && !plan_schema {
         restarted
@@ -1507,7 +1215,7 @@ async fn recover_case(
     all_events.extend(through_phase(&mut events, run, AgentRunPhase::Waiting).await);
     restarted.cancel(run).unwrap();
     restarted.wait(run).await.unwrap();
-    let mut requests = h
+    let requests = h
         .mock
         .recorded_requests()
         .into_iter()
@@ -1516,27 +1224,9 @@ async fn recover_case(
         .collect::<Vec<_>>();
     assert_eq!(
         requests.len(),
-        after_index + if tools_case { 2 } else { 1 } + 3 + usize::from(retry_boundary)
+        after_index + if tools_case { 2 } else { 1 } + 3
     );
-    if retry_boundary {
-        assert_eq!(
-            requests[after_index],
-            requests[after_index + 1],
-            "interrupted boundary must retry without adding a notice"
-        );
-        requests.remove(after_index);
-    }
     for request in &requests[after_index..] {
-        if lite {
-            // Lite sends its definitions inside `input`; the shape of each is asserted against
-            // the predecessor's by `codex_nullable_optionals::assert_transition`.
-            assert_eq!(
-                wait_liveness::sent_tools(request, true),
-                wait_liveness::sent_tools(&requests[after_index], true),
-                "one definition set after the boundary"
-            );
-            continue;
-        }
         assert_eq!(
             request["tools"], expected_wire_tools,
             "wire tools must exactly match the permitted candidate, including order"
@@ -1546,16 +1236,7 @@ async fn recover_case(
     if reasoning_replay {
         reasoning_replay::assert_sent_unchanged(&original, after);
     }
-    if lite {
-        assert_ne!(
-            wait_liveness::sent_tools(&original, true),
-            wait_liveness::sent_tools(after, true)
-        );
-    } else if changed_tool || schema_change || marks_boundary {
-        assert_ne!(original["tools"], after["tools"]);
-    } else {
-        assert_append_only(h.wire.protocol(), &original, after).unwrap();
-    }
+    assert_append_only(h.wire.protocol(), &original, after).unwrap();
     if tools_case {
         assert_append_only(h.wire.protocol(), after, &requests[after_index + 1]).unwrap();
     }
@@ -1578,28 +1259,16 @@ async fn recover_case(
     support::assert_no_unexpected_input(&all_events);
     assert_eq!(
         diagnoses.len(),
-        requests.len() + usize::from(retry_boundary),
+        requests.len(),
         "every Agent request carries a diagnosis"
     );
     for (index, diagnosis) in diagnoses.iter().enumerate().skip(after_index) {
         let diagnosis = diagnosis.as_ref().expect("diagnosed");
-        let tools_boundary = index == after_index && tools_boundary_applied;
         assert_eq!(
             diagnosis.outcome,
-            if tools_boundary {
-                event_bus::CacheInputOutcome::Expected
-            } else {
-                event_bus::CacheInputOutcome::Stable
-            },
+            event_bus::CacheInputOutcome::Stable,
             "request {index}: {diagnosis:?}"
         );
-        if tools_boundary {
-            assert_eq!(
-                diagnosis.boundaries,
-                [event_bus::CacheBoundary::HandoffTools]
-            );
-            assert_eq!(diagnosis.changed, [event_bus::CacheInputComponent::Tools]);
-        }
     }
     assert!(
         requests.last().unwrap()[history_key]
@@ -1607,11 +1276,9 @@ async fn recover_case(
             .contains("persistent attachment cache fixture"),
         "the successor must return the contents from the original attachment path"
     );
-    // Lite leads `input` with the definitions, which are not conversation history.
-    let skip = usize::from(lite);
-    let prefix = &original[history_key].as_array().unwrap()[skip..];
+    let prefix = original[history_key].as_array().unwrap();
     assert_eq!(
-        &after[history_key].as_array().unwrap()[skip..skip + prefix.len()],
+        &after[history_key].as_array().unwrap()[..prefix.len()],
         prefix
     );
     // Affinity and already-sent ToolResults are independent wire assertions.
@@ -1707,92 +1374,6 @@ async fn recover_case(
             );
         }
     }
-    if categories {
-        category_schema::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if wait_schema {
-        wait_schema::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if wait_union {
-        wait_union::assert_transition(
-            h.wire,
-            false,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if codex_nullable {
-        codex_nullable_optionals::assert_transition(
-            h.wire,
-            lite,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if wait_liveness {
-        wait_liveness::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if code_symbols {
-        code_symbols::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
     if matches!(schema_case, SchemaCase::CodeSymbolsUnchanged) {
         for request in &requests {
             assert!(
@@ -1801,381 +1382,9 @@ async fn recover_case(
             );
         }
     }
-    if child_completion {
-        child_completion::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if evaluation_wait {
-        evaluation_wait::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-        let offered = |name: &str| old_input.request.tools.iter().any(|tool| tool.name == name);
-        assert_eq!(
-            [offered("eval_start"), offered("eval_report")],
-            [evaluator; 2],
-            "only the Evaluator's catalog carries the evaluation tools"
-        );
-    }
-    if evaluator_report {
-        evaluator_report::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if question_listing {
-        question_listing_schema::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if ask_user {
-        ask_user_schema::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if lane_list_closed {
-        lane_list_closed_schema::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if planner_delegate {
-        planner_delegate_description::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if lane_close {
-        lane_close_archive_description::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if ask_user_refs {
-        ask_user_refs::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
     // A lane root's question needs a lane, which this synthetic scope has none of.
-    if ask_user_refs_root {
-        ask_user_refs::assert_question_kept(&config, run, &requests[after_index]);
-    }
-    if lane_report_refs {
-        lane_report_refs::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if lane_report_bytes {
-        lane_report_bytes::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if lane_detach {
-        lane_detach_description::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if candidate_send {
-        candidate_send_description::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if lane_answer {
-        lane_answer_description::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if lane_revisions {
-        lane_revision_description::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if lane_send {
-        lane_send_schema::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if review_of {
-        review_of_schema::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if plan_review_verdict {
-        plan_review_verdict_schema::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if output_attachments {
-        output_attachment_schema::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if plan_schema && schema_change {
-        plan_schema::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-            true,
-        );
-    }
-    if shell_wake {
-        shell_poll_schema::assert_wake_transition(&requests, after_index);
-    } else if shell_poll {
-        shell_poll_schema::assert_transition(&requests, after_index);
-    }
-    if lane_open_link {
-        lane_open_plan_link::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    } else if plan_link {
-        plan_link_tools::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    } else if plan_description {
-        plan_description::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-        );
-    }
-    if reminder_due {
-        plan_reminder_due::assert_due_after_the_boundary(h.wire, &requests, after_index);
-    }
     if apply_patch_description {
-        if apply_patch_description_change {
-            apply_patch_description::assert_transition(&requests, after_index);
-        } else {
-            apply_patch_description::assert_unchanged(h.wire, &requests, after_index);
-        }
-    }
-    if module_fix_change {
-        module_fix_category::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-            module_fix_family,
-        );
-    }
-    if plan_omit_change {
-        delegate_plan_omit::assert_transition(
-            h.wire,
-            &requests,
-            after_index,
-            &old_input.request.tools,
-            &predecessor
-                .as_ref()
-                .unwrap()
-                .successor_tools
-                .lock()
-                .unwrap(),
-            module_fix_family,
-        );
+        apply_patch_description::assert_unchanged(h.wire, &requests, after_index);
     }
     if module_fix || lane_report_refs_scenario || ask_user_refs_scenario {
         module_fix_category::assert_reexecution_absent_for(
@@ -2207,7 +1416,7 @@ async fn recover_case(
     ] {
         assert_eq!(after[key], original[key], "changed {key}");
     }
-    if plan_schema && !schema_change {
+    if plan_schema {
         plan_schema::assert_same_build_notice(h.wire, &requests, after_index);
     }
     let usage: Vec<_> = all_events
@@ -2226,15 +1435,7 @@ async fn recover_case(
     for pair in usage[..after_index].windows(2) {
         assert_eq!(pair[1].1, pair[0].0);
     }
-    if retry_boundary {
-        // The input-derived mock has seen the interrupted boundary request,
-        // so its identical replay reuses that new-schema prefix in full.
-        assert_eq!(usage[after_index].1, usage[after_index].0);
-    } else if changed_tool || schema_change || marks_boundary {
-        assert!(usage[after_index].1 < usage[after_index - 1].0);
-    } else {
-        assert_eq!(usage[after_index].1, usage[after_index - 1].0);
-    }
+    assert_eq!(usage[after_index].1, usage[after_index - 1].0);
     if tools_case {
         assert_eq!(usage[after_index + 1].1, usage[after_index].0);
     }

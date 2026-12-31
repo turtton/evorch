@@ -24,11 +24,11 @@ use workbench_client::{
     ClientConfig, UnixTransport, WorkbenchClient,
     restart::{
         confirmation::confirm,
-        intent::{TargetSelector, plan_restart, request_restart},
-        session::RestartAdmin,
+        intent::request_restart,
+        session::{AdminError, RestartAdmin},
     },
 };
-use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
+use workbench_protocol::namespaces::lifecycle::restart::{RestartManagementStatus, RestartRequest};
 use workbench_protocol::{
     commands::*,
     events::*,
@@ -38,7 +38,7 @@ use workbench_protocol::{
         ConversationCommand, ConversationQuery, ConversationReply, ConversationResult,
         ExecutionCommand, ExecutionEvent,
         conversation::{GetInputDraft, InputDraft},
-        lifecycle::{AdminId, AdminOperationState},
+        lifecycle::AdminId,
     },
     queries::{PageRequest, Query, QueryReply, ThreadQuery},
     views::{InputReceipt, InputReceiptState, RunPhase},
@@ -49,25 +49,6 @@ pub struct QueuedAfter {
     pub receipt: Option<InputReceipt>,
     /// The words read by id, or the refusal's code.
     pub draft: Result<InputDraft, workbench_protocol::errors::ErrorCode>,
-}
-
-pub struct Evidence {
-    pub pid_before: i32,
-    pub pid_after: i32,
-    pub exe_is_artifact_after: bool,
-    pub epoch_before: u64,
-    pub epoch_after: u64,
-    pub run: String,
-    /// Chat-completion request bodies in the order the provider received them.
-    pub requests: Vec<Value>,
-    /// The provider's own scripts still unused when the scenario ended.
-    pub remaining_scripts: usize,
-    /// The artifact's processes below the product, besides the product itself.
-    pub extra_artifact_processes: usize,
-    pub lifetime_free_while_running: bool,
-    pub receipt_state: AdminOperationState,
-    /// Set by [`drive_queued_input`]: the follow-up as the successor shows it.
-    pub queued: Option<QueuedAfter>,
 }
 
 /// The mock joins its workers on drop, so a held response must be let go on every exit path.
@@ -185,23 +166,6 @@ pub fn ready_line(line: &str) -> Option<Value> {
         .filter(|v| v["status"] == "ready")
 }
 
-/// Starts the product, runs the whole scenario and takes the product back.
-pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
-    drive(artifact, in_flight, false, false)
-}
-
-pub fn drive_resolved(artifact: &ProductArtifact) -> Evidence {
-    drive(artifact, false, false, true)
-}
-
-/// [`drive_with`] for a run held at the provider with a follow-up queued behind it and then
-/// stopped, so the core drops the follow-up unread. The restart has to carry that over: the
-/// follow-up is read from the successor, over its own wire, after the restart. The follow-up
-/// carries an image and a text file.
-pub fn drive_queued_input(artifact: &ProductArtifact) -> Evidence {
-    drive(artifact, true, true, false)
-}
-
 pub(super) async fn finish_turn(
     client: &WorkbenchClient,
     run: &str,
@@ -225,243 +189,6 @@ pub(super) async fn finish_turn(
     gate.release();
     until_waiting(client, &mut events, run).await;
     events.unsubscribe().await.unwrap();
-}
-
-fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool, resolved: bool) -> Evidence {
-    let env = IsolatedEnv::new();
-    let (gate, arrivals) = ResponseGate::new();
-    let (second_gate, second_arrivals) = ResponseGate::new();
-    let (third_gate, third_arrivals) = ResponseGate::new();
-    let scripts = vec![
-        ScriptedResponse::text_stream("turn-1", "mock-model", ["first"]).with_gate(gate.clone()),
-        ScriptedResponse::text_stream("turn-2", "mock-model", ["second"])
-            .with_gate(second_gate.clone()),
-        ScriptedResponse::text_stream("turn-3", "mock-model", ["third"])
-            .with_gate(third_gate.clone()),
-    ];
-    let provider = MockProvider::scripted(scripts);
-    let _release = [
-        ReleaseOnDrop(gate.clone()),
-        ReleaseOnDrop(second_gate.clone()),
-        ReleaseOnDrop(third_gate.clone()),
-    ];
-    env.write_product_config(&provider.base_url(), KEY_ENV);
-    let resolver_marker = env.config_dir().join("resolver-count");
-    let selector = if resolved {
-        use std::io::Write as _;
-        let output = artifact.path.parent().unwrap().canonicalize().unwrap();
-        let suffix = artifact.path.file_name().unwrap().to_str().unwrap();
-        let argv = [
-            "/bin/sh",
-            "-c",
-            r#"printf 'once\n' >> "$1"; printf '%s\n' "$2""#,
-            "local-resolver",
-            resolver_marker.to_str().unwrap(),
-            output.to_str().unwrap(),
-        ];
-        let mut config = std::fs::OpenOptions::new()
-            .append(true)
-            .open(env.config_dir().join("config.toml"))
-            .unwrap();
-        writeln!(
-            config,
-            "\n[core.restart.targets.resolved]\nargv = {argv:?}\nresult_suffix = {suffix:?}\nresolve_timeout_secs = 300"
-        )
-        .unwrap();
-        TargetSelector::parse("resolved").unwrap()
-    } else {
-        TargetSelector::Current
-    };
-    let mut product = ProductLaunch::new(artifact, &env)
-        .env(
-            "RUST_LOG",
-            "info,evorch_core=debug,workbench_host=debug,core_launcher=debug",
-        )
-        .start()
-        .unwrap();
-    let ready = product
-        .wait_ready_event()
-        .expect("the product reports Ready");
-    eprintln!("public restart: predecessor ready");
-    let pid_before = product.pid();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    let (run, epoch_before, receipt_state, keep_open) = runtime.block_on(async {
-        let desktop = connect(&ready.socket, "scenario-desktop", LocalSurface::Desktop).await;
-        let mut events = desktop
-            .subscribe(Subscribe {
-                scope: SubscriptionScope::All,
-                after: None,
-            })
-            .await
-            .unwrap();
-        let reply = desktop
-            .command(chat("first", "start the work"))
-            .await
-            .expect("the core accepts the chat");
-        let run = reply.run_id.expect("a run").as_str().to_owned();
-        if in_flight {
-            arrivals
-                .recv()
-                .expect("the provider received the first request");
-        } else {
-            finish_turn(&desktop, &run, &gate, &arrivals).await;
-        }
-        eprintln!("public restart: first turn observed (in_flight={in_flight})");
-        if queued {
-            drop_follow_up(&ready.socket, &desktop, &mut events, &run).await;
-        }
-
-        let admin_client = connect(&ready.socket, "scenario-cli", LocalSurface::Cli).await;
-        let admin = RestartAdmin::new(&admin_client);
-        assert!(
-            admin.offers_restart(),
-            "a verified local peer is offered safe restart"
-        );
-        let epoch_before = admin_client.server_hello().instance_epoch.0;
-        let targets = admin.targets().await.unwrap();
-        let operation = AdminId::new("scenario-restart-1").unwrap();
-        let binding = plan_restart(&targets, &selector, operation.clone(), false).unwrap();
-        let proof = confirm(false, true, false).unwrap();
-        let receipt = admin
-            .send(request_restart(binding, proof))
-            .await
-            .expect("the request is accepted");
-        assert_eq!(receipt.operation_id, operation);
-        eprintln!("public restart: operation accepted");
-        // The run is in flight: the restart is under way but still before capture,
-        // waiting for the safe point instead of cutting the turn.
-        // A run that was stopped has no turn for the restart to wait for, so the old core
-        // is not asked how far the restart got.
-        if !queued && !resolved {
-            let status = admin.status().await.unwrap();
-            assert!(
-                workbench_client::restart::intent::cancellable(status.status.phase),
-                "restart phase {:?}",
-                status.status.phase
-            );
-        }
-        gate.release();
-        eprintln!("public restart: waiting for successor Ready");
-        let state = receipt.state;
-        (run, epoch_before, state, (admin_client, events, desktop))
-    });
-
-    // The successor reports Ready on the stdout the predecessor had.
-    let (line, _) = product
-        .process
-        .wait_for_event(ready_line)
-        .unwrap_or_else(|error| {
-            let status = runtime.block_on(async {
-                let c = connect(&ready.socket, "scenario-diag", LocalSurface::Cli).await;
-                let a = RestartAdmin::new(&c);
-                format!(
-                    "{:?}\noperation: {:?}",
-                    a.status().await,
-                    a.operation(&AdminId::new("scenario-restart-1").unwrap())
-                        .await
-                )
-            });
-            panic!(
-                "the successor reports Ready: {error:?}\nstatus: {status}\nproduct stderr:\n{}",
-                product.process.stderr()
-            )
-        });
-    if resolved {
-        assert_eq!(std::fs::read_to_string(&resolver_marker).unwrap(), "once\n");
-    }
-    eprintln!("public restart: successor ready");
-    drop(keep_open);
-    let socket = std::path::PathBuf::from(line["socket"].as_str().unwrap());
-    assert_eq!(
-        socket, ready.socket,
-        "the successor serves the same endpoint"
-    );
-    let pid_after = product.pid();
-    let exe_is_artifact_after =
-        observe::same_file(Path::new(&format!("/proc/{pid_after}/exe")), &artifact.path);
-    let extra_artifact_processes = observe::descendants(pid_after)
-        .into_iter()
-        .filter(|p| {
-            p.exe
-                .as_deref()
-                .is_some_and(|exe| observe::same_file(exe, &artifact.path))
-        })
-        .count();
-    let config = core_instance::ConfigIdentity::new(&env.config_dir()).unwrap();
-    let lifetime_free_while_running = core_instance::LaunchGuard::acquire(&config)
-        .and_then(|guard| guard.lifetime_available())
-        .unwrap_or(false);
-
-    let (epoch_after, queued_after) = runtime.block_on(async {
-        let desktop = connect(&socket, "scenario-desktop-2", LocalSurface::Desktop).await;
-        let epoch_after = desktop.server_hello().instance_epoch.0;
-        let mut events = desktop
-            .subscribe(Subscribe {
-                scope: SubscriptionScope::All,
-                after: None,
-            })
-            .await
-            .unwrap();
-        if queued {
-            return (epoch_after, Some(observe_queued(&desktop).await));
-        }
-        // The successor reports Ready before it has finished restoring the run, so a
-        // client may meet the run in the snapshot or by its event, never not at all.
-        if !waiting_in_snapshot(&events, &run) {
-            until_waiting(&desktop, &mut events, &run).await;
-        }
-        eprintln!("public restart: restored run is waiting");
-        for (submission, text, gate, arrivals) in [
-            ("second", "continue", &second_gate, &second_arrivals),
-            ("third", "continue again", &third_gate, &third_arrivals),
-        ] {
-            let reply = desktop
-                .command(chat(submission, text))
-                .await
-                .expect("the successor accepts the follow-up");
-            assert_eq!(
-                reply.run_id.expect("a run").as_str(),
-                run,
-                "the follow-up continues the captured run, not a cold conversation"
-            );
-            finish_turn(&desktop, &run, gate, arrivals).await;
-            eprintln!("public restart: observed follow-up {submission}");
-        }
-        (epoch_after, None)
-    });
-    let requests: Vec<Value> = provider
-        .chat_requests()
-        .into_iter()
-        .map(|r| r.body)
-        .collect();
-    let remaining_scripts = provider.remaining_scripts();
-    eprintln!("public restart: stopping successor");
-    let (report, footprint) = product.stop();
-    assert!(report.success(), "{:?} {}", report.status, report.stderr);
-    assert!(report.orphans.is_empty());
-    if resolved {
-        check_turn_usage(&env, &run);
-    }
-    drop(env);
-    assert!(footprint.remains().is_empty());
-    Evidence {
-        pid_before,
-        pid_after,
-        exe_is_artifact_after,
-        epoch_before,
-        epoch_after,
-        run,
-        requests,
-        remaining_scripts,
-        extra_artifact_processes,
-        lifetime_free_while_running,
-        receipt_state,
-        queued: queued_after,
-    }
 }
 
 const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAADUlEQVR4AQECAP3/AAAAAgABfgUN0gAAAABJRU5ErkJggg==";
@@ -651,30 +378,33 @@ async fn receipt_of(
     }
 }
 
-/// What the product looked like after it was asked to restart in ways it must refuse.
+/// What the product looked like after it was asked for a planned restart it does not offer.
 pub struct Refusals {
     pub pid_before: i32,
     pub pid_after: i32,
     pub epoch_before: u64,
     pub epoch_after: u64,
     pub run: String,
-    /// One entry per refused request, in the order asked: how the core answered.
-    pub answers: Vec<String>,
-    /// The restart status after every refusal (no restart is under way).
-    pub phases_after: Vec<workbench_protocol::namespaces::lifecycle::RestartPhase>,
+    /// The refusal of each operation, in the order asked: targets, a confirmed request and an
+    /// unconfirmed one.
+    pub refusals: [AdminError; 3],
+    /// The restart status after every refusal.
+    pub statuses: Vec<RestartManagementStatus>,
     /// The run the follow-up reached, after the refusals.
     pub follow_up_run: String,
     pub extra_artifact_processes: usize,
     pub provider_requests: usize,
+    /// Restart transaction rows while the core is still serving.
+    pub restart_transactions: u64,
 }
 
-/// The product is asked to restart with a stale target revision, a stale core
-/// epoch and a request that was not confirmed. None may start a restart: the
-/// core stays the same process and epoch, and the run goes on.
+/// The product is asked to list planned-restart targets and to run a planned restart, confirmed
+/// and not. None may start anything: the core stays the same process and epoch, and the run
+/// goes on.
 pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
     use workbench_protocol::namespaces::lifecycle::{
         LifecycleCommand,
-        restart::{RequestRestart, RestartCommand},
+        restart::{RequestRestart, RestartBinding, RestartCommand},
     };
     let env = IsolatedEnv::new();
     let (gate, arrivals) = ResponseGate::new();
@@ -693,7 +423,7 @@ pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
         .enable_all()
         .build()
         .unwrap();
-    let (run, epoch_before, epoch_after, answers, phases_after, follow_up_run) =
+    let (run, epoch_before, epoch_after, refusals, statuses, follow_up_run) =
         runtime.block_on(async {
             let desktop = connect(&ready.socket, "refusal-desktop", LocalSurface::Desktop).await;
             let mut events = desktop
@@ -713,44 +443,33 @@ pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
             let admin_client = connect(&ready.socket, "refusal-cli", LocalSurface::Cli).await;
             let admin = RestartAdmin::new(&admin_client);
             let epoch_before = admin_client.server_hello().instance_epoch.0;
-            let targets = admin.targets().await.unwrap();
-            let base = |n: u32| {
-                plan_restart(
-                    &targets,
-                    &TargetSelector::Current,
-                    AdminId::new(format!("refusal-{n}")).unwrap(),
-                    false,
-                )
-                .unwrap()
+            let binding = |operation: &str| RestartBinding {
+                target_id: AdminId::new("current").unwrap(),
+                expected_core_epoch: workbench_protocol::wire::InstanceEpoch(epoch_before),
+                target_revision: workbench_protocol::wire::Revision(1),
+                operation_id: AdminId::new(operation).unwrap(),
+                interrupt_on_timeout: false,
             };
-            let mut stale_revision = base(1);
-            stale_revision.target_revision =
-                workbench_protocol::wire::Revision(stale_revision.target_revision.get() + 1000);
-            let mut stale_epoch = base(2);
-            stale_epoch.expected_core_epoch =
-                workbench_protocol::wire::InstanceEpoch(stale_epoch.expected_core_epoch.get() + 1);
+            let proof = confirm(false, true, false).unwrap();
             let unconfirmed = Command::Lifecycle(LifecycleCommand::Restart(
                 RestartCommand::Request(RestartRequest::Planned(RequestRestart {
-                    binding: base(3),
+                    binding: binding("refusal-unconfirmed"),
                     confirmed: false,
                 })),
             ));
-            let proof = confirm(false, true, false).unwrap();
-            let mut answers = vec![];
-            let mut phases_after = vec![];
-            for command in [
-                request_restart(stale_revision, proof),
-                request_restart(stale_epoch, proof),
-                unconfirmed,
-            ] {
-                answers.push(match admin.send(command).await {
-                    Ok(receipt) => format!("accepted {:?}", receipt.outcome),
-                    Err(error) => format!("refused {error:?}"),
-                });
-                let status = admin.status().await.unwrap();
-                assert!(status.status.restart_id.is_none(), "{status:?}");
-                phases_after.push(status.status.phase);
-            }
+            let mut statuses = vec![];
+            let targets = admin.targets().await.expect_err("targets are refused");
+            statuses.push(admin.status().await.unwrap());
+            let confirmed = admin
+                .send(request_restart(binding("refusal-confirmed"), proof))
+                .await
+                .expect_err("a planned request is refused");
+            statuses.push(admin.status().await.unwrap());
+            let unconfirmed = admin
+                .send(unconfirmed)
+                .await
+                .expect_err("an unconfirmed request is refused");
+            statuses.push(admin.status().await.unwrap());
             let epoch_after = admin_client.server_hello().instance_epoch.0;
             let reply = desktop
                 .command(chat("second", "continue"))
@@ -762,8 +481,8 @@ pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
                 run,
                 epoch_before,
                 epoch_after,
-                answers,
-                phases_after,
+                [targets, confirmed, unconfirmed],
+                statuses,
                 follow_up_run,
             )
         });
@@ -777,6 +496,16 @@ pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
         })
         .count();
     let provider_requests = provider.chat_requests().len();
+    // Read while the core still serves, before the clean stop below writes anything.
+    let restart_transactions = rusqlite::Connection::open_with_flags(
+        env.config_dir().join("evorch-events.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .query_row("SELECT count(*) FROM restart_transactions", [], |row| {
+        row.get(0)
+    })
+    .unwrap();
     let (report, footprint) = product.stop_on_exit_event();
     assert!(report.success(), "{:?} {}", report.status, report.stderr);
     drop(env);
@@ -787,10 +516,11 @@ pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
         epoch_before,
         epoch_after,
         run,
-        answers,
-        phases_after,
+        refusals,
+        statuses,
         follow_up_run,
         extra_artifact_processes,
         provider_requests,
+        restart_transactions,
     }
 }

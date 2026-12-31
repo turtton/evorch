@@ -115,13 +115,6 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_wait_union_schema_boundary_preserves_history_and_reuses_the_new_prefix() {
-    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(false, true, true, false, wire, SchemaCase::WaitUnion).await;
-    }
-}
-
-#[tokio::test]
 async fn non_handoff_wait_union_restart_keeps_history_and_reuses_prefix() {
     wait_liveness::non_handoff_catalog(wait_liveness::Predecessor::Union, false).await;
 }

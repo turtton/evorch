@@ -20,10 +20,6 @@ pub(super) fn old_tools(current: &[ToolSpec]) -> Vec<ToolSpec> {
         .collect()
 }
 
-pub(super) fn legacy_call() -> ScriptedResponse {
-    call("old-inbox", "inbox", json!({}))
-}
-
 /// The branch description of `role` inside the delegate target schema, taken out of `schema`.
 fn take_branch_description(schema: &mut Value, role: &str) -> String {
     let branch = schema["properties"]["target"]["anyOf"]
@@ -77,9 +73,8 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_planner_delegate_description_boundary_and_unchanged_build_reuse() {
+async fn planned_planner_delegate_description_unchanged_build_reuse() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(false, true, true, false, wire, SchemaCase::PlannerDelegate).await;
         for different_build in [false, true] {
             recover_case(
                 false,

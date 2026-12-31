@@ -1,7 +1,7 @@
-//! The restart leaf on aarch64-darwin until the planned restart arrives (ADR 0054 step 5, owner
-//! decision 5). It answers the management status (the core epoch that a stop, a graph release
-//! and a resume read first) from the live coordinator, and refuses every planned-restart
-//! inspection, commit, cancellation and query without entering the coordinator.
+//! The restart leaf on Linux and aarch64-darwin: the product offers no planned restart. It
+//! answers the management status (the core epoch that a stop, a graph release and a resume read
+//! first) from the live coordinator, and refuses every planned-restart inspection, commit,
+//! cancellation and query without entering the coordinator.
 use super::RestartCoordinator;
 use workbench_host::admin::*;
 use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
@@ -53,7 +53,7 @@ impl PublicRestartCoordinator {
 fn unsupported() -> AdminFailure {
     WorkbenchError::new(
         ErrorCode::UnsupportedCapability,
-        "a planned restart is not available on macOS yet; a clean stop is",
+        "a planned restart is not available; a clean stop is",
         RetryAdvice::Never,
     )
 }

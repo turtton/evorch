@@ -575,21 +575,6 @@ async fn finish(restarted: Restarted) {
     assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
 
-// Given: a chat with a tool call and result that a planned handoff moves to a build whose `read`
-// has another schema, with the runtime's tools-only evidence consumed once the successor is Ready
-// When: the run takes its next two normal turns
-// Then: the same SDK session resumes with the new catalog (the CLI is handed the current system
-// prompt and catalog instead of the saved ones): the first request after the restart carries the
-// new `read` schema and nothing else of the catalog or the instructions changed, every earlier
-// message and the call/result pairing is the same prefix, the call is not run again, the user is
-// told by a diagnostic that is not in any request, the binding records the transition, and the
-// next normal turn reuses the whole input of the request before it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_planned_handoff_onto_another_catalog_resumes_the_same_session_with_the_new_catalog() {
-    let restarted = planned_handoff(true).await;
-    finish(resumed_with_new_catalog(restarted).await).await;
-}
-
 /// The tools as the MCP server lists them to the CLI.
 fn mcp_tools(tools: &[providers::ToolSpec]) -> Value {
     Value::Array(
@@ -4022,89 +4007,6 @@ async fn cold_lost_ack_never_regrants_the_boundary_or_resends_a_call() {
     finish(restarted).await;
 }
 
-// Given: a planned handoff onto another catalog whose evidence the successor consumed once
-//        (asked again and again before the recovery completed, each time with nothing granted)
-// When: the recovery has completed, and the same evidence, each field of it changed one at a
-//       time and each part of the candidate input changed one at a time are consumed
-// Then: every attempt is refused as an error and never grants a capability; the stored
-//       comparison and its consumed mark do not change; the run still resumes the same session
-//       with the new catalog and nothing was run again
-#[tokio::test(flavor = "multi_thread")]
-async fn expired_or_consumed_restart_evidence_is_refused_and_never_granted_again() {
-    let restarted = planned_handoff(true).await;
-    assert!(restarted.boundary_applied);
-    assert_expired(&restarted);
-    finish(resumed_with_new_catalog(restarted).await).await;
-}
-
-// Given: a planned handoff whose consumption the successor never saw the result of (the store
-//        holds it as consumed, the capability was dropped unseen), retried before and after
-//        the recovery completed
-// When: the run is activated and takes two turns
-// Then: no retry grants anything; the run's first request after the restart is sent once and
-//       carries the one boundary of the consumed evidence (same session, no call run again);
-//       the next request carries no boundary and nothing is sent twice
-#[tokio::test(flavor = "multi_thread")]
-async fn a_consumption_whose_result_was_lost_is_not_granted_again_and_nothing_is_resent() {
-    let mut restarted = planned_handoff_with(true, Ack::Lost).await;
-    assert!(
-        restarted.boundary_applied,
-        "the first consumption granted it"
-    );
-    assert_expired(&restarted);
-    let (run, session) = (restarted.run, restarted.session_before.clone());
-    assert_eq!(
-        restarted.rig.mock.requests().len(),
-        3,
-        "nothing was sent yet"
-    );
-
-    turn(
-        &restarted.process,
-        &mut restarted.events,
-        run,
-        "after the restart",
-    )
-    .await;
-    let first = binding_of(&restarted.rig.copy_of(run).unwrap());
-    assert_eq!(
-        restarted.rig.mock.requests().len(),
-        4,
-        "sent once, not again"
-    );
-    assert_eq!(first["session_id"], session, "the same session");
-    assert_eq!(first["transition"]["method"], "resume_current_catalog");
-    let boundary = first["transition"]["boundary_id"].clone();
-    assert!(boundary.is_string());
-    assert_expired(&restarted);
-
-    turn(
-        &restarted.process,
-        &mut restarted.events,
-        run,
-        "the next normal turn",
-    )
-    .await;
-    let next = binding_of(&restarted.rig.copy_of(run).unwrap());
-    assert_eq!(restarted.rig.mock.requests().len(), 5);
-    assert_eq!(
-        next["transition"]["boundary_id"], boundary,
-        "no new boundary: the evidence went with the first request only"
-    );
-    assert_expired(&restarted);
-    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
-    assert_eq!(lag, 0, "no event was missed");
-    assert!(
-        !seen.iter().any(|event| matches!(
-            &event.kind,
-            event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { .. })
-        )),
-        "no call was dispatched again"
-    );
-    assert_eq!(restarted.rig.executed.count(), 1);
-    finish(restarted).await;
-}
-
 /// A chat with a tool call and result in its history, stopped cleanly and sealed, whose copy
 /// `edit` changes while the core is down, brought up by a new process (with `compaction` when it
 /// has other settings). Returns once the run is active again.
@@ -6916,21 +6818,9 @@ async fn a_wait_sealed_by_a_cold_stop_onto_another_catalog_is_one_boundary_with_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_wait_sealed_by_a_planned_restart_onto_another_catalog_is_one_boundary_with_the_current_catalog()
- {
-    assert_wait_summarized(Waiting::Events, How::Planned, Catalog::Changed).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_wait_on_a_run_sealed_by_a_cold_stop_onto_another_catalog_is_one_boundary_with_the_current_catalog()
  {
     assert_wait_summarized(Waiting::Runs, How::Cold, Catalog::Changed).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_wait_on_a_run_sealed_by_a_planned_restart_onto_another_catalog_is_one_boundary_with_the_current_catalog()
- {
-    assert_wait_summarized(Waiting::Runs, How::Planned, Catalog::Changed).await;
 }
 
 // Given: a run sealed on a wait, restarted by a build that ships another schema of a tool and
@@ -7377,15 +7267,6 @@ async fn a_wave_sealed_by_a_cold_stop_onto_another_catalog_is_one_boundary_with_
  {
     assert_wave_summarized(
         restart_wave(held_wave(Batch::Wave).await, How::Cold, Catalog::Changed).await,
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_wave_sealed_by_a_planned_restart_onto_another_catalog_is_one_boundary_with_the_current_catalog()
- {
-    assert_wave_summarized(
-        restart_wave(held_wave(Batch::Wave).await, How::Planned, Catalog::Changed).await,
     )
     .await;
 }

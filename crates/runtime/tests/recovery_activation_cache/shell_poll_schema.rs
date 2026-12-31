@@ -301,22 +301,8 @@ async fn non_handoff(wire: Wire, wake: bool) {
 }
 
 #[tokio::test]
-async fn planned_shell_poll_schema_boundary_keeps_history_and_reuses_prefix() {
-    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(false, true, true, false, wire, SchemaCase::ShellPoll).await;
-    }
-}
-
-#[tokio::test]
 async fn non_handoff_shell_wake_description_change_keeps_history_and_reuses_prefix() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
         non_handoff(wire, true).await;
-    }
-}
-
-#[tokio::test]
-async fn planned_shell_wake_description_boundary_keeps_history_and_reuses_prefix() {
-    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(false, true, true, false, wire, SchemaCase::ShellWake).await;
     }
 }

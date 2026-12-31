@@ -353,21 +353,19 @@ impl AgentModel for PredecessorModel {
 }
 
 #[tokio::test]
-async fn chat_planned_wait_schema_boundary_keeps_history_and_reuses_prefix() {
+async fn chat_planned_wait_schema_change_from_the_same_build_is_refused() {
     check(Wire::ChatCompletions).await;
 }
 #[tokio::test]
-async fn responses_planned_wait_schema_boundary_keeps_history_and_reuses_prefix() {
+async fn responses_planned_wait_schema_change_from_the_same_build_is_refused() {
     check(Wire::Responses).await;
 }
 #[tokio::test]
-async fn codex_planned_wait_schema_boundary_keeps_history_and_reuses_prefix() {
+async fn codex_planned_wait_schema_change_from_the_same_build_is_refused() {
     check(Wire::Codex).await;
 }
 async fn check(wire: Wire) {
-    for different_build in [false, true] {
-        recover_case(false, true, different_build, false, wire, SchemaCase::Wait).await;
-    }
+    recover_case(false, true, false, false, wire, SchemaCase::Wait).await;
 }
 
 pub(super) fn assert_evidence(e: &RestartToolsEvidence) {

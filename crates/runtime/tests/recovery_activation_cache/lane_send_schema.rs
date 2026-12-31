@@ -141,11 +141,10 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_lane_send_boundary_and_unchanged_build_reuse() {
+async fn planned_lane_send_same_build_refusal_and_unchanged_build_reuse() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
         // The same build cannot claim a schema change: refused before any HTTP request.
         recover_case(false, true, false, false, wire, SchemaCase::LaneSend).await;
-        recover_case(false, true, true, false, wire, SchemaCase::LaneSend).await;
         recover_case(
             false,
             true,

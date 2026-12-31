@@ -223,34 +223,17 @@ async fn default_apply_patch_keeps_the_wire_definition_and_cached_prefix() {
 }
 
 #[tokio::test]
-async fn planned_apply_patch_description_boundary_keeps_history_and_reuses_prefix() {
-    for wire in [Wire::Responses, Wire::Codex] {
-        super::recover_case(
-            false,
-            true,
-            true,
-            false,
-            wire,
-            SchemaCase::ApplyPatchDescription,
-        )
-        .await;
-    }
-}
-
-#[tokio::test]
 async fn planned_default_apply_patch_description_keeps_history_and_reuses_prefix_without_boundary()
 {
-    for wire in [Wire::Responses, Wire::Codex] {
-        super::recover_case(
-            false,
-            true,
-            true,
-            false,
-            wire,
-            SchemaCase::ApplyPatchDescriptionUnchanged,
-        )
-        .await;
-    }
+    super::recover_case(
+        false,
+        true,
+        true,
+        false,
+        Wire::Responses,
+        SchemaCase::ApplyPatchDescriptionUnchanged,
+    )
+    .await;
 }
 
 #[tokio::test]

@@ -149,9 +149,8 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_wait_description_change_is_tools_only_and_unchanged_catalog_is_not_a_boundary() {
+async fn planned_unchanged_wait_description_catalog_is_not_a_boundary() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(false, true, true, false, wire, SchemaCase::EvaluationWait).await;
         recover_case(
             false,
             true,
@@ -170,18 +169,8 @@ async fn non_handoff_wait_description_change_preserves_history_and_reuses_prefix
 }
 
 #[tokio::test]
-async fn planned_evaluator_descriptions_are_one_tools_only_boundary_and_unchanged_catalog_is_not_one()
- {
+async fn planned_unchanged_evaluator_description_catalog_is_not_a_boundary() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(
-            false,
-            true,
-            true,
-            false,
-            wire,
-            SchemaCase::EvaluationWaitEvaluator,
-        )
-        .await;
         recover_case(
             false,
             true,

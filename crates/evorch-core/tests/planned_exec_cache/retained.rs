@@ -1,13 +1,5 @@
 use super::*;
-use workbench_client::restart::{
-    confirmation::confirm,
-    intent::{TargetSelector, plan_restart, request_restart},
-    session::RestartAdmin,
-};
-use workbench_protocol::{
-    handshake::LocalSurface,
-    namespaces::{ExecutionCommand, lifecycle::AdminId},
-};
+use workbench_protocol::{handshake::LocalSurface, namespaces::ExecutionCommand};
 
 pub(super) fn fixture_database(root: &Path) -> rusqlite::Connection {
     rusqlite::Connection::open(root.join("config/evorch-events.db")).unwrap()
@@ -326,25 +318,4 @@ pub(super) async fn connect_local(
     WorkbenchClient::connect(UnixTransport::connect(socket).await.unwrap(), config)
         .await
         .unwrap()
-}
-
-pub(super) async fn request_successor(socket: &Path) -> WorkbenchClient {
-    let cli = connect_local(socket, "pending-restart", LocalSurface::Cli).await;
-    let admin = RestartAdmin::new(&cli);
-    let target = TargetSelector::parse("successor").unwrap();
-    let binding = plan_restart(
-        &admin.targets().await.unwrap(),
-        &target,
-        AdminId::new("pending-child-restart").unwrap(),
-        false,
-    )
-    .unwrap();
-    admin
-        .send(request_restart(
-            binding,
-            confirm(false, true, false).unwrap(),
-        ))
-        .await
-        .unwrap();
-    cli
 }

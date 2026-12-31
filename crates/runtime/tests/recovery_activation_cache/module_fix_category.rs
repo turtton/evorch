@@ -157,19 +157,6 @@ pub(super) fn assert_unchanged(wire: Wire, requests: &[Value], after_index: usiz
 }
 
 #[tokio::test]
-async fn planned_module_fix_delegate_boundary_reuses_the_new_prefix() {
-    for wire in WIRES {
-        for case in [
-            SchemaCase::ModuleFix,
-            SchemaCase::ModuleFixGpt,
-            SchemaCase::ModuleFixLaneRoot,
-        ] {
-            recover_case(false, true, true, false, wire, case).await;
-        }
-    }
-}
-
-#[tokio::test]
 async fn module_fix_unchanged_catalog_has_no_boundary_and_reuses_the_prefix() {
     for wire in WIRES {
         for different_build in [false, true] {

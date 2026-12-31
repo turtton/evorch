@@ -27,10 +27,6 @@ pub(super) fn old_tools(current: &[ToolSpec]) -> Vec<ToolSpec> {
         .collect()
 }
 
-pub(super) fn legacy_call() -> ScriptedResponse {
-    call("old-inbox", "inbox", json!({}))
-}
-
 /// `tools` as sent on the wire with the description of `send` removed and that tool's description
 /// returned: everything else, schema projection included, is left as sent.
 fn without_send_description(tools: &Value) -> (Value, String) {
@@ -93,9 +89,8 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_candidate_send_description_boundary_and_unchanged_build_reuse() {
+async fn planned_candidate_send_description_unchanged_build_reuse() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(false, true, true, false, wire, SchemaCase::CandidateSend).await;
         for different_build in [false, true] {
             recover_case(
                 false,

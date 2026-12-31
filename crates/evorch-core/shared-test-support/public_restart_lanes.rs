@@ -17,14 +17,7 @@ use product_exec::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
-use workbench_client::{
-    WorkbenchClient,
-    restart::{
-        confirmation::confirm,
-        intent::{TargetSelector, plan_restart, request_restart},
-        session::RestartAdmin,
-    },
-};
+use workbench_client::{WorkbenchClient, restart::session::RestartAdmin};
 use workbench_protocol::{
     events::*,
     handshake::LocalSurface,
@@ -32,7 +25,6 @@ use workbench_protocol::{
     namespaces::{
         ExecutionEvent,
         lanes::{LaneReportStatus, LanesEvent, LanesQuery, LanesReply, ListLanes},
-        lifecycle::AdminId,
     },
     queries::{PageRequest, Query, QueryReply},
     views::RunPhase,
@@ -107,7 +99,7 @@ impl Router {
                     let content_type = response.headers()["content-type"].to_str().unwrap().to_owned();
                     let body = response.bytes().await.unwrap();
                     let header = format!("HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                    // Exec/shutdown may close an already serviced socket.
+                    // Shutdown may close an already serviced socket.
                     if stream.get_mut().write_all(header.as_bytes()).await.is_ok() {
                         let _ = stream.get_mut().write_all(&body).await;
                     }
@@ -215,8 +207,6 @@ pub(super) mod shell;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Exit {
-    Planned,
-    PlannedOversize,
     Cold,
     ColdInterrupt,
     ColdDeadline,
@@ -224,44 +214,22 @@ pub(super) enum Exit {
     ColdOversize,
 }
 
-impl Exit {
-    fn is_cold(self) -> bool {
-        !matches!(self, Self::Planned | Self::PlannedOversize)
-    }
-}
-
-pub fn drive(artifact: &ProductArtifact, with_shell: bool) {
-    drive_exit(artifact, with_shell, Exit::Planned, None);
-}
-
-pub(super) fn drive_planned_oversize(artifact: &ProductArtifact) {
-    drive_exit(artifact, false, Exit::PlannedOversize, None);
-}
-
 pub(super) fn drive_cold(artifact: &ProductArtifact, exit: Exit) {
-    assert!(exit.is_cold());
     drive_exit(artifact, exit != Exit::ColdOversize, exit, None);
 }
 
 /// The lane also holds a background child that the lane cancels before the stop. The graph is
-/// stopped by `first`, restored by the successor, and the cancelled child is never run again.
+/// stopped cold, restored by the successor, and the cancelled child is never run again.
 /// The stop captures the lane and its live child without excluding any run.
-pub(super) fn drive_cancelled_child(artifact: &ProductArtifact, first: Exit) {
-    assert!(matches!(first, Exit::Cold | Exit::Planned));
-    drive_exit_with(artifact, false, first, None, true, None);
+pub(super) fn drive_cancelled_child(artifact: &ProductArtifact) {
+    drive_exit_with(artifact, false, Exit::Cold, None, true, false);
 }
 
-/// [`drive_cancelled_child`], then the restored successor is stopped again by `second`. The
-/// second stop captures the restored graph, the cancelled child's endpoint included, as the first
-/// did, and the lane, its lead and its live child come back a second time.
-pub(super) fn drive_cancelled_child_then_second_stop(
-    artifact: &ProductArtifact,
-    first: Exit,
-    second: Exit,
-) {
-    assert!(matches!(first, Exit::Cold | Exit::Planned));
-    assert!(matches!(second, Exit::Cold | Exit::Planned));
-    drive_exit_with(artifact, false, first, None, true, Some(second));
+/// [`drive_cancelled_child`], then the restored successor is stopped cold again. The second
+/// stop captures the restored graph, the cancelled child's endpoint included, as the first did,
+/// and the lane, its lead and its live child come back a second time.
+pub(super) fn drive_cancelled_child_then_second_stop(artifact: &ProductArtifact) {
+    drive_exit_with(artifact, false, Exit::Cold, None, true, true);
 }
 
 type RunParents = BTreeMap<RunId, Option<RunId>>;
@@ -437,12 +405,8 @@ fn assert_restart_captured(
     now
 }
 
-fn check_oversize_diagnostic(log: &str, cold_child: Option<&workbench_protocol::ids::RunId>) {
-    let message = if cold_child.is_some() {
-        "clean stop proceeding after oversized stream events were rejected"
-    } else {
-        "planned restart drained storage after oversized stream events were rejected"
-    };
+fn check_oversize_diagnostic(log: &str, child: &workbench_protocol::ids::RunId) {
+    let message = "clean stop proceeding after oversized stream events were rejected";
     assert!(
         !log.contains(OVERSIZE_MARKER),
         "event body leaked to the log"
@@ -455,17 +419,7 @@ fn check_oversize_diagnostic(log: &str, cold_child: Option<&workbench_protocol::
         line.contains("kind=\"Tool\"") && line.contains("subkind=\"ToolStarted\""),
         "{line}"
     );
-    if let Some(child) = cold_child {
-        assert!(line.contains(&format!("run_id=\"{child}\"")), "{line}");
-    } else {
-        assert!(
-            line.contains("WARN evorch_core::restart_diagnostic:"),
-            "{line}"
-        );
-        for field in ["run_id=", "thread_id=", "call_id="] {
-            assert!(!line.contains(field), "{line}");
-        }
-    }
+    assert!(line.contains(&format!("run_id=\"{child}\"")), "{line}");
     let size = |field: &str| {
         line.split_ascii_whitespace()
             .find_map(|word| word.strip_prefix(field))
@@ -534,7 +488,7 @@ fn drive_exit(
     exit: Exit,
     timings: Option<&mut Timings>,
 ) {
-    drive_exit_with(artifact, with_shell, exit, timings, false, None);
+    drive_exit_with(artifact, with_shell, exit, timings, false, false);
 }
 
 const CANCELLED_CALL: &str = "delegate-d";
@@ -546,11 +500,10 @@ fn drive_exit_with(
     exit: Exit,
     timings: Option<&mut Timings>,
     cancelled: bool,
-    second_stop: Option<Exit>,
+    second_stop: bool,
 ) {
     assert!(!(cancelled && with_shell));
-    let cold = exit.is_cold();
-    let oversize = matches!(exit, Exit::ColdOversize | Exit::PlannedOversize);
+    let oversize = exit == Exit::ColdOversize;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -762,62 +715,22 @@ fn drive_exit_with(
                 ((desktop, cli, events), Some(Ok(seal)), before),
             );
         }
-        if cold {
-            assert!(product.process.signal(rustix::process::Signal::TERM));
-        } else {
-            let binding = plan_restart(
-                &admin.targets().await.unwrap(),
-                &TargetSelector::Current,
-                AdminId::new("lane-restart").unwrap(),
-                false,
-            )
-            .unwrap();
-            admin
-                .send(request_restart(
-                    binding,
-                    confirm(false, true, false).unwrap(),
-                ))
-                .await
-                .expect("public restart accepts the unopened lane and its child");
-        }
+        assert!(product.process.signal(rustix::process::Signal::TERM));
         // The sealed child process exposes no restart phase event/watch. Await
         // existing public status replies until the runtime gate has closed;
         // yielding lets the coordinator advance without elapsed-time assertions.
-        let status = loop {
+        loop {
             let status = admin.status().await.unwrap();
             use workbench_protocol::namespaces::lifecycle::RestartPhase;
             match status.status.phase {
-                RestartPhase::Requested | RestartPhase::PreparingDrains => {
-                    tokio::task::yield_now().await;
+                RestartPhase::Requested | RestartPhase::PreparingDrains | RestartPhase::Running => {
+                    tokio::task::yield_now().await
                 }
-                RestartPhase::Running if cold => tokio::task::yield_now().await,
-                RestartPhase::ShuttingDown if cold => break status,
-                RestartPhase::WaitingSafePoint if !cold => break status,
+                RestartPhase::ShuttingDown => break,
                 _ => panic!("restart left preparation unexpectedly: {status:?}"),
-            }
-        };
-        if !cold {
-            for run in [&root, &child]
-                .into_iter()
-                .chain((!with_shell).then(|| lane.root_run.as_ref().unwrap()))
-            {
-                assert!(
-                    status.status.blockers.iter().any(|b| &b.run == run),
-                    "missing held run {run}: {status:?}"
-                );
             }
         }
         assert_eq!(cli.server_hello().instance_epoch, old_epoch);
-        if with_shell && !cold {
-            let jobs = admin.shell_blockers().await.unwrap();
-            assert_eq!(
-                jobs.blockers.len(),
-                1,
-                "the live child owns the one shell job"
-            );
-            assert_eq!(jobs.blockers[0].run, child);
-            assert!(!jobs.blockers[0].teardown_confirmed);
-        }
         if exit == Exit::ColdInterrupt {
             // The ShuttingDown reply fences the first receipt, so this is
             // another real receipt while both the shell and stream are held.
@@ -838,7 +751,7 @@ fn drive_exit_with(
         )
     });
     let (connections, public_seal, before) = connections;
-    let (product, successor) = if cold {
+    let (product, successor) = {
         let exited = super::public_clean_stop::observe_exit(product);
         drop(connections);
         let public_seal = public_seal.map(|result| {
@@ -855,7 +768,7 @@ fn drive_exit_with(
             seal.check_before_boot(&db);
         }
         if oversize {
-            check_oversize_diagnostic(&super::public_clean_stop::core_log(&env, pid), Some(&child));
+            check_oversize_diagnostic(&super::public_clean_stop::core_log(&env, pid), &child);
             assert_eq!(
                 worker.chat_requests().len(),
                 1,
@@ -942,24 +855,6 @@ fn drive_exit_with(
             return;
         }
         (product, ready)
-    } else {
-        let successor = product
-            .wait_ready_event()
-            .unwrap_or_else(|e| panic!("successor Ready: {e:?}\n{}", product.process.stderr()));
-        if let Some(timings) = timings {
-            timings
-                .entry("lane_planned_request_to_ready")
-                .or_default()
-                .push(product_exec::measure::ms(
-                    successor.at.duration_since(stop_sent),
-                ));
-        }
-        drop(connections);
-        assert_eq!(product.pid(), pid);
-        if oversize {
-            check_oversize_diagnostic(&super::public_clean_stop::core_log(&env, pid), None);
-        }
-        (product, successor)
     };
     let mut known = BTreeSet::new();
     if cancelled {
@@ -976,7 +871,6 @@ fn drive_exit_with(
         std::path::Path::new(&format!("/proc/{pid_after}/exe")),
         &artifact.path,
     ));
-    let first_socket = successor.socket.clone();
     rt.block_on(async {
         let diagnose = || {
             format!(
@@ -989,11 +883,7 @@ fn drive_exit_with(
         };
         let socket = successor.socket;
         let desktop = connect(&socket, "lane-successor", LocalSurface::Desktop).await;
-        if cold {
-            assert_ne!(desktop.server_hello().instance_epoch, old_epoch);
-        } else {
-            assert!(desktop.server_hello().instance_epoch > old_epoch);
-        }
+        assert_ne!(desktop.server_hello().instance_epoch, old_epoch);
         let lane_run = lane_record.root_run.as_ref().unwrap();
         let mut reports = if let Some(before) = before {
             let mut events = subscribe(&desktop).await;
@@ -1067,7 +957,7 @@ fn drive_exit_with(
     });
     if cancelled {
         let mut product = product;
-        if let Some(second_exit) = second_stop {
+        if second_stop {
             // The restored lane is idle (its report reached the lead). The second stop must
             // capture the restored graph, the cancelled child's endpoint included, as the first did.
             let db_path = env.config_dir().join("evorch-events.db");
@@ -1078,54 +968,11 @@ fn drive_exit_with(
                 .map(ToString::to_string)
                 .collect();
             let first_successor = product.pid();
-            let (second, socket) = if second_exit == Exit::Cold {
-                assert!(product.process.signal(rustix::process::Signal::TERM));
-                super::public_clean_stop::observe_exit(product);
-                let (second, ready) = super::public_clean_stop::boot(artifact, &env);
-                assert_ne!(second.pid(), first_successor);
-                (second, ready.socket)
-            } else {
-                // The public restart of a restored graph is admitted and handed off in place.
-                let admitted = rt.block_on(async {
-                    let cli = connect(&first_socket, "lane-second-cli", LocalSurface::Cli).await;
-                    let admin = RestartAdmin::new(&cli);
-                    let binding = plan_restart(
-                        &admin.targets().await.unwrap(),
-                        &TargetSelector::Current,
-                        AdminId::new("lane-second-restart").unwrap(),
-                        false,
-                    )
-                    .unwrap();
-                    admin
-                        .send(request_restart(
-                            binding,
-                            confirm(false, true, false).unwrap(),
-                        ))
-                        .await
-                        .map(|_| cli.server_hello().instance_epoch)
-                });
-                let old_epoch = admitted.unwrap_or_else(|e| {
-                    panic!(
-                        "public restart accepts the restored lane graph: {e:?}\n{}",
-                        super::public_clean_stop::core_log(&env, first_successor)
-                    )
-                });
-                let ready = product.wait_ready_event().unwrap_or_else(|e| {
-                    panic!(
-                        "second successor Ready: {e:?}\n{}",
-                        product.process.stderr()
-                    )
-                });
-                assert_eq!(product.pid(), first_successor);
-                rt.block_on(async {
-                    let epoch = connect(&ready.socket, "lane-second-epoch", LocalSurface::Cli)
-                        .await
-                        .server_hello()
-                        .instance_epoch;
-                    assert!(epoch > old_epoch);
-                });
-                (product, ready.socket)
-            };
+            assert!(product.process.signal(rustix::process::Signal::TERM));
+            super::public_clean_stop::observe_exit(product);
+            let (second, ready) = super::public_clean_stop::boot(artifact, &env);
+            assert_ne!(second.pid(), first_successor);
+            let socket = ready.socket;
             assert_restart_captured(&db_path, &known, &[&root, &lane_run, &child], || {
                 super::public_clean_stop::core_log(&env, first_successor)
             });

@@ -208,24 +208,3 @@ async fn non_handoff(wire: Wire) {
     );
     assert_eq!(h.mock.remaining_scripts(), 0);
 }
-
-/// Only a different build may change the catalog; a same-build restart refuses it before any
-/// request, so it has no reminder to show.
-async fn planned(wire: Wire) {
-    recover_case(false, true, true, false, wire, SchemaCase::PlanReminderDue).await;
-}
-
-#[tokio::test]
-async fn planned_handoff_with_a_due_reminder_on_chat_completions() {
-    planned(Wire::ChatCompletions).await;
-}
-
-#[tokio::test]
-async fn planned_handoff_with_a_due_reminder_on_responses() {
-    planned(Wire::Responses).await;
-}
-
-#[tokio::test]
-async fn planned_handoff_with_a_due_reminder_on_codex() {
-    planned(Wire::Codex).await;
-}

@@ -890,11 +890,6 @@ summarized!(
     Catalog::Changed
 );
 summarized!(
-    a_batch_finished_at_tools_applied_is_one_boundary_with_the_current_catalog_after_a_planned_restart,
-    How::Planned,
-    Catalog::Changed
-);
-summarized!(
     a_batch_finished_at_tools_applied_beside_an_unproven_catalog_change_is_one_boundary_after_a_cold_boot,
     How::Cold,
     Catalog::Unproven

@@ -153,3 +153,5 @@ is revived from history. The execution-state contract is [ADR 0026](0026-durable
   boundaries are kept from the intent record, and sent provider prefixes are not rewritten. Dispatch tails are tracked so that a close or drain waits for
   them, and a sticky failure prevents a successful drain. Reports carry no secret values, message bodies, or raw provider requests. Unconfirmed tools are not
   re-run, and exactly-once external side effects are not claimed.
+
+  Amended 2026-12-31 (todo 43): the Linux product no longer offers or accepts a planned restart: its restart leaf answers status only, as on aarch64-darwin; a planned-handoff entry is refused before any I/O without a cold fallback; the Linux `--describe-handoff` reports handoff format 3, so an older core's preflight refuses this build before capture or exec; and a planned adoption grants no tool-schema cache boundary (the AGENTS.md rule was removed). Clean stop, Update and cold recovery, the seal (2), the snapshot (5), the restart format, the schema and the protocol are unchanged; the remaining planned code is removed by later units.

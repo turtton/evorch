@@ -55,7 +55,7 @@ impl HostBackend {
     ) {
         let inputs = Inputs::new(host, self);
         #[cfg(target_os = "linux")]
-        let inputs = inputs.with_finalization(driver.finalization(), exit);
+        let inputs = inputs.with_exit_context(exit);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let inputs = inputs.with_config_dir(exit.options().config_dir());
         let inputs = inputs.with_stop(driver.stop_handle());
@@ -70,10 +70,7 @@ pub struct Inputs<'a> {
     pub host: &'a BootstrappedHost,
     pub backend: &'a HostBackend,
     #[cfg(target_os = "linux")]
-    finalization: Option<(
-        crate::lifecycle::finalization::FinalizationHandle,
-        &'a crate::lifecycle::product_exit::ProductExitContext,
-    )>,
+    exit: Option<&'a crate::lifecycle::product_exit::ProductExitContext>,
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     stop: Option<crate::lifecycle::stop::StopHandle>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -85,7 +82,7 @@ impl<'a> Inputs<'a> {
             host,
             backend,
             #[cfg(target_os = "linux")]
-            finalization: None,
+            exit: None,
             #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             stop: None,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -93,7 +90,7 @@ impl<'a> Inputs<'a> {
         }
     }
     /// The canonical config directory whose Update entries the Update leaf reads. On Linux the
-    /// finalization context carries it.
+    /// exit context carries it.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn with_config_dir(mut self, config_dir: &'a std::path::Path) -> Self {
         self.config_dir = Some(config_dir);
@@ -104,28 +101,19 @@ impl<'a> Inputs<'a> {
         self.stop = Some(handle);
         self
     }
-    /// Trusted entry-only wiring. Tests/shared callers may omit it; restart
-    /// finalization then remains unavailable. Leaf installation uses the same
-    /// coordinator, instance, signal reader and control-drain owner as the loop.
+    /// Trusted entry-only wiring: the exit context the lifecycle loop itself uses. Tests/shared
+    /// callers may omit it; the restart, stop and Update leaves then stay uninstalled.
     #[cfg(target_os = "linux")]
-    pub fn with_finalization(
+    pub fn with_exit_context(
         mut self,
-        handle: crate::lifecycle::finalization::FinalizationHandle,
         context: &'a crate::lifecycle::product_exit::ProductExitContext,
     ) -> Self {
-        self.finalization = Some((handle, context));
+        self.exit = Some(context);
         self
     }
     #[cfg(target_os = "linux")]
-    pub fn finalization(
-        &self,
-    ) -> Option<(
-        &crate::lifecycle::finalization::FinalizationHandle,
-        &'a crate::lifecycle::product_exit::ProductExitContext,
-    )> {
-        self.finalization
-            .as_ref()
-            .map(|(handle, context)| (handle, *context))
+    pub fn exit_context(&self) -> Option<&'a crate::lifecycle::product_exit::ProductExitContext> {
+        self.exit
     }
     /// The exact collector installed before automatic recovery, shared by both leaves.
     pub fn graph_collector(
