@@ -217,6 +217,7 @@ impl LanesFeature {
             }
             Act::OpenLane { project, thread } => {
                 ctx.navigate(Navigation::SelectThread { project, thread });
+                ctx.open_conversation();
             }
             Act::Jump(lane) => ctx.open_decision(Target::Lane(lane)),
             Act::OpenPlan => ctx.open_plan(),

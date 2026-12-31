@@ -2632,6 +2632,9 @@ impl CoreClientScreen {
         if frame.open_plan {
             effects.push(shell::Effect::Open(shell::CoreTab::Plan));
         }
+        if frame.open_conversation {
+            effects.push(shell::Effect::Open(shell::CoreTab::Conversation));
+        }
         if !frame.lanes.is_empty()
             || !frame.pull_requests.is_empty()
             || !frame.report_problem.is_empty()
@@ -3541,6 +3544,7 @@ mod navigation_tests {
             open_discord_pane: false,
             open_decision: None,
             open_plan: false,
+            open_conversation: false,
             report_problem: Vec::new(),
             settings: Vec::new(),
             actions: vec![],

@@ -558,6 +558,42 @@ fn the_lanes_tab_lists_a_leads_lanes_in_english_and_opens_one() {
     ));
 }
 
+// Given: thr-1, the lead of lane-4, selected in the default layout, its board in front with
+//        the lane expanded
+// When: Open lane is pressed
+// Then: thr-4 is selected and its conversation is in front of the board
+#[test]
+fn open_lane_on_the_board_brings_the_lanes_conversation_forward() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    let board = CoreTab::Feature(FeatureId::Lanes);
+    shell::focus(&mut screen.harness.state_mut().dock, board);
+    screen.settle_lanes();
+    screen
+        .harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Cover the redirect with tests",
+        )
+        .click();
+    screen.settle_lanes();
+
+    screen.harness.get_by_label("Open lane").scroll_to_me();
+    screen.harness.run_steps(6);
+    screen.harness.get_by_label("Open lane").click();
+    screen.settle_lanes();
+
+    let state = screen.harness.state();
+    assert_eq!(state.selected.as_ref().map(ThreadId::as_str), Some("thr-4"));
+    let path = state
+        .dock
+        .find_tab(&CoreTab::Conversation)
+        .expect("the Conversation tab");
+    let leaf = state.dock.leaf(path.node_path()).unwrap();
+    assert!(leaf.tabs.contains(&board), "the board shares its leaf");
+    assert_eq!(leaf.tabs[leaf.active.0], CoreTab::Conversation);
+}
+
 // Given: thr-4, whose lane wants attention for a question and a paused wake, its lead
 //        running and its latest Report blocked on a person
 // When: thr-4 is selected

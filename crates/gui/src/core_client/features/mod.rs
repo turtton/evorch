@@ -323,6 +323,8 @@ pub struct FeatureFrame {
     pub open_decision: Option<super::decisions::Target>,
     /// The lanes board asked for the Plan pane.
     pub open_plan: bool,
+    /// The lanes board opened a lane's thread: the conversation comes to the front.
+    pub open_conversation: bool,
 }
 
 /// What asking the features for the selector came to.
@@ -470,6 +472,14 @@ impl FeatureContext<'_> {
     pub fn open_plan(&mut self) {
         if self.feature == FeatureId::Lanes {
             self.frame.open_plan = true;
+        }
+    }
+
+    /// Lanes only: bring the conversation forward, for a thread the board selects. The board
+    /// sits in front of it.
+    pub fn open_conversation(&mut self) {
+        if self.feature == FeatureId::Lanes {
+            self.frame.open_conversation = true;
         }
     }
 
@@ -2245,6 +2255,7 @@ impl FeatureFrame {
         self.open_discord_pane |= other.open_discord_pane;
         self.open_decision = other.open_decision.or(self.open_decision.take());
         self.open_plan |= other.open_plan;
+        self.open_conversation |= other.open_conversation;
         self.report_problem.extend(other.report_problem);
         if !other.observations.is_empty() {
             self.observations = other.observations;
