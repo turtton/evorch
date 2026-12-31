@@ -152,9 +152,9 @@ struct Restarted {
     new_build: String,
     /// The stopped process's last input of the run, as its runtime held it.
     old_input: Option<runtime::quiesce::ProviderInput>,
-    /// The tools-only evidence the successor compared and the candidate input it consumed it for
-    /// (a planned handoff only).
+    /// Direct consumption probes retain the record id, comparison and exact candidate.
     consumed: Option<(
+        String,
         storage::recovery::restart::tools::RestartToolsEvidence,
         runtime::quiesce::ProviderInput,
     )>,
@@ -513,7 +513,7 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
             evidence.clone(),
             candidate.request.tools.clone(),
             applied,
-            Some((evidence, candidate)),
+            Some(("sdk-restart".into(), evidence, candidate)),
         ),
         None => {
             restarted
@@ -1501,6 +1501,8 @@ struct Cold<'a> {
     /// Runs the tools-only evidence step before activation: `prepare_planned_component_tool_evidence`,
     /// which the core's startup runs for a cold seal as for a planned handoff.
     consume_evidence: bool,
+    /// Probe the first grant directly instead of letting normal startup apply it.
+    probe_ack: Option<Ack>,
     /// The restart record, and the runtime that stops, when they are not the first stop of
     /// `rig.runtime`'s run.
     record: Option<StopRecord<'a>>,
@@ -1540,6 +1542,7 @@ async fn cold_boot_of(
         terminal,
         delegated,
         consume_evidence,
+        probe_ack,
         record,
         old,
         edit_copy,
@@ -1657,6 +1660,27 @@ async fn cold_boot_of(
         .unwrap()
         .try_into()
         .unwrap();
+    let probe = probe_ack.map(|ack| {
+        assert!(changed_read && !consume_evidence);
+        let authority = CurrentRecoveryAuthority {
+            members: BTreeMap::from([(run, run_config())]),
+        };
+        let models = restarted.pin_recovery_models(&authority);
+        let [comparison] = restarted
+            .validate_clean_stop_component(
+                boot.storage_evidence(),
+                &seal,
+                &manifest,
+                &authority,
+                &models,
+                &BTreeMap::from([(run, THREAD.into())]),
+            )
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(comparison.boundary);
+        (ack, comparison)
+    });
     let adopted = restarted.adopt_clean_restart(boot, seal);
     if forged.is_some()
         && let Err(error) = &adopted
@@ -1757,6 +1781,37 @@ async fn cold_boot_of(
     };
     let models = restarted.pin_recovery_models(&authority);
     let mut evidence = None;
+    let consumed = probe.map(|(ack, comparison)| {
+        let old = old_intent
+            .as_ref()
+            .unwrap()
+            .provider_input
+            .as_ref()
+            .unwrap();
+        let mut candidate = old.clone();
+        candidate
+            .request
+            .tools
+            .iter_mut()
+            .find(|t| t.name == READ)
+            .unwrap()
+            .input_schema = changed_read_schema();
+        let consume = || {
+            restarted
+                .consume_restart_tool_boundary(comparison.clone(), candidate.clone())
+                .unwrap()
+        };
+        let grant = consume().expect("first consumption grants the boundary");
+        match ack {
+            Ack::Seen => assert_eq!(grant.apply(old).unwrap(), candidate),
+            Ack::Lost => drop(grant),
+            Ack::CoreStartup => unreachable!("normal startup does not probe consumption"),
+        }
+        for _ in 0..3 {
+            assert!(consume().is_none());
+        }
+        (record.id.to_owned(), comparison, candidate)
+    });
     if consume_evidence {
         // The core's startup, after adopting the seal and before it activates: compare the
         // run's last request with the one this build would send, and consume the tools-only
@@ -1764,6 +1819,8 @@ async fn cold_boot_of(
         restarted
             .prepare_planned_component_tool_evidence(&paused, &authority, &models)
             .unwrap();
+    }
+    if consume_evidence || consumed.is_some() {
         let old_intent = old_intent.as_ref().expect("the run has a resume intent");
         let fixture_db = storage::Database::open(&config).unwrap();
         evidence = Some(
@@ -1809,7 +1866,7 @@ async fn cold_boot_of(
             .as_ref()
             .is_some_and(|(evidence, consumed)| evidence.boundary && *consumed),
         catalog_evidence: evidence.as_ref().map(|(evidence, _)| evidence.clone()),
-        consumed: None,
+        consumed,
         refusal: None,
         reason: "cold",
         old_build: record.old_build.into(),
@@ -3794,13 +3851,13 @@ type Evidence = storage::recovery::restart::tools::RestartToolsEvidence;
 
 /// What the store holds of the run's tools-only evidence: the saved comparison and whether it
 /// was consumed.
-fn stored_evidence(restarted: &Restarted, evidence: &Evidence) -> (Evidence, bool) {
+fn stored_evidence(restarted: &Restarted, id: &str, evidence: &Evidence) -> (Evidence, bool) {
     storage::Database::open(&storage::StorageConfig {
         db_path: restarted.rig.dir.path().join("sdk-e2e.db"),
         ..Default::default()
     })
     .unwrap()
-    .restart_tools_evidence("sdk-restart", &evidence.run_id, &evidence.incarnation)
+    .restart_tools_evidence(id, &evidence.run_id, &evidence.incarnation)
     .unwrap()
     .expect("the comparison was saved")
 }
@@ -3883,9 +3940,9 @@ fn changed_candidates(
 /// grants a capability; each is refused as an error (the restart is no longer the adopted
 /// one), and the stored comparison and its consumed mark stay as they were.
 fn assert_expired(restarted: &Restarted) {
-    let (evidence, candidate) = restarted.consumed.clone().unwrap();
+    let (id, evidence, candidate) = restarted.consumed.clone().unwrap();
     let runtime = &restarted.process.runtime;
-    let saved = stored_evidence(restarted, &evidence);
+    let saved = stored_evidence(restarted, &id, &evidence);
     assert_eq!(
         saved,
         (evidence.clone(), true),
@@ -3907,7 +3964,60 @@ fn assert_expired(restarted: &Restarted) {
             "{name}: expired evidence must be refused, got {granted:?}"
         );
     }
-    assert_eq!(stored_evidence(restarted, &evidence), saved);
+    assert_eq!(stored_evidence(restarted, &id, &evidence), saved);
+}
+
+async fn cold_ack_probe(ack: Ack) -> Restarted {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let (run, original, session) = chat_with_history(&rig, &mut events).await;
+    let cold = Cold {
+        changed_read: true,
+        probe_ack: Some(ack),
+        ..Cold::default()
+    };
+    let mut restarted = cold_boot_of(rig, run, original, session, cold, || {}).await;
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+    assert!(restarted.boundary_applied);
+    assert_expired(&restarted);
+    restarted
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_consumed_evidence_expires_without_a_second_grant() {
+    let restarted = cold_ack_probe(Ack::Seen).await;
+    finish(resumed_with_new_catalog(restarted).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_lost_ack_never_regrants_the_boundary_or_resends_a_call() {
+    let mut restarted = cold_ack_probe(Ack::Lost).await;
+    assert_eq!(restarted.rig.mock.requests().len(), 3);
+    let mut boundary = None;
+    for (text, count) in [("after the restart", 4), ("the next normal turn", 5)] {
+        turn(
+            &restarted.process,
+            &mut restarted.events,
+            restarted.run,
+            text,
+        )
+        .await;
+        assert_eq!(restarted.rig.mock.requests().len(), count);
+        let binding = binding_of(&restarted.rig.copy_of(restarted.run).unwrap());
+        assert_eq!(binding["session_id"], restarted.session_before);
+        assert_eq!(binding["transition"]["method"], "resume_current_catalog");
+        let id = binding["transition"]["boundary_id"].as_str().unwrap();
+        assert_eq!(*boundary.get_or_insert_with(|| id.to_owned()), id);
+        assert_expired(&restarted);
+    }
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert!(!seen.iter().any(|event| matches!(
+        &event.kind,
+        event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { .. })
+    )));
+    assert_eq!(restarted.rig.executed.count(), 1);
+    finish(restarted).await;
 }
 
 // Given: a planned handoff onto another catalog whose evidence the successor consumed once

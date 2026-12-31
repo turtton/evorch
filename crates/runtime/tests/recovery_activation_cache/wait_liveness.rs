@@ -149,6 +149,7 @@ async fn planned_wait_liveness_schema_boundary_and_unchanged_build_reuse() {
 /// The wait-related predecessor a restart test starts from.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Predecessor {
+    WaitSchema,
     Liveness,
     ChildCompletion,
     /// The `wait` description before evaluation groups became one of its sources.
@@ -157,6 +158,11 @@ pub(super) enum Predecessor {
     Union,
     /// The catalog before the Codex tool schemas became strict compatible.
     CodexNullable,
+}
+
+#[tokio::test]
+async fn non_handoff_wait_schema_catalog_restart_keeps_history_and_reuses_prefix() {
+    non_handoff_catalog(Predecessor::WaitSchema, false).await;
 }
 
 #[tokio::test]
@@ -178,7 +184,15 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
             MODEL,
             lite.then(lite_capabilities),
             vec![
-                legacy_call(),
+                if predecessor_kind == Predecessor::WaitSchema {
+                    call(
+                        "legacy-wait-reply",
+                        "wait_reply",
+                        json!({"message_id":"msg-old", "timeout_ms":0}),
+                    )
+                } else {
+                    legacy_call()
+                },
                 read_response(0),
                 text_response("saved"),
                 read_response(2),
@@ -230,6 +244,7 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
         events.extend(through_phase(&mut receiver, run, AgentRunPhase::Stopped).await);
         old.wait(run).await.unwrap();
         let old_tools = match predecessor_kind {
+            Predecessor::WaitSchema => wait_schema::old_tools,
             Predecessor::Liveness => old_tools,
             Predecessor::ChildCompletion => super::child_completion::old_tools,
             Predecessor::EvaluationWait => super::evaluation_wait::old_tools,
@@ -266,6 +281,9 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
         assert_eq!(requests.len(), 5);
         let new_catalog = predecessor.successor_tools.lock().unwrap().clone();
         match predecessor_kind {
+            Predecessor::WaitSchema => {
+                wait_schema::assert_transition(wire, &requests, 3, &old_catalog, &new_catalog)
+            }
             Predecessor::Liveness => {
                 assert_transition(wire, &requests, 3, &old_catalog, &new_catalog);
             }
@@ -324,7 +342,11 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
         }
         assert!(usage[3].1 < usage[2].0, "changed tools really are cold");
         for (a, b) in [(0, 1), (1, 2), (3, 4)] {
-            assert!(usage[b].1 >= usage[a].0);
+            if predecessor_kind == Predecessor::WaitSchema {
+                assert_eq!(usage[b].1, usage[a].0);
+            } else {
+                assert!(usage[b].1 >= usage[a].0);
+            }
         }
         assert_eq!(h.mock.remaining_scripts(), 0);
         assert!(

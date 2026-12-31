@@ -258,22 +258,26 @@ impl PredecessorCatalog {
         if self.plan {
             return super::plan_schema::old_tools(successor);
         }
-        let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
-            .join("tests/recovery_activation_cache/predecessor-wait-tools.json");
-        let old: Vec<ToolSpec> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let mut tools = successor.to_vec();
-        for tool in &mut tools {
-            if let Some(predecessor) = old.iter().find(|old| old.name == tool.name) {
-                *tool = predecessor.clone();
-            }
-        }
-        tools.push(
-            old.into_iter()
-                .find(|tool| tool.name == "wait_reply")
-                .unwrap(),
-        );
-        tools
+        old_tools(successor)
     }
+}
+
+pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
+    let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .join("tests/recovery_activation_cache/predecessor-wait-tools.json");
+    let old: Vec<ToolSpec> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut tools = successor.to_vec();
+    for tool in &mut tools {
+        if let Some(predecessor) = old.iter().find(|old| old.name == tool.name) {
+            *tool = predecessor.clone();
+        }
+    }
+    tools.push(
+        old.into_iter()
+            .find(|tool| tool.name == "wait_reply")
+            .unwrap(),
+    );
+    tools
 }
 
 pub(super) struct PredecessorModel {
