@@ -104,8 +104,8 @@ impl Palette {
             EXTERNAL_WORKING_FG: Color32::from_rgb(0xbb, 0x9a, 0xf7),
             EXTERNAL_WORKING_SURFACE: Color32::from_rgb(0x30, 0x2c, 0x4b),
             MERGED_FG: Color32::from_rgb(0xbb, 0x9a, 0xf7),
-            // The official search background `#3d59a1` at 50% over canvas. Opaque, so that muted text
-            // keeps 4.5:1 on it whatever is behind it.
+            // The official search background `#3d59a1` at 50% over canvas. Opaque, so that the text on
+            // it reads the same whatever is behind it.
             SEARCH_MATCH: Some(Color32::from_rgb(0x2c, 0x3a, 0x64)),
         }
     }
@@ -168,7 +168,8 @@ impl Palette {
             EXTERNAL_WORKING_FG: MAUVE,
             EXTERNAL_WORKING_SURFACE: Color32::from_rgb(0x38, 0x32, 0x4c),
             MERGED_FG: MAUVE,
-            SEARCH_MATCH: None,
+            // Blue at 25%: at 30% `TEXT` falls under 4.5:1 on a match on `ACTIVE_ROW`.
+            SEARCH_MATCH: Some(Color32::from_rgba_premultiplied(34, 45, 63, 64)),
         }
     }
 

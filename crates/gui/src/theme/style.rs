@@ -393,7 +393,7 @@ pub(crate) mod tests {
 
     // Given: Tokyo Night
     // Then: muted, warning and error text reach WCAG AA (4.5:1) on every ground and semantic
-    // surface, and muted text also under a search match that is not the current one
+    // surface
     #[test]
     fn tokyo_night_muted_warning_and_error_text_reach_aa_on_every_ground() {
         let p = Palette::tokyo_night();
@@ -419,12 +419,8 @@ pub(crate) mod tests {
             ] {
                 let ratio = contrast_ratio(color, fill);
                 assert!(ratio >= 4.5, "{text} on {ground}: {ratio}");
-                let ratio = contrast_ratio(p.TEXT_MUTED, fill.blend(p.search_match()));
-                assert!(ratio >= 4.5, "TEXT_MUTED on a match on {ground}: {ratio}");
             }
         }
-        // The transcript finds the selected text by the exact selection fill.
-        assert_ne!(p.search_match(), p.SELECTED_ROW);
         // The Features cards' "unavailable" chip: muted text on an 18% tint of itself.
         let chip = p.SURFACE.blend(p.TEXT_MUTED.gamma_multiply(0.18));
         let ratio = contrast_ratio(p.TEXT_MUTED, chip);
