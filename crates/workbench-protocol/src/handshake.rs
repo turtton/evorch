@@ -203,9 +203,9 @@ impl ProtocolVersion {
     /// `SettingsOperationKind` values, `SettingsQuery::GetGeneratedRoutePreview` and
     /// `SettingsReply::GeneratedRoutePreview`, which an earlier peer cannot decode (it denies unknown
     /// variants).
-    /// Version 85 adds `BindingSettingsView::image_input`, which an earlier peer cannot decode (it denies
+    /// Version 84 adds `BindingSettingsView::image_input`, which an earlier peer cannot decode (it denies
     /// unknown fields).
-    pub const CURRENT: Self = Self(85);
+    pub const CURRENT: Self = Self(84);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
