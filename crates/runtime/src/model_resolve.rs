@@ -5,7 +5,7 @@ use std::sync::Arc;
 use sandbox::CredentialStore;
 
 use catalog::{ModelCatalog, ModelMetadata};
-use config::model_capabilities::{self, Capability, ModelsDevFacts, Overrides, Support};
+use config::model_capabilities::{self, Capability, ModelsDevFacts, Overrides, Resolved, Support};
 use config::{Config, MetadataSource, ModelEntryConfig, ModelPresetConfig};
 
 use crate::compaction::policy::CompactionSettings;
@@ -286,8 +286,45 @@ pub(crate) fn apply_model_windows(
     settings.catalog_windows.extend(discovered);
 }
 
+/// What the models.dev entry of `entry` says about image input; `None` without an entry.
+fn models_dev_image_facts(
+    entry: &ModelEntryConfig,
+    catalog: &ModelCatalog,
+    profile: Option<&str>,
+    provider_type: Option<config::ProviderTypeConfig>,
+) -> Option<ModelsDevFacts> {
+    let metadata = resolve_catalog_entry(entry, catalog, profile, provider_type)?;
+    let input = &metadata.modalities.input;
+    Some(ModelsDevFacts {
+        image_input: (!input.is_empty()).then(|| input.iter().any(|modality| modality == "image")),
+    })
+}
+
+/// Whether `entry` takes image input and which layer says so: its `image_input` setting over
+/// models.dev. How images in history are sent does not use this answer.
+pub fn image_input_of(
+    entry: &ModelEntryConfig,
+    profile: Option<&str>,
+    provider_type: Option<config::ProviderTypeConfig>,
+    catalog: Option<&ModelCatalog>,
+) -> Resolved {
+    let facts =
+        catalog.and_then(|catalog| models_dev_image_facts(entry, catalog, profile, provider_type));
+    let overrides = Overrides {
+        image_input: entry.image_input,
+        ..Overrides::default()
+    };
+    model_capabilities::resolve(
+        Capability::ImageInput,
+        &entry.id,
+        facts.as_ref(),
+        &overrides,
+    )
+}
+
 /// Whether each enabled `profile/model` takes image input, for the models whose
-/// catalog entry lists input modalities. Absent models are unknown.
+/// catalog entry lists input modalities. Absent models are unknown. The entry's `image_input`
+/// setting is not applied here.
 pub(crate) fn image_input_models(
     providers: &BTreeMap<String, config::ProviderProfileConfig>,
     catalog: &ModelCatalog,
@@ -295,15 +332,10 @@ pub(crate) fn image_input_models(
     let mut models = BTreeMap::new();
     for (name, profile) in providers {
         for entry in profile.models.iter().filter(|entry| entry.enabled) {
-            let Some(metadata) =
-                resolve_catalog_entry(entry, catalog, Some(name), Some(profile.provider_type))
+            let Some(facts) =
+                models_dev_image_facts(entry, catalog, Some(name), Some(profile.provider_type))
             else {
                 continue;
-            };
-            let input = &metadata.modalities.input;
-            let facts = ModelsDevFacts {
-                image_input: (!input.is_empty())
-                    .then(|| input.iter().any(|modality| modality == "image")),
             };
             let resolved = model_capabilities::resolve(
                 Capability::ImageInput,

@@ -15,6 +15,7 @@ mod edit_tool;
 mod eval;
 mod excluded_models;
 mod image_generation_guidance;
+mod image_input;
 mod model_attributes;
 mod model_kinds;
 mod openai_compatible_schema;

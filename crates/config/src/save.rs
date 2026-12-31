@@ -740,6 +740,7 @@ pub(crate) fn model_values(input: &[ModelEntryConfig]) -> Result<Array, ConfigEr
                     && model.effort_levels.is_none()
                     && model.edit_tool.is_none()
                     && model.reasoning_replay.is_none()
+                    && model.image_input.is_none()
                 {
                     toml_edit::Value::from(model.id)
                 } else {
@@ -812,6 +813,9 @@ pub(crate) fn model_values(input: &[ModelEntryConfig]) -> Result<Array, ConfigEr
                     }
                     if let Some(mode) = model.reasoning_replay {
                         table.insert("reasoning_replay", mode.as_str().into());
+                    }
+                    if let Some(image_input) = model.image_input {
+                        table.insert("image_input", image_input.into());
                     }
                     table.into()
                 },

@@ -862,7 +862,7 @@ async fn saving_a_provider_keeps_the_detail_of_a_model_the_file_already_has() {
 type = 'openai-compatible'\n\
 base_url = 'https://llm.example.invalid/v1'\n\
 api_key_env = 'EVORCH_TEST_ABSENT_KEY'\n\
-models = [{ id = 'm', enabled = true, context_window = 123456, input_price = 1.5, effort_levels = ['low', 'high'] }, 'other']\n\
+models = [{ id = 'm', enabled = true, context_window = 123456, input_price = 1.5, effort_levels = ['low', 'high'], image_input = false }, 'other']\n\
 default_model = 'm'\n",
     );
     let revision = f.snapshot().revision;
@@ -902,6 +902,7 @@ default_model = 'm'\n",
         by_id("m").effort_levels.as_deref(),
         Some(&["low".to_owned(), "high".to_owned()][..])
     );
+    assert_eq!(by_id("m").image_input, Some(false));
     assert!(by_id("m").enabled);
     assert!(!by_id("other").enabled, "the sent flag is applied");
     assert!(by_id("fresh").enabled);
