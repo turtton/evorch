@@ -142,6 +142,10 @@ name = "compaction_triggers"
 path = "tests/compaction_triggers.rs"
 
 [[test]]
+name = "cloud_executor"
+path = "tests/cloud_executor/main.rs"
+
+[[test]]
 name = "composition_user_config_skills"
 path = "tests/composition_user_config_skills.rs"
 
@@ -333,6 +337,8 @@ socket2 = "0.6"
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Observe SDK child exits via pidfds while the launch still owns the session.
 rustix = { version = "1", features = ["process"] }
+# The local test provider of the cloud executor end-to-end tests (it is not isolation).
+cloud = { path = "../cloud", features = ["test-support"] }
 
 [dev-dependencies]
 # A live SDK launch redirected to a loopback stand-in, for the default-backend and diagnostics tests.

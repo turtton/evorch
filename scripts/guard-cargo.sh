@@ -57,7 +57,7 @@ bin_exe() { # bin_exe <bin name>; reads $binaries
     else select(.reason == "compiler-artifact" and .executable != null and (.target.kind | index("bin")) and .profile.test == false and .target.name == $name) | .executable end] | unique | .[0] // empty' "$binaries"
 }
 bind_and_run() { # <cargo metadata> <binaries metadata> [exec]
-  local metadata=$1 binaries=$2 cli_exe core_exe worker_exe
+  local metadata=$1 binaries=$2 cli_exe core_exe worker_exe executor_exe
   if [[ "$(uname -s)" == Linux ]]; then
     scripts/guard-artifact.sh bind-callers --bundle "$bundle" --build-metadata "$binaries"
     scripts/guard-artifact.sh smoke "$bundle"
@@ -65,10 +65,12 @@ bind_and_run() { # <cargo metadata> <binaries metadata> [exec]
   cli_exe=$(bin_exe evorch)
   core_exe=$(bin_exe evorch-core)
   worker_exe=$(bin_exe evorch-js-worker)
+  executor_exe=$(bin_exe evorch-tool-executor)
   [[ -z "$cli_exe" ]] || export EVORCH_ENTRANCE_CLI_EXE=$cli_exe
   [[ -z "$core_exe" ]] || export EVORCH_ENTRANCE_CORE_EXE=$core_exe
   [[ -z "$worker_exe" ]] || export EVORCH_B3_JS_WORKER_EXE=$worker_exe
   [[ -z "$cli_exe" ]] || export EVORCH_B3_CLI_EXE=$cli_exe
+  [[ -z "$executor_exe" ]] || export EVORCH_TOOL_EXECUTOR_EXE=$executor_exe
   ${3:+exec} cargo nextest run --cargo-metadata "$metadata" --binaries-metadata "$binaries" "${execution[@]}"
 }
 if [[ -z "$metadata" && -z "$binaries" ]]; then
