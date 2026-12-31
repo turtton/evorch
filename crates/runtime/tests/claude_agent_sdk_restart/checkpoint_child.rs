@@ -197,15 +197,25 @@ fn child_requests(rig: &Rig) -> Vec<Recorded> {
         .collect()
 }
 
-/// Waits until a request of the parent's model holds `needle`: what it was told of its child.
-async fn until_parent_told(stopped: &mut Stopped, needle: &str) {
+/// Waits for the child's completion notice in a request of the parent's model and returns its
+/// body. Only the notice carries the child as its sender: the parent's own `send` arguments name
+/// the child too, and do not count.
+async fn until_parent_told(stopped: &mut Stopped) -> String {
+    let header = format!(" from={} kind=send]\n", stopped.child);
     loop {
-        let told = stopped.rig.mock.requests().iter().any(|request| {
-            let messages = request.body["messages"].to_string();
-            messages.contains(PARENT) && messages.contains(needle)
+        let told = stopped.rig.mock.requests().iter().find_map(|request| {
+            let messages = request.body["messages"].as_array()?;
+            if !request.body["messages"].to_string().contains(PARENT) {
+                return None;
+            }
+            messages
+                .iter()
+                .flat_map(|message| message["content"].as_array().into_iter().flatten())
+                .filter_map(|block| block["text"].as_str())
+                .find_map(|text| text.split_once(&header).map(|(_, body)| body.to_owned()))
         });
-        if told {
-            return;
+        if let Some(body) = told {
+            return body;
         }
         until_phase(&mut stopped.events, stopped.parent, AgentRunPhase::Waiting).await;
     }
@@ -319,6 +329,33 @@ fn assert_new_session(stopped: &Stopped) -> String {
     session
 }
 
+/// The boundary's own checks against the new session, apart from the wire continuity of its
+/// requests: the child keeps its logical affinity, the new session's CLI listed exactly the
+/// current tools, and B's call reaches N paired with its result.
+fn assert_boundary(
+    stopped: &Stopped,
+    host_b: &runtime::quiesce::ProviderInput,
+    n: &Recorded,
+) -> String {
+    assert_eq!(
+        host_b.affinity_key,
+        stopped.child.to_string(),
+        "the child's affinity"
+    );
+    let session = assert_new_session(stopped);
+    let copy = stopped.rig.copy_of(stopped.child).unwrap();
+    let listed = mcp_lists(&copy.join("stage").join(&session));
+    assert!(!listed.is_empty(), "the new session's CLI listed the tools");
+    for list in &listed {
+        assert_eq!(list, &mcp_tools(&host_b.request.tools));
+    }
+    let [(made, result)]: [(String, String); 1] =
+        pairing(n).try_into().expect("B's call and its result");
+    assert_ne!(made, stopped.call);
+    assert_eq!(result, "contents of a.txt");
+    session
+}
+
 async fn finish_parent(stopped: Stopped) {
     stopped.process.runtime.cancel(stopped.parent).unwrap();
     stopped.process.runtime.wait(stopped.parent).await.unwrap();
@@ -357,22 +394,7 @@ async fn assert_summarized(mut stopped: Stopped) {
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
     let input = delivered(&stopped, MESSAGE);
     assert_eq!(conversation(&host_b), projected(&stopped, input));
-    assert_eq!(
-        host_b.affinity_key,
-        child.to_string(),
-        "the child's affinity"
-    );
-    let session = assert_new_session(&stopped);
-    let copy = stopped.rig.copy_of(child).unwrap();
-    let listed = mcp_lists(&copy.join("stage").join(&session));
-    assert!(!listed.is_empty(), "the new session's CLI listed the tools");
-    for list in &listed {
-        assert_eq!(list, &mcp_tools(&host_b.request.tools));
-    }
-    let [(made, result)]: [(String, String); 1] =
-        pairing(n).try_into().expect("B's call and its result");
-    assert_ne!(made, stopped.call);
-    assert_eq!(result, "contents of a.txt");
+    let session = assert_boundary(&stopped, &host_b, n);
     let instructions = instructions(&host_b);
     assert_eq!(host_continuity_broken_with(b, n, &instructions), None);
     assert!(
@@ -382,7 +404,14 @@ async fn assert_summarized(mut stopped: Stopped) {
         b.prompt_bytes
     );
     assert!(!allowance_used(&stopped.rig, child), "the turn completed");
-    until_parent_told(&mut stopped, &child.to_string()).await;
+    let told = until_parent_told(&mut stopped).await;
+    let history = stored_messages(stopped.rig.dir.path(), child);
+    let answer = &history.last().unwrap()["content"];
+    assert_eq!(
+        answer.as_array().unwrap().last().unwrap()["text"],
+        told,
+        "the notice of the child's completion"
+    );
 
     // The finished child's next send resumes the new session as it stands.
     let mut child_events = stopped.process.bus.subscribe();
@@ -424,7 +453,11 @@ async fn assert_refused(
     let child = stopped.child;
     let reason = error_reason_of(child_events, child).await;
     assert!(reason.contains(needle), "{reason}");
-    until_parent_told(stopped, needle).await;
+    let told = until_parent_told(stopped).await;
+    assert!(
+        told.starts_with("failed: ") && told.contains(needle),
+        "{told}"
+    );
     sdk::wait_retired().await;
     assert_eq!(child_requests(&stopped.rig).len(), sent_before);
     assert_eq!(stopped.rig.executed.count(), 1, "{} ran once", stopped.call);
@@ -635,7 +668,11 @@ async fn a_second_summary_of_a_child_before_a_completed_turn_is_refused() {
         reason.contains("a host summary already continued it once without its user's input"),
         "{reason}"
     );
-    until_parent_told(&mut stopped, "a host summary already continued it once").await;
+    let told = until_parent_told(&mut stopped).await;
+    assert!(
+        told.contains("a host summary already continued it once"),
+        "{told}"
+    );
     sdk::wait_retired().await;
     assert_eq!(child_requests(&stopped.rig).len(), sent_before);
     assert!(allowance_used(&stopped.rig, child));
@@ -721,7 +758,7 @@ async fn a_childs_summary_refused_for_the_stop_is_retried_by_the_parents_next_se
     assert_eq!(requests.len(), sent_before + 2, "one B, then N");
     let (b, n) = (&requests[sent_before], &requests[sent_before + 1]);
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
-    assert_new_session(&stopped);
+    assert_boundary(&stopped, &host_b, n);
     let (first, second) = (
         delivered(&stopped, "first ask"),
         delivered(&stopped, "second ask"),
@@ -764,7 +801,8 @@ async fn a_catalog_difference_beside_a_childs_batch_is_refused_without_a_hold() 
         "tool catalog"
     };
     assert!(reason.contains(needle), "{reason}");
-    until_parent_told(&mut stopped, needle).await;
+    let told = until_parent_told(&mut stopped).await;
+    assert!(told.contains(needle), "{told}");
     sdk::wait_retired().await;
     assert_eq!(child_requests(&stopped.rig).len(), sent_before);
     assert_eq!(stopped.rig.executed.count(), 1);
@@ -838,8 +876,8 @@ async fn a_parents_send_over_a_lost_copy_goes_as_any_other_delivery() {
         let (phase, reason) = settled_child(&stopped, &mut child_events).await;
         assert!(!reason.contains("completed tool batch"), "{reason}");
         if phase == AgentRunPhase::Error {
-            let child = stopped.child.to_string();
-            until_parent_told(&mut stopped, &child).await;
+            let told = until_parent_told(&mut stopped).await;
+            assert!(told.starts_with("failed: "), "{told}");
         }
         if let Some(copy) = stopped.rig.copy_of(stopped.child) {
             let reasons = &binding_of(&copy)["transition"]["reasons"];
