@@ -1605,6 +1605,28 @@ mod flow {
         assert_eq!(comp.snapshot_reads(), 2);
     }
 
+    #[test]
+    fn a_busy_snapshot_retries_when_the_open_reply_precedes_the_next_draw() {
+        let mut comp = Comp::new();
+        comp.snap.hold_read = true;
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        let (card, _) = comp.snap.held.pop().unwrap();
+        comp.snap.hold_read = false;
+        comp.snap.hold_pane_read = true;
+        comp.open(2);
+        let (pane, page) = comp.snap.held_pane.pop().unwrap();
+
+        // Both replies reach the feature before it draws the Busy result.
+        let features = &mut comp.harness.state_mut().features;
+        assert!(features.html_live(card) && features.html_live(pane));
+        features.html_read(card, Err(HtmlReadError::Busy));
+        features.html_read(pane, Ok((page, PAGE.as_bytes().to_vec())));
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 2, "retry without another Open");
+        comp.settle_until(|c| c.board().pictures() == 1);
+    }
+
     // Given: a pane Open waits for its read, and a card is in view
     // Then: the pane's read goes first and the card is not asked for meanwhile
     #[test]
