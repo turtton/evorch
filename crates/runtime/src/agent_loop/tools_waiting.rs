@@ -302,9 +302,10 @@ impl LoopState {
     ///
     /// A restored run that no restart activated and nothing else declared for (no restored
     /// catalog evidence, no compaction mark) takes the same summary for the finished batch its
-    /// user's wake proved unreturned, when the catalog is unchanged (and again, on its user's
-    /// next wake, after that summary was refused for the old session's stop), or when its saved
-    /// session was started with another tool catalog and that is the only thing that differs (4).
+    /// user's wake (or, for a child, its parent's send) proved unreturned, when the catalog is
+    /// unchanged (and again, on the next such wake, after that summary was refused for the old
+    /// session's stop), or when its saved session was started with another tool catalog and that
+    /// is the only thing that differs (4).
     ///
     /// A summary that cannot be made leaves the history as it was and ends the run with the
     /// reason; the run is not continued on a record that cannot be resumed.
@@ -375,7 +376,7 @@ impl LoopState {
         } else if self.resumed && self.sdk_boundary.held_batch_only() {
             // The retry of a refused batch summary: the hold of this core carries the batch, and
             // the provider holds the retry to the record the refusal verified.
-            if self.sdk_wake != crate::sdk_entry::Wake::Human
+            if self.sdk_wake == crate::sdk_entry::Wake::Other
                 || crate::compaction::sdk_stopped::stopping_reason(self).is_some()
             {
                 return true;

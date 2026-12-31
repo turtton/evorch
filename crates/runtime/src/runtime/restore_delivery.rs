@@ -1,8 +1,9 @@
 use super::*;
-use crate::quiesce::{ResumeIntent, StopReason};
+use crate::quiesce::{ResumeIntent, SnapshotAdmission, StopReason};
 use crate::restore::{RestoredState, RunRestoreDescriptor};
+use crate::sdk_entry::{Settlement, Wake};
 use crate::{CorruptContextError, RunRestoreFailure, RunStore};
-use child_renewal::{ChildEntry, followup_cancelled};
+use child_renewal::{ChildContinuation, ChildEntry, followup_cancelled};
 
 mod registration;
 #[cfg(test)]
@@ -216,14 +217,33 @@ impl AgentRuntime {
             let entry = self.child_entry((parent, sender), from_child, &queued, proof);
             // Owner-free current and ownership-only legacy snapshots follow the
             // same disk path. Never rebuild root authority from the recipe.
-            let (mut restored, finished_basis) = match self.renew_child(&bundle, &descriptor, entry)
-            {
-                Ok(restored) => restored,
-                Err(_) if from_child => {
-                    return self.hold_queued_for_parent(sender, recipient, queued);
-                }
-                Err(error) => return Err(error),
-            };
+            let (mut restored, finished_basis, judged) =
+                match self.renew_child(&bundle, &descriptor, entry) {
+                    Ok(restored) => restored,
+                    Err(_) if from_child => {
+                        return self.hold_queued_for_parent(sender, recipient, queued);
+                    }
+                    Err(error) => return Err(error),
+                };
+            let held_retry = self.sdk_held_retry(&bundle.record, &descriptor, entry, judged);
+            // The stop evidence of an SDK child saved mid-run is read under the run's stop gate,
+            // held until the restored run is admitted and registered, so that nothing rewrites
+            // the intent it comes from in between (restore gate, then stop gate, as for a root).
+            let stop_gate = self.child_stop_gate(recipient, judged);
+            let mut stop_guard = lock_child_gate(stop_gate.as_deref());
+            // The incarnation of the intent that proves the batch unreturned: the admission
+            // replaces that one and no other.
+            let mut evidence = None;
+            if stop_guard.is_some() {
+                restored.sdk_wake = Wake::ParentSend;
+                let (settlement, incarnation) =
+                    self.child_stop_evidence(store, recipient, &bundle.record);
+                restored.sdk_safe_stop =
+                    crate::sdk_entry::check_entry(Wake::ParentSend, settlement).ok();
+                evidence = restored.sdk_safe_stop.and(incarnation);
+            } else if held_retry {
+                restored.sdk_wake = Wake::ParentSend;
+            }
             // Every refusal that can be judged now is judged before the continuation is marked.
             if finished_basis.is_some()
                 && let Some(parent) = parent
@@ -313,6 +333,7 @@ impl AgentRuntime {
                     drop(runs);
                     drop(admissions);
                     drop(intents);
+                    drop(stop_guard.take());
                     self.validate_run_mutation(recipient)?;
                     let result = self.try_live_queued_delivery(sender, recipient, queued.clone());
                     match result {
@@ -348,6 +369,14 @@ impl AgentRuntime {
                     &runs,
                 )?;
             }
+            Self::recheck_parent_send_wake(
+                &mut restored,
+                evidence.is_some(),
+                (sender, proof),
+                &intents,
+                &admissions,
+                &runs,
+            )?;
             restored.saved_children.fence(&intents, &admissions);
             route_model.restore_route_pins(&recipient.to_string(), &descriptor.route_pins);
             let execution = Self::prepare_restored_execution(recipient, parent, &intents)?;
@@ -377,7 +406,10 @@ impl AgentRuntime {
                     &config,
                     false,
                     false,
-                    Some((&write).into()),
+                    Some(SnapshotAdmission {
+                        write: &write,
+                        predecessor: evidence,
+                    }),
                 )
                 .map_err(|error| {
                     fail(RunRestoreFailure::SnapshotConsumeFailed(error.to_string()))
@@ -446,7 +478,71 @@ impl AgentRuntime {
     }
 }
 
+/// Holds the gate of [`AgentRuntime::child_stop_gate`], if it gave one.
+fn lock_child_gate(gate: Option<&std::sync::Mutex<()>>) -> Option<std::sync::MutexGuard<'_, ()>> {
+    gate.map(|gate| {
+        gate.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    })
+}
+
 impl AgentRuntime {
+    /// The run's stop gate, which only the restore of an SDK child saved mid-run takes.
+    fn child_stop_gate(
+        &self,
+        child: RunId,
+        judged: ChildContinuation,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<()>>> {
+        (judged == ChildContinuation::SdkCheckpoint).then(|| self.stop_restore_gate(child))
+    }
+
+    /// Judged again under the locks of the admission: the parent's send gave the restored run its
+    /// wake, and a parent that is not that execution any more admits no summary by it. With
+    /// evidence to use up (`with_evidence`) the send is refused; otherwise the wake is dropped.
+    fn recheck_parent_send_wake(
+        restored: &mut RestoredState,
+        with_evidence: bool,
+        (parent, proof): (RunId, Option<&cancellation::PublicationToken>),
+        intents: &HashMap<RunId, cancellation::SpawnIntent>,
+        admissions: &HashMap<RunId, admission::Admission>,
+        runs: &HashMap<RunId, RunEntry>,
+    ) -> Result<(), RuntimeError> {
+        if restored.sdk_wake == Wake::ParentSend
+            && let Some(token) = proof
+            && !Self::parent_execution_current(parent, token, intents, admissions, runs)
+        {
+            if with_evidence {
+                return Err(RuntimeError::RunTerminated {
+                    run_id: parent.to_string(),
+                });
+            }
+            restored.sdk_wake = Wake::Other;
+        }
+        Ok(())
+    }
+
+    /// What the restart intent of the child saved mid-run proves of its saved `record`, with the
+    /// incarnation of that intent. An intent that cannot be read proves nothing. The caller holds
+    /// the restore gate and the run's stop gate.
+    fn child_stop_evidence(
+        &self,
+        store: &RunStore,
+        child: RunId,
+        record: &storage::RunContextRecord,
+    ) -> (Settlement, Option<String>) {
+        match self.shared.quiesce.stop_evidence(child, store) {
+            Ok(Some(intent)) => (
+                crate::sdk_entry::settlement(&intent, record, false),
+                Some(intent.incarnation),
+            ),
+            Ok(None) => (Settlement::Unproven, None),
+            Err(reason) => {
+                tracing::warn!(%child, %reason, "the stop evidence of the restored run cannot be read");
+                (Settlement::Unproven, None)
+            }
+        }
+    }
+
     fn next_message_id(&self) -> String {
         format!(
             "msg-{}",

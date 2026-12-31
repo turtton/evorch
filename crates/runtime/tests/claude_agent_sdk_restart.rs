@@ -9,6 +9,8 @@
 //! same storage, which restores the chat from what was captured and resumes the SDK session
 //! from the run's own copy. Assertions on the wire are made on the bytes the mock received, not
 //! on usage numbers.
+#[path = "claude_agent_sdk_restart/checkpoint_child.rs"]
+mod checkpoint_child;
 mod claude_agent_sdk_support;
 #[path = "claude_agent_sdk_restart/cloud_recovery_notice.rs"]
 mod cloud_recovery_notice;
