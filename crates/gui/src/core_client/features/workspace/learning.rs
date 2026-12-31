@@ -1,17 +1,20 @@
-//! What the sidebar knows of the learning of the threads it shows as Done: whether the job
-//! that learns from a row's root run failed or was interrupted.
+//! What the sidebar knows of the learning of the threads it shows as Idle or Done: whether the
+//! job that learns from a row's root run is in progress, and at which stage, or failed or was
+//! interrupted.
 //!
 //! The core names learning jobs only in a thread's execution (`GetThreadExecution`), which the
 //! Subagents tab reads for the selected thread alone. A row of another thread needs the same
-//! read, so this model asks for it, once, for each Done row that is on screen:
+//! read, so this model asks for it, once, for each Idle or Done row that is on screen:
 //!
-//! - Only a row drawn Done and inside the visible part of the sidebar asks ([`Learning::want`]);
-//!   a row of another state, a folded one and one scrolled out of sight never does.
+//! - Only a row drawn Idle or Done and inside the visible part of the sidebar asks
+//!   ([`Learning::want`]); a row of another state, a folded one and one scrolled out of sight
+//!   never does.
 //! - A `(thread, root)` is asked again only when something says its answer may have changed: the
 //!   core's `ThreadExecutionChanged` of that thread, a new root run for the thread, or a new
 //!   session replacing the projection. Drawing again asks for nothing, and an answer that failed
 //!   is not asked for again until one of those: a read that could not be made is not a learning
-//!   that failed, so it shows nothing.
+//!   that failed, so it shows nothing. It also drops a stage that was in progress, because
+//!   nothing says the job still is; a failure already read stays.
 //! - At most [`LEARNING_READS_IN_FLIGHT`] reads wait at once, and they have their own count: the
 //!   selected thread's detail and its execution, read by their own features, never wait behind
 //!   them.
@@ -42,7 +45,7 @@ pub(in crate::core_client) const LEARNING_READS_IN_FLIGHT: usize = 2;
 /// Where the read of one `(thread, root)` stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Read {
-    /// Asked for when the row is next drawn Done.
+    /// Asked for when the row is next drawn Idle or Done.
     Due,
     /// On its way.
     Asked,
@@ -82,12 +85,12 @@ pub(super) struct Learning {
     /// The reads on their way, by tag. Kept across a session, because their answers still
     /// arrive and still take their place in the count.
     asked: BTreeMap<u64, Ask>,
-    /// The rows drawn Done since the last [`Self::send`], in the order they were drawn.
+    /// The rows drawn Idle or Done since the last [`Self::send`], in the order they were drawn.
     wanted: Vec<(ThreadId, RunId)>,
 }
 
 impl Learning {
-    /// A row of `thread` is drawn Done, in sight, with `root` as its root run.
+    /// A row of `thread` is drawn Idle or Done, in sight, with `root` as its root run.
     pub(super) fn want(&mut self, thread: &ThreadId, root: &RunId) {
         if self
             .entries
@@ -115,9 +118,21 @@ impl Learning {
     /// Whether the newest learning job of `root`, the root run of `thread`, failed or was
     /// interrupted, as the last answer said.
     pub(super) fn failed(&self, thread: &ThreadId, root: &RunId) -> bool {
-        self.entries.get(thread).is_some_and(|entry| {
-            &entry.root == root && entry.stage == Some(Some(LearningStage::Failed))
-        })
+        self.stage(thread, root) == Some(LearningStage::Failed)
+    }
+
+    /// The stage of the newest learning job of `root`, the root run of `thread`, while that
+    /// job is in progress, as the last answer said.
+    pub(super) fn in_progress(&self, thread: &ThreadId, root: &RunId) -> Option<LearningStage> {
+        self.stage(thread, root)
+            .filter(|stage| is_in_progress(*stage))
+    }
+
+    fn stage(&self, thread: &ThreadId, root: &RunId) -> Option<LearningStage> {
+        self.entries
+            .get(thread)
+            .filter(|entry| &entry.root == root)
+            .and_then(|entry| entry.stage.flatten())
     }
 
     /// The core says the execution of `thread` changed.
@@ -195,7 +210,16 @@ impl Learning {
             && execution.thread == ask.thread
         {
             entry.stage = Some(newest_stage(&execution, &ask.root));
+        } else if entry.stage.flatten().is_some_and(is_in_progress) {
+            entry.stage = None;
         }
+    }
+}
+
+fn is_in_progress(stage: LearningStage) -> bool {
+    match stage {
+        LearningStage::Waiting | LearningStage::Extracting | LearningStage::Reviewing => true,
+        LearningStage::Done | LearningStage::Failed => false,
     }
 }
 
@@ -274,6 +298,71 @@ mod tests {
         fn failed(&self, thread_id: &str, root: &str) -> bool {
             self.learning.failed(&thread(thread_id), &run(root))
         }
+
+        fn progress(&self, thread_id: &str, root: &str) -> Option<LearningStage> {
+            self.learning.in_progress(&thread(thread_id), &run(root))
+        }
+    }
+
+    // Given: a row answered with each stage a job can be at
+    // When: the model is asked whether its learning is in progress
+    // Then: waiting, extracting and reviewing are; done and failed are not, and neither is
+    //       another root of the thread
+    #[test]
+    fn only_an_open_job_is_in_progress() {
+        for (stage, open) in [
+            (LearningStage::Waiting, true),
+            (LearningStage::Extracting, true),
+            (LearningStage::Reviewing, true),
+            (LearningStage::Done, false),
+            (LearningStage::Failed, false),
+        ] {
+            let mut bench = Bench::default();
+            let asked = bench.frame(&[("a", "ra")]);
+            bench.answer(asked[0].0, "a", &[("ra", stage)]);
+            assert_eq!(bench.progress("a", "ra"), open.then_some(stage));
+            assert_eq!(bench.progress("a", "other"), None);
+        }
+    }
+
+    // Given: a row whose learning is extracting
+    // When: the execution changes, and the read made for it answers done
+    // Then: the stage stays while that read is on its way, and the answer ends it
+    #[test]
+    fn a_stage_in_progress_stays_until_the_next_answer() {
+        let mut bench = Bench::default();
+        let asked = bench.frame(&[("a", "ra")]);
+        bench.answer(asked[0].0, "a", &[("ra", LearningStage::Extracting)]);
+        bench.learning.changed(&thread("a"));
+        let again = bench.frame(&[("a", "ra")]);
+        assert_eq!(bench.progress("a", "ra"), Some(LearningStage::Extracting));
+        bench.answer(again[0].0, "a", &[("ra", LearningStage::Done)]);
+        assert_eq!(bench.progress("a", "ra"), None);
+    }
+
+    // Given: a row whose learning is extracting and one whose learning failed
+    // When: both are read again after a change and both reads are refused
+    // Then: nothing says the first job still runs, so its stage goes; the failure stays
+    #[test]
+    fn a_refused_read_drops_a_stage_in_progress_and_keeps_a_failure() {
+        let mut bench = Bench::default();
+        for (tag, thread_id) in bench.frame(&[("a", "ra"), ("b", "rb")]) {
+            let job = if thread_id == "a" {
+                ("ra", LearningStage::Extracting)
+            } else {
+                ("rb", LearningStage::Failed)
+            };
+            bench.answer(tag, &thread_id, &[job]);
+        }
+        bench.learning.changed(&thread("a"));
+        bench.learning.changed(&thread("b"));
+        for (tag, _) in bench.frame(&[("a", "ra"), ("b", "rb")]) {
+            bench
+                .learning
+                .reply(tag, FeatureReply::Query(Err(FeatureError::new("busy"))));
+        }
+        assert_eq!(bench.progress("a", "ra"), None);
+        assert!(bench.failed("b", "rb"));
     }
 
     // Given: a Done row

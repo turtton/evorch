@@ -199,6 +199,9 @@ pub(crate) fn collect(
                         pinned,
                         tree: effective.map(|view| {
                             let mut tree = view.tree.clone();
+                            // The runtime records a thread's current root on the stored row
+                            // only; the sidebar record's value is what an earlier writer left.
+                            tree.root_run = root_run.clone().or(tree.root_run);
                             if let Some(origin) = handoff_origin {
                                 tree.parent_thread = Some(origin);
                                 tree.lineage = Some(LineageType::Escalation);

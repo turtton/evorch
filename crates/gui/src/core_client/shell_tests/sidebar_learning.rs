@@ -1,6 +1,7 @@
-//! The sidebar's reads of the learning of Done rows, observed as the requests the features
-//! queue for the client while the whole window draws: which rows ask, how often, how many wait
-//! at once, and that the selected thread's own reads never wait behind them.
+//! The sidebar's reads of the learning of Idle and Done rows, observed as the requests the
+//! features queue for the client while the whole window draws: which rows ask, how often, how
+//! many wait at once, that the selected thread's own reads never wait behind them, and what
+//! the answers put on the rows.
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -666,10 +667,15 @@ impl Screen {
     /// Draws and answers the sidebar's learning reads and the selected thread's own execution
     /// read with `capture_execution` until none is asked.
     fn settle_capture(&mut self, seen: &mut Seen) {
+        self.settle_executions(seen, capture_execution);
+    }
+
+    /// [`Self::settle_capture`] with the core's answers made by `answer`.
+    fn settle_executions(&mut self, seen: &mut Seen, answer: impl Fn(&str) -> ExecutionReply) {
         loop {
             let before = (seen.learning.len(), seen.executions.len());
             self.pump_learning(seen);
-            self.answer_learning(seen, capture_execution);
+            self.answer_learning(seen, &answer);
             let due: Vec<(u64, String)> = seen
                 .executions
                 .iter()
@@ -677,8 +683,7 @@ impl Screen {
                 .cloned()
                 .collect();
             for (tag, thread) in due {
-                let reply =
-                    FeatureReply::Query(Ok(QueryReply::Execution(capture_execution(&thread))));
+                let reply = FeatureReply::Query(Ok(QueryReply::Execution(answer(&thread))));
                 self.shared
                     .lock()
                     .unwrap()
@@ -727,6 +732,141 @@ fn capture_the_sidebar_beside_a_failed_learning() {
         .event(egui::Event::PointerMoved(mark.center()));
     screen.harness.run_steps(30);
     screen.capture("learning-sidebar-hover");
+}
+
+const IDLE_MARK: &str = "Thread status: Idle — the turn is done; send a message to continue";
+
+/// "Bulk 00" (selected) and "Bulk 01" are Done; "Bulk 02" and "Bulk 03" finished a turn and
+/// wait for the next message.
+fn bulb_screen() -> Screen {
+    ROOTS.with_borrow_mut(BTreeMap::clear);
+    let mut screen = screen_from(
+        egui::vec2(1440.0, 900.0),
+        super::super::local::LocalPanes::new(
+            Arc::new(crate::diff::FixtureDiffSource::empty()),
+            None,
+        ),
+        |shared| {
+            shared.cache.questions.clear();
+            shared.cache.approvals.clear();
+            for n in 0..4 {
+                let id = done_thread(n);
+                add_thread(shared, &id, &done_title(n), 1_793_900_000_000 - n as u64);
+                if n < 2 {
+                    add_run(shared, &root_of(&id), &id, "done");
+                } else {
+                    let run: RunSummary = view(json!({
+                        "id": root_of(&id), "thread": id, "role": "orchestrator",
+                        "phase": "waiting_for_user", "waiting_kind": "turn_completed",
+                        "revision": "4",
+                    }));
+                    shared.cache.runs.insert(root_of(&id), run);
+                }
+            }
+        },
+    );
+    screen.harness.state_mut().selected = Some(ThreadId::new("thr-bulk-00").unwrap());
+    screen
+}
+
+/// The core's answers with the learning of each "Bulk" thread at the stage of `stages`.
+fn stages(stages: [LearningStage; 4]) -> impl Fn(&str) -> ExecutionReply {
+    move |thread| {
+        let Some(n) = thread.strip_prefix("thr-bulk-") else {
+            return execution_of(thread, Vec::new());
+        };
+        execution_of(
+            thread,
+            vec![LearningStageView {
+                source_run: RunId::new(root_of(thread)).unwrap(),
+                stage: stages[n.parse::<usize>().unwrap()],
+            }],
+        )
+    }
+}
+
+/// The learning and state marks of the row titled `title`, left to right.
+fn row_marks(screen: &Screen, title: &str) -> Vec<String> {
+    let row = screen.harness.get_by_label(title).rect();
+    let mut marks: Vec<(f32, String)> = [
+        "Learning in progress: waiting",
+        "Learning in progress: extracting",
+        "Learning in progress: reviewing",
+        FAILED_MARK,
+        IDLE_MARK,
+        "Thread status: Done",
+    ]
+    .into_iter()
+    .flat_map(|label| {
+        screen
+            .harness
+            .query_all_by_label(label)
+            .map(|mark| mark.rect())
+            .filter(|mark| mark.center().y > row.top() && mark.center().y < row.bottom())
+            .map(move |mark| (mark.left(), label.to_owned()))
+    })
+    .collect();
+    marks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    marks.into_iter().map(|(_, label)| label).collect()
+}
+
+// Given: two Done threads (one selected) and two idle ones, the learning of three of them in
+//        progress and of one finished
+// When: the reads are answered with no click on any row, the pointer rests on a bulb, and the
+//       core then says the jobs ended, one of them failed
+// Then: each row in progress shows the bulb with its stage left of its state mark, selected or
+//       not; the bulbs go when the jobs end, a failed one leaving what it left before
+#[test]
+fn a_learning_in_progress_shows_a_bulb_until_its_job_ends() {
+    use LearningStage::{Done, Extracting, Failed, Reviewing, Waiting};
+    let mut screen = bulb_screen();
+    let mut seen = Seen::default();
+    screen.show_every_family();
+    screen.settle_executions(&mut seen, stages([Extracting, Reviewing, Waiting, Done]));
+    screen.harness.run_steps(4);
+
+    let done = "Thread status: Done";
+    assert_eq!(
+        row_marks(&screen, "Bulk 00"),
+        ["Learning in progress: extracting", done],
+        "selected"
+    );
+    assert_eq!(
+        row_marks(&screen, "Bulk 01"),
+        ["Learning in progress: reviewing", done]
+    );
+    assert_eq!(
+        row_marks(&screen, "Bulk 02"),
+        ["Learning in progress: waiting", IDLE_MARK]
+    );
+    assert_eq!(row_marks(&screen, "Bulk 03"), [IDLE_MARK]);
+
+    screen.capture("learning-bulb");
+    let label = "Learning in progress: reviewing";
+    let bulb = screen.mark_of_row("Bulk 01", label);
+    screen
+        .harness
+        .event(egui::Event::PointerMoved(bulb.center()));
+    screen.harness.run_steps(30);
+    assert_eq!(
+        screen.harness.query_all_by_label(label).count(),
+        2,
+        "the bulb and its hover text"
+    );
+    screen.capture("learning-bulb-hover");
+
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        for n in 0..3 {
+            shared.features.event(&changed(&done_thread(n)));
+        }
+    }
+    screen.settle_executions(&mut seen, stages([Done, Failed, Done, Done]));
+    screen.harness.run_steps(4);
+    assert_eq!(row_marks(&screen, "Bulk 00"), [done]);
+    assert_eq!(row_marks(&screen, "Bulk 01"), [FAILED_MARK]);
+    assert_eq!(row_marks(&screen, "Bulk 02"), [IDLE_MARK]);
+    assert_eq!(row_marks(&screen, "Bulk 03"), [IDLE_MARK]);
 }
 
 const FAILED_MARK: &str = "Learning failed or interrupted";

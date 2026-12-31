@@ -2760,24 +2760,27 @@ async fn a_boundary_learning_stage_shows_on_its_own_threads_screen_across_a_reco
     turns_reached(&world.model, requests_before + 1).await;
 
     let source = world.lead.to_string();
-    let stage = format!("Learning from {source}: extracting");
-    let mut desktop = world.desktop();
-    desktop.select(LEAD);
-    desktop.until(|d| d.shows(&stage)).await;
+    let stage = "Learning in progress: extracting";
+    // The window shows another thread: the mark is on the learning thread's own row.
+    let mut desktop = Desktop::page(
+        world.shared.clone(),
+        world.actions.clone(),
+        world.project.clone(),
+        other,
+    );
+    desktop.until(|d| d.shows(stage)).await;
+    assert!(!desktop.shows_part("Learning from"));
+    // The core names the roots of these chats, so their rows say how they stand.
+    assert!(desktop.shows_part("Thread status: Idle"));
     let web = world.web_execution("learning-web").await;
     assert_eq!(web.learning.len(), 1);
 
-    // Another thread's screen shows none of it; the first thread's shows it again.
-    desktop.select(other);
-    desktop.until(|d| !d.shows(&stage)).await;
-    assert!(!desktop.shows_part("Learning from"));
-    desktop.select(LEAD);
-    desktop.until(|d| d.shows(&stage)).await;
-
-    // A window opened after the job started reads the stored stage.
-    let mut reconnected = world.restarted_desktop().await;
-    reconnected.select(LEAD);
-    reconnected.until(|d| d.shows(&stage)).await;
+    // A window opened after the job started, on the learning thread itself, reads the stored
+    // stage.
+    let (shared, actions) = connect_gui(world.socket.clone(), world._dir.path()).await;
+    let mut reconnected = Desktop::page(shared, actions, world.project.clone(), LEAD);
+    reconnected.until(|d| d.shows(stage)).await;
+    assert!(!reconnected.shows_part("Learning from"));
 
     // The held request is answered without reading the source: the job fails. The core is
     // waited for first, then each screen until it holds the failure, so that what follows says
@@ -2809,17 +2812,14 @@ async fn a_boundary_learning_stage_shows_on_its_own_threads_screen_across_a_reco
                 })
             })
     };
-    desktop.until(|d| job_failed() && holds_failure(d)).await;
-    reconnected.until(holds_failure).await;
-    // The failure has no line of its own: a screen that holds it shows none, however it was
-    // reached. The thread's row in the sidebar says it instead, and only a Done row does; this
-    // root waits, so its row is what it was.
-    let failed = format!("Learning from {source}: failed or interrupted");
-    // The state may have changed after the last frame the waits drew: draw once more.
-    desktop.flush().await;
-    reconnected.flush().await;
+    let ended = |d: &Desktop| !d.shows_part("Learning in progress");
+    desktop.until(|d| job_failed() && ended(d)).await;
+    reconnected.until(|d| holds_failure(d) && ended(d)).await;
+    // Only a Done row says that learning failed; this root waits, so its row is what it was
+    // before the job.
     for screen in [&desktop, &reconnected] {
-        assert!(!screen.shows(&failed));
+        assert!(screen.shows_part("Thread status: Idle"));
+        assert!(!screen.shows("Learning failed or interrupted"));
         assert!(!screen.shows_part("Learning from"));
     }
     assert_eq!(
@@ -2872,9 +2872,13 @@ async fn a_boundary_learning_stage_follows_its_job_from_extracting_to_done_witho
     };
 
     // The extractor is held: the screen shows the job extracting, and nothing further.
-    let stage = |label: &str| format!("Learning from {source}: {label}");
-    let mut desktop = world.desktop();
-    desktop.select(LEAD);
+    let stage = |label: &str| format!("Learning in progress: {label}");
+    let mut desktop = Desktop::page(
+        world.shared.clone(),
+        world.actions.clone(),
+        world.project.clone(),
+        LEAD,
+    );
     desktop.until(|d| d.shows(&stage("extracting"))).await;
     assert!(!desktop.shows_part("reviewing"));
 
@@ -2886,17 +2890,18 @@ async fn a_boundary_learning_stage_follows_its_job_from_extracting_to_done_witho
 
     // The review is released and the job finishes.
     script.review_gate.send_replace(true);
-    desktop.until(|d| d.shows(&stage("done"))).await;
-    assert_eq!(
+    let finished = || {
         world
             .boot
             .runtime
             .learning_job_status(&task)
             .unwrap()
-            .unwrap()
-            .state,
-        storage::learning_jobs::LearningJobState::Finished
-    );
+            .is_some_and(|job| job.state == storage::learning_jobs::LearningJobState::Finished)
+    };
+    desktop
+        .until(|d| finished() && !d.shows_part("Learning in progress"))
+        .await;
+    assert!(desktop.shows_part("Thread status: Idle"));
     world.boot.runtime.cancel(world.lead).unwrap();
     let _ = world.boot.runtime.wait(world.lead).await;
 }

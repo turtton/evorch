@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use workbench_protocol::{
     ids::{RunId, ThreadId},
-    namespaces::workspace::LineageType,
+    namespaces::{execution::LearningStage, workspace::LineageType},
     views::{ApprovalState, QuestionTarget, RunPhase, RunSummary, ThreadState, ThreadSummary},
 };
 
@@ -36,6 +36,9 @@ pub struct ThreadRow<'a> {
     /// Why it hangs under its parent; `None` for a root.
     pub kind: Option<BranchKind>,
     pub status: RowStatus,
+    /// The stage of the learning from the root run while it is in progress, on an Idle or
+    /// Done row only.
+    pub learning: Option<LearningStage>,
     /// The run whose phase the row shows (see [`root_run`]), when it is known.
     pub root: Option<&'a RunId>,
     /// The thread runs: its root run works, or another run of it does (see [`RunState`]).
@@ -56,11 +59,15 @@ impl<'a> ThreadRow<'a> {
         self.summary.id.as_str()
     }
 
-    /// The `(thread, root)` whose learning this row needs read: a Done row of a known root.
+    /// The `(thread, root)` whose learning this row needs read: an Idle or Done row of a known
+    /// root.
     pub fn learning_source(&self) -> Option<(&'a ThreadId, &'a RunId)> {
-        let root = self
-            .root
-            .filter(|_| matches!(self.status, RowStatus::Done | RowStatus::DoneLearningFailed))?;
+        let root = self.root.filter(|_| {
+            matches!(
+                self.status,
+                RowStatus::Idle | RowStatus::Done | RowStatus::DoneLearningFailed
+            )
+        })?;
         Some((&self.summary.id, root))
     }
 }
@@ -430,6 +437,9 @@ pub(super) fn listed_tree<'a>(
                 settled => settled,
             }
         };
+        let learning_stage = root
+            .filter(|_| matches!(status, RowStatus::Idle | RowStatus::Done))
+            .and_then(|run| learning.in_progress(&summary.id, &run.id));
         let family_running = match tree.and_then(|d| d.family.as_ref()) {
             Some(family) => running_families.contains(family.as_str()),
             None => running_threads.contains(id),
@@ -441,6 +451,7 @@ pub(super) fn listed_tree<'a>(
             own_controls: parent.is_none() || without_lead(id),
             kind: kind(id).filter(|_| parent.is_some()),
             status,
+            learning: learning_stage,
             root: root.map(|run| &run.id),
             running,
             own: Attention {
@@ -1661,8 +1672,7 @@ mod tests {
         );
         learned(&mut world, "other", "r-other", &[("r-before", Failed)]);
         for id in ["idle", "crashed", "running", "stopped"] {
-            // Not Done rows never ask in the sidebar; a model that held the answer anyway
-            // must not change them.
+            // A model that holds a failure for a row that is not Done must not change it.
             learned(&mut world, id, &roots[id], &[(&roots[id], Failed)]);
         }
         let tree = world.tree();
@@ -1679,6 +1689,51 @@ mod tests {
         assert_eq!(status("crashed"), RowStatus::Failed);
         assert_eq!(status("running"), RowStatus::Running);
         assert_eq!(status("stopped"), RowStatus::Stopped);
+    }
+
+    // Given: rows whose root finished a turn or is done, and rows in every other state, each
+    //        with its root's learning in progress
+    // When: the tree is built
+    // Then: only the Idle and Done rows carry the stage, and only they ask for their learning
+    #[test]
+    fn only_idle_and_done_rows_carry_a_learning_in_progress() {
+        use workbench_protocol::namespaces::execution::LearningStage::{
+            Extracting, Reviewing, Waiting,
+        };
+        let ids = ["idle", "done", "asking", "running", "crashed", "stopped"];
+        let mut world = World::new(&ids.map(|id| (id, 1)));
+        let waits = RunPhase::WaitingForUser;
+        for (id, phase, kind, stage) in [
+            ("idle", waits, Some(RunWaitingKind::TurnCompleted), Waiting),
+            ("done", RunPhase::Done, None, Extracting),
+            (
+                "asking",
+                waits,
+                Some(RunWaitingKind::BlockingQuestions),
+                Reviewing,
+            ),
+            ("running", RunPhase::Running, None, Extracting),
+            ("crashed", RunPhase::Failed, None, Extracting),
+            ("stopped", RunPhase::Cancelled, None, Extracting),
+        ] {
+            let root = rooted(&mut world, id, phase);
+            world.cache.runs.get_mut(&root).unwrap().waiting_kind = kind;
+            learned(&mut world, id, &root, &[(&root, stage)]);
+        }
+        let tree = world.tree();
+        let learning = |id: &str| find(&tree.main, id).learning;
+        assert_eq!(learning("idle"), Some(Waiting));
+        assert_eq!(learning("done"), Some(Extracting));
+        for id in ["asking", "running", "crashed", "stopped"] {
+            assert_eq!(learning(id), None, "{id}");
+        }
+        for id in ids {
+            assert_eq!(
+                find(&tree.main, id).learning_source().is_some(),
+                matches!(id, "idle" | "done"),
+                "{id}"
+            );
+        }
     }
 
     // Given: a Done row whose root's learning failed
