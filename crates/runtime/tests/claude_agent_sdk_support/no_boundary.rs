@@ -33,6 +33,13 @@ pub fn stored_checkpoints(rig: &Rig, run: RunId) -> Vec<Value> {
     serde_json::from_str(&stored(rig, run).checkpoints_json).unwrap()
 }
 
+/// Whether the saved record of `run` holds its non-human recovery allowance as used.
+pub fn allowance_used(rig: &Rig, run: RunId) -> bool {
+    serde_json::from_str::<runtime::restore::RunRestoreDescriptor>(&stored(rig, run).config_json)
+        .unwrap()
+        .sdk_unattended_boundary
+}
+
 /// The call IDs of the `ToolStarted` events among `events`, in order.
 pub fn tool_started(events: &[event_bus::Event]) -> Vec<String> {
     events

@@ -94,6 +94,7 @@ pub(crate) fn persist_escalation_seed(
             trusted_request_complete: true,
         }),
         completed_turn_end: None,
+        sdk_unattended_boundary: false,
         route_pins: vec![],
         allowed_directories: Default::default(),
         allowed_instructions: Default::default(),

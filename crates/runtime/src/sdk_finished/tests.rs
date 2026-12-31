@@ -52,6 +52,186 @@ fn first_end(position: usize) -> crate::RoutePinRecord {
     pin("@first-sdk-end", position)
 }
 
+fn calls(entries: &[(&str, &str, serde_json::Value)]) -> Message {
+    Message {
+        role: Role::Assistant,
+        content: entries
+            .iter()
+            .map(|(id, name, input)| ContentBlock::ToolUse {
+                id: (*id).into(),
+                name: (*name).into(),
+                input: input.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn answer(id: &str, is_error: bool) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_call_id: id.into(),
+            content: vec![ToolResultContent::Text { text: "out".into() }],
+            is_error,
+        }],
+    }
+}
+
+fn finish(id: &str) -> (&str, &str, serde_json::Value) {
+    (id, "finish", serde_json::json!({"result": "all done"}))
+}
+
+fn read(id: &str) -> (&str, &str, serde_json::Value) {
+    (id, "read", serde_json::json!({"path": "a"}))
+}
+
+fn finished(tail: Vec<Message>) -> Vec<Message> {
+    let mut history = vec![user("goal")];
+    history.extend(tail);
+    history
+}
+
+// Given: histories that end in the whole batch of a successful finish: alone, beside a read, and
+//        with the later calls of the batch closed as not executed
+// When: the finish is proved
+// Then: each names its batch and proves the end of the turn, for a Done record alone
+#[test]
+fn a_whole_batch_closed_by_its_own_finish_proves_the_end_of_the_turn() {
+    for (what, history, batch_at) in [
+        (
+            "finish alone",
+            finished(vec![
+                calls(&[finish("f")]),
+                answer("f", false),
+                assistant("all done"),
+            ]),
+            1,
+        ),
+        (
+            "a read, then finish",
+            finished(vec![
+                calls(&[read("r"), finish("f")]),
+                answer("r", false),
+                answer("f", false),
+                assistant("all done"),
+            ]),
+            1,
+        ),
+        (
+            "a later call not executed",
+            finished(vec![
+                calls(&[finish("f"), read("r")]),
+                answer("f", false),
+                answer("r", true),
+                assistant("all done"),
+            ]),
+            1,
+        ),
+    ] {
+        assert_eq!(
+            finish_batch(&history),
+            Some(FinishBatch {
+                batch_at,
+                end: history.len()
+            }),
+            "{what}"
+        );
+        assert_eq!(
+            prove_finish_end(&history, "Done"),
+            Some(history.len()),
+            "{what}"
+        );
+        for phase in ["Error", "Stopped", "Checkpoint"] {
+            assert_eq!(prove_finish_end(&history, phase), None, "{what}: {phase}");
+        }
+    }
+}
+
+// Given: a history that differs from a finished turn by one thing
+// When: the finish is proved
+// Then: nothing is proved
+#[test]
+fn anything_short_of_a_whole_finished_batch_proves_nothing() {
+    let done = || assistant("all done");
+    let one = || calls(&[finish("f")]);
+    for (what, tail) in [
+        (
+            "the finish failed, the same text follows",
+            vec![one(), answer("f", true), done()],
+        ),
+        (
+            "another text than the result",
+            vec![one(), answer("f", false), assistant("something else")],
+        ),
+        (
+            "a repeated call ID",
+            vec![calls(&[finish("f"), read("f")]), answer("f", false), done()],
+        ),
+        (
+            "a repeated result",
+            vec![one(), answer("f", false), answer("f", false), done()],
+        ),
+        (
+            "a result of no call",
+            vec![one(), answer("f", false), answer("x", false), done()],
+        ),
+        (
+            "a call with no result",
+            vec![calls(&[finish("f"), read("r")]), answer("f", false), done()],
+        ),
+        (
+            "an input between the results",
+            vec![
+                calls(&[read("r"), finish("f")]),
+                answer("r", false),
+                user("wait"),
+                answer("f", false),
+                done(),
+            ],
+        ),
+        (
+            "an input after the final text",
+            vec![one(), answer("f", false), done(), user("more")],
+        ),
+        (
+            "two successful finishes",
+            vec![
+                calls(&[finish("f"), finish("g")]),
+                answer("f", false),
+                answer("g", false),
+                done(),
+            ],
+        ),
+        (
+            "no finish",
+            vec![calls(&[read("r")]), answer("r", false), done()],
+        ),
+        ("no final text", vec![one(), answer("f", false)]),
+        (
+            "two texts",
+            vec![
+                one(),
+                answer("f", false),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![
+                        ContentBlock::Text {
+                            text: "all done".into(),
+                        },
+                        ContentBlock::Text {
+                            text: "all done".into(),
+                        },
+                    ],
+                },
+            ],
+        ),
+    ] {
+        let history = finished(tail);
+        assert_eq!(finish_batch(&history), None, "{what}");
+        assert_eq!(prove_finish_end(&history, "Done"), None, "{what}");
+    }
+}
+
 // Given: a saved history ending in a plain assistant message, with and without the recorded end
 // When: the completion is proved
 // Then: only the exact recorded end of a history that ends in an assistant message without a

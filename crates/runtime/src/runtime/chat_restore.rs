@@ -61,6 +61,18 @@ fn wake_of(
     }
 }
 
+/// Whether the run's user started what restores it now, so that a host summary it brings neither
+/// needs nor uses the non-human recovery allowance: their message, a retained wait's wake (the
+/// user's Continue, with or without input) and their Continue, deferred or not. Wider than
+/// [`wake_of`], which decides who may start a completed batch's summary.
+fn user_origin(continuation: &ChatContinuation, after_stop: Option<&ResumeFence>) -> bool {
+    match continuation {
+        ChatContinuation::Followup(..) | ChatContinuation::Retained { .. } => true,
+        ChatContinuation::Resume => after_stop.is_some_and(ResumeFence::confirms_stop),
+        ChatContinuation::Wake => false,
+    }
+}
+
 /// A new chat run whose prompt is accepted, waiting to be started.
 struct SeededChat {
     run_id: RunId,
@@ -1022,6 +1034,9 @@ impl AgentRuntime {
                 false,
                 restored.turn.as_ref(),
             ));
+            // Their new input restores the non-human recovery allowance, in this very write.
+            descriptor.sdk_unattended_boundary = false;
+            restored.sdk_unattended_boundary = false;
         }
         // The record of a refused first SDK request is used up by the admission of the continuation
         // it allowed, before any retry copy of the descriptor is made: a release that comes before the
@@ -1045,6 +1060,7 @@ impl AgentRuntime {
             Some(_) | None => None,
         };
         restored.sdk_wake = wake;
+        restored.sdk_user_origin = user_origin(&continuation, after_stop.as_ref());
         restored.sdk_safe_stop =
             settlement.and_then(|settlement| crate::sdk_entry::check_entry(wake, settlement).ok());
         let reservation = if pending_handoff.is_none() {

@@ -46,6 +46,8 @@ mod run_js_accounting;
 mod run_js_host;
 mod run_verification;
 #[cfg(test)]
+mod sdk_budget_tests;
+#[cfg(test)]
 mod sdk_projection_tests;
 #[cfg(test)]
 mod sdk_recovery_gate_tests;
@@ -300,6 +302,11 @@ pub(crate) struct LoopState {
     /// Who woke this restored run, and the safe point its consumed restart intent proved.
     pub(crate) sdk_wake: crate::sdk_entry::Wake,
     pub(crate) sdk_safe_stop: Option<crate::checkpoint::CheckpointBoundary>,
+    /// The non-human recovery allowance, used up: saved with every snapshot (see
+    /// [`crate::restore::RunRestoreDescriptor::sdk_unattended_boundary`]).
+    pub(crate) sdk_unattended_boundary: bool,
+    /// Whether what restored this run was started by its user ([`RestoredState::sdk_user_origin`]).
+    pub(crate) sdk_user_origin: bool,
     /// The finished batch a run restored with no activation may ask a host summary for: kept
     /// apart from the declared boundary, so that only the summary's query and staging see it.
     pub(crate) unactivated_batch: Option<providers::sdk_boundary::BoundaryFact>,
@@ -471,6 +478,8 @@ impl LoopState {
             sdk_finished: None,
             sdk_wake: Default::default(),
             sdk_safe_stop: None,
+            sdk_unattended_boundary: false,
+            sdk_user_origin: false,
             unactivated_batch: None,
             first_sdk_ends: std::collections::BTreeMap::new(),
             pending_user_messages: Vec::new(),
@@ -669,6 +678,10 @@ pub(crate) async fn run_agent(
         Some(state) => (state.sdk_wake, state.sdk_safe_stop),
         None => (crate::sdk_entry::Wake::Other, None),
     };
+    let (sdk_unattended_boundary, sdk_user_origin) = match &restored {
+        Some(state) => (state.sdk_unattended_boundary, state.sdk_user_origin),
+        None => (false, false),
+    };
     let sdk_unsent_basis = match &restored {
         Some(state) => state.sdk_unsent_basis,
         None => task.handoff.is_none(),
@@ -831,6 +844,8 @@ pub(crate) async fn run_agent(
     state.recovery_waits = recovery_waits;
     state.sdk_wake = sdk_wake;
     state.sdk_safe_stop = sdk_safe_stop;
+    state.sdk_unattended_boundary = sdk_unattended_boundary;
+    state.sdk_user_origin = sdk_user_origin;
     state.declare_restored_sdk_boundary();
     state.resumed = is_restored;
     state.completed_turn_end = completed_turn_end;
@@ -2572,6 +2587,9 @@ impl LoopState {
                 self.completed_turn_end = None;
                 self.finish_error(format!("Cannot persist assistant explanation: {error}"));
                 return;
+            }
+            if self.completed_turn_end.is_some() {
+                self.sdk_unattended_boundary = false;
             }
             // Published before the text so a transcript shows the reasoning first. It is
             // a copy: nothing of it enters the context or the provider request.

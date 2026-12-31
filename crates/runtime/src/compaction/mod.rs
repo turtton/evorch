@@ -88,6 +88,9 @@ pub(crate) enum CompactionError {
     /// The continuation of a finished run is refused: the complete reason, as the user is told.
     #[error("{0}")]
     Finished(String),
+    /// The non-human recovery allowance is used up: the complete reason, as the user is told.
+    #[error("{0}")]
+    UnattendedSpent(String),
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
 }
@@ -437,6 +440,20 @@ async fn compact_restart_with(
     restart: Vec<providers::sdk_boundary::BoundaryFact>,
     finished: Option<crate::sdk_finished::FinishedPlan>,
 ) -> Result<CompactionOutcome, CompactionError> {
+    // Every summary of a restart or a finished run passes here, so this is where a second one
+    // that neither its user nor a restart activation started is refused, before anything is
+    // queued, staged or sent. An activation is bounded elsewhere (#2087).
+    if state.sdk_unattended_boundary && !state.sdk_user_origin && !state.sdk_boundary.has_restart()
+    {
+        return Err(CompactionError::UnattendedSpent(
+            crate::sdk_entry::unattended_refusal(
+                &state.task.run_id.to_string(),
+                crate::sdk_entry::UnattendedEntry::Loop {
+                    child: state.task.parent.is_some(),
+                },
+            ),
+        ));
+    }
     state.restart_place = wait_for_restart_place(state).await?;
     let before = (
         state.compaction.sdk_projection,
@@ -2316,6 +2333,13 @@ fn install_prepared_context_with(
         state.project_rule_injections.forget_history();
     }
     state.boundary_pending = true;
+    // A summary its user did not start uses the allowance up in the very snapshot that holds its
+    // checkpoint.
+    let old_allowance = state.sdk_unattended_boundary;
+    let revision_before = state.context.snapshot_revision.get();
+    if state.compaction.restart_summary && !state.sdk_user_origin {
+        state.sdk_unattended_boundary = true;
+    }
     // The evidence is saved with the context it describes and published only once that
     // commit succeeded; a failed, cancelled or fenced-out replacement leaves both untouched.
     state.cache_candidate = Some(state.cache_observation.snapshot_with(&marks));
@@ -2344,6 +2368,11 @@ fn install_prepared_context_with(
         state.project_rule_injections = old_rule_injections;
         state.boundary_pending = old_pending;
         state.input_selection_transition = old_transition;
+        // A moved revision says the checkpoint was committed, whatever failed after it: the
+        // allowance it used stays used.
+        if state.context.snapshot_revision.get() == revision_before {
+            state.sdk_unattended_boundary = old_allowance;
+        }
         return Err(failure);
     }
     state.cache_observation.commit(&marks);
