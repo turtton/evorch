@@ -180,8 +180,11 @@ async fn the_board_shows_a_lanes_work_in_place_and_leads_to_decisions() {
     assert!(!web.shows("Open page.html"));
     assert_eq!(web.thumbnails(), 0);
     web.click(&refs, "Needs you · 1").await;
+    // The page never drew Decisions before: X's item is open there, its report read.
     web.until(&refs, |w| {
-        !w.shows_part("Lanes of “") && w.shows_part("Lanes waiting on you") && w.shows_part(REPORT)
+        !w.shows_part("Lanes of “")
+            && w.shows_part("Lanes waiting on you")
+            && w.shows_part("text/html")
     })
     .await;
     assert_eq!(web.thumbnails(), 0);

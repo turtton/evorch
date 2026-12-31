@@ -325,6 +325,17 @@ fn the_points_of_a_leads_board() {
                 screen.harness.state_mut().web_shell_mut().unwrap().route(),
                 &Route::Decisions
             );
+            // The lane's item is in view, open with its report.
+            let evidence = screen
+                .harness
+                .query_all_by(|node| node.value().is_some_and(|value| value.starts_with("#3 · ")))
+                .next()
+                .expect("the report of the lane jumped to")
+                .rect();
+            assert!(
+                egui::Rect::from_min_size(egui::pos2(MARGIN, MARGIN), size).contains_rect(evidence),
+                "{evidence:?}"
+            );
         }
     }
 }

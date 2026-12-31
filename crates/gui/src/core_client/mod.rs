@@ -3161,6 +3161,11 @@ fn apply_effect(
             }
             shell::Effect::ReadWebBodies(ids) => enqueue_web_bodies(actions, shared, ids),
             shell::Effect::OpenDecision(target) => {
+                // A pane not drawn since the thread changed would take the first pass as the
+                // change and drop the lane it was just asked for.
+                conversation
+                    .decisions
+                    .follow_thread(shared.selected_thread.as_ref());
                 conversation.decisions.jump(target);
                 shell::focus(dock, shell::CoreTab::Decisions);
             }

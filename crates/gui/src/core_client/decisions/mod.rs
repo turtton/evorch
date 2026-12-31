@@ -114,7 +114,7 @@ impl DecisionsState {
     }
 
     /// What was open for another thread is closed.
-    fn follow_thread(&mut self, thread: Option<&ThreadId>) {
+    pub(in crate::core_client) fn follow_thread(&mut self, thread: Option<&ThreadId>) {
         if self.thread.as_ref() == thread {
             return;
         }
