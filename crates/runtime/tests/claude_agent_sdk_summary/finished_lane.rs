@@ -1692,6 +1692,90 @@ fn assert_follow_up(lane: &Lane, start: &Start, b: &Recorded, path: &str) {
     assert_paired_read(n, path);
 }
 
+/// Whether the saved raw history ends in a successful `finish` batch after `after`.
+///
+/// This checks the persisted JSON shape locally so the integration test does not depend on the
+/// runtime's private `sdk_finished` module.
+fn ends_in_own_finish(raw: &[Value], after: usize, expected: &str) -> bool {
+    let Some((last_at, last)) = raw.iter().enumerate().next_back() else {
+        return false;
+    };
+    if last["role"] != "assistant"
+        || !last["content"].as_array().is_some_and(|content| {
+            content.len() == 1
+                && content[0]["type"] == "text"
+                && content[0]["text"].as_str() == Some(expected)
+        })
+    {
+        return false;
+    }
+    let Some((batch_at, batch)) = raw[..last_at]
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, message)| message["role"] == "assistant")
+    else {
+        return false;
+    };
+    if batch_at < after {
+        return false;
+    }
+    let Some(blocks) = batch["content"].as_array() else {
+        return false;
+    };
+    let mut calls = HashMap::new();
+    for block in blocks.iter().filter(|block| block["type"] == "tool_use") {
+        let (Some(id), Some(name), Some(input)) = (
+            block["id"].as_str(),
+            block["name"].as_str(),
+            block.get("input"),
+        ) else {
+            return false;
+        };
+        if calls.insert(id, (name, input)).is_some() {
+            return false;
+        }
+    }
+    if calls.is_empty() {
+        return false;
+    }
+    let mut results = HashMap::new();
+    for message in &raw[batch_at + 1..last_at] {
+        if message["role"] != "user" {
+            return false;
+        }
+        let Some(content) = message["content"].as_array() else {
+            return false;
+        };
+        if content.is_empty() {
+            return false;
+        }
+        for block in content {
+            if block["type"] != "tool_result" {
+                return false;
+            }
+            let (Some(id), Some(is_error)) =
+                (block["tool_call_id"].as_str(), block["is_error"].as_bool())
+            else {
+                return false;
+            };
+            if !calls.contains_key(id) || results.insert(id, is_error).is_some() {
+                return false;
+            }
+        }
+    }
+    if results.len() != calls.len() {
+        return false;
+    }
+    let mut finished = calls
+        .iter()
+        .filter(|(id, (name, _))| *name == "finish" && results.get(*id) == Some(&false));
+    let Some((_, (_, input))) = finished.next() else {
+        return false;
+    };
+    finished.next().is_none() && input["result"].as_str() == Some(expected)
+}
+
 // Given: a finished lane root, and a scripted model that reads in each continued turn and ends
 //        the first one with the root's own `finish`
 // When: its lead sends a supplement, and after that turn and a cold restart another one, with no
@@ -1729,6 +1813,46 @@ async fn a_finish_lets_a_lead_input_start_a_second_boundary_with_no_human_input(
     sdk::wait_retired().await;
     assert_follow_up(&lane, &start, &b, "a.txt");
     assert!(!allowance_used(&lane.rig, lane.root));
+
+    let record = stored(&lane.rig, lane.root);
+    assert_eq!(record.terminal_phase, "Done");
+    let raw: Vec<Value> = serde_json::from_str(&record.messages_json).unwrap();
+    let checkpoints = stored_checkpoints(&lane.rig, lane.root);
+    let after = checkpoints
+        .last()
+        .expect("the boundary saved its checkpoint")["range"][1]
+        .as_u64()
+        .expect("checkpoint end is a raw-history position") as usize;
+    assert!(ends_in_own_finish(&raw, after, "second"));
+    let config: Value = serde_json::from_str(&record.config_json).unwrap();
+    assert_ne!(
+        config["completed_turn_end"]
+            .as_u64()
+            .map(|end| end as usize),
+        Some(raw.len()),
+        "the saved completion must be proved by finish, not a completed text turn"
+    );
+
+    let mut error_finish = raw.clone();
+    let finish_result = error_finish
+        .iter_mut()
+        .flat_map(|message| message["content"].as_array_mut().into_iter().flatten())
+        .find(|block| block["type"] == "tool_result" && block["tool_call_id"] == "toolu_l6_c")
+        .expect("the scripted finish has a saved result");
+    finish_result["is_error"] = json!(true);
+    assert!(!ends_in_own_finish(&error_finish, after, "second"));
+
+    let mut user_text_after_finish = raw.clone();
+    user_text_after_finish.push(json!({
+        "role": "user",
+        "content": [{"type": "text", "text": "after the finish"}]
+    }));
+    assert!(!ends_in_own_finish(
+        &user_text_after_finish,
+        after,
+        "second"
+    ));
+
     assert_eq!(lane.receipts(&first), 1);
 
     let process = next_core(&lane);
