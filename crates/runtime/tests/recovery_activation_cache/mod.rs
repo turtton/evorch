@@ -30,6 +30,7 @@ mod codex_nullable_record;
 mod cold_chat;
 #[cfg(target_os = "linux")]
 mod cold_reviewer;
+mod decision_ledger_preset;
 mod delegate_plan_omit;
 mod evaluation_wait;
 mod evaluator_report;

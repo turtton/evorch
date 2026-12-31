@@ -430,6 +430,51 @@ async fn a_replaced_group_stays_closed_after_a_restart() {
     core.boot.shutdown().await.unwrap();
 }
 
+/// A lead registers a decision with a ref and replaces it. The host hands back IDs only and
+/// never puts the decision's text into the lead's input again, so a later turn can name it
+/// without restating it. What a real model writes in chat is not judged here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revised_decision_returns_to_the_lead_as_ids_only() {
+    const TEXTS: [&str; 2] = ["first-decision-body", "revised-decision-body"];
+    let mut core = Core::open().await;
+    let lead = core.start_lead();
+    core.phase(&[lead], AgentRunPhase::Waiting).await;
+    let refs = json!([task(&core.planned_task(lead, "plan").await)]);
+    let input = one_question(TEXTS[0], Some(&refs), None);
+    let old = group_of(&core.call(lead, "old", "ask_user", input).await);
+    let input = one_question(TEXTS[1], Some(&refs), Some(&old));
+    let new = group_of(&core.call(lead, "new", "ask_user", input).await);
+    core.call(lead, "later", "plan_read", json!({"view": "tree"}))
+        .await;
+    core.phase(&[lead], AgentRunPhase::Waiting).await;
+
+    assert!(core.stored_group(&old)[0].cancelled);
+    assert!(!core.stored_group(&new)[0].cancelled);
+    let db = core.database();
+    assert_eq!(db.question_group_refs(&new).unwrap().refs.len(), 1);
+
+    let last = core.model.texts.lock().unwrap()[&lead.to_string()]
+        .last()
+        .unwrap()
+        .clone();
+    let messages: Vec<Message> = serde_json::from_str(&last).unwrap();
+    // Everything but the lead's own calls: results, notices and user input.
+    let (own_calls, from_host): (Vec<_>, Vec<_>) = messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .partition(|block| matches!(block, ContentBlock::ToolUse { .. }));
+    let own_calls = serde_json::to_string(&own_calls).unwrap();
+    let from_host = serde_json::to_string(&from_host).unwrap();
+    for text in TEXTS {
+        assert!(own_calls.contains(text), "{text}");
+        assert!(!from_host.contains(text), "{text}: {from_host}");
+    }
+    for group in [&old, &new] {
+        assert!(from_host.contains(group.as_str()), "{group}: {from_host}");
+    }
+    core.boot.shutdown().await.unwrap();
+}
+
 /// R9: a lane root's group with eight refs reaches its lead exactly as one without.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lane_group_with_refs_is_listed_and_answered_like_one_without() {

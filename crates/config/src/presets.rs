@@ -247,4 +247,30 @@ mod tests {
             assert_eq!(body.is_empty(), name.starts_with("family-"), "{name}");
         }
     }
+
+    // Given: the bundled Orchestrator preset, shared by conversation roots and lane roots
+    // When: it is resolved
+    // Then: it asks for decisions as one grouped `ask_user` with `refs`, names `plan_task_id`,
+    // never offers `supersedes` without excluding lane roots, and asks for no leaf per delegate
+    #[test]
+    fn orchestrator_preset_registers_decisions_without_per_delegate_leaves() {
+        let body = PresetStore::resolve("role-orchestrator", None).unwrap();
+        for required in [
+            "関連する判断は 1 回の `ask_user`",
+            "`refs`",
+            "`supersedes`",
+            "`plan_task_id`",
+        ] {
+            assert!(body.contains(required), "{required}");
+        }
+        for line in body.lines().filter(|line| line.contains("`supersedes`")) {
+            assert!(
+                line.contains("lane root は `supersedes` を使えない"),
+                "{line}"
+            );
+        }
+        for removed in ["delegate を単位に", "葉を置く"] {
+            assert!(!body.contains(removed), "{removed}");
+        }
+    }
 }
