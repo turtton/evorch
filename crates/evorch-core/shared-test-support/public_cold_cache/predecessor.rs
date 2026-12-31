@@ -56,7 +56,11 @@ impl runtime::SandboxFactory for Direct {
 /// `public_admin` wires the lifecycle the way the product's `main` does (the restart leaf and
 /// the public clean stop), so the fixture answers a management client's Stop and Update
 /// like the product; without it only the signal ends it.
-pub(super) fn start(env: &IsolatedEnv, public_admin: bool) -> (ManagedProcess, PathBuf) {
+pub(super) fn start(
+    env: &IsolatedEnv,
+    public_admin: bool,
+    catalog: &str,
+) -> (ManagedProcess, PathBuf) {
     let mut spec = LaunchSpec::new(std::env::current_exe().unwrap());
     spec.args([
         "--ignored",
@@ -65,6 +69,7 @@ pub(super) fn start(env: &IsolatedEnv, public_admin: bool) -> (ManagedProcess, P
         "--nocapture",
     ]);
     let mut extra = vec![
+        ("EVORCH_COLD_CATALOG", catalog.into()),
         (KEY_ENV, "f4p-offline-key".into()),
         (
             "EVORCH_COLD_CACHE_CONFIG",
@@ -127,10 +132,17 @@ pub(crate) fn run() -> Result<(), BootstrapError> {
                     model_catalog_dir: Some(config.join("catalog")),
                 },
             )?;
+            let hidden: &'static [&str] =
+                match std::env::var("EVORCH_COLD_CATALOG").unwrap().as_str() {
+                    "same" => &[],
+                    "before-setup" => &["setup_propose_routing"],
+                    "old" => &[NEW_TOOL],
+                    other => panic!("unknown catalog {other}"),
+                };
             let model = crate::without_artifact_tool::WithoutArtifactTool(
                 model,
                 Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                &[runtime::artifacts::INSPECT_ARTIFACT],
+                hidden,
                 Vec::new(),
             );
             let mut host = BootstrappedHost::open_for_core_with_test_seams(
@@ -149,8 +161,8 @@ pub(crate) fn run() -> Result<(), BootstrapError> {
             .await?;
             let mut old = host.runtime.restart_builtin_tool_catalog(&[]);
             let count = old.len();
-            old.retain(|tool| tool.name != NEW_TOOL);
-            assert_eq!(old.len() + 1, count);
+            old.retain(|tool| !hidden.contains(&tool.name.as_str()));
+            assert_eq!(old.len() + hidden.len(), count);
             host.runtime.set_restart_builtin_catalog_for_fixture(old)?;
 
             let backend = Arc::new(HostBackend::new(

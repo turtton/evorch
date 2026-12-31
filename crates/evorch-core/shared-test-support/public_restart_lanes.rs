@@ -523,6 +523,11 @@ fn record_cold_timing(
     }
 }
 
+#[test]
+fn cold_unopened_lane_preserves_cache_and_report_close_authority() {
+    drive_exit(&ProductArtifact::require(), false, Exit::Cold, None);
+}
+
 fn drive_exit(
     artifact: &ProductArtifact,
     with_shell: bool,

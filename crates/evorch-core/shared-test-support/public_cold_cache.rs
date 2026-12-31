@@ -47,18 +47,27 @@ pub(super) fn drive(artifact: &ProductArtifact, changed_catalog: bool) {
     } else {
         Replace::PublicStop
     };
-    drive_with_origin(artifact, changed_catalog, false, replace, false);
+    scenario(
+        artifact,
+        if changed_catalog {
+            Origin::Old
+        } else {
+            Origin::Product
+        },
+        replace,
+        false,
+    );
 }
 
 pub(super) fn drive_from_planned_successor(artifact: &ProductArtifact) {
-    drive_with_origin(artifact, false, true, Replace::PublicStop, false);
+    scenario(artifact, Origin::Planned, Replace::PublicStop, false);
 }
 
 /// A core started without providers gets its first one from a reload, then the run it serves is
 /// cold-resumed by a build of the same catalog: the tools it recorded are those of a core started
 /// with providers (#1750).
 pub(super) fn drive_first_provider_after_boot(artifact: &ProductArtifact) {
-    drive_with_origin(artifact, false, false, Replace::PublicStop, true);
+    scenario(artifact, Origin::Product, Replace::PublicStop, true);
 }
 
 /// The same contract with the GUI's Update as the way the core is replaced.
@@ -68,27 +77,123 @@ pub(super) fn drive_update(
     changed_catalog: bool,
     update: &mut dyn UpdateReplace,
 ) {
-    drive_with_origin(
+    scenario(
         artifact,
-        changed_catalog,
-        false,
+        if changed_catalog {
+            Origin::Old
+        } else {
+            Origin::Product
+        },
         Replace::Update(update),
         false,
     );
 }
 
-/// The first provider is applied by a reload after the core booted without one
-/// (`providers_after_boot`).
-fn drive_with_origin(
+pub(crate) async fn set_family_archived(
+    client: &workbench_client::WorkbenchClient,
+    thread: workbench_protocol::ids::ThreadId,
+    archived: bool,
+) {
+    use workbench_protocol::{
+        commands::{Command, CommandResult},
+        namespaces::{
+            WorkspaceCommand, WorkspaceQuery, WorkspaceReply,
+            workspace::{FamilyIdentity, SetFamilyArchived, WorkspaceResult},
+        },
+        queries::{PageRequest, Query, QueryReply},
+    };
+    let QueryReply::Workspace(WorkspaceReply::Families(families)) = client
+        .query(Query::Workspace(WorkspaceQuery::ListFamilies(
+            PageRequest::default(),
+        )))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a workspace family listing")
+    };
+    let family = families
+        .items
+        .into_iter()
+        .find(|f| f.key == thread)
+        .expect("original family");
+    let reply = client
+        .command(Command::Workspace(WorkspaceCommand::SetFamilyArchived(
+            SetFamilyArchived {
+                thread,
+                archived,
+                expected_family: FamilyIdentity {
+                    key: family.key,
+                    membership_epoch: family.membership_epoch,
+                },
+                expected_revision: family.archive_revision,
+            },
+        )))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            reply.result.as_deref(),
+            Some(CommandResult::Workspace(WorkspaceResult::Applied(_)))
+        ),
+        "{reply:?}"
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // update_restart only uses Product and Old
+pub(crate) enum Origin {
+    Product,
+    Planned,
+    Cold,
+    /// Different ELF, unchanged catalog.
+    Same,
+    BeforeSetup,
+    /// Missing the artifact tool, as are Archived and Retired.
+    Old,
+    Archived,
+    Retired,
+}
+
+#[allow(dead_code)] // only public_restart_cache runs these
+pub(crate) fn cold_case(origin: Origin) {
+    let replace = if origin == Origin::Cold {
+        Replace::PublicStop
+    } else {
+        Replace::Signal
+    };
+    scenario(&ProductArtifact::require(), origin, replace, false);
+}
+
+fn scenario(
     artifact: &ProductArtifact,
-    changed_catalog: bool,
-    planned_successor: bool,
+    origin: Origin,
     mut replace: Replace<'_>,
     providers_after_boot: bool,
 ) {
+    let archived = matches!(origin, Origin::Archived | Origin::Retired);
+    let changed_catalog = archived || origin == Origin::Old;
+    let other_build = changed_catalog || matches!(origin, Origin::Same | Origin::BeforeSetup);
+    let planned_successor = origin == Origin::Planned;
+
     let env = IsolatedEnv::new();
     let model = "mock-model";
     let call = "plan-before-cut";
+    // StopChat publishes Cancelled for the retired incarnation. Observe a
+    // fresh Running baseline on each wake instead of consuming that event.
+    let (first, arrived) = mock_openai::ResponseGate::new();
+    let (next, reused) = mock_openai::ResponseGate::new();
+    let _release = [
+        super::public_restart_product::ReleaseOnDrop(first.clone()),
+        super::public_restart_product::ReleaseOnDrop(next.clone()),
+    ];
+    let response = |id, text, gate| {
+        let reply = ScriptedResponse::text_stream(id, model, [text]);
+        if archived {
+            reply.with_gate(gate)
+        } else {
+            reply
+        }
+    };
     let provider = StreamingMockOpenAi::spawn_with_prompt_cache_models(
         vec![
             ScriptedResponse::tool_call(
@@ -100,8 +205,8 @@ fn drive_with_origin(
                 [r#"{"view":"tree"}"#],
             ),
             ScriptedResponse::text_stream("resp_before", model, ["Before restart."]),
-            ScriptedResponse::text_stream("resp_first", model, ["First after restart."]),
-            ScriptedResponse::text_stream("resp_next", model, ["Next turn."]),
+            response("resp_first", "First after restart.", first.clone()),
+            response("resp_next", "Next turn.", next.clone()),
         ],
         vec![model.into()],
     );
@@ -127,10 +232,30 @@ fn drive_with_origin(
         .enable_all()
         .build()
         .unwrap();
-    let (mut old, socket) = if changed_catalog {
-        predecessor::start(&env, matches!(replace, Replace::Update(_)))
+    let (mut old, socket) = if other_build {
+        let catalog = match origin {
+            Origin::Same => "same",
+            Origin::BeforeSetup => "before-setup",
+            _ => "old",
+        };
+        predecessor::start(&env, matches!(replace, Replace::Update(_)), catalog)
     } else {
         let (mut product, mut ready) = boot(artifact, &env);
+        if origin == Origin::Cold {
+            let old = rt.block_on(connect(&ready.socket, "first-core", LocalSurface::Cli));
+            let seal = rt.block_on(stop_on_socket(&ready.socket, "first-stop"));
+            observe_exit(product);
+            let db = || {
+                storage::Database::open_read_only(&env.config_dir().join("evorch-events.db"))
+                    .unwrap()
+            };
+            seal.check_before_boot(&db());
+            (product, ready) = boot(artifact, &env);
+            let next = rt.block_on(connect(&ready.socket, "second-core", LocalSurface::Cli));
+            let epoch = next.server_hello().instance_epoch;
+            assert_ne!(epoch, old.server_hello().instance_epoch);
+            seal.check_adopted(&db(), epoch.get());
+        }
         if planned_successor {
             use workbench_client::restart::{
                 confirmation::confirm,
@@ -170,7 +295,7 @@ fn drive_with_origin(
         (product.process, ready.socket)
     };
     let old_pid = old.pid();
-    let old_build = changed_catalog.then(|| {
+    let old_build = other_build.then(|| {
         let build = super::product_exec::artifact::running_identity(old_pid).unwrap();
         assert_ne!(build, artifact.manifest.elf_sha256);
         build
@@ -189,6 +314,14 @@ fn drive_with_origin(
             .run_id
             .unwrap();
         until_waiting(&client, &mut stream, run.as_str()).await;
+        if archived {
+            set_family_archived(
+                &client,
+                workbench_protocol::ids::ThreadId::new("restart-thread").unwrap(),
+                true,
+            )
+            .await;
+        }
         let epoch = client.server_hello().instance_epoch;
         (run, client, stream, epoch)
     });
@@ -230,7 +363,8 @@ fn drive_with_origin(
     if let Some(seal) = &public_seal {
         seal.check_before_boot(&db());
     }
-    let existing_claims = planned_successor.then(|| db().recovery_claims().unwrap());
+    let existing_claims =
+        (planned_successor || origin == Origin::Cold).then(|| db().recovery_claims().unwrap());
     let cut = old_build.as_ref().map(|build| {
         let db = db();
         let mut transactions = db.restart_transactions().unwrap();
@@ -316,7 +450,11 @@ fn drive_with_origin(
             assert_eq!(tx.components.len(), 1, "{tx:?}");
             assert_eq!(
                 tx.components[0].disposition,
-                RestartDisposition::Activated,
+                if archived {
+                    RestartDisposition::ArchivedWaiting
+                } else {
+                    RestartDisposition::Activated
+                },
                 "{tx:?}\n{}",
                 super::public_clean_stop::core_log(&env, new_pid as i32)
             );
@@ -324,34 +462,64 @@ fn drive_with_origin(
                 tx.ready_at_ms.is_none(),
                 "cold does not claim planned Ready"
             );
-            let (evidence, consumed) = db()
+            let evidence = db()
                 .restart_tools_evidence(id, run.as_str(), &tx.expected[0].incarnation)
-                .unwrap()
-                .expect("tool boundary evidence for the original incarnation");
-            assert!(consumed && evidence.boundary, "{evidence:?}");
-            assert_eq!(evidence.old_build, *old_build.as_ref().unwrap());
-            assert_eq!(evidence.new_build, artifact.manifest.elf_sha256);
-            assert_ne!(
-                evidence.old_catalog_fingerprint,
-                evidence.new_catalog_fingerprint
-            );
-            assert_ne!(
-                evidence.old_effective_fingerprint,
-                evidence.new_effective_fingerprint
-            );
+                .unwrap();
+            if archived {
+                assert!(tx.components[0].claim_id.is_none());
+                assert!(evidence.is_none());
+                assert!(!db().has_pending_adopted_restart().unwrap());
+            } else {
+                let (evidence, consumed) =
+                    evidence.expect("tool comparison for original incarnation");
+                assert_eq!(consumed, changed_catalog, "{evidence:?}");
+                assert_eq!(evidence.boundary, changed_catalog);
+                assert_eq!(evidence.old_build, *old_build.as_ref().unwrap());
+                assert_eq!(evidence.new_build, artifact.manifest.elf_sha256);
+                assert_eq!(evidence.old.stable_context, evidence.new.stable_context);
+                assert_eq!(
+                    evidence.old_catalog_fingerprint != evidence.new_catalog_fingerprint,
+                    changed_catalog || origin == Origin::BeforeSetup
+                );
+                assert_eq!(
+                    evidence.old_effective_fingerprint != evidence.new_effective_fingerprint,
+                    changed_catalog
+                );
+            }
         }
         let mut stream = wire::subscribe_all(&client).await;
-        if !waiting_in_snapshot(&stream, run.as_str()) {
+        if archived {
+            use workbench_protocol::{
+                commands::{Command, StopChat},
+                ids::ThreadId,
+                namespaces::ExecutionCommand,
+            };
+            let thread = ThreadId::new("restart-thread").unwrap();
+            if origin == Origin::Retired {
+                client
+                    .command(Command::Execution(ExecutionCommand::StopChat(
+                        StopChat::root_only(thread.clone(), run.clone()),
+                    )))
+                    .await
+                    .unwrap();
+            }
+            set_family_archived(&client, thread, false).await;
+        } else if !waiting_in_snapshot(&stream, run.as_str()) {
             until_waiting(&client, &mut stream, run.as_str()).await;
         }
         assert_eq!(requests().len(), 2, "no replay of the idle turn");
-        for (id, text) in [
-            ("first-after", "First follow-up."),
-            ("next-after", "Next follow-up."),
+        for (id, text, gate, arrivals) in [
+            ("first-after", "First follow-up.", &first, &arrived),
+            ("next-after", "Next follow-up.", &next, &reused),
         ] {
             let reply = client.command(chat(id, text)).await.unwrap();
             assert_eq!(reply.run_id.as_ref(), Some(&run));
-            until_waiting(&client, &mut stream, run.as_str()).await;
+            if archived {
+                super::public_restart_product::finish_turn(&client, run.as_str(), gate, arrivals)
+                    .await;
+            } else {
+                until_waiting(&client, &mut stream, run.as_str()).await;
+            }
         }
     });
     match (new.take(), &mut replace) {
@@ -363,6 +531,29 @@ fn drive_with_origin(
         (None, _) => unreachable!("only an Update has no product handle"),
     }
 
+    if origin == Origin::Retired {
+        let log = super::public_clean_stop::core_log(&env, new_pid as i32);
+        let mut boundaries = log.lines().filter(|line| {
+            line.contains("runtime::archive_cache:") && line.contains(&format!("run={run} "))
+        });
+        let boundary = boundaries
+            .next()
+            .expect("record the retired input's new tools");
+        assert!(boundaries.next().is_none(), "{log}");
+        assert!(boundary.contains("old_build=unknown "), "{boundary}");
+
+        let fingerprint = |field: &str| {
+            boundary
+                .split_whitespace()
+                .find_map(|value| value.strip_prefix(field))
+                .filter(|value| !value.is_empty() && *value != "unknown")
+                .expect("effective tools fingerprint")
+        };
+        assert_ne!(
+            fingerprint("old_tools_fingerprint="),
+            fingerprint("current_tools_fingerprint=")
+        );
+    }
     let requests = requests();
     assert_eq!(requests.len(), 4, "{requests:?}");
     let offered = requests[0].body["tools"].as_array().unwrap();
@@ -416,7 +607,7 @@ fn drive_with_origin(
     assert_eq!(empty_plan["nodes"], serde_json::json!([]));
     assert_eq!(result(1), result(2));
     assert_eq!(result(2), result(3));
-    let mut usage = if changed_catalog {
+    let mut usage = if other_build {
         predecessor::usage(&env, run.as_str())
     } else {
         Vec::new()
