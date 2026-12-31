@@ -364,9 +364,10 @@ async fn a_replaced_parent_execution_admits_no_child_on_the_stop_evidence() {
     }
 }
 
-// Given: an SDK child saved mid-run after an applied batch
-// When: its parent sends, and the child's restart intent is replaced under another incarnation
-//       after the stop evidence was read
+// Given: an SDK child saved mid-run after an applied batch, its restart intent held by the store
+//        alone, as a core started after the stop finds it
+// When: its parent sends, and the intent is replaced under another incarnation after the stop
+//       evidence was read
 // Then: the run's stop gate is held from the evidence on; the send is refused as stale, nothing
 //       is registered or consumed, and the gate is free again
 // When: nothing replaces the intent
@@ -378,6 +379,12 @@ async fn the_stop_evidence_is_read_and_consumed_under_the_childs_stop_gate() {
         lab.stopped_mid_run(Some(CheckpointBoundary::ToolsApplied));
         record_session(lab.child);
         let record = lab.record();
+        // The admission then reads the intent it replaces from the store, where only the
+        // evidence's incarnation tells that it is not the one that was judged.
+        lab.runtime()
+            .shared
+            .quiesce
+            .forget_released(lab.child, &lab.intent().incarnation);
         let held = Arc::new(AtomicBool::new(false));
         {
             let (runtime, child, held) = (lab.runtime().clone(), lab.child, held.clone());

@@ -28,10 +28,21 @@ struct Stopped {
 
 /// Stops the core of `runtime` cleanly: the quiesce, the seal of its capture, and the retirement
 /// of its SDK sessions. `during_stop` answers what the run is held at.
-async fn stop_cleanly(
+pub(super) async fn stop_cleanly(
     rig: &Rig,
     runtime: &runtime::AgentRuntime,
     runs: &[RunId],
+    during_stop: impl FnOnce(),
+) {
+    stop_cleanly_as(rig, runtime, runs, &PREDECESSOR, during_stop).await;
+}
+
+/// [`stop_cleanly`] sealed under `record`: a second stop of one database needs its own.
+pub(super) async fn stop_cleanly_as(
+    rig: &Rig,
+    runtime: &runtime::AgentRuntime,
+    runs: &[RunId],
+    record: &StopRecord<'_>,
     during_stop: impl FnOnce(),
 ) {
     let dirs = test_socket_dir::SplitDir::new();
@@ -41,7 +52,7 @@ async fn stop_cleanly(
         runs,
         &identity,
         &rig.db.as_ref().unwrap().handle(),
-        &PREDECESSOR,
+        record,
         true,
         during_stop,
         None,
@@ -54,7 +65,7 @@ async fn stop_cleanly(
 }
 
 /// A new core over what the stopped one left: its own SDK host services and storage.
-fn new_core(rig: &mut Rig, changed_read: bool) -> Process {
+pub(super) fn new_core(rig: &mut Rig, changed_read: bool) -> Process {
     rig.restart_sdk_host();
     let config = storage::StorageConfig {
         db_path: rig.dir.path().join("sdk-e2e.db"),
@@ -66,7 +77,7 @@ fn new_core(rig: &mut Rig, changed_read: bool) -> Process {
 }
 
 /// The stored restart intent of `run`.
-fn stored_intent(rig: &Rig, run: RunId) -> Value {
+pub(super) fn stored_intent(rig: &Rig, run: RunId) -> Value {
     let conn = rusqlite::Connection::open(rig.dir.path().join("sdk-e2e.db")).unwrap();
     let payload: String = conn
         .query_row(
@@ -166,7 +177,7 @@ fn user_continue(process: &Process, run: RunId) -> Option<u64> {
 }
 
 /// The reason `run` ended in the error phase with.
-async fn error_reason_of(events: &mut event_bus::EventReceiver, run: RunId) -> String {
+pub(super) async fn error_reason_of(events: &mut event_bus::EventReceiver, run: RunId) -> String {
     loop {
         let event = events.recv().await.expect("the bus stays open");
         if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
@@ -685,63 +696,4 @@ async fn the_admission_uses_up_the_evidence_before_anything_runs() {
         reason.contains("its SDK session cannot be resumed with them"),
         "{reason}"
     );
-}
-
-// Given: a parent and its child, the child stopped right after its batch, both brought up with no
-//        activation
-// When: the parent, continued by its user, sends the child a message
-// Then: the child is not the user's wake: it takes no batch summary and is refused as before, its
-//       call not run again
-#[tokio::test(flavor = "multi_thread")]
-async fn a_parents_send_to_a_stopped_child_takes_no_batch_summary() {
-    let mut registry = None;
-    let mut rig = Rig::start_observing_mcp_with(gate_on_read(&mut registry))
-        .await
-        .with_storage();
-    let registry = registry.unwrap();
-    let mut events = rig.bus.subscribe();
-    let parent = rig.chat_as(Role::Orchestrator, THREAD, "start");
-    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
-    let mut asked = rig.bus.subscribe();
-    let child = rig
-        .runtime
-        .delegate_background_as_child(parent, Role::Worker, GOAL, run_config())
-        .unwrap();
-    until_approval(&mut asked).await;
-    let child_copy = rig.copy_of(child).expect("the child has a copy");
-    let child_session = binding_of(&child_copy)["session_id"].clone();
-    let approvals = rig.bus.subscribe();
-    stop_cleanly(&rig, &rig.runtime, &[parent, child], || {
-        approve(&registry, 1, approvals)
-    })
-    .await;
-    assert_eq!(
-        stored_intent(&rig, child)["checkpoint"]["boundary"],
-        "tools_applied"
-    );
-    let executed = rig.executed.count();
-    let process = new_core(&mut rig, false);
-    let mut events = process.bus.subscribe();
-    let mut audit = process.bus.subscribe();
-    let message = format!(r#"go [call-tool:send:{{"run_id":"{child}","message":"go on"}}]"#);
-    user_message(&process, parent, &message);
-    let reason = error_reason_of(&mut events, child).await;
-    assert!(
-        reason.contains("its SDK session cannot be resumed with them"),
-        "{reason}"
-    );
-    process.runtime.cancel(parent).unwrap();
-    process.runtime.wait(parent).await.unwrap();
-    sdk::wait_retired().await;
-    rig.settle().await;
-    assert_eq!(rig.executed.count(), executed, "the stored call ran once");
-    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
-    assert_eq!(lag, 0);
-    assert_eq!(compactions(&seen), 0, "no summary");
-    assert_eq!(current_refusal(&child.to_string()), None, "no hold");
-    if let Some(copy) = rig.copy_of(child) {
-        let binding = binding_of(&copy);
-        assert_eq!(binding["session_id"], child_session);
-        assert!(binding["transition"].is_null(), "{binding}");
-    }
 }
