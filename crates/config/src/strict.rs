@@ -105,6 +105,7 @@ const MODEL_ENTRY_KEYS: &[&str] = &[
     "effort_levels",
     "edit_tool",
     "reasoning_replay",
+    "image_input",
 ];
 const FAST_PRICE_KEYS: &[&str] = &["input", "output", "cache_read", "cache_write"];
 const PRICE_TIER_KEYS: &[&str] = &[
@@ -999,6 +1000,7 @@ fn validate_models(profile: &toml::value::Table, profile_path: &str) -> Result<(
                 check_price_tables(table, &path)?;
                 validate_edit_tool(table, &path)?;
                 validate_reasoning_replay(table, &path)?;
+                validate_image_input(table, &path)?;
                 if !table
                     .get("id")
                     .and_then(toml::Value::as_str)
@@ -1084,6 +1086,16 @@ fn validate_reasoning_replay(table: &toml::value::Table, prefix: &str) -> Result
             "reasoning_replay must be one of: {}",
             ReasoningReplay::ALL.map(ReasoningReplay::as_str).join(", ")
         ),
+    })
+}
+
+fn validate_image_input(table: &toml::value::Table, prefix: &str) -> Result<(), ConfigError> {
+    if table.get("image_input").is_none_or(toml::Value::is_bool) {
+        return Ok(());
+    }
+    Err(ConfigError::InvalidField {
+        path: field_path(prefix, "image_input"),
+        message: "image_input must be a boolean".into(),
     })
 }
 

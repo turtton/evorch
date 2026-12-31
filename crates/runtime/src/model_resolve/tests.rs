@@ -333,6 +333,75 @@ async fn image_input_follows_catalog_modalities_and_skips_unlisted_models() {
 }
 
 #[tokio::test]
+async fn image_input_of_applies_the_setting_that_the_history_projection_ignores() {
+    use config::model_capabilities::{Source, Support};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let data = serde_json::json!({"fetched_at": now, "api": {"deepseek": {"models": {
+        "vision-model": {"id": "vision-model", "modalities": {"input": ["text", "image"], "output": ["text"]}},
+        "text-model": {"id": "text-model", "modalities": {"input": ["text"], "output": ["text"]}},
+        "empty-modalities": {"id": "empty-modalities", "modalities": {"input": [], "output": ["text"]}}
+    }}}});
+    std::fs::write(dir.path().join("models-dev.json"), data.to_string()).unwrap();
+    let catalog = catalog::ModelCatalog::load_or_refresh(dir.path())
+        .await
+        .unwrap();
+    let entry = |id: &str, image_input| ModelEntryConfig {
+        image_input,
+        ..ModelEntryConfig::enabled(id)
+    };
+    let of = |entry: &ModelEntryConfig, catalog| {
+        let resolved = image_input_of(entry, Some("deepseek"), None, catalog);
+        (resolved.support, resolved.source)
+    };
+    let models_dev = Some(Source::ModelsDev);
+    let setting = Some(Source::Config);
+
+    for (id, image_input, expected) in [
+        ("vision-model", None, (Support::Supported, models_dev)),
+        ("text-model", None, (Support::Unsupported, models_dev)),
+        ("empty-modalities", None, (Support::Unknown, None)),
+        ("unknown-model", None, (Support::Unknown, None)),
+        ("vision-model", Some(false), (Support::Unsupported, setting)),
+        ("text-model", Some(true), (Support::Supported, setting)),
+    ] {
+        assert_eq!(
+            of(&entry(id, image_input), Some(&catalog)),
+            expected,
+            "{id} {image_input:?}"
+        );
+    }
+    assert_eq!(
+        of(&entry("vision-model", None), None),
+        (Support::Unknown, None)
+    );
+    assert_eq!(
+        of(&entry("vision-model", Some(false)), None),
+        (Support::Unsupported, setting)
+    );
+
+    let profile = ProviderProfileConfig {
+        models: vec![
+            entry("vision-model", Some(false)),
+            entry("text-model", Some(true)),
+            entry("unknown-model", Some(true)),
+        ],
+        ..ProviderProfileConfig::default()
+    };
+    assert_eq!(
+        image_input_models(&BTreeMap::from([("deepseek".into(), profile)]), &catalog),
+        BTreeMap::from([
+            ("deepseek/text-model".into(), false),
+            ("deepseek/vision-model".into(), true),
+        ])
+    );
+}
+
+#[tokio::test]
 async fn cursor_limits_come_from_the_catalog_then_the_docs_table() {
     // Given: a catalog that knows the public API models but not Cursor's IDs.
     let dir = tempfile::tempdir().unwrap();

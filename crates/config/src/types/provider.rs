@@ -352,6 +352,10 @@ pub struct ModelEntryConfig {
     /// after a switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_replay: Option<ReasoningReplay>,
+    /// Whether this model accepts image input, overriding models.dev. It does not change how images
+    /// in history are sent, which still follows models.dev.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input: Option<bool>,
 }
 
 /// USD per million tokens. Each `None` is unknown, not zero/free.
@@ -482,6 +486,7 @@ impl ModelEntryConfig {
             effort_levels: None,
             edit_tool: None,
             reasoning_replay: None,
+            image_input: None,
         }
     }
 
@@ -580,6 +585,8 @@ struct ModelEntryDe {
     edit_tool: Option<EditToolConfig>,
     #[serde(default)]
     reasoning_replay: Option<ReasoningReplay>,
+    #[serde(default)]
+    image_input: Option<bool>,
 }
 
 impl<'de> Deserialize<'de> for ModelEntryConfig {
@@ -630,6 +637,7 @@ impl<'de> Deserialize<'de> for ModelEntryConfig {
                     effort_levels: entry.effort_levels,
                     edit_tool: entry.edit_tool,
                     reasoning_replay: entry.reasoning_replay,
+                    image_input: entry.image_input,
                 })
             }
         }

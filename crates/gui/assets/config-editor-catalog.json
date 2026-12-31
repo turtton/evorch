@@ -81,7 +81,7 @@
   {"keys":{"above_input_tokens":0,"cache_read":0,"cache_write":0,"input":0,"output":0}},
   {"item":79},
   {"strings":["preserve","omit"]},
-  {"keys":{"cache_read_price":0,"cache_write_price":0,"context_window":0,"edit_tool":75,"effort_levels":57,"enabled":23,"fast_price":76,"id":0,"input_price":0,"kind":77,"metadata_ref":0,"metadata_source":78,"output_price":0,"preset":0,"price_tiers":80,"reasoning_replay":81}},
+  {"keys":{"cache_read_price":0,"cache_write_price":0,"context_window":0,"edit_tool":75,"effort_levels":57,"enabled":23,"fast_price":76,"id":0,"image_input":23,"input_price":0,"kind":77,"metadata_ref":0,"metadata_source":78,"output_price":0,"preset":0,"price_tiers":80,"reasoning_replay":81}},
   {"item":82},
   {"strings":["anthropic","anthropic-subscription","openai","openai-codex","github-copilot","openrouter","openai-compatible","kimi-subscription","cursor","opencode-go","neuralwatt"]},
   {"keys":{"structured_output":0,"web_search":0}},

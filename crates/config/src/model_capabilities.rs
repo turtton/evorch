@@ -67,6 +67,7 @@ pub struct ModelsDevFacts {
 pub struct Overrides {
     pub kind: Option<ModelKind>,
     pub reasoning_replay: Option<ReasoningReplay>,
+    pub image_input: Option<bool>,
 }
 
 /// ID prefixes (case-insensitive) of the image generation models.
@@ -176,7 +177,7 @@ pub fn resolve(
         ),
         Capability::ImageInput => (
             facts.and_then(|facts| facts.image_input).map(Support::from),
-            None,
+            overrides.image_input.map(Support::from),
         ),
         Capability::NativeVideoRead => (None, None),
     };

@@ -1985,6 +1985,13 @@
               "description": "Model ID.",
               "type": "string"
             },
+            "image_input": {
+              "description": "Whether this model accepts image input, overriding models.dev. It does not change how images\nin history are sent, which still follows models.dev.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "input_price": {
               "description": "USD per million tokens; omitted prices may be supplied by the catalog.",
               "type": [

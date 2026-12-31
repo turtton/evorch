@@ -34,6 +34,16 @@ fn models_dev_cache() -> tempfile::TempDir {
 
 /// The messages the provider of `model_id` receives for `history`, without system messages.
 async fn sent(cache: &tempfile::TempDir, model_id: &str, history: &[Message]) -> Vec<Message> {
+    sent_with_setting(cache, model_id, None, history).await
+}
+
+/// [`sent`], with `image_input` written on the entry of `model_id`.
+async fn sent_with_setting(
+    cache: &tempfile::TempDir,
+    model_id: &str,
+    image_input: Option<bool>,
+    history: &[Message],
+) -> Vec<Message> {
     let (mut model, requests) = routed_model(Ok(response()), model_id, None);
     model.provider_configs = BTreeMap::from([(
         "local".to_owned(),
@@ -41,7 +51,10 @@ async fn sent(cache: &tempfile::TempDir, model_id: &str, history: &[Message]) ->
             provider_type: config::ProviderTypeConfig::OpenAi,
             models: MODELS
                 .into_iter()
-                .map(config::ModelEntryConfig::enabled)
+                .map(|id| config::ModelEntryConfig {
+                    image_input: image_input.filter(|_| id == model_id),
+                    ..config::ModelEntryConfig::enabled(id)
+                })
                 .collect(),
             ..Default::default()
         },
@@ -131,6 +144,21 @@ async fn only_a_model_listed_without_image_input_gets_a_note_instead_of_the_imag
             "{model_id}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_image_input_setting_does_not_change_what_is_sent() {
+    let cache = models_dev_cache();
+    let with_image = history(image());
+
+    assert_eq!(
+        sent_with_setting(&cache, "gpt-4o", Some(false), &with_image).await,
+        with_image
+    );
+    assert_eq!(
+        sent_with_setting(&cache, "gpt-4o-text", Some(true), &with_image).await,
+        history(text(OMITTED))
+    );
 }
 
 #[tokio::test]

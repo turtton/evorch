@@ -152,7 +152,7 @@ fn reasoning_replay_comes_from_the_built_in_rows_and_the_setting() {
 }
 
 #[test]
-fn image_input_comes_from_models_dev_only() {
+fn image_input_comes_from_the_setting_then_models_dev() {
     let listed = |image_input| ModelsDevFacts {
         image_input: Some(image_input),
     };
@@ -184,6 +184,22 @@ fn image_input_comes_from_models_dev_only() {
         UNKNOWN
     );
     assert_eq!(built_in_only(ImageInput, "any"), UNKNOWN);
+
+    let written = |image_input| Overrides {
+        image_input: Some(image_input),
+        ..Overrides::default()
+    };
+    for (setting, facts, expected) in [
+        (true, Some(listed(false)), Supported),
+        (false, Some(listed(true)), Unsupported),
+        (true, None, Supported),
+    ] {
+        assert_eq!(
+            resolve(ImageInput, "any", facts.as_ref(), &written(setting)),
+            decided(expected, Config),
+            "{setting} {facts:?}"
+        );
+    }
 }
 
 #[test]
