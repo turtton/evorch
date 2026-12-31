@@ -26,6 +26,7 @@ mod discord_roles;
 mod federation;
 mod federation_link;
 mod file_proposals;
+mod github_binding;
 mod index;
 mod lane_control;
 mod lane_delivery;

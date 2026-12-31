@@ -23,6 +23,7 @@ pub(crate) mod eval_sample;
 pub mod event;
 pub(crate) mod federation;
 pub(crate) mod federation_link;
+pub(crate) mod github_binding;
 pub(crate) mod host_chat_submission;
 pub(crate) mod host_input_receipt;
 pub(crate) mod lane_control;
