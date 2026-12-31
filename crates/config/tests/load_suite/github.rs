@@ -6,7 +6,7 @@ use std::path::Path;
 use config::{
     Config, GithubClosedReason, GithubRead, GithubSettings, GithubUnobservable, LoadOptions,
     OpenAiCompatibleProviderInput, ProviderCredentialInput, ProviderTypeConfig, parse_github_text,
-    read_github, save_openai_compatible_provider,
+    read_github, read_main_text, save_openai_compatible_provider,
 };
 
 /// Relative paths are invalid on purpose in the broken form: nothing here may load it.
@@ -526,4 +526,61 @@ fn hidden_intake_thread_marks_designation_incomplete_and_closes_only_that_bindin
     assert!(bindings.closed.is_empty() && bindings.bindings.is_empty());
     let longest = "x".repeat(128);
     assert!(observed(&binding("a", "/work/a", &longest, "o/a")).designation_complete);
+}
+
+// Given: a main file that is missing, unreadable, not TOML, holding a non-table section or
+//        readable
+// When: its text is read and then judged
+// Then: the outcome is the one of reading the section directly
+#[test]
+fn read_main_text_classifies_like_read_github() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("config.toml");
+    let both = || {
+        (
+            read_main_text(dir.path())
+                .map_or_else(GithubRead::Unobservable, |text| parse_github_text(&text)),
+            read_github(dir.path()),
+        )
+    };
+    assert_eq!(
+        read_main_text(dir.path()),
+        Err(GithubUnobservable::MainFileMissing)
+    );
+    std::fs::create_dir(&main).unwrap();
+    assert_eq!(
+        read_main_text(dir.path()),
+        Err(GithubUnobservable::Unreadable)
+    );
+    std::fs::remove_dir(&main).unwrap();
+    std::fs::write(&main, [0xff, 0xfe]).unwrap();
+    assert_eq!(
+        read_main_text(dir.path()),
+        Err(GithubUnobservable::Unreadable)
+    );
+    for text in ["[github", "github = 1\n", VALID] {
+        write(&main, text);
+        assert_eq!(read_main_text(dir.path()).as_deref(), Ok(text));
+        let (split, direct) = both();
+        assert_eq!(split, direct, "{text}");
+    }
+}
+
+// Given: sections whose binding names can or cannot be listed
+// When: they are read
+// Then: listing depends on the shape of `bindings` alone, not on whether each entry is usable
+#[test]
+fn bindings_enumerable_independent_of_entry_validity() {
+    for (text, enumerable, complete) in [
+        ("version = 3\n", true, true),
+        ("[github]\ncomments_per_hour = 1\n", true, true),
+        (VALID, true, true),
+        (INVALID, true, false),
+        ("[github.bindings.app]\nintake_thread = 1\n", true, false),
+        ("[github]\nbindings = 5\n", false, false),
+    ] {
+        let settings = observed(text);
+        assert_eq!(settings.bindings_enumerable, enumerable, "{text}");
+        assert_eq!(settings.designation_complete, complete, "{text}");
+    }
 }

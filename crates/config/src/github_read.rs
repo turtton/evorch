@@ -28,16 +28,22 @@ pub enum GithubUnobservable {
 
 /// Reads `<config_dir>/config.toml`.
 pub fn read_github(config_dir: &Path) -> GithubRead {
-    let unobservable = GithubRead::Unobservable;
+    read_main_text(config_dir)
+        .map_or_else(GithubRead::Unobservable, |text| parse_github_text(&text))
+}
+
+/// The text of `<config_dir>/config.toml`, for a caller that judges `[github]` and the rest of
+/// the file on the same text.
+///
+/// # Errors
+/// Why the file cannot be read as text.
+pub fn read_main_text(config_dir: &Path) -> Result<String, GithubUnobservable> {
     match std::fs::read(config_dir.join(crate::load::USER_MAIN_FILE)) {
-        Ok(bytes) => std::str::from_utf8(&bytes).map_or_else(
-            |_| unobservable(GithubUnobservable::Unreadable),
-            parse_github_text,
-        ),
+        Ok(bytes) => String::from_utf8(bytes).map_err(|_| GithubUnobservable::Unreadable),
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            unobservable(GithubUnobservable::MainFileMissing)
+            Err(GithubUnobservable::MainFileMissing)
         }
-        Err(_) => unobservable(GithubUnobservable::Unreadable),
+        Err(_) => Err(GithubUnobservable::Unreadable),
     }
 }
 

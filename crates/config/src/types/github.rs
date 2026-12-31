@@ -55,6 +55,9 @@ pub struct GithubSettings {
     /// `false` when some entry may name an intake thread that cannot be read, so the threads
     /// listed here are not all there are.
     pub designation_complete: bool,
+    /// The names of all bindings can be listed: `bindings` is a table or absent. A binding
+    /// that is not listed then was removed, whether or not every listed entry can be used.
+    pub bindings_enumerable: bool,
 }
 
 impl Default for GithubSettings {
@@ -64,6 +67,7 @@ impl Default for GithubSettings {
             bindings: BTreeMap::new(),
             closed: BTreeMap::new(),
             designation_complete: true,
+            bindings_enumerable: true,
         }
     }
 }
@@ -137,6 +141,7 @@ pub(crate) fn parse(section: &toml::Table) -> GithubSettings {
         Some(toml::Value::Table(entries)) => entries,
         Some(_) => {
             settings.designation_complete = false;
+            settings.bindings_enumerable = false;
             return settings;
         }
     };

@@ -269,6 +269,8 @@ pub struct ClosedDiscordBinding {
     pub name: String,
     /// The project root the text names, as written. Never used to open anything.
     pub project_root: Option<PathBuf>,
+    /// The intake thread the text names, as written: it stays reserved for this binding.
+    pub intake_thread: Option<String>,
     pub reason: ClosedReason,
 }
 
@@ -308,10 +310,15 @@ pub(crate) fn take_phase_one(
             .get("project_root")
             .and_then(toml::Value::as_str)
             .map(PathBuf::from);
+        let intake_thread = table
+            .get("intake_thread")
+            .and_then(toml::Value::as_str)
+            .map(String::from);
         bindings.remove(&name);
         closed.push(ClosedDiscordBinding {
             name,
             project_root,
+            intake_thread,
             reason: ClosedReason::PhaseOneFormat,
         });
     }

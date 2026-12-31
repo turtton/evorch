@@ -63,6 +63,7 @@ impl CommandService {
                     .and_then(std::path::Path::parent),
                 &self.runtime,
                 &thread_id,
+                true,
             )
         {
             return reject(RejectKind::Fenced, reason.into());

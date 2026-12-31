@@ -22,11 +22,13 @@ use workbench_protocol::commands::{
 };
 use workbench_protocol::envelope::{Provenance, Surface};
 use workbench_protocol::errors::{ErrorCode, WorkbenchError};
-use workbench_protocol::ids::{ClientId, ProjectId, SubmissionId, ThreadId};
-use workbench_protocol::namespaces::ConversationCommand;
+use workbench_protocol::ids::{ClientId, InvocationId, ProjectId, SubmissionId, ThreadId};
+use workbench_protocol::namespaces::execution::invocation::{InvocationRole, StartInvocation};
+use workbench_protocol::namespaces::{ConversationCommand, ExecutionCommand};
 use workspace_state::SidebarStore;
 
 use super::designation::{self, REFUSAL};
+use super::host::{self, GithubHost};
 use crate::areas::Areas;
 use crate::areas::workspace::WorkspaceArea;
 use crate::attachments::{AttachmentService, ChatAttachment};
@@ -37,8 +39,8 @@ use crate::commands::{
 use crate::ingress::CommandHost;
 use crate::projects::StaticProjects;
 
-const T: &str = "thread-github";
-const PROJECT: &str = "p1";
+pub(super) const T: &str = "thread-github";
+pub(super) const PROJECT: &str = "p1";
 
 /// Answers at once and counts the requests.
 struct Model(Arc<AtomicUsize>);
@@ -92,18 +94,18 @@ impl tools::Tool for Stub {
     }
 }
 
-struct Harness {
-    dir: tempfile::TempDir,
-    storage: storage::Storage,
-    runtime: AgentRuntime,
-    host: CommandHost,
-    requests: Arc<AtomicUsize>,
-    events: EventReceiver,
+pub(super) struct Harness {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) storage: storage::Storage,
+    pub(super) runtime: AgentRuntime,
+    pub(super) host: CommandHost,
+    pub(super) requests: Arc<AtomicUsize>,
+    pub(super) events: EventReceiver,
 }
 
 impl Harness {
     /// A core whose configuration directory holds no `config.toml`.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
         std::fs::create_dir_all(dir.path().join("project")).unwrap();
@@ -156,36 +158,36 @@ impl Harness {
         }
     }
 
-    fn config_dir(&self) -> PathBuf {
+    pub(super) fn config_dir(&self) -> PathBuf {
         self.dir.path().join("config")
     }
 
-    fn project(&self) -> PathBuf {
+    pub(super) fn project(&self) -> PathBuf {
         self.dir.path().join("project").canonicalize().unwrap()
     }
 
-    fn main_file(&self) -> PathBuf {
+    pub(super) fn main_file(&self) -> PathBuf {
         self.config_dir().join("config.toml")
     }
 
-    fn write_config(&self, text: &str) {
+    pub(super) fn write_config(&self, text: &str) {
         std::fs::write(self.main_file(), text).unwrap();
     }
 
     /// Names `thread` as a GitHub intake in the main file.
-    fn reserve(&self, thread: &str) {
+    pub(super) fn reserve(&self, thread: &str) {
         self.write_config(&github(thread));
     }
 
-    fn sidebar(&self) -> Option<Vec<u8>> {
+    pub(super) fn sidebar(&self) -> Option<Vec<u8>> {
         std::fs::read(self.config_dir().join("sidebar.json")).ok()
     }
 
-    fn database(&self) -> rusqlite::Connection {
+    pub(super) fn database(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(self.dir.path().join("host.db")).unwrap()
     }
 
-    fn rows(&self, table: &str) -> i64 {
+    pub(super) fn rows(&self, table: &str) -> i64 {
         self.database()
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
                 row.get(0)
@@ -194,7 +196,7 @@ impl Harness {
     }
 
     /// Everything an accepted input would have left.
-    fn written(&self) -> (Option<Vec<u8>>, [i64; 3], usize, usize) {
+    pub(super) fn written(&self) -> (Option<Vec<u8>>, [i64; 3], usize, usize) {
         (
             self.sidebar(),
             [
@@ -208,7 +210,7 @@ impl Harness {
         )
     }
 
-    fn chat(&self, thread: &str, submission: &str) -> SendChat {
+    pub(super) fn chat(&self, thread: &str, submission: &str) -> SendChat {
         SendChat {
             project: ProjectId::new(PROJECT).unwrap(),
             thread: ThreadId::new(thread).unwrap(),
@@ -223,16 +225,19 @@ impl Harness {
         }
     }
 
-    fn command(&mut self, command: ConversationCommand) -> Result<CommandReply, WorkbenchError> {
+    pub(super) fn command(
+        &mut self,
+        command: ConversationCommand,
+    ) -> Result<CommandReply, WorkbenchError> {
         self.host
             .handle_command(Command::Conversation(command), human())
     }
 
-    fn send(&mut self, send: SendChat) -> Result<CommandReply, WorkbenchError> {
+    pub(super) fn send(&mut self, send: SendChat) -> Result<CommandReply, WorkbenchError> {
         self.command(ConversationCommand::SendChat(send))
     }
 
-    fn send_text(
+    pub(super) fn send_text(
         &mut self,
         thread: &str,
         submission: &str,
@@ -241,7 +246,7 @@ impl Harness {
         self.send(send)
     }
 
-    fn create_goal(&mut self, thread: &str) -> Result<CommandReply, WorkbenchError> {
+    pub(super) fn create_goal(&mut self, thread: &str) -> Result<CommandReply, WorkbenchError> {
         self.command(ConversationCommand::CreateGoal(SubmitGoal {
             project: ProjectId::new(PROJECT).unwrap(),
             thread: ThreadId::new(thread).unwrap(),
@@ -253,7 +258,7 @@ impl Harness {
         }))
     }
 
-    fn continue_chat(&mut self, thread: &str) -> Result<CommandReply, WorkbenchError> {
+    pub(super) fn continue_chat(&mut self, thread: &str) -> Result<CommandReply, WorkbenchError> {
         self.command(ConversationCommand::ContinueChat(ContinueChat {
             project: ProjectId::new(PROJECT).unwrap(),
             thread: ThreadId::new(thread).unwrap(),
@@ -262,11 +267,11 @@ impl Harness {
         }))
     }
 
-    fn local(&mut self, command: HostCommand) -> Vec<HostEvent> {
+    pub(super) fn local(&mut self, command: HostCommand) -> Vec<HostEvent> {
         self.host.submit_local(command, &human())
     }
 
-    fn input(&self, thread: &str, submission: &str) -> ChatInput {
+    pub(super) fn input(&self, thread: &str, submission: &str) -> ChatInput {
         ChatInput {
             submission_id: submission.into(),
             project_root: Some(self.project()),
@@ -282,7 +287,7 @@ impl Harness {
     }
 
     /// Waits until `run` has ended its turn.
-    async fn waiting(&mut self, run: RunId) {
+    pub(super) async fn waiting(&mut self, run: RunId) {
         loop {
             if matches!(
                 self.events.recv().await.unwrap().kind,
@@ -298,7 +303,7 @@ impl Harness {
     }
 
     /// An ordinary conversation on `thread` whose first turn ended and that was then stopped.
-    async fn finished_root(&mut self, thread: &str) -> RunId {
+    pub(super) async fn finished_root(&mut self, thread: &str) -> RunId {
         let run = run_of(&self.send_text(thread, "first").unwrap());
         self.waiting(run).await;
         self.host
@@ -312,7 +317,7 @@ impl Harness {
         run
     }
 
-    fn upload(&self, thread: &str) -> workbench_protocol::ids::AttachmentId {
+    pub(super) fn upload(&self, thread: &str) -> workbench_protocol::ids::AttachmentId {
         AttachmentService::new(self.runtime.attachment_root().unwrap())
             .upload_bytes(
                 ProjectId::new(PROJECT).unwrap(),
@@ -326,18 +331,18 @@ impl Harness {
             .id
     }
 
-    fn attachment_files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+    pub(super) fn attachment_files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
         collect(self.runtime.attachment_root().unwrap().path(), &mut files);
         files
     }
 
-    fn designated(&self, thread: &str) -> bool {
+    pub(super) fn designated(&self, thread: &str) -> bool {
         designation::is_designated(&self.config_dir(), &self.runtime, thread)
     }
 
     /// Forgets what the process saw and reads the file as a starting core does.
-    fn restart(&self) {
+    pub(super) fn restart(&self) {
         designation::forget_for_test(&self.config_dir());
         designation::seed(&self.config_dir());
     }
@@ -360,28 +365,28 @@ fn github(thread: &str) -> String {
     )
 }
 
-fn discord(thread: &str, root: &Path, enabled: bool) -> String {
+pub(super) fn discord(thread: &str, root: &Path, enabled: bool) -> String {
     format!(
         "[discord.bindings.main]\nenabled = {enabled}\nproject_root = \"{}\"\nbot_user_id = \"300\"\nintake_thread = \"{thread}\"\ncredential = {{ type = \"keyring\", service = \"evorch\", account = \"discord\" }}\n[discord.bindings.main.guilds.100.channels.200]\ncontent_disclosure_confirmed = true\n",
         root.display()
     )
 }
 
-fn human() -> Provenance {
+pub(super) fn human() -> Provenance {
     Provenance::human(Surface::Desktop, ClientId::new("operator").unwrap())
 }
 
-fn run_of(reply: &CommandReply) -> RunId {
+pub(super) fn run_of(reply: &CommandReply) -> RunId {
     reply.run_id.as_ref().unwrap().as_str().parse().unwrap()
 }
 
-fn assert_reserved(result: Result<CommandReply, WorkbenchError>) {
+pub(super) fn assert_reserved(result: Result<CommandReply, WorkbenchError>) {
     let error = result.expect_err("a reserved thread takes no input");
     assert_eq!(error.code, ErrorCode::PermissionDenied, "{error:?}");
     assert_eq!(error.message, REFUSAL);
 }
 
-fn assert_refused_events(events: &[HostEvent]) {
+pub(super) fn assert_refused_events(events: &[HostEvent]) {
     match events {
         [HostEvent::ChatRejected { kind, reason, .. }] => {
             assert_eq!(*kind, RejectKind::Fenced);
@@ -952,4 +957,231 @@ async fn unloadable_discord_settings_leave_github_designation_in_force() {
     core.write_config(&format!("{}[discord]\nbindings = 1\n", github(T)));
     assert!(config::Config::load_discord_settings(&core.config_dir()).is_err());
     assert_reserved(core.send_text(T, "s1"));
+}
+
+impl Harness {
+    /// An empty, dedicated intake thread of the project, as the sidebar and storage hold one.
+    pub(super) fn intake_thread(&self, thread: &str) {
+        let store = SidebarStore::new(self.config_dir().join("sidebar.json"));
+        let lock = store.lock().unwrap();
+        let mut document = store.read_unlocked().unwrap();
+        let id = workspace_state::ProjectId::new(PROJECT);
+        if document.sidebar.projects.iter().all(|found| found.id != id) {
+            document
+                .sidebar
+                .add_project(id.clone(), "project", &self.project())
+                .unwrap();
+        }
+        document
+            .sidebar
+            .threads
+            .push(workspace_state::ThreadRecord::new(
+                workspace_state::ThreadId::new(thread),
+                id,
+                "GitHub",
+            ));
+        store.write(&lock, &document).unwrap();
+        self.storage
+            .handle()
+            .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                thread_id: thread.into(),
+                project_id: Some(PROJECT.into()),
+                project_root: Some(self.project().to_string_lossy().into_owned()),
+                chat_role: Some("Orchestrator".into()),
+                created_at_ns: 1,
+                updated_at_ns: 1,
+                ..Default::default()
+            }])
+            .unwrap();
+    }
+
+    /// A file whose one enabled binding names `thread` for this core's project.
+    pub(super) fn enabled_github(&self, thread: &str) -> String {
+        format!(
+            "version = 3\n[github.bindings.app]\nenabled = true\nproject_root = \"{}\"\nintake_thread = \"{thread}\"\nrepos = [\"octo/app\"]\n",
+            self.project().display()
+        )
+    }
+
+    pub(super) fn install(&self) -> Arc<GithubHost> {
+        host::install(&self.runtime, &self.config_dir(), self.storage.handle())
+    }
+
+    /// Saves the file as the owner does, which the installed host observes.
+    pub(super) fn save(&self, text: &str) {
+        crate::areas::settings::save_as_owner_for_test(&self.config_dir(), text);
+    }
+
+    /// Loses the file, then starts over as a new core does: nothing this process saw remains.
+    fn lose_config_and_restart(&self, host: Arc<GithubHost>) -> Arc<GithubHost> {
+        std::fs::remove_file(self.main_file()).unwrap();
+        host::forget_host_for_test(&self.config_dir(), &host);
+        self.restart();
+        self.install()
+    }
+}
+
+/// A CLI invocation that would start a root on `thread`.
+fn invocation(name: &str, project: &Path, thread: &str) -> Command {
+    Command::Execution(ExecutionCommand::StartInvocation(StartInvocation {
+        invocation: InvocationId::new(name).unwrap(),
+        project_root: project.to_string_lossy().into_owned(),
+        role: InvocationRole::Worker,
+        prompt: "do the thing".into(),
+        thread: Some(ThreadId::new(thread).unwrap()),
+    }))
+}
+
+// Given: a thread that is a current GitHub intake and was never started
+// When: a CLI invocation would start a root on it
+// Then: it is refused before anything is written, and the thread still starts as an intake
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_invocation_on_current_github_intake_thread_refused_without_root() {
+    let mut core = Harness::new();
+    core.intake_thread(T);
+    core.write_config(&core.enabled_github(T));
+    let _github = core.install();
+    let _connection = core
+        .host
+        .connections()
+        .open(ClientId::new("cli-1").unwrap());
+    let before = core.written();
+
+    let error = core
+        .host
+        .handle_command(
+            invocation("reserved", &core.project(), T),
+            Provenance::human(Surface::Cli, ClientId::new("cli-1").unwrap()),
+        )
+        .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::PermissionDenied, "{error:?}");
+    assert_eq!(error.message, REFUSAL);
+    assert_eq!(core.written(), before);
+    assert_eq!(core.host.service().restart_gate().running_invocations(), 0);
+    let run = run_of(&core.send_text(T, "s1").unwrap());
+    core.waiting(run).await;
+    assert_eq!(
+        core.runtime.saved_intake_kind(&run.to_string()),
+        Some(IntakeKind::Github)
+    );
+}
+
+// Given: a saved binding that names a thread
+// When: the configuration file is lost and the core starts over
+// Then: the stored binding keeps the thread reserved
+#[tokio::test(flavor = "multi_thread")]
+async fn bound_thread_stays_refused_after_config_loss_and_restart() {
+    let mut core = Harness::new();
+    let github = core.install();
+    core.save(&core.enabled_github(T));
+    let _github = core.lose_config_and_restart(github);
+    let before = core.written();
+
+    assert_reserved(core.send_text(T, "s1"));
+
+    assert_eq!(core.written(), before);
+}
+
+// Given: a saved binding whose removal was then saved
+// When: the configuration file is lost and the core starts over
+// Then: the never started thread is an ordinary one and holds nothing of GitHub
+#[tokio::test(flavor = "multi_thread")]
+async fn observed_removal_releases_unstarted_bound_thread_after_restart() {
+    let mut core = Harness::new();
+    let github = core.install();
+    core.save(&core.enabled_github(T));
+    core.save("version = 3\n");
+    let _github = core.lose_config_and_restart(github);
+
+    let run = run_of(&core.send_text(T, "s1").unwrap());
+    core.waiting(run).await;
+
+    let starts = core
+        .runtime
+        .with_storage_reader(|db| db.thread_root_starts(T))
+        .unwrap()
+        .unwrap();
+    assert!(starts.iter().all(|start| start.intake_generation.is_none()));
+    assert_eq!(core.runtime.saved_intake_kind(&run.to_string()), None);
+}
+
+// Given: binding rows that cannot be read
+// When: input arrives while the file decides alone and while it cannot be read
+// Then: the rows are asked only in the second case, and their failure refuses
+#[tokio::test(flavor = "multi_thread")]
+async fn binding_row_read_failure_refuses() {
+    let mut core = Harness::new();
+    core.database()
+        .execute_batch("ALTER TABLE github_binding_state RENAME TO unreadable_bindings")
+        .unwrap();
+    core.write_config("version = 3\n");
+    assert!(!core.designated("ordinary"));
+
+    std::fs::remove_file(core.main_file()).unwrap();
+
+    assert_reserved(core.send_text("ordinary", "s1"));
+}
+
+// Given: a saved binding whose stored row is then damaged
+// When: the configuration file is lost and the core starts over
+// Then: the damaged row's thread stays reserved and another thread does not
+#[tokio::test(flavor = "multi_thread")]
+async fn damaged_binding_row_refuses_only_its_thread_after_config_loss() {
+    let mut core = Harness::new();
+    let github = core.install();
+    core.save(&core.enabled_github(T));
+    let database = core.database();
+    database
+        .pragma_update(None, "ignore_check_constraints", true)
+        .unwrap();
+    assert_eq!(
+        database
+            .execute("UPDATE github_binding_state SET removed = 2", [])
+            .unwrap(),
+        1
+    );
+    std::fs::remove_file(core.main_file()).unwrap();
+    host::forget_host_for_test(&core.config_dir(), &github);
+    core.restart();
+
+    assert_reserved(core.send_text(T, "s1"));
+    let run = run_of(&core.send_text("unrelated", "s2").unwrap());
+    core.waiting(run).await;
+}
+
+// Given: a hand edit adding a closed binding that the observation is the first to see
+// When: the file is then lost, in the same process
+// Then: the thread it named stays reserved, though no row was stored
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_binding_first_seen_by_observe_stays_refused_after_file_loss() {
+    let mut core = Harness::new();
+    core.write_config("version = 3\n");
+    designation::seed(&core.config_dir());
+    let github = core.install();
+    core.write_config(&format!("{}surprise = 1\n", core.enabled_github(T)));
+    github.observe().unwrap();
+    assert_eq!(core.rows("github_binding_state"), 0);
+    std::fs::remove_file(core.main_file()).unwrap();
+
+    assert_reserved(core.send_text(T, "s1"));
+}
+
+// Given: a hand edit adding a disabled binding that only the intake question reads
+// When: the file is then lost
+// Then: the thread it named stays reserved
+#[tokio::test(flavor = "multi_thread")]
+async fn intake_question_remembers_the_thread_it_saw_named() {
+    let core = Harness::new();
+    let _github = core.install();
+    core.write_config(
+        &core
+            .enabled_github(T)
+            .replace("enabled = true", "enabled = false"),
+    );
+    assert!(host::intake_config(&core.config_dir(), T).is_none());
+    assert_eq!(core.rows("github_binding_state"), 0);
+    std::fs::remove_file(core.main_file()).unwrap();
+
+    assert!(core.designated(T));
 }

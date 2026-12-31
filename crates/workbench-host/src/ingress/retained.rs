@@ -211,7 +211,7 @@ impl RetainedChat {
         }
         // Before the binding is published and anything is delivered.
         if let Some(reason) =
-            crate::github::designation::refusal(self.config_dir.as_deref(), runtime, thread)
+            crate::github::designation::refusal(self.config_dir.as_deref(), runtime, thread, true)
         {
             return Err(reject_error(RejectKind::Fenced, reason));
         }

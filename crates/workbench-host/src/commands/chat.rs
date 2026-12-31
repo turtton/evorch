@@ -33,7 +33,12 @@ impl CommandService {
             return Some(found);
         }
         let dir = self.sidebar_path.as_deref()?.parent()?;
-        crate::discord::host::intake_config(dir, thread).map(|config| (IntakeKind::Discord, config))
+        crate::discord::host::intake_config(dir, thread)
+            .map(|config| (IntakeKind::Discord, config))
+            .or_else(|| {
+                crate::github::host::intake_config(dir, thread)
+                    .map(|config| (IntakeKind::Github, config))
+            })
     }
 
     /// Reject a known first-send role mismatch before committing attachments
