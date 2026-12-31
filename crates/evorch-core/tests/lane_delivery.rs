@@ -107,7 +107,7 @@ impl AgentModel for Model {
                 input: serde_json::json!({"result":"complete"}),
             })
         });
-        let tool_use = tool.is_some();
+        let tool_use = matches!(tool, Some(ContentBlock::ToolUse { .. }));
         Ok(ChatResponse {
             usage_reported: true,
             message: Message {

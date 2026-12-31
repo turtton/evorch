@@ -3,7 +3,9 @@
 use super::*;
 use storage::question_refs::{QuestionRefOrigin, QuestionRefTarget};
 use workbench_protocol::commands::{AnswerUserQuestionGroup, QuestionGroupAnswer};
-use workbench_protocol::namespaces::QuestionsCommand;
+use workbench_protocol::namespaces::{ConversationQuery, ConversationReply, QuestionsCommand};
+use workbench_protocol::queries::ReadCommittedHistory;
+use workbench_protocol::views::{MessageContent, MessageRole};
 
 const OTHER_LEAD: &str = "other-lead";
 
@@ -471,6 +473,42 @@ async fn a_revised_decision_returns_to_the_lead_as_ids_only() {
     }
     for group in [&old, &new] {
         assert!(from_host.contains(group.as_str()), "{group}: {from_host}");
+    }
+
+    // The lead then speaks of the decision by its reference. The committed history, which a
+    // client reads, keeps it, and no row outside the tool rows carries either text.
+    let utterance = format!("Still waiting on decision \"Scope\" ({new}).");
+    let said = ContentBlock::Text {
+        text: utterance.clone(),
+    };
+    core.script(lead, said, "report");
+    core.phase(&[lead], AgentRunPhase::Waiting).await;
+    let query = ConversationQuery::ReadCommittedHistory(ReadCommittedHistory {
+        direction: Default::default(),
+        thread: ThreadId::new(LEAD).unwrap(),
+        run: None,
+        page: Default::default(),
+    });
+    let ReplyPayload::Query(QueryReply::Conversation(ConversationReply::CommittedHistory(page))) =
+        core.request("history", RequestBody::Query(Query::Conversation(query)))
+    else {
+        panic!("expected the committed history");
+    };
+    let spoken: Vec<_> = page
+        .items
+        .iter()
+        .filter(|row| row.role != MessageRole::Tool)
+        .collect();
+    assert!(
+        spoken.iter().any(|row| row.role == MessageRole::Assistant
+            && matches!(&row.content, MessageContent::Inline { text } if *text == utterance)),
+        "{spoken:?}"
+    );
+    for row in spoken {
+        let MessageContent::Inline { text } = &row.content else {
+            panic!("a short row stays inline: {row:?}");
+        };
+        assert!(TEXTS.iter().all(|body| !text.contains(body)), "{row:?}");
     }
     core.boot.shutdown().await.unwrap();
 }
