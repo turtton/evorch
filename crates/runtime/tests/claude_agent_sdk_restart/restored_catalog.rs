@@ -1601,8 +1601,8 @@ async fn a_used_allowance_refuses_a_wakes_summary_and_the_users_message_gets_one
     assert_eq!(binding["transition"]["finding"], "last_request_unknown");
 
     // B, written out from the host's stored records and the fixture's own inputs (not from B):
-    // the goal, the checkpoint with the one stored call and the earlier input, the notice and
-    // the message.
+    // the goal, the checkpoint with the one stored call, the notice of where its inputs come
+    // from, the duplicate notice, the earlier input, the notice and the message.
     let raw = stored_messages(&old.rig, run);
     let non_system: Vec<&Value> = raw.iter().filter(|m| m["role"] != "system").collect();
     let position = |wanted: &dyn Fn(&Value) -> bool| {
@@ -1617,13 +1617,15 @@ async fn a_used_allowance_refuses_a_wakes_summary_and_the_users_message_gets_one
         .as_str()
         .unwrap();
     assert_eq!(pairing(&old.original)[0].0, call, "the stored call");
-    // The summary's message: the records, the unknown last request and the earlier input.
+    // The summary's message: the records, where the inputs come from, the unknown last request
+    // and the earlier input.
     let summary = [
         format!(
             "[COMPACTION CHECKPOINT ckpt-{run}-0]\n{NOTICE}\n## 完了済み結果（1 件）\n\
              ### 1/1 呼出し=\"{call}\" 名前=\"read\" 結果=completed 対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={result_at})\n\
              > contents of a.txt\n"
         ),
+        claude_agent_sdk_support::finished_continuation::NOT_FROM_USER_NOTICE.to_owned(),
         "## 直前の要求（結果不明・重複の可能性）\n\
          この run の直前の要求が完了したかどうかを host は証明できない。この後に続く入力は、既に対応済みの要求の重複である可能性がある。繰り返す前に現在の状態を確認する。host は記録された呼出しを再実行しない。"
             .to_owned(),

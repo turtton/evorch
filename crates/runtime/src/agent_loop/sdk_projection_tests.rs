@@ -1180,6 +1180,78 @@ async fn the_system_message_inside_the_range_counts_toward_the_threshold() {
     runtime.cancel(state.caller_run_id()).unwrap();
 }
 
+const INPUT_ORIGIN_HEADING: &str = "## 入力の出所\n";
+
+/// The text of the latest checkpoint's block that follows its body.
+fn after_body(candidate: &crate::AgentContext) -> String {
+    match &candidate.latest_checkpoint().unwrap().summary.content[1] {
+        ContentBlock::Text { text } => text.clone(),
+        other => panic!("not a text block: {other:?}"),
+    }
+}
+
+// Given: a finished run's history
+// When: it is continued, with the notices whole and by reference, and the same history is
+//       compacted ordinarily
+// Then: each finished checkpoint says once, right after its body and before the duplicate
+//       notice, that the agents' inputs that follow are not the user's; the ordinary one does not
+#[tokio::test]
+async fn only_a_finished_runs_checkpoint_says_where_its_inputs_come_from() {
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    push_mixed_turns(&mut state);
+    let whole = finished_candidate(&mut state).await.unwrap();
+    let tokens = crate::compaction::estimator::estimate_tokens(&whole.visible_messages())
+        + state.estimated_tool_tokens();
+    set_window(&mut state, tokens * 10 / 9);
+    state.compaction.checkpoint_seq = 0;
+    let by_reference = finished_candidate(&mut state).await.unwrap();
+    for candidate in [&whole, &by_reference] {
+        let notice = after_body(candidate);
+        assert!(notice.starts_with(INPUT_ORIGIN_HEADING), "{notice}");
+        for source in ["`[Agent-authored lane notifications`", "`[agent-message`"] {
+            assert!(notice.contains(source), "{notice}");
+        }
+        let text = text_of(candidate);
+        assert_eq!(count(&text, INPUT_ORIGIN_HEADING), 1);
+        assert!(text.find(INPUT_ORIGIN_HEADING) < text.find("## 直前の要求（結果不明"));
+    }
+    assert!(text_of(&by_reference).contains(NOTICE_REFERENCE));
+    runtime.cancel(state.caller_run_id()).unwrap();
+
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    push_mixed_turns(&mut state);
+    boundary(&mut state).await.unwrap();
+    assert!(!text_of(&state.context).contains(INPUT_ORIGIN_HEADING));
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: a window that the first request reaches the compaction threshold of only with the
+//        notice of where the inputs come from
+// When: a finished run is continued
+// Then: the notice counts, so the host notices are given by reference
+#[tokio::test]
+async fn the_input_origin_notice_counts_toward_the_threshold() {
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    push_mixed_turns(&mut state);
+    let whole = finished_candidate(&mut state).await.unwrap();
+    let notice = crate::compaction::estimator::estimate_tokens(&[Message {
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: after_body(&whole),
+        }],
+    }]);
+    let with = crate::compaction::estimator::estimate_tokens(&whole.visible_messages())
+        + state.estimated_tool_tokens();
+    let without = with - notice;
+    let window = (without + notice / 2) * 4 / 3;
+    assert!(without * 4 < window * 3 && with * 4 >= window * 3);
+    set_window(&mut state, window);
+    state.compaction.checkpoint_seq = 0;
+    let candidate = finished_candidate(&mut state).await.unwrap();
+    assert_notices_referenced(&text_of(&candidate));
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
 #[tokio::test]
 async fn a_finished_run_that_does_not_fit_the_window_is_refused_and_nothing_changes() {
     let (_dir, _storage, runtime, mut state) = fixture("goal").await;

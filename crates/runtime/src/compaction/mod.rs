@@ -2472,11 +2472,14 @@ fn sdk_parts(
             })
             .sum::<usize>();
     let limit = usize::try_from(state.shared.compaction.max_summary_bytes).unwrap_or(usize::MAX);
-    // A finished run's checkpoint also carries the input since its last proved turn and, when the
-    // host cannot prove its last request was settled, the notice of a possible duplicate. The
-    // byte limit does not bound them: the window check of the candidate does.
+    // A finished run's checkpoint also carries the notice of where its inputs come from, the input
+    // since its last proved turn and, when the host cannot prove its last request was settled, the
+    // notice of a possible duplicate. The byte limit does not bound them: the window check of the
+    // candidate does.
     let carry = |cut: FinishedCut, form| -> Result<Vec<ContentBlock>, summary::SummarizeError> {
-        let mut blocks = Vec::new();
+        let mut blocks = vec![ContentBlock::Text {
+            text: sdk_projection::NOT_FROM_USER_NOTICE.to_owned(),
+        }];
         let notice = if cut.unanswered_first {
             Some(sdk_projection::FIRST_REQUEST_NOTICE)
         } else {

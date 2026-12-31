@@ -132,7 +132,11 @@ impl AgentRuntime {
             // The proof of the first attempt: the saved history already holds its input, which
             // the record's own mark of a completed turn no longer matches.
             Some(held) => held.completed,
-            None => finished::prove_completion(&saved, descriptor.completed_turn_end),
+            None => finished::finished_completion(
+                &saved,
+                descriptor.completed_turn_end,
+                &record.terminal_phase,
+            ),
         };
         if let Some(completed) = completed
             && !finished::completion_holds(&restored.messages, completed)
@@ -226,6 +230,19 @@ impl AgentRuntime {
                 }
             }
             Basis::Lane => {
+                // A lead input continues only a run whose last request is proven settled;
+                // refused before it is reserved.
+                if finished::lane_settlement(
+                    pending.as_ref(),
+                    &saved,
+                    descriptor.completed_turn_end,
+                    &record.terminal_phase,
+                )
+                .is_none()
+                {
+                    crate::lane_delivery::note_lane_wake_refusal(run, finished::LANE_UNSETTLED);
+                    return Err(refuse(finished::LANE_UNSETTLED.into()));
+                }
                 lane = LaneAccept::OnReceipt;
                 // A pending mark of the run stays as it is (its input and its refusal number)
                 // until the lane input is received. Without one, the empty digest marks a
