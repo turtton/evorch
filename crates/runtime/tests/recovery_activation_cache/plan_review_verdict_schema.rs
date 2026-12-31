@@ -162,7 +162,7 @@ async fn non_handoff_plan_review_verdict_schema_boundary_reuses_the_successor_pr
     .await;
 }
 
-fn production_prompts(user_dir: Option<&std::path::Path>) -> Arc<SystemPromptCatalog> {
+pub(super) fn production_prompts(user_dir: Option<&std::path::Path>) -> Arc<SystemPromptCatalog> {
     Arc::new(
         runtime::prompt::build_catalog(&runtime::prompt::CatalogBuildInput {
             config: &Config::default(),
@@ -180,9 +180,31 @@ fn production_prompts(user_dir: Option<&std::path::Path>) -> Arc<SystemPromptCat
 /// tools nor prefix; a run the current build starts carries the new text.
 #[tokio::test]
 async fn restored_run_keeps_its_presets_and_only_a_new_run_gets_the_new_ones() {
+    // The link guidance is in the system text of a run this build starts, once per preset.
+    let new_prompts = production_prompts(None);
+    for role in [Role::Orchestrator, Role::Worker] {
+        let system = new_prompts.system_prompt_for(role, None, MODEL).unwrap();
+        assert_eq!(system.matches(LINK_SCHEME).count(), 1);
+    }
+    preset_only_restart(
+        "fixtures/adr0046-pr4/predecessor-presets",
+        &[OLD_ORCHESTRATOR_TEXT],
+        &[NEW_ORCHESTRATOR_TEXT, LINK_SCHEME],
+    )
+    .await;
+}
+
+/// A restart onto other bundled Orchestrator presets with the same tools.
+/// `predecessor_presets` (below the crate) plays the build that sent the history; `old_texts`
+/// are only in its system text and `new_texts` only in the current build's.
+pub(super) async fn preset_only_restart(
+    predecessor_presets: &str,
+    old_texts: &[&str],
+    new_texts: &[&str],
+) {
     let predecessor_presets =
         std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
-            .join("fixtures/adr0046-pr4/predecessor-presets");
+            .join(predecessor_presets);
     let old_prompts = production_prompts(Some(&predecessor_presets));
     let new_prompts = production_prompts(None);
     let sample = |prompts: &SystemPromptCatalog| {
@@ -190,18 +212,14 @@ async fn restored_run_keeps_its_presets_and_only_a_new_run_gets_the_new_ones() {
             .system_prompt_for(Role::Orchestrator, None, MODEL)
             .unwrap()
     };
-    assert!(sample(&old_prompts).contains(OLD_ORCHESTRATOR_TEXT));
-    assert!(!sample(&old_prompts).contains(NEW_ORCHESTRATOR_TEXT));
-    assert!(sample(&new_prompts).contains(NEW_ORCHESTRATOR_TEXT));
-    assert!(!sample(&new_prompts).contains(OLD_ORCHESTRATOR_TEXT));
-    // The link guidance is in the system text of a run this build starts (once per preset),
-    // and not in what the predecessor sent.
-    assert!(!sample(&old_prompts).contains(LINK_SCHEME));
-    assert_eq!(sample(&new_prompts).matches(LINK_SCHEME).count(), 1);
-    let worker = new_prompts
-        .system_prompt_for(Role::Worker, None, MODEL)
-        .unwrap();
-    assert_eq!(worker.matches(LINK_SCHEME).count(), 1);
+    for text in old_texts {
+        assert!(sample(&old_prompts).contains(text), "{text}");
+        assert!(!sample(&new_prompts).contains(text), "{text}");
+    }
+    for text in new_texts {
+        assert!(sample(&new_prompts).contains(text), "{text}");
+        assert!(!sample(&old_prompts).contains(text), "{text}");
+    }
 
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
         let mut h = harness_with_wire(
@@ -289,18 +307,15 @@ async fn restored_run_keeps_its_presets_and_only_a_new_run_gets_the_new_ones() {
         assert_eq!(requests.len(), 5);
         for request in &requests {
             let sent = request.to_string();
-            assert!(
-                sent.contains(OLD_ORCHESTRATOR_TEXT),
-                "the sent presets are kept"
-            );
-            assert!(
-                !sent.contains(NEW_ORCHESTRATOR_TEXT),
-                "the current build's presets must not reach a restored run"
-            );
-            assert!(
-                !sent.contains(LINK_SCHEME),
-                "the link guidance must not reach a restored run"
-            );
+            for text in old_texts {
+                assert!(sent.contains(text), "the sent presets are kept: {text}");
+            }
+            for text in new_texts {
+                assert!(
+                    !sent.contains(text),
+                    "the current build's presets must not reach a restored run: {text}"
+                );
+            }
         }
         // No boundary at all: same tools, append-only history, the prefix is reused.
         for pair in requests.windows(2) {
@@ -336,9 +351,12 @@ async fn restored_run_keeps_its_presets_and_only_a_new_run_gets_the_new_ones() {
             .map(|r| r.body.to_string())
             .collect::<Vec<_>>();
         let control_request = sent.last().unwrap();
-        assert!(control_request.contains(NEW_ORCHESTRATOR_TEXT));
-        assert!(!control_request.contains(OLD_ORCHESTRATOR_TEXT));
-        assert!(control_request.contains(LINK_SCHEME));
+        for text in new_texts {
+            assert!(control_request.contains(text), "{text}");
+        }
+        for text in old_texts {
+            assert!(!control_request.contains(text), "{text}");
+        }
         // The new run's next turn keeps the prefix it started with: append-only history, the
         // same tools and affinity key, and the provider reports the earlier input as cached.
         new.send_message(control, "Control follow-up".into())
@@ -354,8 +372,10 @@ async fn restored_run_keeps_its_presets_and_only_a_new_run_gets_the_new_ones() {
         let [.., first, second] = &control_requests[..] else {
             panic!("the control run sent two requests");
         };
-        assert!(first.to_string().contains(LINK_SCHEME));
-        assert!(second.to_string().contains(LINK_SCHEME));
+        for text in new_texts {
+            assert!(first.to_string().contains(text), "{text}");
+            assert!(second.to_string().contains(text), "{text}");
+        }
         assert_append_only(wire.protocol(), first, second).unwrap();
         assert_eq!(first["tools"], second["tools"]);
         assert_eq!(first["prompt_cache_key"], second["prompt_cache_key"]);
