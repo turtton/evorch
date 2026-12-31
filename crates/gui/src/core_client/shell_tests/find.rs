@@ -1146,15 +1146,15 @@ fn text_of_every_kind() -> Vec<CommittedMessage> {
     ]
 }
 
-/// The text color and the background of what the last frame painted as the current hit.
-fn current_colors(screen: &Screen) -> Vec<(egui::Color32, egui::Color32)> {
+/// The text color and the background of each hit the last frame painted, in drawing order.
+fn hit_colors(screen: &Screen) -> Vec<(egui::Color32, egui::Color32)> {
     fn collect(shape: &egui::epaint::Shape, out: &mut Vec<(egui::Color32, egui::Color32)>) {
         match shape {
             egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
             egui::epaint::Shape::Text(text) => {
                 for section in &text.galley.job.sections {
                     let format = &section.format;
-                    if format.background == find::current_fill() {
+                    if [find::current_fill(), find::other_fill()].contains(&format.background) {
                         let color = match text.override_text_color {
                             Some(color) => color,
                             None if format.color == egui::Color32::PLACEHOLDER => {
@@ -1178,46 +1178,66 @@ fn current_colors(screen: &Screen) -> Vec<(egui::Color32, egui::Color32)> {
 
 // Given: every preset, and a hit on normal, bold, quoted (muted), link, code and highlighted text
 // When: each hit in turn is the current one
-// Then: its text reaches WCAG AA (4.5:1) on every ground a message can have, and its fill stays
-//       apart from that of the other hits
+// Then: the text of every hit, current or not, reaches WCAG AA (4.5:1) on every ground and
+//       semantic surface; the current fill stays apart from the others', and the others' from
+//       the grounds a message is drawn on
 #[test]
-fn text_on_the_current_hit_reaches_aa_in_every_preset() {
+fn text_on_every_search_hit_reaches_aa_in_every_preset() {
     use crate::theme::style::tests::contrast_ratio;
-    use crate::theme::style::{ThemePreset, install_preset};
+    use crate::theme::style::{ThemePreset, install_preset, visuals_for};
     for preset in ThemePreset::ALL {
         let mut screen = thread_of(text_of_every_kind());
         install_preset(&screen.harness.ctx, preset);
         open(&mut screen);
         type_query(&mut screen, "needle");
-        let hits = find(&screen).count();
-        assert_eq!(hits, 7, "{preset:?}");
+        assert_eq!(find(&screen).count(), 7, "{preset:?}");
         let p = preset.palette();
-        let grounds = [
+        let drawn_on = [
             ("CANVAS", p.CANVAS),
             ("SURFACE", p.SURFACE),
             ("SURFACE_RAISED", p.SURFACE_RAISED),
+        ];
+        let grounds = [
             ("OVERLAY", p.OVERLAY),
             ("INPUT", p.INPUT),
+            ("HOVER_ROW", p.HOVER_ROW),
             ("ACTIVE_ROW", p.ACTIVE_ROW),
-        ];
-        for _ in 0..hits {
-            let at = find(&screen).position().unwrap().0;
-            let painted = current_colors(&screen);
-            assert!(!painted.is_empty(), "{preset:?} hit {at} is painted");
-            for (color, fill) in painted {
-                for (ground, behind) in grounds {
+            ("SELECTED_ROW", p.SELECTED_ROW),
+            ("ERROR_SURFACE", p.ERROR_SURFACE),
+            ("WARNING_SURFACE", p.WARNING_SURFACE),
+            ("QUESTION_SURFACE", p.QUESTION_SURFACE),
+            ("UNREAD_SURFACE", p.UNREAD_SURFACE),
+            ("EXTERNAL_WORKING_SURFACE", p.EXTERNAL_WORKING_SURFACE),
+        ]
+        .into_iter()
+        .chain(drawn_on);
+        for current in 0..7 {
+            assert_eq!(find(&screen).position(), Some((current + 1, 7)));
+            let hits = hit_colors(&screen);
+            assert_eq!(hits.len(), 7, "{preset:?}: every hit is painted");
+            for (at, (color, fill)) in hits.into_iter().enumerate() {
+                let is_current = fill == find::current_fill();
+                assert_eq!(is_current, at == current, "{preset:?} hit {at}");
+                for (ground, behind) in grounds.clone() {
                     let ratio = contrast_ratio(color, behind.blend(fill));
-                    assert!(ratio >= 4.5, "{preset:?} hit {at} on {ground}: {ratio}");
+                    assert!(
+                        ratio >= 4.5,
+                        "{preset:?} hit {at} (current: {is_current}) on {ground}: {ratio}"
+                    );
                 }
             }
             enter(&mut screen);
         }
         for (ground, behind) in grounds {
-            let ratio = contrast_ratio(
-                behind.blend(find::current_fill()),
-                behind.blend(find::other_fill()),
-            );
+            let other = behind.blend(find::other_fill());
+            let ratio = contrast_ratio(behind.blend(find::current_fill()), other);
             assert!(ratio >= 2.0, "{preset:?} fills on {ground}: {ratio}");
         }
+        for (ground, behind) in drawn_on {
+            let ratio = contrast_ratio(behind.blend(find::other_fill()), behind);
+            assert!(ratio >= 1.2, "{preset:?} hit on bare {ground}: {ratio}");
+        }
+        // The transcript finds the selected text by the exact selection fill.
+        assert_ne!(find::other_fill(), visuals_for(preset).selection.bg_fill);
     }
 }

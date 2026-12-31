@@ -725,6 +725,11 @@ pub(super) fn other_fill() -> Color32 {
     palette().search_match()
 }
 
+/// The text on [`other_fill`], for the same reason as [`current_text`].
+pub(super) fn other_text() -> Color32 {
+    palette().TEXT
+}
+
 impl Marker<'_> {
     /// For the viewer's `text_marks_fn`.
     pub(super) fn marks(&self, piece: TextPiece<'_>) -> Vec<TextMark> {
@@ -769,14 +774,15 @@ impl Marker<'_> {
                 current: range.current,
                 revealed: reveal,
             });
+            let (fill, color) = if range.current {
+                (current_fill(), current_text())
+            } else {
+                (other_fill(), other_text())
+            };
             marks.push(TextMark {
                 range: from..to,
-                fill: if range.current {
-                    current_fill()
-                } else {
-                    other_fill()
-                },
-                color: range.current.then(current_text),
+                fill,
+                color: Some(color),
                 reveal,
             });
         }

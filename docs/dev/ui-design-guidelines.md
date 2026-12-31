@@ -35,8 +35,8 @@ The native workbench uses a dock. The Web workbench reuses its theme and permitt
 - 4 つとも暗色の `Visuals::dark()` を土台にする。`Theme::Light` 側にも同じ暗色スタイルを設定する（ライト配色は存在しない）。
 - パレットは `tokens.rs` の `Palette`（`Palette::graphite()` / `Palette::tokyo_night()` / `Palette::catppuccin_mocha()`）。描画側は `palette()` 経由で現在の値を読む。
 - **CatppuccinMocha** uses only the official Mocha colours ([palette](https://github.com/catppuccin/palette)) in the roles of the official [style guide](https://github.com/catppuccin/catppuccin/blob/main/docs/style-guide.md), or one of them at a stated opacity over Base. Its `OVERLAY` is Mantle, a secondary pane darker than the canvas, not a lighter step above `SURFACE_RAISED`: muted and red text would fall under 4.5:1 on Surface 1. Every text colour reaches 4.5:1 on every ground (`catppuccin_mocha_text_reaches_aa_on_every_ground`); keep it so when changing a colour.
-- **TokyoNight** uses `#9aa5ce` (enkia, Markdown text) for `TEXT_MUTED`, not the darker official `#737aa2`: muted, warning and error text must reach 4.5:1 on every ground, menus included, and muted text also under a search match (`tokyo_night_muted_warning_and_error_text_reach_aa_on_every_ground`). `OVERLAY` and `SEARCH_MATCH` deviate from the official palette for this.
-- **Current search match** (every preset): `ACCENT` at 85% with the text on it in `ACCENT_FG`, whatever color the text has elsewhere (muted, link, syntax). It must reach 4.5:1 on every ground (`text_on_the_current_hit_reaches_aa_in_every_preset`).
+- **TokyoNight** uses `#9aa5ce` (enkia, Markdown text) for `TEXT_MUTED`, not the darker official `#737aa2`: muted, warning and error text must reach 4.5:1 on every ground, menus included (`tokyo_night_muted_warning_and_error_text_reach_aa_on_every_ground`). `OVERLAY` deviates from the official palette for this.
+- **Search matches** (every preset): the current one is `ACCENT` at 85% with its text in `ACCENT_FG`, the others are `SEARCH_MATCH` with their text in `TEXT`, whatever color the text has elsewhere (muted, link, syntax). Both must reach 4.5:1 on every ground (`text_on_every_search_hit_reaches_aa_in_every_preset`).
 
 The Web UI uses the same dark presets; it does not switch to a separate light theme when the OS does.
 
@@ -285,7 +285,7 @@ Use the shared run, question, approval, and notice widgets. Keep connection and 
 | `EXTERNAL_WORKING_FG` | `#a78bfa` | `#bb9af7` | `#cba6f7` | 外部作業の前景 |
 | `EXTERNAL_WORKING_SURFACE` | `#1f1635` | `#302c4b` | `#38324c` | 外部作業の面 |
 | `MERGED_FG` | `#a371f7` | `#bb9af7` | `#cba6f7` | マージ済み PR |
-| `SEARCH_MATCH` | `None` | `#2c3a64` | `None` | Background of a search match that is not the current one (`None`: `ACCENT` at 30%) |
+| `SEARCH_MATCH` | `None` | `#2c3a64` | `ACCENT` at 25% | Background of a search match that is not the current one (`None`: `ACCENT` at 30%) |
 
 ### 9.2 ネイティブ: テーマ別の選択色（`style.rs` `visuals_for`）
 
