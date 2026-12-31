@@ -942,7 +942,7 @@ check_sccache_workflow() { # <ci.yml>
     'scripts/guard-cargo.sh prepare' 1 - 'always()' "$push_first" \
     'name: Build the CEF helper and renderer' 'scripts/product-artifact.sh install' 'scripts/release-expiry.sh run' 'name: release-expiry-evidence' || bad=1
   # The runtime group: any shard restores, only shard 1 of a main push's first attempt saves.
-  check_sccache_writer "$dir/tests" runtime-debug 'name: Build and list the runtime test inventory' 'scripts/run-test-group.sh inventory' 5 \
+  check_sccache_writer "$dir/tests" runtime-debug 'name: Build and list the runtime test inventory' 'scripts/run-test-group.sh inventory' 6 \
     "matrix.group == 'runtime'" "always() && matrix.group == 'runtime'" "$push_first && matrix.group == 'runtime' && matrix.shard == 1" \
     'scripts/wait-product-artifact.sh' 'name: Remaining tests' 'name: test-inventory-${{ matrix.group }}' || bad=1
   check_sccache_tests "$dir/tests" || bad=1

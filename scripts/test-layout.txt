@@ -97,6 +97,7 @@ evorch-core standalone renderer_owner_cef ci-named
 evorch-core standalone restart_lifecycle exact-reexec
 evorch-core standalone shell_cpu_quota exact-reexec
 evorch-core standalone startup_recovery contract-filter
+runtime suite cloud_executor
 runtime suite compaction_budget
 runtime suite delegation
 runtime suite escalation_runtime
