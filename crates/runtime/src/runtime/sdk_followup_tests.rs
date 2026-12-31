@@ -5,6 +5,7 @@ use super::child_renewal::{
 };
 use super::completion_relay::{SdkRunEnd, sdk_run_end};
 use super::*;
+use crate::end_cause::test_support::{fail_terminal_intent, fail_terminal_snapshot};
 use crate::restore::{OWNERSHIP_ONLY_UNRESTORABLE_REASON, RunRestoreDescriptor};
 use crate::state::RunInterrupt;
 use crate::{AgentInvocationContext, AgentModel};
@@ -71,6 +72,25 @@ async fn finished_child(runtime: &AgentRuntime) -> (RunId, RunId) {
 
 fn execution_of(runtime: &AgentRuntime, run: RunId) -> Arc<ExecutionControl> {
     Arc::clone(&lock_runs(&runtime.shared.runs).get(&run).unwrap().execution)
+}
+
+/// The run's saved record and the receipt that names it.
+fn saved_receipt(
+    store: &crate::RunStore,
+    run: RunId,
+) -> (storage::RunContextRecord, storage::RunContextReceipt) {
+    let record = store.restore_record(run).unwrap().unwrap();
+    let messages: Vec<serde_json::Value> = serde_json::from_str(&record.messages_json).unwrap();
+    let receipt = storage::RunContextReceipt {
+        updated_at_ns: record.updated_at_ns,
+        messages_end: messages.len(),
+        sha256: format!("{:x}", Sha256::digest(record.messages_json.as_bytes())),
+    };
+    assert!(
+        receipt.matches(&record),
+        "the receipt names the saved snapshot"
+    );
+    (record, receipt)
 }
 
 // Given: the terminal phase and reason, whether the saved snapshot lets the parent ask again, and
@@ -186,26 +206,12 @@ async fn a_child_is_eligible_only_with_its_own_saved_snapshot_and_a_restorable_h
     let root = runtime.delegate_background(Role::Worker, "root".into(), RunConfig::default());
     assert_eq!(runtime.wait(root).await.unwrap(), AgentRunPhase::Done);
 
-    let receipt_of = |run: RunId| {
-        let record = store.restore_record(run).unwrap().unwrap();
-        let messages: Vec<serde_json::Value> = serde_json::from_str(&record.messages_json).unwrap();
-        let receipt = storage::RunContextReceipt {
-            updated_at_ns: record.updated_at_ns,
-            messages_end: messages.len(),
-            sha256: format!("{:x}", Sha256::digest(record.messages_json.as_bytes())),
-        };
-        assert!(
-            receipt.matches(&record),
-            "the receipt names the saved snapshot"
-        );
-        (record, receipt)
-    };
-    let (record, receipt) = receipt_of(child);
+    let (record, receipt) = saved_receipt(store, child);
     assert!(runtime.sdk_followup_eligible(child, &receipt));
     let mut replaced = receipt.clone();
     replaced.sha256 = "0".repeat(64);
     assert!(!runtime.sdk_followup_eligible(child, &replaced));
-    let (_, root_receipt) = receipt_of(root);
+    let (_, root_receipt) = saved_receipt(store, root);
     assert!(
         !runtime.sdk_followup_eligible(root, &root_receipt),
         "a root run has no parent to ask it again"
@@ -228,6 +234,59 @@ async fn a_child_is_eligible_only_with_its_own_saved_snapshot_and_a_restorable_h
     );
     unrestorable.non_restorable_reason = Some(OWNERSHIP_ONLY_UNRESTORABLE_REASON.into());
     assert_eq!(saved_child_history_restorable(false, &unrestorable), Ok(()));
+}
+
+// Given: a child that finishes naturally: with nothing failing, with only the intent write after
+//        its terminal snapshot hitting a full disk, and with the snapshot itself hitting one
+// When: its end is published
+// Then: only the fully saved end is a follow-up; after the failed intent write the saved
+//       snapshot is eligible for one, and the end still counts as unsaved
+#[tokio::test]
+async fn only_a_fully_saved_child_end_is_published_as_a_follow_up() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Fault {
+        None,
+        Intent,
+        Snapshot,
+    }
+    for (fault, published) in [
+        (Fault::None, TerminalSnapshot::Followup),
+        (Fault::Intent, TerminalSnapshot::Unsaved),
+        (Fault::Snapshot, TerminalSnapshot::Unsaved),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("followup.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let store = crate::RunStore::open(&config, storage.handle()).unwrap();
+        // Installed before the child exists, so matched by being a child.
+        match fault {
+            Fault::None => {}
+            Fault::Intent => fail_terminal_intent(
+                &config.db_path,
+                "json_extract(NEW.payload, '$.parent_run_id') IS NOT NULL",
+            ),
+            Fault::Snapshot => {
+                fail_terminal_snapshot(&config.db_path, "NEW.parent_run_id IS NOT NULL")
+            }
+        }
+        let runtime = runtime_with(Some(store));
+        let (_parent, child) = finished_child(&runtime).await;
+
+        assert_eq!(
+            runtime.terminal_snapshots_of(child),
+            [published],
+            "{fault:?}"
+        );
+        if fault == Fault::Intent {
+            let store = runtime.shared.run_store.get().unwrap();
+            let (record, receipt) = saved_receipt(store, child);
+            assert_eq!(record.terminal_phase, "Done");
+            assert!(runtime.sdk_followup_eligible(child, &receipt));
+        }
+    }
 }
 
 // Given: a conversation that holds a credential-shaped value (assembled here, never a real one)

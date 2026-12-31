@@ -228,6 +228,9 @@ pub(crate) struct Shared {
     spawn_intents: Mutex<HashMap<RunId, cancellation::SpawnIntent>>,
     #[cfg(test)]
     execution_hooks: cancellation::TestHooks,
+    /// What each published end knew of its terminal snapshot.
+    #[cfg(test)]
+    terminal_snapshots: Mutex<Vec<(RunId, TerminalSnapshot)>>,
     /// Stop and chat renewal serialize per run, not behind other chats' storage work.
     stop_restore_gates: Mutex<HashMap<RunId, Weak<Mutex<()>>>>,
     saved_compactions: Mutex<HashSet<RunId>>,
@@ -1057,6 +1060,8 @@ impl AgentRuntime {
                 spawn_intents: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 execution_hooks: Default::default(),
+                #[cfg(test)]
+                terminal_snapshots: Default::default(),
                 stop_restore_gates: Mutex::new(HashMap::new()),
                 saved_compactions: Mutex::new(HashSet::new()),
                 operator_stops: Mutex::new(HashSet::new()),
@@ -1545,6 +1550,8 @@ impl AgentRuntime {
                 spawn_intents: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 execution_hooks: Default::default(),
+                #[cfg(test)]
+                terminal_snapshots: Default::default(),
                 stop_restore_gates: Mutex::new(HashMap::new()),
                 saved_compactions: Mutex::new(HashSet::new()),
                 operator_stops: Mutex::new(HashSet::new()),

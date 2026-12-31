@@ -86,9 +86,11 @@ impl EndCause {
     pub(crate) fn from_snapshot(error: &SnapshotError, sticky: Option<&Self>) -> Self {
         let class = match error {
             SnapshotError::Storage(error) => classify(error),
-            SnapshotError::ResumeIntent(_) => {
-                sticky.map_or(PersistenceClass::Other, |cause| cause.class)
-            }
+            SnapshotError::ResumeIntent(_)
+            | SnapshotError::IntentAfterCommit {
+                cause: AdmissionError::Invalid(_),
+            } => sticky.map_or(PersistenceClass::Other, |cause| cause.class),
+            SnapshotError::IntentAfterCommit { cause } => Self::from_admission(cause).class,
             _ => PersistenceClass::Other,
         };
         Self {
@@ -169,6 +171,53 @@ pub(crate) mod test_support {
                  BEGIN INSERT INTO full_probe(id) VALUES(NULL); END;"
             ),
         );
+    }
+
+    /// [`disk_full_on`] under its own names, so that several can stand at once.
+    pub(crate) fn disk_full_named(db: &Path, name: &str, event: &str) {
+        execute(
+            db,
+            &format!(
+                "CREATE TABLE full_{name}(id INTEGER PRIMARY KEY AUTOINCREMENT);
+                 INSERT INTO full_{name}(id) VALUES(9223372036854775807);
+                 CREATE TRIGGER disk_full_{name} BEFORE {event}
+                 BEGIN INSERT INTO full_{name}(id) VALUES(NULL); END;"
+            ),
+        );
+    }
+
+    /// Fails only the intent write that follows the committed terminal snapshot of the runs
+    /// matched by `run`, a condition on the intent row. The write that retires the intent
+    /// (`active` 0) still succeeds.
+    pub(crate) fn fail_terminal_intent(db: &Path, run: &str) {
+        disk_full_named(
+            db,
+            "terminal_intent",
+            &format!(
+                "UPDATE ON resume_intents
+                 WHEN {run}
+                   AND json_extract(NEW.payload, '$.active') = 1
+                   AND json_extract(NEW.payload, '$.snapshot')
+                       IS NOT json_extract(OLD.payload, '$.snapshot')
+                   AND (SELECT terminal_phase FROM run_contexts WHERE run_id = NEW.run_id)
+                       IN ('Done', 'Error', 'Stopped')"
+            ),
+        );
+    }
+
+    /// Fails the terminal snapshot itself, for the runs matched by `run`, a condition on the
+    /// context row. Earlier checkpoints are saved.
+    pub(crate) fn fail_terminal_snapshot(db: &Path, run: &str) {
+        for (name, write) in [("terminal_insert", "INSERT"), ("terminal_update", "UPDATE")] {
+            disk_full_named(
+                db,
+                name,
+                &format!(
+                    "{write} ON run_contexts
+                     WHEN {run} AND NEW.terminal_phase IN ('Done', 'Error', 'Stopped')"
+                ),
+            );
+        }
     }
 
     /// The intent write that marks a run as waiting for its model.

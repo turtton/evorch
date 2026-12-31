@@ -90,9 +90,15 @@ impl LoopState {
                 }
                 Err(error) => {
                     self.snapshot_diagnostic(&error);
-                    // Nothing of the failed transaction was notified; settle
-                    // separately, or leave the receipts for reconciliation.
-                    self.settle_unsaved_host_inputs(&dropped, "terminal_snapshot_failed");
+                    // Nothing of a failed transaction was notified; settle separately,
+                    // or leave the receipts for reconciliation. A failure after the
+                    // commit leaves nothing to settle: the commit did it.
+                    if !matches!(
+                        error,
+                        crate::restore::SnapshotError::IntentAfterCommit { .. }
+                    ) {
+                        self.settle_unsaved_host_inputs(&dropped, "terminal_snapshot_failed");
+                    }
                     if uncertain
                         || matches!(error, crate::restore::SnapshotError::AssistantReference(_))
                     {
@@ -222,6 +228,15 @@ impl LoopState {
     /// read, and unrecorded appends may have been. A failure leaves them
     /// accepted, which the host shows as of unknown delivery.
     fn settle_unsaved_host_inputs(&self, dropped: &[String], reason: &str) {
+        #[cfg(test)]
+        if let Some(runtime) = self.runtime()
+            && let Ok(execution) = runtime.execution_snapshot(self.task.run_id)
+        {
+            runtime.execution_hook(
+                crate::runtime::HookPoint::UnsavedHostInputsSettled,
+                &execution,
+            );
+        }
         let transitions = self.terminal_host_inputs(dropped, None, reason);
         if let Some(runtime) = self.runtime() {
             runtime.settle_host_inputs(self.task.run_id, &transitions);

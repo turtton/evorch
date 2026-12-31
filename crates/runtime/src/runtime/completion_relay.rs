@@ -291,12 +291,30 @@ impl AgentRuntime {
         self.publish_terminal_with(run_id, event, TerminalSnapshot::Settled)
     }
 
+    #[cfg(test)]
+    pub(crate) fn terminal_snapshots_of(&self, run: RunId) -> Vec<TerminalSnapshot> {
+        self.shared
+            .terminal_snapshots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(recorded, _)| *recorded == run)
+            .map(|(_, snapshot)| *snapshot)
+            .collect()
+    }
+
     pub(crate) fn publish_terminal_with(
         &self,
         run_id: RunId,
         event: LifecycleEvent,
         snapshot: TerminalSnapshot,
     ) -> Option<crate::quiesce::dispatch::DispatchGuard> {
+        #[cfg(test)]
+        self.shared
+            .terminal_snapshots
+            .lock()
+            .unwrap()
+            .push((run_id, snapshot));
         // Registered BEFORE phase publication: runtime.wait may return inside relay.
         let dispatch = match self.execution_snapshot(run_id) {
             Ok(execution) => execution.take_terminal_dispatch(&self.shared.dispatch_tails),

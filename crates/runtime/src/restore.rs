@@ -497,6 +497,12 @@ impl RunRestoreDescriptor {
 pub(crate) enum SnapshotError {
     #[error("durable resume intent cannot be persisted: {0}")]
     ResumeIntent(String),
+    /// The snapshot, with its host input receipts, is committed and notified; only the
+    /// intent write that follows failed. Reads the same as [`Self::ResumeIntent`].
+    #[error("durable resume intent cannot be persisted: {cause}")]
+    IntentAfterCommit {
+        cause: crate::quiesce::AdmissionError,
+    },
     #[error("invalid replay snapshot: {0}")]
     Replay(String),
     #[error("unobserved shell effects require a durable checkpoint; resources retained")]
@@ -1194,7 +1200,7 @@ fn write_snapshot_gated(
     runtime
         .shared
         .quiesce
-        .update(
+        .update_typed(
             state.task.run_id,
             &state.task.publication.incarnation(),
             Some(store),
@@ -1215,7 +1221,7 @@ fn write_snapshot_gated(
                 intent.route_pins = descriptor.route_pins.clone();
             },
         )
-        .map_err(SnapshotError::ResumeIntent)?;
+        .map_err(|cause| SnapshotError::IntentAfterCommit { cause })?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if providers::provider::claude_agent_sdk::PLATFORM_ENABLED {
         providers::provider::claude_agent_sdk::acknowledge_first_response(

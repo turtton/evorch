@@ -23,6 +23,8 @@ mod idle_learning;
 mod initial_provider;
 #[cfg(test)]
 mod initial_quota_tests;
+#[cfg(test)]
+mod intent_after_commit_tests;
 mod mcp_setup;
 mod messages;
 mod observability;
