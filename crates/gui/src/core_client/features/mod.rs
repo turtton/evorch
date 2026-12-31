@@ -106,7 +106,7 @@ use std::collections::BTreeSet;
 use web_time::Instant;
 
 use super::cache::Cache;
-use super::card_snapshots::CardBoard;
+use super::card_snapshots::{CardBoard, Holder};
 use super::connection::html_artifact::{HtmlAction, HtmlReadError, HtmlReadKind, HtmlReadScope};
 use data::{DataAction, DataInbox, DataNotice, DataPayload, DataRequest, DataSource};
 use workbench_protocol::namespaces::artifacts::ArtifactRef;
@@ -666,6 +666,11 @@ pub trait Feature: Send {
     }
 
     /// The workspace feature itself, for what observes the sidebar it holds.
+    /// The pictures in view changed: make again those that found no place (Browser only).
+    fn release_deferred(&mut self) -> bool {
+        false
+    }
+
     fn as_workspace(&self) -> Option<&workspace::WorkspaceFeature> {
         None
     }
@@ -1218,13 +1223,31 @@ impl Features {
         board.purge(&grants);
     }
 
-    /// The set of pictures in view changed: those that found no place are made again.
-    pub fn release_deferred(&mut self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(browser) = self.features.iter_mut().find_map(|f| f.as_browser_mut()) {
-            return browser.release_deferred();
-        }
-        false
+    /// The pictures in view in the frame just drawn, the conversation's and the lane board's:
+    /// what a later picture does not push out. When the set changed, those that found no place
+    /// are made again, and true when there were any.
+    pub(super) fn confirm_pictures<'a>(
+        &mut self,
+        board: &CardBoard,
+        selected: impl IntoIterator<Item = &'a ArtifactRef>,
+        lanes: &[lanes::grants::LanePage],
+    ) -> bool {
+        let cards = selected
+            .into_iter()
+            .map(|artifact| (Holder::Selected, artifact.clone()))
+            .chain(
+                lanes
+                    .iter()
+                    .map(|page| (page.holder(), page.artifact.clone())),
+            );
+        board.protect(cards) && self.release_deferred()
+    }
+
+    /// Pictures that found no place are made again: true when there were any.
+    fn release_deferred(&mut self) -> bool {
+        self.features
+            .iter_mut()
+            .fold(false, |any, feature| feature.release_deferred() | any)
     }
 
     /// The image cards in view in the frame last drawn, for the end-to-end tests.

@@ -240,11 +240,6 @@ impl BrowserFeature {
         }
     }
 
-    /// Pictures that found no place are made again: what is in view changed.
-    pub(super) fn release_deferred(&mut self) -> bool {
-        self.snapshots.release_deferred()
-    }
-
     fn with_clock(clock: Clock) -> Self {
         Self {
             observation: observation::ObservationFeature::with_clock(clock.clone()),
@@ -898,6 +893,10 @@ impl Feature for BrowserFeature {
 
     fn html_scope(&self) -> Option<HtmlReadScope> {
         self.reading.map(|r| r.scope)
+    }
+
+    fn release_deferred(&mut self) -> bool {
+        self.snapshots.release_deferred()
     }
 
     fn html_snapshot_scope(&self) -> Option<HtmlReadScope> {

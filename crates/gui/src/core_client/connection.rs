@@ -3776,6 +3776,119 @@ pub(super) mod tests {
         }
     }
 
+    /// The reads the Browser pane waits for, as a test sets them, and what it was told.
+    #[derive(Clone, Default)]
+    struct Waiting {
+        open: Arc<Mutex<Option<html_artifact::HtmlReadScope>>>,
+        snapshot: Arc<Mutex<Option<html_artifact::HtmlReadScope>>>,
+        busy: Arc<Mutex<Vec<html_artifact::HtmlReadScope>>>,
+    }
+
+    impl super::super::features::Feature for Waiting {
+        fn id(&self) -> FeatureId {
+            FeatureId::Browser
+        }
+        fn title(&self) -> &'static str {
+            "probe"
+        }
+        fn html_scope(&self) -> Option<html_artifact::HtmlReadScope> {
+            *self.open.lock().unwrap()
+        }
+        fn html_snapshot_scope(&self) -> Option<html_artifact::HtmlReadScope> {
+            *self.snapshot.lock().unwrap()
+        }
+        fn html_read(
+            &mut self,
+            scope: html_artifact::HtmlReadScope,
+            result: Result<
+                (
+                    workbench_protocol::namespaces::artifacts::ArtifactRef,
+                    Vec<u8>,
+                ),
+                html_artifact::HtmlReadError,
+            >,
+        ) {
+            assert!(matches!(result, Err(html_artifact::HtmlReadError::Busy)));
+            self.busy.lock().unwrap().push(scope);
+        }
+    }
+
+    fn page_scope(tab: u64, kind: html_artifact::HtmlReadKind) -> html_artifact::HtmlReadScope {
+        html_artifact::HtmlReadScope {
+            connection: 1,
+            selection: 1,
+            tab,
+            kind,
+        }
+    }
+
+    fn some_page() -> workbench_protocol::namespaces::artifacts::ArtifactRef {
+        workbench_protocol::namespaces::artifacts::ArtifactRef {
+            project: ProjectId::new("p").unwrap(),
+            thread: ThreadId::new("t").unwrap(),
+            artifact_id: format!("artifact-{:032x}", 1),
+            digest: "a".repeat(64),
+        }
+    }
+
+    // Given: a card snapshot's read asked for by the pane
+    // When: its turn in the connection comes while it is no longer waited for, while it is, and
+    //       while another live read holds the reader
+    // Then: the first never registers, the second does, and the third is told it was busy at once
+    #[tokio::test]
+    async fn a_snapshot_is_registered_only_while_it_is_waited_for() {
+        use html_artifact::{HtmlArtifactReader, HtmlReadKind};
+        let waiting = Waiting::default();
+        let mut s = Shared::default();
+        s.features.install(Box::new(waiting.clone()));
+        let (client, _core) = connect().await;
+        let mut reader = HtmlArtifactReader::default();
+        let first = page_scope(1, HtmlReadKind::CardSnapshot);
+        start_html_snapshot(&mut s, &mut reader, &client, first, some_page());
+        assert_eq!(reader.held(), None);
+
+        *waiting.snapshot.lock().unwrap() = Some(first);
+        start_html_snapshot(&mut s, &mut reader, &client, first, some_page());
+        assert_eq!(reader.held(), Some(first));
+
+        // Another live read holds the reader: an Open.
+        let open = page_scope(2, HtmlReadKind::PaneOpen);
+        *waiting.open.lock().unwrap() = Some(open);
+        let _ = reader.start(&client, open, some_page());
+        let second = page_scope(3, HtmlReadKind::CardSnapshot);
+        *waiting.snapshot.lock().unwrap() = Some(second);
+        start_html_snapshot(&mut s, &mut reader, &client, second, some_page());
+        assert_eq!(*waiting.busy.lock().unwrap(), [second]);
+        assert_eq!(reader.held(), Some(open), "a live Open is kept");
+    }
+
+    // Given: the reader still holds a read nothing waits for, its Cancel lost to a full queue
+    // When: the next snapshot's turn comes, or the connection comes round without one
+    // Then: the read is reclaimed: the next snapshot starts without being told it was busy
+    #[tokio::test]
+    async fn a_read_nothing_waits_for_is_reclaimed_when_its_cancel_was_lost() {
+        use html_artifact::{HtmlArtifactReader, HtmlReadKind};
+        let waiting = Waiting::default();
+        let mut s = Shared::default();
+        s.features.install(Box::new(waiting.clone()));
+        let (client, _core) = connect().await;
+        let mut reader = HtmlArtifactReader::default();
+        for (tab, kind) in [(1, HtmlReadKind::CardSnapshot), (2, HtmlReadKind::PaneOpen)] {
+            // Given up: the pane waits for no read of this scope.
+            let abandoned = page_scope(tab, kind);
+            let _ = reader.start(&client, abandoned, some_page());
+            let next = page_scope(tab + 10, HtmlReadKind::CardSnapshot);
+            *waiting.snapshot.lock().unwrap() = Some(next);
+            start_html_snapshot(&mut s, &mut reader, &client, next, some_page());
+            assert_eq!(reader.held(), Some(next));
+
+            *waiting.snapshot.lock().unwrap() = None;
+            reclaim_html(&s, &mut reader);
+            assert_eq!(reader.held(), None);
+        }
+        assert!(waiting.busy.lock().unwrap().is_empty());
+    }
+
     // Given: the Browser pane waits for a new read, and the old read had already finished
     //        (its completion was dequeued) when the pane gave it up
     // When: the old completion is delivered, then the new one

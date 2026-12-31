@@ -2735,16 +2735,12 @@ impl CoreClientScreen {
             }
         }
         if !minimized {
-            let cards = images
-                .iter()
-                .chain(&shown)
-                .map(|artifact| (card_snapshots::Holder::Selected, artifact.clone()))
-                .chain(
-                    lane_pages
-                        .iter()
-                        .map(|page| (page.holder(), page.artifact.clone())),
-                );
-            if shared.cache.card_snapshots.protect(cards) && shared.features.release_deferred() {
+            let s = &mut *shared;
+            if s.features.confirm_pictures(
+                &s.cache.card_snapshots,
+                images.iter().chain(&shown),
+                &lane_pages,
+            ) {
                 ui.ctx().request_repaint();
             }
         }

@@ -674,6 +674,7 @@ mod inline_tests;
 #[cfg(target_os = "linux")]
 mod flow {
     use super::*;
+    use crate::core_client::features::lanes::grants::{LanePage, SharedGrants};
 
     pub(super) const PAGE: &str =
         "<!doctype html><html><body><h1>Report</h1><button>go</button></body></html>";
@@ -731,6 +732,9 @@ mod flow {
         fn html_scope(&self) -> Option<HtmlReadScope> {
             self.with(|f| f.html_scope())
         }
+        fn release_deferred(&mut self) -> bool {
+            self.with(|f| f.release_deferred())
+        }
         fn html_snapshot_scope(&self) -> Option<HtmlReadScope> {
             self.with(|f| f.html_snapshot_scope())
         }
@@ -753,6 +757,8 @@ mod flow {
         frames: Vec<FeatureFrame>,
         /// The cut on screen is being replaced: nothing is read by itself.
         reads_held: bool,
+        /// The lane board's pages of each pass, which is then composed as the dock composes it.
+        lane_pages: Option<Vec<LanePage>>,
     }
 
     /// What the renderer was asked to do for a tab, in order.
@@ -778,6 +784,7 @@ mod flow {
         serial: u64,
         /// Card snapshots: how the connection and the renderer answer them.
         snap: Snap,
+        grants: SharedGrants,
     }
 
     #[derive(Default)]
@@ -811,14 +818,17 @@ mod flow {
 
     impl Comp {
         fn new() -> Self {
-            let feature = Arc::new(std::sync::Mutex::new(BrowserFeature::default()));
+            let grants = SharedGrants::default();
+            let feature = Arc::new(std::sync::Mutex::new(BrowserFeature::with_grants(
+                grants.clone(),
+            )));
             feature
                 .lock()
                 .unwrap()
                 .attach_test_preview(LocalPreview::detached());
             let state = CompState {
                 features: Features {
-                    grants: Default::default(),
+                    grants: grants.clone(),
                     features: vec![Box::new(Forward(feature.clone()))],
                     data: DataInbox::default(),
                     selection: None,
@@ -829,12 +839,14 @@ mod flow {
                 cache: Cache::default(),
                 frames: Vec::new(),
                 reads_held: false,
+                lane_pages: None,
             };
+            let lane_turn = feature.clone();
             let harness = Harness::builder()
                 .allow_missing_glyphs()
                 .with_size(SIZE)
                 .build_ui_state(
-                    |ui, state: &mut CompState| {
+                    move |ui, state: &mut CompState| {
                         let view = FeatureView {
                             reads_held: state.reads_held,
                             connected: true,
@@ -842,7 +854,21 @@ mod flow {
                             cache: &state.cache,
                             selection: &state.selection,
                         };
-                        let frame = state.features.render(ui, view);
+                        let mut frame = state.features.render(ui, view);
+                        // The lane board's turn follows the pass, as `DockPass::finish` runs it
+                        // (this harness holds the feature behind `Forward`).
+                        if let Some(pages) = &state.lane_pages {
+                            let mut ctx = FeatureContext {
+                                feature: FeatureId::Browser,
+                                view,
+                                frame: &mut frame,
+                                data: &mut state.features.data,
+                            };
+                            lane_turn
+                                .lock()
+                                .unwrap()
+                                .drive_lane_snapshots(&mut ctx, pages);
+                        }
                         state.frames.push(frame);
                     },
                     state,
@@ -855,6 +881,7 @@ mod flow {
                 asked: Vec::new(),
                 serial: 0,
                 snap: Snap::default(),
+                grants,
             };
             let (wake, woken) = std::sync::mpsc::channel();
             let wake = std::sync::Mutex::new(wake);
@@ -1904,5 +1931,6 @@ mod flow {
         assert_eq!(comp.board().pictures(), 16);
     }
 
+    mod lane_tests;
     mod results_tests;
 }

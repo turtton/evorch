@@ -3885,6 +3885,7 @@ mod resync_visible;
 mod settings;
 
 mod find;
+mod lane_pages;
 mod lanes;
 mod sidebar_lanes;
 mod sidebar_learning;

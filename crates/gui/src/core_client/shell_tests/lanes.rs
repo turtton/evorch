@@ -20,7 +20,7 @@ fn lane_summary() -> serde_json::Value {
 }
 
 /// The lane's detail as `GetLane` answers it: its lead is stopped with two notices held.
-fn held_detail() -> serde_json::Value {
+pub(super) fn held_detail() -> serde_json::Value {
     json!({
         "summary": lane_summary(),
         "latest_report": {"seq": "3", "status": "working",
@@ -40,7 +40,7 @@ fn plan_progress() -> serde_json::Value {
 }
 
 /// Answers a lanes query; the lane is listed as `detail` summarizes it.
-fn answer_lanes(query: &Query, detail: &serde_json::Value) -> QueryReply {
+pub(super) fn answer_lanes(query: &Query, detail: &serde_json::Value) -> QueryReply {
     let summary = detail["summary"].clone();
     match query {
         Query::Lanes(LanesQuery::ListLanes(list)) => {
@@ -98,7 +98,10 @@ impl Screen {
 
     /// Answers the workspace and lanes queries, the lane's `GetLane` with `detail`, for a
     /// fixed number of frames; returns the lanes queries asked and the other actions.
-    fn settle_lanes_with(&mut self, detail: &serde_json::Value) -> (Vec<Query>, Vec<Action>) {
+    pub(super) fn settle_lanes_with(
+        &mut self,
+        detail: &serde_json::Value,
+    ) -> (Vec<Query>, Vec<Action>) {
         let (mut asked, mut others) = (Vec::new(), Vec::new());
         for (tag, query) in HELD_LANE_QUERIES.take() {
             let reply = FeatureReply::Query(Ok(answer_lanes(&query, detail)));
