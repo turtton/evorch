@@ -131,8 +131,8 @@ enum Act {
 impl LanesFeature {
     pub(super) fn draw_board(&mut self, ui: &mut Ui, ctx: &mut FeatureContext<'_>) {
         self.show_board(ui.ctx());
-        let expanded = self.expanded_lanes().to_vec();
-        self.hold_details(DetailHolder::Board, &expanded);
+        let drawn = self.expanded_and_shown();
+        self.hold_details(DetailHolder::Board, &drawn);
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
@@ -157,6 +157,20 @@ impl LanesFeature {
         for act in acts {
             self.apply_board(ctx, act);
         }
+    }
+
+    /// The expanded lanes whose rows the filter shows. A row the filter hides stays expanded
+    /// and holds no detail.
+    fn expanded_and_shown(&self) -> Vec<LaneId> {
+        self.expanded_lanes()
+            .iter()
+            .filter(|lane| {
+                self.lanes
+                    .iter()
+                    .any(|row| row.lane_id == **lane && shows(self.view.filter, row))
+            })
+            .cloned()
+            .collect()
     }
 
     fn apply_board(&mut self, ctx: &mut FeatureContext<'_>, act: Act) {
@@ -225,6 +239,8 @@ impl LanesFeature {
             Act::RetryLanes => {
                 self.list_failure = None;
                 self.list_stale = true;
+                // Nothing is counted, and no list is called empty, before the answer.
+                self.managed_pages = 0;
             }
             Act::RetryDetached => {
                 self.detached_failure = None;
@@ -240,6 +256,11 @@ impl LanesFeature {
             Act::MoreDetached => self.detached_more_requested = true,
         }
     }
+}
+
+/// Whether the board draws the row of `lane` under `filter`.
+fn shows(filter: Option<LaneReportStatus>, lane: &LaneSummary) -> bool {
+    filter.is_none_or(|status| lane.latest_report_status == Some(status))
 }
 
 struct Draw<'a> {
@@ -272,7 +293,7 @@ impl Draw<'_> {
         let filter = feature.view.filter;
         let mut shown = 0;
         for (row, entries) in &rows {
-            if filter.is_none_or(|status| row.lane.latest_report_status == Some(status)) {
+            if shows(filter, row.lane) {
                 shown += 1;
                 self.row(ui, &board, row, entries, wide);
             }

@@ -1649,7 +1649,7 @@ fn details_of(sent: &Sent) -> Vec<(u64, String)> {
         .collect()
 }
 
-fn pull_request_changed(thread: &str) -> UiEvent {
+pub(super) fn pull_request_changed(thread: &str) -> UiEvent {
     UiEvent::PullRequests(PullRequestsEvent::PullRequestChanged {
         thread: thread_id(thread),
         pull_request: PullRequestRef {
@@ -1769,4 +1769,61 @@ fn a_report_that_changes_during_a_board_read_is_read_again() {
     assert!(!held.stale);
     let seq = held.detail.unwrap().latest_report.as_ref().unwrap().seq.0;
     assert_eq!(seq, 2);
+}
+
+// Given: the detail of the longest expanded of 17 lanes being read
+// When: the 17th expansion closes that row and the answer arrives before the next pass
+// Then: expanding the lane again shows nothing of the answer and reads it anew
+#[test]
+fn a_late_detail_of_an_evicted_row_is_not_shown_again() {
+    let names: Vec<String> = (0..=MAX_EXPANDED).map(|n| format!("l{n:02}")).collect();
+    let rows: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 1)).collect();
+    let mut rig = loaded(&rows);
+    rig.expand("l00");
+    let first = rig.expanded(&["l00"]);
+    let [(tag, _)] = details_of(&first)[..] else {
+        panic!("{:?}", first.0);
+    };
+    for name in &names[1..] {
+        rig.expand(name);
+    }
+    assert!(!rig.feature.expanded_lanes().contains(&lane_id("l00")));
+    rig.reply(tag, detail_reply("l00", 1, 1));
+    let kept: Vec<&str> = names[1..].iter().map(String::as_str).collect();
+    rig.expanded(&kept);
+
+    let again = rig.expanded(&["l00"]);
+    assert!(
+        rig.feature
+            .detail(&lane_id("l00"))
+            .is_some_and(|held| held.detail.is_none())
+    );
+    assert_eq!(details_of(&again).len(), 1, "{:?}", again.0);
+}
+
+// Given: a lane both the board and Decisions hold open
+// When: the board releases it, as a filter that hides its row does, and the tick passes
+// Then: it is still read for Decisions, and what was read stays held
+#[test]
+fn a_lane_the_board_releases_is_still_read_for_decisions() {
+    let mut rig = loaded(&[("a", 1)]);
+    let pass = |rig: &mut Rig, board: &[&str]| {
+        let board: Vec<LaneId> = board.iter().map(|lane| lane_id(lane)).collect();
+        rig.feature.hold_details(DetailHolder::Board, &board);
+        rig.feature
+            .hold_details(DetailHolder::Decisions, &[lane_id("a")]);
+        rig.pass(true, true)
+    };
+    let first = pass(&mut rig, &["a"]);
+    let [(tag, _)] = details_of(&first)[..] else {
+        panic!("one detail: {:?}", first.0);
+    };
+    rig.reply(tag, detail_reply("a", 1, 1));
+    rig.answer(&first.without_details(), &[("a", 1)]);
+
+    rig.advance(BOARD_TICK);
+    let tick = pass(&mut rig, &[]);
+
+    assert_eq!(details_of(&tick).len(), 1, "{:?}", tick.0);
+    assert_eq!(rig.report("a"), Some((Some(1), false)));
 }

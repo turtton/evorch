@@ -1,8 +1,12 @@
 //! What the drawn board says and offers: its two widths, the badge of each lane, its counts
 //! and warnings, and the pictures opened in place.
+use super::board::pull_request_changed;
 use super::*;
 use crate::core_client::decisions::Target;
 use egui_kittest::Harness;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use web_time::Instant;
 use workbench_protocol::namespaces::artifacts::ArtifactRef;
 
 /// What the core answers the board with.
@@ -78,19 +82,48 @@ impl Core {
     }
 }
 
-/// Draws and answers from `core` until the screen asks for nothing more.
-fn serve(screen: &mut Harness<'_, Screen>, core: &Core) {
+/// Draws and answers from `core` until the screen asks for nothing more; returns the lanes
+/// whose detail it asked for.
+fn serve(screen: &mut Harness<'_, Screen>, core: &Core) -> Vec<String> {
+    let mut details = Vec::new();
     loop {
         let actions = requested(screen);
         if actions.is_empty() {
-            return;
+            return details;
         }
         for action in actions {
+            if let FeatureRequest::Query(Query::Lanes(LanesQuery::GetLane { lane_id })) =
+                &action.request
+            {
+                details.push(lane_id.as_str().to_owned());
+            }
             if let Some(reply) = core.reply(&action) {
                 screen.state_mut().feature.reply(action.tag, reply);
             }
         }
     }
+}
+
+/// [`serve`] once the frames that follow a press or a tick are drawn: a row declares what it
+/// holds as it is drawn, and the read leaves in the pass after that.
+fn settle(screen: &mut Harness<'_, Screen>, core: &Core) -> Vec<String> {
+    screen.run_steps(4);
+    serve(screen, core)
+}
+
+/// The board of `core` under a clock that moves only by the second value.
+fn clocked_board(core: &Core) -> (Harness<'static, Screen>, impl Fn(Duration)) {
+    let now = Arc::new(Mutex::new(Instant::now()));
+    let clock = now.clone();
+    let feature = LanesFeature {
+        clock: Clock::from_fn(move || *clock.lock().unwrap()),
+        ..LanesFeature::default()
+    };
+    let mut screen = screen(Box::new(feature), Some("lead"));
+    screen.state_mut().in_pane = true;
+    screen.set_size(egui::vec2(900.0, 900.0));
+    serve(&mut screen, core);
+    (screen, move |by| *now.lock().unwrap() += by)
 }
 
 fn board(core: &Core, width: f32) -> Harness<'static, Screen> {
@@ -407,4 +440,84 @@ fn a_picture_of_a_report_opens_in_place_and_a_page_of_another_thread_does_not() 
     screen.get_by_label("Close shot.png").click();
     screen.run_steps(4);
     assert!(screen.query_by_label("shot.png shown in place").is_none());
+}
+
+// Given: an expanded working lane whose detail is read again on every tick
+// When: a filter hides its row while the lane and its pull request change and ticks pass
+// Then: its detail is not asked for until the filter is cleared, and the row is still expanded
+#[test]
+fn an_expanded_row_a_filter_hides_reads_no_detail_until_it_is_shown_again() {
+    let core = core(vec![reported("a", "working"), reported("b", "blocked")]);
+    let (mut screen, advance) = clocked_board(&core);
+    screen
+        .get_by_role_and_label(Role::Button, "objective a")
+        .click();
+    assert_eq!(settle(&mut screen, &core), ["a"]);
+    advance(BOARD_TICK);
+    assert_eq!(settle(&mut screen, &core), ["a"]);
+
+    screen
+        .get_by_role_and_label(Role::Button, "Blocked 1")
+        .click();
+    assert_eq!(settle(&mut screen, &core), Vec::<String>::new());
+    assert!(screen.query_by_label("objective a").is_none());
+    for _ in 0..2 {
+        screen
+            .state_mut()
+            .feature
+            .event(&lane_changed(reported("a", "working")));
+        screen
+            .state_mut()
+            .feature
+            .event(&pull_request_changed("thread-a"));
+        advance(BOARD_TICK);
+        assert_eq!(settle(&mut screen, &core), Vec::<String>::new());
+    }
+
+    screen
+        .get_by_role_and_label(Role::Button, "Blocked 1")
+        .click();
+    assert_eq!(settle(&mut screen, &core), ["a"]);
+    screen.run_steps(4);
+    screen.get_by_label("Collapse lane");
+}
+
+// Given: a complete list, empty or with one lane, whose next read fails
+// When: Retry is pressed and the answer is still awaited
+// Then: nothing is counted and the lead is not said to manage no lanes
+#[test]
+fn a_retried_list_is_neither_counted_nor_called_empty_before_its_answer() {
+    for rows in [Vec::new(), vec![reported("a", "working")]] {
+        let empty = rows.is_empty();
+        let core = core(rows);
+        let (mut screen, advance) = clocked_board(&core);
+        advance(BOARD_TICK);
+        for action in requested(&mut screen) {
+            let failed = matches!(&action.request, FeatureRequest::Query(q) if is_list(q));
+            let reply = if failed {
+                Some(FeatureReply::Query(Err(FeatureError::new(
+                    "the core went away",
+                ))))
+            } else {
+                core.reply(&action)
+            };
+            if let Some(reply) = reply {
+                screen.state_mut().feature.reply(action.tag, reply);
+            }
+        }
+        screen.run_steps(2);
+        screen.get_by_label("Retry loading lanes").click();
+        let again = requested(&mut screen);
+        tag_of(&again, is_list);
+
+        assert!(
+            screen
+                .query_by_label("This thread manages no lanes.")
+                .is_none()
+        );
+        if !empty {
+            screen.get_by_role_and_label(Role::Button, "Working");
+            assert!(screen.query_by_label("Working 1").is_none());
+        }
+    }
 }
