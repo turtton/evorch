@@ -404,6 +404,15 @@ pub(crate) fn lane_settlement(
 /// lead is shown it (after the report's own opening words) it is within 256 bytes.
 pub(crate) const LANE_UNSETTLED: &str = "this run was served by the Claude Agent SDK backend and has finished without a turn proven complete, so a lead input cannot continue it; the user must press Continue or send a message on the root (nothing was sent now)";
 
+/// Why a lead input does not continue a finished lane root while a close stands for its lane.
+/// At most 219 bytes, so that the lead is shown all of it.
+pub(crate) const LANE_CLOSED: &str = "this run's lane is closed, so a lead input does not continue the finished root; the user must press Continue or send a message on the root (nothing was sent now)";
+
+/// Why a lane input does not continue a finished lane root when its lane is detached, or when
+/// an input it would deliver, or the lane's oldest queued instruction, is not proven to come
+/// from the lane's current lead and management. At most 219 bytes.
+pub(crate) const LANE_STALE: &str = "a lane input for this run is not proven to come from its lane's current lead and management, or the lane is detached; the user must press Continue or send a message on the root (nothing was sent now)";
+
 /// Whether a proof of completion (`completed`, messages without System) still names, in
 /// `messages`, the end of a turn: the history has that many messages, and the last of them is an
 /// assistant message that calls no tool.

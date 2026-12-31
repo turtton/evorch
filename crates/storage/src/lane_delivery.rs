@@ -260,6 +260,17 @@ pub enum LaneQuestionAction {
     },
 }
 
+/// A lead's hand-over of a question to the user, read from the route's recorded operation
+/// (not from the route's revisions, which a later management change may rewrite).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneQuestionForwarding {
+    pub lead_thread_id: String,
+    /// The management revision the lead handed it over under.
+    pub management_revision: u64,
+    /// The routing revision before the hand-over.
+    pub routing_revision_before: u64,
+}
+
 /// Read-only observations for a host that shows delivery state. Writes, claims and
 /// resumes stay with the runtime; these never change a lane's place or its guard.
 impl crate::Database {

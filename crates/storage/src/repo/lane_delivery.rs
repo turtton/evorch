@@ -419,6 +419,33 @@ pub(crate) fn routing(
     let payload: Option<String> = conn.prepare_cached("SELECT r.payload FROM lane_question_routes r WHERE question_id=?1 AND requester_run_id NOT IN (SELECT run_id FROM run_tombstones) AND requester_root_run_id NOT IN (SELECT run_id FROM run_tombstones) AND requester_thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND (responder_thread_id IS NULL OR responder_thread_id NOT IN (SELECT thread_id FROM thread_tombstones) OR EXISTS(SELECT 1 FROM user_questions q WHERE q.id=r.question_id AND q.answered=1)) AND EXISTS(SELECT 1 FROM lanes l WHERE l.lane_id=r.lane_id AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones))")?.query_row([question_id], |r| r.get(0)).optional()?;
     payload.as_deref().map(parse).transpose()
 }
+/// The hand-over of a question to the user, as the route's last operation records it. `None`
+/// when there is no route or operation, the operation is not `RouteToUser`, or it does not
+/// decode: none of those proves a hand-over.
+pub(crate) fn forwarding(
+    conn: &Connection,
+    question_id: &str,
+) -> Result<Option<LaneQuestionForwarding>, StorageError> {
+    let operation: Option<String> = conn
+        .prepare_cached("SELECT operation_json FROM lane_question_routes WHERE question_id=?1")?
+        .query_row([question_id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    Ok(operation
+        .as_deref()
+        .and_then(|operation| parse::<(String, u64, u64, LaneQuestionAction)>(operation).ok())
+        .and_then(
+            |(lead_thread_id, management_revision, routing_revision_before, action)| {
+                matches!(action, LaneQuestionAction::RouteToUser { .. }).then_some(
+                    LaneQuestionForwarding {
+                        lead_thread_id,
+                        management_revision,
+                        routing_revision_before,
+                    },
+                )
+            },
+        ))
+}
 fn project(question: &mut UserQuestion, route: &QuestionRouting) {
     question.responder = Some(route.responder.clone());
     question.routing_revision = route.routing_revision;

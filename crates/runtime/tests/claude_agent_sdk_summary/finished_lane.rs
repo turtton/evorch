@@ -10,7 +10,8 @@ use super::*;
 use crate::support::single_question::SingleQuestion as _;
 use claude_agent_sdk_support::continuity::assert_next_turn_reuses_with;
 use claude_agent_sdk_support::finished_continuation::{
-    NOT_FROM_USER_NOTICE, Start, assert_continued_with, host_tools_in, requests_with,
+    NOT_FROM_USER_NOTICE, Start, assert_continued_boundary, assert_continued_with,
+    assert_next_turn, host_tools_in, requests_with,
 };
 use claude_agent_sdk_support::no_boundary::allowance_used;
 use runtime::lane_delivery::{
@@ -30,6 +31,7 @@ use storage::lane_delivery::{
     LaneDeliveryNack, LaneDestinationAction, LaneGroupAction, LaneGroupMutation, LaneRecoveryState,
     QuestionRequester,
 };
+use storage::lane_management::{LaneManagementAction, LaneManagementRequest, ManagedLanePolicy};
 use tokio::sync::Notify;
 
 /// What tells the lead's requests from the lane root's: each one's first input carries its own.
@@ -42,6 +44,10 @@ const STEP_NS: i64 = 60_000_000_000;
 const STOP_UNCONFIRMED: &str = "Lane root not continued: its old Claude Agent SDK processes are not confirmed stopped, so nothing was sent; your input stays in its conversation. Once they are gone, press Continue on the lane's root (empty composer), or send the input again.";
 const NOT_RECEIVED: &str = "Lane root not continued: the input it was woken for was not received, so nothing was sent. An input still pending is delivered again; otherwise send it again.";
 const AWAITS_INPUT: &str = "lane_wake_awaits_explicit_input";
+/// The reason a lead input gets while a close stands for the lane.
+const LANE_CLOSED: &str = "this run's lane is closed, so a lead input does not continue the finished root; the user must press Continue or send a message on the root (nothing was sent now)";
+/// The reason a lane input that is not proven current gets, also for a detached lane.
+const LANE_STALE: &str = "a lane input for this run is not proven to come from its lane's current lead and management, or the lane is detached; the user must press Continue or send a message on the root (nothing was sent now)";
 
 #[derive(Default)]
 struct Host {
@@ -706,8 +712,11 @@ async fn a_brief_revision_alone_wakes_a_finished_lane_root() {
     assert_eq!(lane.receipts(&id), 1);
 }
 
-async fn answered_question_continues(by_user: bool) {
+async fn answered_question_continues(by_user: bool, after_policy_change: bool) {
     let lane = finished_lane().await;
+    if after_policy_change {
+        lane.change_policy();
+    }
     let question = lane.ask(event_bus::lane::LaneDeliveryBinding::Bound);
     if by_user {
         lane.decide(&question, LaneGroupAction::RouteToUser { note: None });
@@ -747,7 +756,7 @@ async fn answered_question_continues(by_user: bool) {
 // Then: the root is continued and the answer is in the first request exactly once
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lead_answer_continues_a_finished_lane_root() {
-    answered_question_continues(false).await;
+    answered_question_continues(false, false).await;
 }
 
 // Given: a finished lane root with a question of its own that the lead handed to the user
@@ -755,7 +764,40 @@ async fn a_lead_answer_continues_a_finished_lane_root() {
 // Then: the root is continued and the answer is in the first request exactly once
 #[tokio::test(flavor = "multi_thread")]
 async fn a_user_answer_via_the_lead_continues_a_finished_lane_root() {
-    answered_question_continues(true).await;
+    answered_question_continues(true, false).await;
+}
+
+// Given: a finished lane root whose lane's policy a person then changed
+// When: its lead sends a supplement
+// Then: an input of the current management continues the root under the full cache gate
+#[tokio::test(flavor = "multi_thread")]
+async fn a_supplement_after_a_policy_change_continues_a_finished_lane_root() {
+    let lane = finished_lane().await;
+    lane.change_policy();
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+
+    lane.deliver(1).await;
+
+    let texts = lane.assert_continued(&start, false).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(lane.receipts(&id), 1);
+}
+
+// Given: the same change, and then a question of the root
+// When: its lead answers it
+// Then: the same
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_answer_after_a_policy_change_continues_a_finished_lane_root() {
+    answered_question_continues(false, true).await;
+}
+
+// Given: the same change, and then a question the lead hands to the user
+// When: the user answers it
+// Then: the same
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_answer_handed_over_after_a_policy_change_continues_a_finished_lane_root() {
+    answered_question_continues(true, true).await;
 }
 
 // Given: a finished lane root whose old SDK processes cannot be confirmed stopped
@@ -1289,12 +1331,10 @@ async fn a_destination_epoch_change_before_the_receipt_delivers_on_the_next_clai
     assert_eq!(lane.receipts(&id), 1);
 }
 
-// Given: a woken lane root paused before the receipt
-// When: a person closes the lane
-// Then: the delivery goes on: the input arrives once, and an instruction leaves the close
-//       standing
-#[tokio::test(flavor = "multi_thread")]
-async fn a_close_before_the_receipt_does_not_stop_the_delivery() {
+/// A woken lane root is paused before the receipt and `change` is made: the receipt receives
+/// nothing and keeps the reservation, the next wake is refused with `reason`, and the user's
+/// Continue then continues the root, to which the input is delivered once.
+async fn judged_again_at_the_receipt(change: impl FnOnce(&Lane), reason: &str) -> Lane {
     let lane = finished_lane().await;
     let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
     let start = lane.start();
@@ -1303,49 +1343,282 @@ async fn a_close_before_the_receipt_does_not_stop_the_delivery() {
     lane.gate
         .reached(FinishedLaneBoundary::FinishedLaneRestored)
         .await;
-    let listed = || {
-        lane.store()
-            .lane_list(storage::lanes::LaneListRequest {
-                lead_thread_id: LEAD_THREAD.into(),
-                policy: None,
-                cursor: None,
-                limit: 10,
-                include_closed: true,
-            })
-            .unwrap()
-            .items
-            .remove(0)
-    };
-    lane.rig
-        .runtime
-        .close_lane_from_host(
-            runtime::lane_management::LaneHumanContext,
-            runtime::lane_close::HumanLaneCloseRequest {
-                lane_id: lane.lane_id.clone(),
-                ready_seq: None,
-                expected_management_revision: listed().management_revision,
-                expected_request_revision: listed().request_revision,
-                discard: true,
-                note: "done with it".into(),
-                surface: "test".into(),
-                client_id: None,
+    change(&lane);
+    let mut events = lane.rig.bus.subscribe();
+    lane.gate
+        .release(FinishedLaneBoundary::FinishedLaneRestored);
+    error_reason(&mut events, lane.root).await;
+    assert_eq!(
+        drive.await.unwrap(),
+        LaneDeliveryOutcome::Nacked(LaneDeliveryNack::BindingConflict)
+    );
+    sdk::wait_retired().await;
+    lane.assert_report(NOT_RECEIVED);
+    lane.assert_nothing_continued(&start, &id);
+    let reserved = lane.pending();
+    assert_eq!(reserved.input.prompt_id, format!("lane-notification:{id}"));
+    assert_eq!(reserved.input.text_digest, "");
+
+    lane.advance();
+    lane.drive_refused(&start, &id).await;
+    lane.assert_refusal_report(reason);
+    assert_eq!(lane.pending(), reserved);
+
+    let mut events = lane.rig.bus.subscribe();
+    press_continue_on(&lane.rig.runtime, lane.root);
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    assert_eq!(lane.receipts(&id), 0);
+    let texts = lane.continued_then_delivered(&start, false, 1).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 0, "{texts:?}");
+    assert_eq!(lane.latest_wire().matches("SUPPLEMENT-ONE").count(), 1);
+    assert_eq!(lane.receipts(&id), 1);
+    lane
+}
+
+// Given: a woken lane root paused before the receipt
+// When: a person closes the lane
+// Then: the receipt judges the input again and receives nothing; the close stands to the end
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_before_the_receipt_is_judged_again_and_receives_nothing() {
+    let lane = judged_again_at_the_receipt(Lane::close_by_person, LANE_CLOSED).await;
+    assert!(
+        lane.listed().closed,
+        "an instruction does not reopen the lane"
+    );
+}
+
+// Given: a woken lane root paused before the receipt
+// When: a person changes the lane's policy
+// Then: the same, with the input judged stale
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_change_before_the_receipt_is_judged_again_and_receives_nothing() {
+    judged_again_at_the_receipt(Lane::change_policy, LANE_STALE).await;
+}
+
+// Given: a finished lane root, an instruction of its lead, a policy change and a second
+//        instruction of the same lead
+// When: the delivery is driven, and the user then presses Continue
+// Then: the wake is refused as stale with both left unreceived; after Continue the two arrive one
+//       per delivery, the earlier first, under the full cache gate
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_queued_instruction_refuses_the_wake_until_continue_delivers_in_order() {
+    let lane = finished_lane().await;
+    let first = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    lane.change_policy();
+    let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
+    let start = lane.start();
+
+    lane.drive_refused(&start, &second).await;
+    lane.assert_refusal_report(LANE_STALE);
+    let mut unreceived = lane.pending_ids();
+    unreceived.sort();
+    let mut both = [first.clone(), second.clone()];
+    both.sort();
+    assert_eq!(unreceived, both);
+
+    let mut events = lane.rig.bus.subscribe();
+    press_continue_on(&lane.rig.runtime, lane.root);
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    lane.continued_then_delivered(&start, false, 1).await;
+    assert_eq!(lane.latest_wire().matches("SUPPLEMENT-ONE").count(), 1);
+    assert_eq!(lane.latest_wire().matches("SUPPLEMENT-TWO").count(), 0);
+    assert_eq!((lane.receipts(&first), lane.receipts(&second)), (1, 0));
+
+    lane.advance();
+    lane.deliver(1).await;
+    let wire = lane.latest_wire();
+    assert_eq!(wire.matches("SUPPLEMENT-ONE").count(), 1, "{wire}");
+    assert_eq!(wire.matches("SUPPLEMENT-TWO").count(), 1, "{wire}");
+    assert!(
+        wire.find("SUPPLEMENT-ONE") < wire.find("SUPPLEMENT-TWO"),
+        "{wire}"
+    );
+    assert_eq!((lane.receipts(&first), lane.receipts(&second)), (1, 1));
+}
+
+// Given: a finished lane root whose lane a person closed, and then an instruction of its lead
+// When: the delivery is driven, and the user then presses Continue
+// Then: the wake is refused as closed; after Continue the instruction arrives once and the close
+//       still stands
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_lane_root_is_not_woken_by_its_lead_until_continue() {
+    let lane = finished_lane().await;
+    lane.close_by_person();
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+
+    lane.drive_refused(&start, &id).await;
+    lane.assert_refusal_report(LANE_CLOSED);
+
+    let mut events = lane.rig.bus.subscribe();
+    press_continue_on(&lane.rig.runtime, lane.root);
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    lane.continued_then_delivered(&start, false, 1).await;
+    assert_eq!(lane.latest_wire().matches("SUPPLEMENT-ONE").count(), 1);
+    assert_eq!(lane.receipts(&id), 1);
+    assert!(
+        lane.listed().closed,
+        "an instruction does not reopen the lane"
+    );
+}
+
+// Given: a finished lane root with an instruction of its lead, and a person then detaches the lane
+// When: the delivery is driven, and the user then presses Continue
+// Then: the wake is refused and counted with no report, as there is no lead; after Continue the
+//       instruction arrives once
+#[tokio::test(flavor = "multi_thread")]
+async fn a_detached_lane_root_is_not_woken_by_an_earlier_instruction_until_continue() {
+    let lane = finished_lane().await;
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    lane.detach_by_person();
+    let start = lane.start();
+    let report_seq = lane.latest_report().map(|report| report.report_seq);
+
+    lane.drive_refused(&start, &id).await;
+    assert_eq!(
+        lane.latest_report().map(|report| report.report_seq),
+        report_seq
+    );
+    let episode = lane
+        .store()
+        .active_lane_recovery(lane.thread.clone())
+        .unwrap()
+        .expect("the claim's episode");
+    assert_eq!(episode.attempts, 1);
+    assert_eq!(episode.failure_report_ref, None);
+
+    let mut events = lane.rig.bus.subscribe();
+    press_continue_on(&lane.rig.runtime, lane.root);
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    lane.continued_then_delivered(&start, false, 1).await;
+    assert_eq!(lane.latest_wire().matches("SUPPLEMENT-ONE").count(), 1);
+    assert_eq!(lane.receipts(&id), 1);
+}
+
+/// Drives a delivery to a lane root that waits for an explicit input, which is refused as stale:
+/// unlike a delivery with no lead input it counts, and the mark stays as it was.
+async fn counted_as_stale(lane: &Lane, start: &Start, id: &str, refused: &sdk::PendingView) {
+    lane.advance();
+    let mut events = lane.rig.bus.subscribe();
+    lane.drive_refused(start, id).await;
+    let (seen, lag) = events.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Diagnostic(diagnostic) if diagnostic.code == AWAITS_INPUT
+        )),
+        "{seen:?}"
+    );
+    let episode = lane
+        .store()
+        .active_lane_recovery(lane.thread.clone())
+        .unwrap()
+        .expect("the claim's episode");
+    assert_eq!(episode.attempts, 1);
+    assert!(episode.failure_report_ref.is_some());
+    lane.assert_refusal_report(LANE_STALE);
+    assert_eq!(&lane.pending(), refused);
+}
+
+// Given: a lane root that waits for an explicit input, and a further instruction of its lead that
+//        a policy change then made stale
+// When: the delivery is driven
+// Then: it is refused as stale and counted
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_instruction_counts_against_a_waiting_lane_root() {
+    let (lane, start, _, refused) = refused_then_confirmable().await;
+    let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
+    lane.change_policy();
+
+    counted_as_stale(&lane, &start, &second, &refused).await;
+}
+
+// Given: a lane root that waits for an explicit input, and an answer of its lead whose question
+//        no longer decodes
+// When: the delivery is driven
+// Then: it is not proven to be anything else, so it is refused as stale and counted
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_answer_counts_against_a_waiting_lane_root() {
+    let (lane, start, _, refused) = refused_then_confirmable().await;
+    let question = lane.ask(event_bus::lane::LaneDeliveryBinding::Bound);
+    lane.decide(
+        &question,
+        LaneGroupAction::Answer {
+            answers: vec![(question.id.clone(), "ANSWER-TEXT scope A".into())],
+            origin: event_bus::AnswerOrigin::LaneLead {
+                run_id: lane.lead.to_string(),
+                thread_id: LEAD_THREAD.into(),
             },
+        },
+    );
+    let [answer] = <[String; 1]>::try_from(lane.pending_ids()).expect("the answer notice");
+    // A question stored before groups existed does not decode.
+    let changed = rusqlite::Connection::open(lane.rig.dir.path().join("sdk-e2e.db"))
+        .unwrap()
+        .execute(
+            "UPDATE user_questions SET payload=json_remove(payload,'$.group_id') WHERE id=?1",
+            [&question.id],
         )
         .unwrap();
+    assert_eq!(changed, 1);
+    assert!(matches!(
+        lane.rig.runtime.user_question(&question.id),
+        Ok(None)
+    ));
+
+    counted_as_stale(&lane, &start, &answer, &refused).await;
+}
+
+// Given: a lane root that waits after a refusal, a resend whose claim A expires before the loop
+//        receives, then a policy change, and the notice claimed again (claim B) while the same
+//        loop is still paused
+// When: the loop goes on, and the user then presses Continue
+// Then: B is judged by its own notices and receives nothing; the refused mark stands; Continue
+//       takes the first input up and the second is delivered once to the continued root
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_registered_after_a_policy_change_is_judged_by_its_own_notices() {
+    // The stop record stays away: the Continue below confirms the refusal the user was shown,
+    // which a record that changed since then would void.
+    let lane = finished_lane().await;
+    lane.take_launch_record();
+    let first = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    lane.deliver_refused().await;
+    let refused = lane.pending();
+    let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
+    lane.advance();
+    expire_claim_at_restored(&lane).await;
+    lane.change_policy();
+
+    lane.advance();
+    // One poll registers B with the live root: it runs up to the wait for the loop's receipt.
+    let mut claim_b = Box::pin(lane.rig.runtime.drive_lane_deliveries(&lane.thread));
+    assert!(futures_util::poll!(claim_b.as_mut()).is_pending());
     let mut events = lane.rig.bus.subscribe();
     lane.gate
         .release(FinishedLaneBoundary::FinishedLaneRestored);
     assert_eq!(
-        drive.await.unwrap(),
-        LaneDeliveryOutcome::Delivered { notifications: 1 }
+        claim_b.await.unwrap(),
+        LaneDeliveryOutcome::Nacked(LaneDeliveryNack::BindingConflict)
+    );
+    error_reason(&mut events, lane.root).await;
+    sdk::wait_retired().await;
+    lane.assert_report(NOT_RECEIVED);
+    lane.assert_nothing_continued(&start, &second);
+    assert_eq!(lane.pending(), refused);
+
+    let mut events = lane.rig.bus.subscribe();
+    assert_eq!(
+        press_continue_on(&lane.rig.runtime, lane.root),
+        refused.refusal
     );
     until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
-    // Before the follow-up turn below: a message of the user does reopen the lane.
-    assert!(listed().closed, "an instruction does not reopen the lane");
-
-    let texts = lane.assert_continued(&start, false).await;
+    let texts = lane.continued_then_delivered(&start, false, 1).await;
     assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
-    assert_eq!(lane.receipts(&id), 1);
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 0, "{texts:?}");
+    assert_eq!(lane.latest_wire().matches("SUPPLEMENT-TWO").count(), 1);
+    assert_eq!((lane.receipts(&first), lane.receipts(&second)), (1, 1));
 }
 
 impl Lane {
@@ -1361,6 +1634,121 @@ impl Lane {
             .unwrap()
             .items
             .remove(0)
+    }
+
+    /// A person changes the lane's policy, which raises its management revision.
+    fn change_policy(&self) {
+        let revision = self.record().management_revision;
+        self.rig
+            .runtime
+            .set_lane_policy(
+                runtime::lane_management::LaneManagementContext::User(
+                    runtime::lane_management::LaneHumanContext,
+                ),
+                LaneManagementRequest {
+                    operation_id: format!("policy-{revision}"),
+                    lane_id: self.lane_id.clone(),
+                    expected_management_revision: revision,
+                    action: LaneManagementAction::SetPolicy {
+                        policy: ManagedLanePolicy::Summary,
+                    },
+                },
+            )
+            .unwrap();
+    }
+
+    fn close_by_person(&self) {
+        let listed = self.listed();
+        self.rig
+            .runtime
+            .close_lane_from_host(
+                runtime::lane_management::LaneHumanContext,
+                runtime::lane_close::HumanLaneCloseRequest {
+                    lane_id: self.lane_id.clone(),
+                    ready_seq: None,
+                    expected_management_revision: listed.management_revision,
+                    expected_request_revision: listed.request_revision,
+                    discard: true,
+                    note: "done with it".into(),
+                    surface: "test".into(),
+                    client_id: None,
+                },
+            )
+            .unwrap();
+        assert!(self.listed().closed);
+    }
+
+    fn detach_by_person(&self) {
+        self.rig
+            .runtime
+            .detach_lane(
+                runtime::lane_management::LaneManagementContext::User(
+                    runtime::lane_management::LaneHumanContext,
+                ),
+                LaneManagementRequest {
+                    operation_id: "detach".into(),
+                    lane_id: self.lane_id.clone(),
+                    expected_management_revision: self.record().management_revision,
+                    action: LaneManagementAction::Detach,
+                },
+            )
+            .unwrap();
+        assert_eq!(self.record().lead_thread_id, None);
+    }
+
+    /// Nothing was received, sent, summarized or charged since `start`.
+    fn assert_nothing_continued(&self, start: &Start, id: &str) {
+        assert_eq!(self.receipts(id), 0);
+        assert_eq!(self.lane_requests(), start.before);
+        assert_eq!(
+            stored_checkpoints(&self.rig, self.root).len(),
+            start.checkpoints
+        );
+        assert!(!allowance_used(&self.rig, self.root));
+    }
+
+    /// Drives a delivery whose wake is refused before anything is reserved or received: the
+    /// mark of the run, or its absence, stays too.
+    async fn drive_refused(&self, start: &Start, id: &str) {
+        let mark = sdk::pending_of(&self.root.to_string()).unwrap();
+        assert_eq!(
+            self.drive().await,
+            LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed)
+        );
+        self.assert_nothing_continued(start, id);
+        assert_eq!(sdk::pending_of(&self.root.to_string()).unwrap(), mark);
+    }
+
+    /// The lead's Failed report quotes `reason` whole within its preview and asks no person.
+    fn assert_refusal_report(&self, reason: &str) {
+        let report = self.latest_report().expect("a report");
+        assert_eq!(report.status, event_bus::LaneStatus::Failed);
+        assert!(!report.needs_human, "{report:?}");
+        let shown = report.summary.find(reason).expect("the whole reason");
+        assert!(shown + reason.len() <= 256, "{}", report.summary);
+    }
+
+    /// [`Self::assert_continued`] where the turn after the boundary is the next lane delivery,
+    /// so that no message of the user comes between.
+    async fn continued_then_delivered(
+        &self,
+        start: &Start,
+        unknown: bool,
+        notifications: usize,
+    ) -> Vec<String> {
+        let (texts, listed, instructions) = assert_continued_boundary(
+            LANE_TOKEN,
+            &self.rig,
+            &self.rig.runtime,
+            self.root,
+            start,
+            unknown,
+        );
+        self.advance();
+        self.deliver(notifications).await;
+        assert_next_turn(LANE_TOKEN, &self.rig, start, &listed, &instructions);
+        self.assert_lead_not_asked();
+        texts
     }
 
     /// The lead's notices that a person stepped into the lane.

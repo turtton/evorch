@@ -4,6 +4,7 @@
 //! host summary that starts a new session (ADR 0048, host summary boundary of a finished run).
 
 use super::*;
+use crate::lane_delivery::LaneWakeTarget;
 use crate::restore::{RestoredState, RunRestoreDescriptor};
 use crate::{AgentInvocationContext, CorruptContextError, RunRestoreFailure};
 
@@ -448,6 +449,20 @@ impl AgentRuntime {
             basis,
             unanswered_first,
         };
+        // Only a lane wake that could continue the run is judged by its lane inputs.
+        let lane_wake = if continued
+            && matches!(entry, FinishedEntry::Wake)
+            && !unanswered_first
+            && deferred.is_none()
+            // A started continuation is redone by the user's Continue alone.
+            && !matches!(
+                providers::provider::claude_agent_sdk::staged_of(&record.run_id),
+                Ok(Some(_))
+            ) {
+            self.lane_wake_target_input(&record.run_id)
+        } else {
+            LaneWakeTarget::NoCandidate
+        };
         match (continued, entry) {
             (true, FinishedEntry::Input) => Ok(finished(Basis::Input)),
             (true, FinishedEntry::Resume { refusal, confirms }) => {
@@ -473,19 +488,14 @@ impl AgentRuntime {
                     None => Err(failed(crate::sdk_finished::UNCONFIRMED_CONTINUE.into())),
                 }
             }
-            (true, FinishedEntry::Wake)
-                if !unanswered_first
-                    && deferred.is_none()
-                    // A started continuation is redone by the user's Continue alone.
-                    && !matches!(
-                        providers::provider::claude_agent_sdk::staged_of(&record.run_id),
-                        Ok(Some(_))
-                    )
-                    && self.lane_wake_target_input(&record.run_id).is_some() =>
-            {
+            (true, FinishedEntry::Wake) if matches!(lane_wake, LaneWakeTarget::Eligible(_)) => {
                 Ok(finished(Basis::Lane))
             }
             _ => {
+                if let LaneWakeTarget::Ineligible(reason) = lane_wake {
+                    crate::lane_delivery::note_lane_wake_refusal(&record.run_id, reason);
+                    return Err(failed(reason.into()));
+                }
                 if let Some(deferred) = deferred {
                     return Err(deferred);
                 }

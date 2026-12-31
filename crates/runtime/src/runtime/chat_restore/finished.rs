@@ -3,6 +3,7 @@
 //! durably, before the host writes anything for the input.
 
 use super::*;
+use crate::lane_delivery::LaneWakeTarget;
 use crate::sdk_entry::{SPENT_LANE, UnattendedEntry};
 use crate::sdk_finished::{
     self as finished, Basis, ContinueInput, FinishedPlan, LaneAccept, RedoPlan,
@@ -248,9 +249,17 @@ impl AgentRuntime {
                 // until the lane input is received. Without one, the empty digest marks a
                 // reservation that no Continue accepts.
                 if pending.is_none() {
-                    let target = self
-                        .lane_wake_target_input(run)
-                        .ok_or_else(|| refuse(finished::inconsistent("no lane input to accept")))?;
+                    // The claim is judged again here: it may have changed since the wake did.
+                    let target = match self.lane_wake_target_input(run) {
+                        LaneWakeTarget::Eligible(target) => target,
+                        LaneWakeTarget::Ineligible(reason) => {
+                            crate::lane_delivery::note_lane_wake_refusal(run, reason);
+                            return Err(refuse(reason.into()));
+                        }
+                        LaneWakeTarget::NoCandidate => {
+                            return Err(refuse(finished::inconsistent("no lane input to accept")));
+                        }
+                    };
                     let reserved = AcceptedInput {
                         prompt_id: format!("lane-notification:{target}"),
                         position: crate::restore::conversation_len(&restored.messages),
