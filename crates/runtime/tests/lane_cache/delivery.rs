@@ -14,6 +14,7 @@ mod legacy_notice;
 mod nudge;
 mod recovery;
 mod wake;
+mod withdrawn;
 struct Host {
     thread: String,
     target: LaneDeliveryTarget,

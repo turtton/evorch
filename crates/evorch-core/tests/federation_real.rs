@@ -1233,6 +1233,205 @@ async fn a_lane_whose_open_committed_before_its_start_is_started_once_by_the_sta
     assert_eq!(w.cluster.applied_ops(&open.op_id), 1);
 }
 
+/// The body of the one Closed notice in the lead's conversation, exactly as presented.
+fn presented_closed_body(conversation: &str) -> String {
+    let messages: Vec<serde_json::Value> = serde_json::from_str(conversation).unwrap();
+    let bodies: Vec<&str> = messages
+        .iter()
+        .flat_map(|m| m["content"].as_array().into_iter().flatten())
+        .filter_map(|block| block["text"].as_str())
+        .filter(|text| text.starts_with("[harness-notice kind=federation_closed "))
+        .map(|text| text.splitn(3, '\n').nth(2).unwrap())
+        .collect();
+    assert_eq!(bodies.len(), 1, "{conversation}");
+    bodies[0].to_owned()
+}
+
+const SUPPLEMENT: &str = "SUPPLEMENT-ON-CLUSTER keep going";
+
+/// A cluster lane whose worker reported Ready and is still in the request after it, so the lead's
+/// instruction, which the cluster accepted, has not reached the lane.
+struct Undelivered {
+    w: World,
+    worker: ResponseGate,
+    /// What `lane_send` was called with, to call it again.
+    send: serde_json::Value,
+}
+
+impl Undelivered {
+    async fn open(refs: serde_json::Value) -> Self {
+        let mut w = World::open().await;
+        let artifact = serde_json::json!({"kind": "sha256", "value": "d".repeat(64)});
+        let (worker, arrivals) = w.provider.script_calls(&[(
+            "report-1",
+            "lane_report",
+            serde_json::json!({"status": "ready", "summary": "done", "artifact_revision": artifact, "artifact_refs": refs}),
+        )]);
+        w.settle().await;
+        let _arrivals = arrived(arrivals).await;
+        w.catch_up().await;
+        w.settle().await;
+        w.core.present_all(w.lead).await;
+        let current = w
+            .lane_state()
+            .current
+            .expect("the cluster's current values were read");
+        let send = serde_json::json!({
+            "operation_id": "op-a",
+            "message": SUPPLEMENT,
+            "targets": [{
+                "lane_id": w.lane,
+                "expected_management_revision": current["management_revision"],
+                "expected_brief_revision": current["brief_revision"],
+            }],
+        });
+        let lead = w.lead;
+        w.core.call(lead, "send-a", "lane_send", send.clone()).await;
+        w.settle().await;
+        assert_eq!(
+            w.cluster.applied_ops(&format!("op-a:{}", w.lane)),
+            1,
+            "the cluster accepted the instruction: {}",
+            w.dump()
+        );
+        Self { w, worker, send }
+    }
+
+    /// The worker's held request ends and the cluster's user writes to the lane: what the worker
+    /// is sent from then on never holds the instruction.
+    async fn lane_never_receives_it(self) -> World {
+        let human = self.w.cluster.human().await;
+        let (next, arrivals) = self.w.provider.gated_text();
+        self.worker.release();
+        self.w
+            .cluster
+            .human_input(&human, "typed-after-close", "anything left?")
+            .await;
+        let _arrivals = arrived(arrivals).await;
+        let requests = completions(&self.w.provider);
+        assert!(requests.len() >= 3, "the lane was asked again");
+        for request in &requests {
+            assert!(
+                !request.body.to_string().contains(SUPPLEMENT),
+                "{}",
+                request.body
+            );
+        }
+        next.release();
+        self.w
+    }
+}
+
+// Given: a cluster lane with an instruction of its lead that it has not received, and a Ready and
+//        a note large enough that the closed record exceeds what a lead's conversation presents
+// When: a person on the cluster closes the lane, and the lead then sends again
+// Then: the lead's closed notice is not cut off and counts the withdrawn instruction; the lane
+//       never receives it; a new send is refused as ended, and the first one replays its result
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
+async fn a_close_by_a_person_on_the_cluster_withdraws_the_instruction_and_tells_the_lead() {
+    let refs: Vec<serde_json::Value> = (0..8)
+        .map(|i| serde_json::json!({"kind": "path", "path": format!("{i}{}", "p".repeat(240))}))
+        .collect();
+    let mut lane = Undelivered::open(refs.into()).await;
+    let human = lane.w.cluster.human().await;
+    lane.w
+        .cluster
+        .close_by_person(&human, 1, &"\"".repeat(2000))
+        .await;
+    lane.w.settle().await;
+    lane.w.catch_up().await;
+    let lead = lane.w.lead;
+    lane.w.core.present_all(lead).await;
+    assert_eq!(
+        lane.w.lane_state().state,
+        storage::federation_link::FedLaneState::Closed,
+        "{}",
+        lane.w.dump()
+    );
+    let presented = presented_closed_body(&lane.w.core.conversation(lead));
+    let body: serde_json::Value = serde_json::from_str(&presented)
+        .unwrap_or_else(|error| panic!("the body was cut off ({error}): {presented}"));
+    assert_eq!(body["withdrawn_instructions"], 1, "{body}");
+    assert_eq!(body["truncated"], true, "the record was large: {body}");
+
+    let send = lane.send.clone();
+    let mut w = lane.lane_never_receives_it().await;
+    let mut late = send.clone();
+    late["operation_id"] = "op-b".into();
+    w.core.call(lead, "send-b", "lane_send", late).await;
+    let refused = tool_result_text(&w.core.conversation(lead), "send-b");
+    assert!(refused.contains("federation_ended"), "{refused}");
+    w.core.call(lead, "send-a-again", "lane_send", send).await;
+    let replayed: serde_json::Value = serde_json::from_str(&tool_result_text(
+        &w.core.conversation(lead),
+        "send-a-again",
+    ))
+    .unwrap();
+    assert_eq!(replayed["results"][0]["status"], "accepted", "{replayed}");
+    assert_eq!(w.cluster.applied_ops(&format!("op-a:{}", w.lane)), 1);
+}
+
+// Given: a cluster lane with an instruction of its lead that it has not received
+// When: that lead closes the lane, and asks again once the cluster has answered
+// Then: the first answer is queued with no count; the cluster's answer and the closed notice
+//       count the withdrawn instruction, and the lane never receives it
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a configured core builds a bubblewrap sandbox, which needs Linux"
+)]
+async fn a_remote_leads_own_close_learns_the_withdrawn_count_from_the_cluster() {
+    let mut lane = Undelivered::open(typed_refs()).await;
+    let current = lane
+        .w
+        .lane_state()
+        .current
+        .expect("the cluster's current values were read");
+    let close = serde_json::json!({
+        "lane_id": lane.w.lane, "ready_seq": 1,
+        "expected_management_revision": current["management_revision"],
+        "expected_request_revision": current["request_revision"], "note": "accepted"
+    });
+    let lead = lane.w.lead;
+    lane.w
+        .core
+        .call(lead, "close-1", "lane_close", close.clone())
+        .await;
+    let queued: serde_json::Value = serde_json::from_str(&tool_result_text(
+        &lane.w.core.conversation(lead),
+        "close-1",
+    ))
+    .unwrap();
+    assert_eq!(queued["status"], "queued", "{queued}");
+    assert!(
+        !queued.to_string().contains("withdrawn_instructions"),
+        "{queued}"
+    );
+    lane.w.settle().await;
+    lane.w.catch_up().await;
+    lane.w.core.present_all(lead).await;
+    lane.w.core.call(lead, "close-2", "lane_close", close).await;
+    let answered: serde_json::Value = serde_json::from_str(&tool_result_text(
+        &lane.w.core.conversation(lead),
+        "close-2",
+    ))
+    .unwrap();
+    assert_eq!(answered["status"], "accepted", "{answered}");
+    assert_eq!(
+        answered["result"]["body"]["withdrawn_instructions"], 1,
+        "{answered}"
+    );
+    let presented = presented_closed_body(&lane.w.core.conversation(lead));
+    let body: serde_json::Value = serde_json::from_str(&presented).unwrap();
+    assert_eq!(body["withdrawn_instructions"], 1, "{body}");
+    assert_eq!(lane.w.cluster.closes(), 1);
+    lane.lane_never_receives_it().await;
+}
+
 /// The references the worker's Ready carries: they must reach the cluster's journal, this core's
 /// stored state and the lead's `lane_list` as the same typed values.
 fn typed_refs() -> serde_json::Value {

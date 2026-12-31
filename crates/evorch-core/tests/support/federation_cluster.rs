@@ -314,6 +314,40 @@ impl RealCluster {
 }
 
 impl RealCluster {
+    /// The cluster's user ends its one lane from the close dialog, naming the Ready `ready_seq`
+    /// and the revisions the dialog read.
+    pub async fn close_by_person(&self, client: &WorkbenchClient, ready_seq: u64, note: &str) {
+        use workbench_protocol::commands::Command;
+        use workbench_protocol::lane_attention::LaneId;
+        use workbench_protocol::lane_management::{CloseLane, HumanLaneCloseKind};
+        use workbench_protocol::namespaces::{LanesCommand, LanesQuery, LanesReply};
+        use workbench_protocol::queries::{Query, QueryReply};
+        use workbench_protocol::wire::Sequence;
+        let lane_id = LaneId::new(self.lanes()[0].clone()).unwrap();
+        let reply = client
+            .query(Query::Lanes(LanesQuery::GetLaneClosePreview {
+                lane_id: lane_id.clone(),
+            }))
+            .await
+            .unwrap();
+        let QueryReply::Lanes(LanesReply::LaneClosePreview(preview)) = reply else {
+            panic!("expected a close preview");
+        };
+        client
+            .command(Command::Lanes(LanesCommand::CloseLane(CloseLane {
+                lane_id,
+                kind: HumanLaneCloseKind::Complete,
+                ready_seq: Some(Sequence(ready_seq)),
+                expected_management_revision: preview.management_revision,
+                expected_request_revision: preview.request_revision,
+                note: note.into(),
+            })))
+            .await
+            .unwrap();
+    }
+}
+
+impl RealCluster {
     /// How many times the cluster applied the operation `op_id` (its stored results).
     pub fn applied_ops(&self, op_id: &str) -> i64 {
         self.db()
