@@ -147,6 +147,43 @@ fn an_expanded_row_is_one_column_narrow_and_two_wide_and_fits() {
     }
 }
 
+// Given: a wide board whose attention is not read yet
+// When: it arrives and adds a badge to the row
+// Then: the actions of the row are where they were, discard, complete and detach from the left
+#[test]
+fn the_row_actions_do_not_move_when_a_badge_arrives() {
+    let mut core = core(vec![reported("a", "working")]);
+    core.attention = json!({"groups": [group("a", 3)]});
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    screen.state_mut().in_pane = true;
+    screen.set_size(egui::vec2(900.0, 900.0));
+    let mut held = Vec::new();
+    for action in requested(&mut screen) {
+        if matches!(
+            &action.request,
+            FeatureRequest::Query(Query::Lanes(LanesQuery::ListLeadAttention(_)))
+        ) {
+            held.push(action);
+        } else if let Some(reply) = core.reply(&action) {
+            screen.state_mut().feature.reply(action.tag, reply);
+        }
+    }
+    screen.run_steps(4);
+    let actions = |screen: &Harness<'_, Screen>| {
+        ["Discard…", "Close by human decision…", "Detach lane"]
+            .map(|name| screen.get_by_label(name).rect())
+    };
+    let before = actions(&screen);
+    assert!(before[0].right() <= before[1].left() && before[1].right() <= before[2].left());
+    for action in held {
+        let reply = core.reply(&action).unwrap();
+        screen.state_mut().feature.reply(action.tag, reply);
+    }
+    screen.run_steps(4);
+    screen.get_by_label("Needs you · 3");
+    assert_eq!(actions(&screen), before);
+}
+
 // Given: lanes with nothing, one item, a cut-off list of items, only unreadable items and no
 //        group at all
 // When: the board is drawn and a badge is pressed

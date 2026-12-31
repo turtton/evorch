@@ -564,13 +564,13 @@ async fn write_answer_of(d: &mut Desktop, text: &str) {
 }
 
 /// Whether the item's report evidence of the report `seq` is drawn: its own line of sequence
-/// and age.
+/// and age, in the Decisions column (the lanes board previews the report on its row).
 fn evidence_of(d: &Desktop, seq: u64) -> bool {
     let start = format!("#{seq} · ");
+    let left = column(d);
     d.harness
         .query_all_by(|node| node.value().is_some_and(|value| value.starts_with(&start)))
-        .next()
-        .is_some()
+        .any(|node| node.rect().left() >= left)
 }
 
 /// The report that was being read is no longer the lane's: it is never drawn.

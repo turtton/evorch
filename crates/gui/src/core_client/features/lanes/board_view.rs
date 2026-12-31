@@ -457,22 +457,34 @@ impl Draw<'_> {
         entries: &LaneEntries,
     ) {
         let part = ui.available_width() * WIDE_PART;
-        ui.horizontal_wrapped(|ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            status(ui, row.lane);
-            within(ui, part, |ui| self.title(ui, row, true));
-            policy_badge(ui, policy_word(row.lane.policy));
-            self.needs_you(ui, &board.attention, row.lane, entries);
-            ui.label(muted(age(row.lane.last_activity_at)));
-            if let Some(preview) = preview(row.lane) {
-                within(ui, part, |ui| {
-                    ui.add(Label::new(muted(preview)).truncate());
+        // The actions keep the right edge: what arrives for the row later must not move one
+        // under a pointer that is about to press another.
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                self.actions(ui, row.lane);
+                self.caret(ui, row);
+                let rest = Layout::left_to_right(Align::Center).with_main_wrap(true);
+                ui.with_layout(rest, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    status(ui, row.lane);
+                    within(ui, part, |ui| self.title(ui, row, true));
+                    policy_badge(ui, policy_word(row.lane.policy));
+                    self.needs_you(ui, &board.attention, row.lane, entries);
+                    ui.label(muted(age(row.lane.last_activity_at)));
+                    if let Some(preview) = preview(row.lane) {
+                        within(ui, part, |ui| {
+                            ui.add(Label::new(muted(preview)).truncate());
+                        });
+                    }
+                    milestones(ui, row);
+                    // Marks and their count wrap to a next line together.
+                    if subagent_runs(row).next().is_some() {
+                        within(ui, part, |ui| run_strip(ui, row));
+                    } else {
+                        run_strip(ui, row);
+                    }
                 });
-            }
-            milestones(ui, row);
-            self.caret(ui, row);
-            run_strip(ui, row);
-            self.actions(ui, row.lane);
+            });
         });
     }
 
@@ -590,7 +602,27 @@ impl Draw<'_> {
         if lane.policy == LaneManagementPolicy::Detached {
             return;
         }
-        for choice in [CloseChoice::Discard, CloseChoice::Complete] {
+        // Read from the left: discard, complete, detach, whichever side the row fills from.
+        let mut actions = [
+            Some(CloseChoice::Discard),
+            Some(CloseChoice::Complete),
+            None,
+        ];
+        if ui.layout().prefer_right_to_left() {
+            actions.reverse();
+        }
+        for action in actions {
+            let Some(choice) = action else {
+                if action_icon(ui, icons::LINK_BREAK, "Detach lane", "Detach lane").clicked() {
+                    self.acts.push(Act::Manage {
+                        label: "Detach lane",
+                        lane: lane.lane_id.clone(),
+                        revision: lane.management_revision,
+                        action: LaneManagementAction::Detach,
+                    });
+                }
+                continue;
+            };
             let icon = match choice {
                 CloseChoice::Discard => icons::X_CIRCLE,
                 CloseChoice::Complete => icons::CHECK_CIRCLE,
@@ -603,14 +635,6 @@ impl Draw<'_> {
                     title: lane.objective_preview.clone(),
                 });
             }
-        }
-        if action_icon(ui, icons::LINK_BREAK, "Detach lane", "Detach lane").clicked() {
-            self.acts.push(Act::Manage {
-                label: "Detach lane",
-                lane: lane.lane_id.clone(),
-                revision: lane.management_revision,
-                action: LaneManagementAction::Detach,
-            });
         }
     }
 
@@ -980,13 +1004,17 @@ fn milestones(ui: &mut Ui, row: &RowView<'_>) {
     }
 }
 
+/// The runs of the lane that another of its runs delegated.
+fn subagent_runs<'a>(row: &'a RowView<'_>) -> impl Iterator<Item = &'a RunSummary> {
+    row.runs
+        .iter()
+        .copied()
+        .filter(|run| run.parent_run.is_some())
+}
+
 /// A mark for each subagent run of the lane, and how many of them run.
 fn run_strip(ui: &mut Ui, row: &RowView<'_>) {
-    let subagents: Vec<&&RunSummary> = row
-        .runs
-        .iter()
-        .filter(|run| run.parent_run.is_some())
-        .collect();
+    let subagents: Vec<&RunSummary> = subagent_runs(row).collect();
     if subagents.is_empty() {
         ui.label(muted("No subagent runs"));
         return;
