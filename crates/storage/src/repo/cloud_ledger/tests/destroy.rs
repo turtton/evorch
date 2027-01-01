@@ -12,7 +12,8 @@ use crate::cloud_ledger::{
 };
 use crate::repo::cloud_environments::NewCloudBinding;
 use crate::repo::cloud_ledger::destroy::{
-    ownership, record_destroy, record_destroy_outcome, record_env_end, record_wake_absent,
+    ownership, read_destroy, record_destroy, record_destroy_outcome, record_env_end,
+    record_wake_absent,
 };
 use crate::repo::cloud_ledger::state::{incarnation_state, thread_incarnations};
 
@@ -1501,7 +1502,6 @@ fn a_destroy_origin_decodes_only_from_the_combinations_a_build_writes() {
         (false, "'human'", "'cli'", "'c'", "'idle'", Unreadable),
         (true, "'human'", "'cli'", "'c'", "'other'", Unreadable),
         (true, "'human'", "'cli'", "'c'", "x'00'", Unreadable),
-        (true, "'lane_close'", "NULL", "NULL", "7", Unreadable),
         (
             true,
             "'lane_close'",
@@ -1571,6 +1571,33 @@ fn a_destroy_origin_decodes_only_from_the_combinations_a_build_writes() {
             _ => panic!("{case:?}: {read:?}"),
         }
     }
+
+    // TEXT affinity stores an inserted integer as text, so the decoder is fed one directly.
+    let projected = |cause: &str| {
+        db.conn
+            .query_row(
+                &format!(
+                    "SELECT 1,'lane','fly','env-1','thread-1',1,'lane_close',\
+                     NULL,NULL,1,1,{cause}"
+                ),
+                [],
+                read_destroy,
+            )
+            .unwrap()
+    };
+    assert!(matches!(
+        projected("'idle'"),
+        DestroyRead::Readable(record) if record.origin == DestroyOrigin::Idle
+    ));
+    assert_eq!(
+        projected("7"),
+        DestroyRead::Unreadable {
+            op_id: Some(1),
+            thread_id: Some(thread(1)),
+            provider: Some(ProviderTag::Fly),
+            env_name: Some("env-1".into()),
+        }
+    );
 }
 
 // U3b-4a-ii S4

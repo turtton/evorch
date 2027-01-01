@@ -111,6 +111,8 @@ fn a_use_record_is_inserted_once_and_merged_afterwards() {
     // A later epoch is taken over; the identity stays.
     expected.epoch = restore(&db, 20).mark.epoch;
     assert_eq!(save(&db, 1, 1, Use, None), Ok(expected.clone()));
+    assert_eq!(observed::take(), [FULL]);
+    assert_eq!(synchronous(&db), NORMAL);
 
     // Every kind of hold is stored and read as itself.
     for kind in [
@@ -125,6 +127,9 @@ fn a_use_record_is_inserted_once_and_merged_afterwards() {
         let saved = save(&db, 2, 1, Use, held.clone()).unwrap();
         assert_eq!(saved.hold, held);
         assert!(stored(&db).contains(&EnvUseRead::Readable(saved)));
+        // The first kind inserts the second row, the others update it.
+        assert_eq!(observed::take(), [FULL], "{kind:?}");
+        assert_eq!(synchronous(&db), NORMAL, "{kind:?}");
     }
     assert_eq!(count(&db.conn, "cloud_env_uses"), 2);
 }
