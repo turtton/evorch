@@ -482,6 +482,15 @@ fn notice_body(
             body["text"] = json!(receipts.first().map(|r| r.text.clone()));
         }
         LaneNotificationKind::Nudge { episode_id } => body["episode_id"] = json!(episode_id),
+        LaneNotificationKind::InstructionsWithdrawn {
+            withdrawn_instructions,
+            cause,
+            change_revision,
+        } => {
+            body["withdrawn_instructions"] = json!(withdrawn_instructions);
+            body["cause"] = json!(cause);
+            body["change_revision"] = json!(change_revision);
+        }
         _ => {}
     }
     Ok((body, terminal))

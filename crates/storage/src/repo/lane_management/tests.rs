@@ -127,6 +127,23 @@ impl Fixture {
         )
         .unwrap()
     }
+    /// A withdrawal told to "lead" by the change that made `revision`.
+    fn withdrawal_notice(revision: u64) -> LaneNotification {
+        LaneNotification {
+            notification_id: String::new(),
+            lane_id: "lane".into(),
+            management_revision: revision,
+            source_thread_id: "thread".into(),
+            destination_thread_id: "lead".into(),
+            kind: LaneNotificationKind::InstructionsWithdrawn {
+                withdrawn_instructions: 1,
+                cause: WithdrawalCause::ManagementChange,
+                change_revision: revision,
+            },
+            report_seq: None,
+            created_at_ns: 2,
+        }
+    }
     fn control_state(&self) {
         use event_bus::lane::{
             LaneNudgeState, LaneProgressAnchor, LaneStallClassification, LaneStallEpisode,
@@ -678,6 +695,88 @@ fn policy_restamps_important_notices_detach_keeps_only_accepted_answer() {
             .unwrap()
             .is_empty()
     );
+}
+// Given: a lead with a withdrawal notice it has not received, or received without its ACK
+// When: a person changes the policy again and a second withdrawal is told
+// Then: the first keeps its ID, key and change revision; unreceived, both are claimed, and
+//       received, the first is acknowledged and only the second is claimed
+#[test]
+fn a_policy_change_restamps_a_withdrawal_notice_without_renaming_it() {
+    for received in [false, true] {
+        let f = Fixture::new(LanePolicy::Attached);
+        let set = |policy| LaneManagementAction::SetPolicy { policy };
+        f.apply("summary", 1, set(ManagedLanePolicy::Summary));
+        let first =
+            crate::repo::lane_delivery::enqueue(f.c(), Fixture::withdrawal_notice(2)).unwrap();
+        if received {
+            f.receipt(&first, &Fixture::good_provenance(&first, "lead"));
+        }
+        f.apply("attached", 2, set(ManagedLanePolicy::Attached));
+        let second =
+            crate::repo::lane_delivery::enqueue(f.c(), Fixture::withdrawal_notice(3)).unwrap();
+        assert_ne!(first, second);
+        let LaneClaimResult::<LaneNotification>::Claimed(claim) =
+            crate::repo::lane_delivery::claim(
+                f.c(),
+                LaneClaimRequest {
+                    destination_thread_id: "lead".into(),
+                    expected_destination_epoch: 0,
+                    owner: LaneDeliveryOwner {
+                        root_run_id: "lead-root".into(),
+                        generation: 1,
+                    },
+                    token: "claim".into(),
+                    now_ns: 20,
+                    lease_until_ns: 100,
+                    allow_non_waking: true,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected claim");
+        };
+        let mut claimed: Vec<_> = claim
+            .notifications
+            .iter()
+            .map(|n| n.notification_id.clone())
+            .collect();
+        claimed.sort();
+        let mut expected = if received {
+            vec![second.clone()]
+        } else {
+            vec![first.clone(), second.clone()]
+        };
+        expected.sort();
+        assert_eq!(claimed, expected, "received: {received}");
+        assert_eq!(f.state(&first), if received { "acked" } else { "pending" });
+        let (key, payload): (String, String) = f
+            .c()
+            .query_row(
+                "SELECT semantic_key,payload FROM lane_notifications WHERE notification_id=?1",
+                [&first],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(key, "management_change:2");
+        let restamped: LaneNotification = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            restamped,
+            LaneNotification {
+                notification_id: first.clone(),
+                management_revision: 3,
+                ..Fixture::withdrawal_notice(2)
+            }
+        );
+        assert_eq!(
+            crate::repo::lane_delivery::enqueue(f.c(), Fixture::withdrawal_notice(3)).unwrap(),
+            second
+        );
+        let rows: u64 = f
+            .c()
+            .query_row("SELECT COUNT(*) FROM lane_notifications", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+    }
 }
 #[test]
 fn report_cas_rejects_both_old_and_current_detached_revision() {

@@ -37,6 +37,7 @@ mod stop_before_ack;
 mod typed_refs;
 mod unreadable_report;
 mod wake;
+mod withdrawn;
 
 fn observe_gate(f: &Fixture, run: RunId) -> impl FnOnce(&Fixture, &str) {
     use crate::compaction::sdk_stopped::RECORD;
@@ -187,6 +188,14 @@ struct Model {
     /// The run of every admission, in order.
     admitted: Mutex<Vec<String>>,
     fail_after: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    /// The next main call signals the first half once, and withdraws unsent when the second
+    /// is released.
+    withdraw_next: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     block_next: AtomicBool,
     hold_admission: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     /// The next model call signals `blocked` and answers only once this is released.
@@ -237,6 +246,29 @@ impl AgentModel for Model {
     }
     fn selected_model(&self, _: Role, _: Option<&str>) -> String {
         "test".into()
+    }
+    async fn complete_streaming_with_replay_reserved(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        bus: &EventBus,
+        replay: &crate::ResponsesReplayState,
+        reservation: Option<crate::ProviderReservation>,
+        _: Option<&crate::SdkFirstRequest>,
+        call: &crate::MainCall,
+    ) -> Result<providers::ChatResponse, RuntimeError> {
+        drop(reservation);
+        let withdraw = self.withdraw_next.lock().unwrap().take();
+        if let Some((entered, release)) = withdraw {
+            entered.send(()).expect("withdrawal observer");
+            release.await.expect("withdrawal release");
+            call.send.mark_unsent();
+            return Err(RuntimeError::ResidentWithdrawn);
+        }
+        self.complete_streaming_with_replay(invocation, role, messages, tools, bus, replay)
+            .await
     }
     fn continuation_uses_sdk(
         &self,

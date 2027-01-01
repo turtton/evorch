@@ -2,8 +2,12 @@
 //! through the real writer with injected integer clocks.
 use event_bus::UserQuestion;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use storage::federation::*;
 use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
+use storage::lane_delivery::{
+    INSTRUCTIONS_WITHDRAWN, LaneNotification, LaneNotificationKind, WithdrawalCause,
+};
 use storage::lanes::{LaneReportInput, LaneReportProducer, LaneStatus};
 use storage::{Storage, StorageConfig, StorageError};
 
@@ -34,6 +38,69 @@ fn a_remote_leads_notices_are_journal_rows_keyed_by_their_semantic_key() {
     let rows = c.rows(PEER);
     assert_eq!(kinds(&rows), ["ready", "ready"]);
     assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 2]);
+    let outbox: u64 = c
+        .sql()
+        .query_row("SELECT COUNT(*) FROM lane_notifications", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(outbox, 0);
+}
+
+// Given: a lane a peer opened, led by the peer's proxy
+// When: a withdrawal notice is queued for it, again, and for another change
+// Then: each change is one journal row that says all of it, with its body's hash, and the lane
+//       has no outbox row
+#[test]
+fn a_remote_leads_withdrawal_notice_is_a_journal_row_per_change() {
+    let c = Cluster::new();
+    let lane = c.open(PEER, "fed-lane-1", "open-1");
+    let notice = |change_revision| LaneNotification {
+        notification_id: String::new(),
+        lane_id: lane.clone(),
+        management_revision: 1,
+        source_thread_id: "thread-open-1".into(),
+        destination_thread_id: proxy_thread_id(PEER),
+        kind: LaneNotificationKind::InstructionsWithdrawn {
+            withdrawn_instructions: 2,
+            cause: WithdrawalCause::ManagementChange,
+            change_revision,
+        },
+        report_seq: None,
+        created_at_ns: 5,
+    };
+    let first = c.h().enqueue_lane_notice_for_test(notice(1)).unwrap();
+    assert_eq!(
+        c.h().enqueue_lane_notice_for_test(notice(1)).unwrap(),
+        first
+    );
+    let second = c.h().enqueue_lane_notice_for_test(notice(2)).unwrap();
+    assert_ne!(first, second);
+    let rows = c.rows(PEER);
+    assert_eq!(
+        kinds(&rows),
+        [INSTRUCTIONS_WITHDRAWN, INSTRUCTIONS_WITHDRAWN]
+    );
+    for (row, (id, change_revision)) in rows.iter().zip([(first, 1), (second, 2)]) {
+        assert_eq!(row.notice_id, id);
+        assert_eq!(row.remote_lane_id, lane);
+        assert_eq!(row.local_lane_id, "fed-lane-1");
+        assert!(!row.terminal);
+        assert_eq!(
+            serde_json::from_str::<Value>(&row.body_json).unwrap(),
+            serde_json::json!({
+                "management_revision": 1,
+                "withdrawn_instructions": 2,
+                "cause": "management_change",
+                "change_revision": change_revision,
+                "kind": INSTRUCTIONS_WITHDRAWN,
+                "lane_id": lane,
+                "local_lane_id": "fed-lane-1",
+            })
+        );
+        assert_eq!(
+            row.body_sha256,
+            format!("{:x}", Sha256::digest(row.body_json.as_bytes()))
+        );
+    }
     let outbox: u64 = c
         .sql()
         .query_row("SELECT COUNT(*) FROM lane_notifications", [], |r| r.get(0))

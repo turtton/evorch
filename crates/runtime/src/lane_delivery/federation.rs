@@ -70,6 +70,8 @@ impl crate::agent_loop::LoopState {
             .map_err(|_| LaneDeliveryNack::StorageFailed)?;
         let mut bodies = Vec::new();
         let mut shown = Vec::new();
+        // A withdrawal notice is no reason to restore the lead; one already pending stays.
+        let mut restores = false;
         for reference in &claim.notifications {
             if received.contains(&reference.notification_id) {
                 continue;
@@ -88,6 +90,7 @@ impl crate::agent_loop::LoopState {
                 .federation_binding(notice.binding_id.clone())
                 .map_err(|_| LaneDeliveryNack::StorageFailed)?
                 .map_or_else(String::new, |binding| binding.cluster);
+            restores |= notice.kind != storage::lane_delivery::INSTRUCTIONS_WITHDRAWN;
             bodies.push((render(&notice, &cluster), reference.notification_id.clone()));
             shown.push(PresentedInput {
                 summary: summary_line(&format!("{} {cluster}", notice.kind)),
@@ -112,7 +115,7 @@ impl crate::agent_loop::LoopState {
                 .provenance
                 .harness_notice(&candidate.messages, start + i, id);
         }
-        candidate.harness_notice_pending = true;
+        candidate.harness_notice_pending |= restores;
         let previous_turn = self.turn.clone();
         self.begin_internal_input();
         if crate::restore::persist_federation_delivery(self, &candidate, claim, host.now_ns())

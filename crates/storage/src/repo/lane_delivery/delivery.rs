@@ -633,14 +633,13 @@ impl OutboxNotice for LaneNotification {
                 now_ns,
             )?;
         }
-        // A hand-over is not a causal notice: it neither advances the wake guard nor makes
+        // A passive notice is not a causal notice: it neither advances the wake guard nor makes
         // the lane a wake source (it never woke the lead in the first place).
         if claim.completed_root_wake
+            && !self.kind.is_passive()
             && !matches!(
                 self.kind,
-                LaneNotificationKind::Answer { .. }
-                    | LaneNotificationKind::Nudge { .. }
-                    | LaneNotificationKind::Handover { .. }
+                LaneNotificationKind::Answer { .. } | LaneNotificationKind::Nudge { .. }
             )
             && !wake_sources.contains(&self.lane_id)
         {

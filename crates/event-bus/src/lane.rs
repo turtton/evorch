@@ -1284,6 +1284,27 @@ impl ArtifactRevision {
     }
 }
 
+/// Why undelivered instructions of a lane were withdrawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WithdrawalCause {
+    ManagementChange,
+    UpdateClosedLane,
+    UpdateEarlierManagement,
+}
+
+impl WithdrawalCause {
+    /// The serialized name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ManagementChange => "management_change",
+            Self::UpdateClosedLane => "update_closed_lane",
+            Self::UpdateEarlierManagement => "update_earlier_management",
+        }
+    }
+}
+
 /// Both lead-bound notices and lead answers addressed to the lane use this outbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1348,6 +1369,29 @@ pub enum LaneNotificationKind {
         needs_human: bool,
         summary: String,
     },
+    /// Tells a lane's lead that undelivered instructions of the lane were withdrawn; sent by
+    /// the lane's thread to the lead's, with no report. It is a notice, never evidence for
+    /// `lane_close`, never wakes a completed lead by itself, never advances the wake guard and
+    /// leaves nothing that restores a lead.
+    InstructionsWithdrawn {
+        withdrawn_instructions: u64,
+        cause: WithdrawalCause,
+        /// The management revision right after the change that withdrew them; for a
+        /// collection at an update, the lane's revision when they were collected.
+        change_revision: u64,
+    },
+}
+
+impl LaneNotificationKind {
+    /// Kinds that only inform: none of them wakes a completed lead by itself, advances the
+    /// wake guard or, received alone, leaves a presentation to restore the lead for.
+    #[must_use]
+    pub const fn is_passive(&self) -> bool {
+        matches!(
+            self,
+            Self::Handover { .. } | Self::InstructionsWithdrawn { .. }
+        )
+    }
 }
 
 /// References only: input text and full question/report bodies are not duplicated, except

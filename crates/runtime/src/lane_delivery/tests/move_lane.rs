@@ -1,5 +1,6 @@
 //! A person moves a managed lane to another lead: who is asked, what the new lead is told,
 //! and what a lead that is done is never woken by.
+use super::withdrawn::{rebuilt, tell_withdrawal, turn_over};
 use super::*;
 use crate::lane_management::*;
 use event_bus::lane::QuestionResponder;
@@ -174,7 +175,7 @@ async fn a_live_lead_is_moved_away_from_only_with_its_confirmation() {
     shutdown_all(&f, &[source, target, lane.root_run_id]).await;
 }
 
-async fn shutdown_all(f: &Fixture, runs: &[RunId]) {
+pub(super) async fn shutdown_all(f: &Fixture, runs: &[RunId]) {
     for run in runs {
         f.runtime.cancel(*run).unwrap();
         f.runtime.wait(*run).await.unwrap();
@@ -334,92 +335,128 @@ async fn a_hand_over_alone_does_not_wake_a_lead_that_is_done() {
     shutdown_all(&f, &[source, lane.root_run_id]).await;
 }
 
-async fn hand_over_recovery(fail_ack: bool) {
-    let mut f = Fixture::new();
-    let source = f.source_lead().await;
-    let (target, host) = f.lead().await;
-    let lane = f.lane(source, "recover-hand-over").await;
-    f.report(&lane, Some(1), LaneStatus::Working);
-    f.same_project();
-    f.runtime
-        .move_lane(
-            LaneHumanContext,
-            move_request(&lane, 1, target, Some(SOURCE)),
-        )
-        .unwrap();
-    if fail_ack {
-        f.sql("CREATE TRIGGER fail_recovery_ack BEFORE UPDATE OF state ON lane_notifications WHEN NEW.state='acked' BEGIN SELECT RAISE(ABORT,'injected'); END;");
-        assert!(
-            f.runtime
-                .drive_lane_deliveries("delivery-lead")
-                .await
-                .is_err()
-        );
-        f.sql("DROP TRIGGER fail_recovery_ack");
-    } else {
-        assert_eq!(
-            f.drive().await,
-            LaneDeliveryOutcome::Delivered { notifications: 1 }
-        );
+/// Which passive notices the lead is told, in one batch.
+#[derive(Clone, Copy)]
+enum Passive {
+    HandOver,
+    Withdrawal,
+    Both,
+}
+
+impl Passive {
+    /// How often the saved conversation holds each of the two notices.
+    fn told(self) -> [(&'static str, usize); 2] {
+        let (hand_over, withdrawal) = match self {
+            Self::HandOver => (1, 0),
+            Self::Withdrawal => (0, 1),
+            Self::Both => (1, 1),
+        };
+        [
+            ("handover", hand_over),
+            ("instructions_withdrawn", withdrawal),
+        ]
     }
-    // A hand-over starts no turn of its own: the lead's next turn, here one a person asks for,
-    // is the first to carry it, and the provider rejects that one before it is sent.
-    let before = f.model.requests.lock().unwrap().len();
-    f.model.fail_next.store(true, Ordering::SeqCst);
-    f.runtime.send_message(target, "go on".into()).unwrap();
-    f.runtime.wait(target).await.unwrap();
-    assert_eq!(
-        f.runtime.inspect_agent(target).unwrap().phase,
-        AgentRunPhase::Error
-    );
-    assert_eq!(f.model.requests.lock().unwrap().len(), before);
-    // A hand-over leaves no presentation of its own for a restore to start the lead from.
-    assert!(f.credits(target).lane_presentations.is_empty());
-    let storage = storage::Storage::open(f.config.clone()).unwrap();
-    let bus = Arc::new(EventBus::new(1024));
-    let mut resumed = bus.subscribe();
-    let restarted = AgentRuntime::new(
-        bus.clone(),
-        Arc::new(tools::ToolExecutor::new(bus)),
-        f.model.clone(),
-    )
-    .with_run_store(crate::RunStore::open(&f.config, storage.handle()).unwrap());
-    *restarted.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
-    restarted.drive_pending_lane_deliveries().await.unwrap();
-    assert_eq!(
-        host.restores.load(Ordering::SeqCst),
-        0,
-        "a hand-over is not a reason to restore a lead"
-    );
-    // A person's resume continues the saved conversation, which holds the hand-over once.
-    restarted
-        .resume_chat(target, host.target.authority.clone())
-        .unwrap();
-    restarted.wait_admission(target).await.unwrap();
-    // The conversation waits for its next input again once the turn that carried it is over.
-    loop {
-        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
-            run_id, to, reason, ..
-        }) = resumed.recv().await.unwrap().kind
-            && run_id == target.to_string()
-        {
-            assert_ne!(to, AgentRunPhase::Error, "{reason:?}");
-            if to == AgentRunPhase::Waiting {
-                break;
+}
+
+async fn passive_recovery(shape: Passive, fail_ack: bool) {
+    // Only the explicit drive delivers: a move schedules no delivery of its own.
+    super::integration::MANUAL_SOURCES
+        .scope((), async {
+            let mut f = Fixture::new();
+            let source = f.source_lead().await;
+            let (target, host) = f.lead().await;
+            if matches!(shape, Passive::Withdrawal) {
+                let lane = f.lane(target, "recover-passive").await;
+                tell_withdrawal(&f, &lane);
+            } else {
+                let lane = f.lane(source, "recover-passive").await;
+                f.report(&lane, Some(1), LaneStatus::Working);
+                f.same_project();
+                f.runtime
+                    .move_lane(
+                        LaneHumanContext,
+                        move_request(&lane, 1, target, Some(SOURCE)),
+                    )
+                    .unwrap();
+                if matches!(shape, Passive::Both) {
+                    tell_withdrawal(&f, &lane);
+                }
             }
-        }
-    }
-    assert_eq!(f.model.requests.lock().unwrap().len(), before + 1);
-    let saved = storage::Database::open(&f.config)
-        .unwrap()
-        .run_context(&target.to_string())
-        .unwrap()
-        .unwrap()
-        .messages_json;
-    assert_eq!(saved.matches("\\\"kind\\\":\\\"handover\\\"").count(), 1);
-    assert_eq!(f.receipts(), 1);
-    restarted.cancel(target).unwrap();
-    restarted.wait(target).await.unwrap();
+            let notices = shape.told().iter().map(|(_, count)| count).sum::<usize>();
+            // The provider rejects, before it is sent, the request that carries the notices,
+            // and only once their receipts and ACKs have been looked at.
+            let before = f.model.requests.lock().unwrap().len();
+            let (release, rejected) = tokio::sync::oneshot::channel();
+            *f.model.fail_after.lock().unwrap() = Some(rejected);
+            f.model.fail_next.store(true, Ordering::SeqCst);
+            if fail_ack {
+                f.sql("CREATE TRIGGER fail_recovery_ack BEFORE UPDATE OF state ON lane_notifications WHEN NEW.state='acked' BEGIN SELECT RAISE(ABORT,'injected'); END;");
+                assert!(
+                    f.runtime
+                        .drive_lane_deliveries("delivery-lead")
+                        .await
+                        .is_err()
+                );
+            } else {
+                assert_eq!(
+                    f.drive().await,
+                    LaneDeliveryOutcome::Delivered { notifications: notices }
+                );
+            }
+            let states: Vec<String> = {
+                let conn = rusqlite::Connection::open(&f.config.db_path).unwrap();
+                let mut statement = conn
+                    .prepare("SELECT state FROM lane_notifications WHERE destination_thread_id='delivery-lead' AND state<>'obsolete'")
+                    .unwrap();
+                statement
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            assert_eq!(states, vec![if fail_ack { "pending" } else { "acked" }; notices]);
+            assert_eq!(f.receipts(), notices);
+            release.send(()).unwrap();
+            f.runtime.wait(target).await.unwrap();
+            assert_eq!(
+                f.runtime.inspect_agent(target).unwrap().phase,
+                AgentRunPhase::Error
+            );
+            assert_eq!(f.model.requests.lock().unwrap().len(), before);
+            if fail_ack {
+                f.sql("DROP TRIGGER fail_recovery_ack");
+            }
+            // A passive notice leaves no presentation for a restore to start the lead from.
+            assert!(f.credits(target).lane_presentations.is_empty());
+            let (restarted, mut resumed) = rebuilt(&f, &host);
+            restarted.drive_pending_lane_deliveries().await.unwrap();
+            assert_eq!(
+                host.restores.load(Ordering::SeqCst),
+                0,
+                "a passive notice is not a reason to restore a lead"
+            );
+            // A person's resume continues the saved conversation, which holds each once.
+            restarted
+                .resume_chat(target, host.target.authority.clone())
+                .unwrap();
+            restarted.wait_admission(target).await.unwrap();
+            turn_over(&mut resumed, target).await;
+            assert_eq!(f.model.requests.lock().unwrap().len(), before + 1);
+            let saved = storage::Database::open(&f.config)
+                .unwrap()
+                .run_context(&target.to_string())
+                .unwrap()
+                .unwrap()
+                .messages_json;
+            for (kind, count) in shape.told() {
+                let line = format!("\\\"kind\\\":\\\"{kind}\\\"");
+                assert_eq!(saved.matches(&line).count(), count, "{kind}");
+            }
+            assert_eq!(f.receipts(), notices);
+            restarted.cancel(target).unwrap();
+            restarted.wait(target).await.unwrap();
+        })
+        .await;
 }
 
 // Given: a hand-over received by a lead whose provider then rejected the turn
@@ -428,10 +465,34 @@ async fn hand_over_recovery(fail_ack: bool) {
 //       the hand-over once
 #[tokio::test]
 async fn an_acknowledged_hand_over_is_not_a_reason_to_restore_and_is_in_the_conversation_once() {
-    hand_over_recovery(false).await;
+    passive_recovery(Passive::HandOver, false).await;
 }
 
 #[tokio::test]
 async fn a_received_unacknowledged_hand_over_is_not_a_reason_to_restore_either() {
-    hand_over_recovery(true).await;
+    passive_recovery(Passive::HandOver, true).await;
+}
+
+// Given: a withdrawal notice, alone or with a hand-over, received by a lead whose provider then
+//        rejected the turn
+// When: the core restarts, and later a person resumes the lead
+// Then: the same as for a hand-over alone
+#[tokio::test]
+async fn an_acknowledged_withdrawal_is_not_a_reason_to_restore_and_is_in_the_conversation_once() {
+    passive_recovery(Passive::Withdrawal, false).await;
+}
+
+#[tokio::test]
+async fn a_received_unacknowledged_withdrawal_is_not_a_reason_to_restore_either() {
+    passive_recovery(Passive::Withdrawal, true).await;
+}
+
+#[tokio::test]
+async fn an_acknowledged_hand_over_and_withdrawal_are_not_a_reason_to_restore() {
+    passive_recovery(Passive::Both, false).await;
+}
+
+#[tokio::test]
+async fn a_received_unacknowledged_hand_over_and_withdrawal_are_not_a_reason_to_restore() {
+    passive_recovery(Passive::Both, true).await;
 }

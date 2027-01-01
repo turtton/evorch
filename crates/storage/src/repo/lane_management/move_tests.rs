@@ -101,7 +101,7 @@ impl Fixture {
         )
         .unwrap();
     }
-    fn state(&self, id: &str) -> String {
+    pub(super) fn state(&self, id: &str) -> String {
         self.c()
             .query_row(
                 "SELECT state FROM lane_notifications WHERE notification_id=?1",
@@ -126,7 +126,7 @@ impl Fixture {
             .unwrap()
     }
     /// A receipt the host committed for this notice, as the claim's ACK repair expects it.
-    fn receipt(&self, notification_id: &str, provenance: &str) {
+    pub(super) fn receipt(&self, notification_id: &str, provenance: &str) {
         self.c()
             .execute(
                 "INSERT INTO host_input_receipts(prompt_id,run_id,root_run_id,text,status,accepted_at_ns,status_at_ns,provenance_json) VALUES (?1,'lead-root','lead-root','x','delivered',1,1,?2)",
@@ -143,7 +143,7 @@ impl Fixture {
             )
             .unwrap();
     }
-    fn good_provenance(notification_id: &str, destination: &str) -> String {
+    pub(super) fn good_provenance(notification_id: &str, destination: &str) -> String {
         format!(
             r#"{{"kind":"lane_notification","notification_id":"{notification_id}","destination_thread_id":"{destination}"}}"#
         )
@@ -1318,4 +1318,24 @@ fn a_lane_lineage_thread_is_not_a_root() {
         .execute_batch("UPDATE threads SET lineage_kind='lane' WHERE thread_id='target'")
         .unwrap();
     assert!(!root(f.c(), "target", "target-root").unwrap());
+}
+
+// Given: a lead with a withdrawal notice it has not received, or received without its ACK
+// When: a person moves the lane to another lead
+// Then: the notice is retired as the others are, and the new lead is not given it
+#[test]
+fn a_move_retires_a_withdrawal_notice() {
+    for (received, state) in [(false, "obsolete"), (true, "acked")] {
+        let f = Fixture::new(LanePolicy::Attached);
+        let id = crate::repo::lane_delivery::enqueue(f.c(), Fixture::withdrawal_notice(1)).unwrap();
+        if received {
+            f.receipt(&id, &Fixture::good_provenance(&id, "lead"));
+        }
+        f.mv("move", 1, "target");
+        assert_eq!(f.state(&id), state);
+        assert!(
+            f.notices("target", crate::lane_delivery::INSTRUCTIONS_WITHDRAWN)
+                .is_empty()
+        );
+    }
 }

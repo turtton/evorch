@@ -131,6 +131,15 @@ fn semantic(kind: &LaneNotificationKind) -> Result<(&'static str, String), Stora
         }
         // One per management relation: the revision is part of the key.
         LaneNotificationKind::Handover { .. } => ("handover", "relation".into()),
+        // One per cause and change: two withdrawals are reported apart.
+        LaneNotificationKind::InstructionsWithdrawn {
+            cause,
+            change_revision,
+            ..
+        } => (
+            crate::lane_delivery::INSTRUCTIONS_WITHDRAWN,
+            format!("{}:{change_revision}", cause.as_str()),
+        ),
         _ => return Err(conflict("unsupported_notification")),
     })
 }
@@ -209,6 +218,18 @@ pub(super) fn enqueue(
         return Err(conflict("invalid_artifact_revision"));
     }
     insert_notice(conn, notice, event_kind, &key)
+}
+
+/// [`enqueue`] in a transaction of its own, for tests of a notice that no product path makes.
+#[cfg(feature = "test-support")]
+pub(crate) fn enqueue_for_test(
+    conn: &Connection,
+    notice: LaneNotification,
+) -> Result<String, StorageError> {
+    let tx = transaction(conn)?;
+    let id = enqueue(&tx, notice)?;
+    tx.commit()?;
+    Ok(id)
 }
 
 /// The dedupe key and the outbox row of a local lead's notice; the original ID on a retry.

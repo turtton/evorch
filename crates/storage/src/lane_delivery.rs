@@ -6,10 +6,13 @@
 
 pub use event_bus::lane::{
     ArtifactRevision, LaneDeliveryBinding, LaneNotification, LaneNotificationKind,
-    QuestionRequester, QuestionResponder, QuestionRouting,
+    QuestionRequester, QuestionResponder, QuestionRouting, WithdrawalCause,
 };
 use serde::{Deserialize, Serialize};
 
+/// The stored kind of [`LaneNotificationKind::InstructionsWithdrawn`], in the outbox and in a
+/// cluster's journal.
+pub const INSTRUCTIONS_WITHDRAWN: &str = "instructions_withdrawn";
 pub const LANE_DELIVERY_PAGE_MAX: usize = 20;
 pub const LANE_DELIVERY_PAGE_BYTES: usize = 16 * 1024;
 /// Most bytes of one `lane_questions` page. It is larger than a delivery page so that one
