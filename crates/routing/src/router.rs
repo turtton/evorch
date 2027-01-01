@@ -137,8 +137,7 @@ impl Router {
         // health の期限を記録する側と同じ時計源を使う (テストでは仮想時間で進められる)。
         let now = tokio::time::Instant::now().into_std();
         let key = target.member_key();
-        self.profiles.contains_key(&target.profile)
-            && self.is_eligible(&target.model_id)
+        self.is_member_configured(target)
             && !self.additional_health.iter().any(|health| {
                 health.is_cooling_down(&target.profile, &target.model_id, now)
                     || health.is_member_stopped(&key)
@@ -147,6 +146,13 @@ impl Router {
                 health.is_cooling_down(&target.profile, &target.model_id, now)
                     || health.is_member_stopped(&key)
             })
+    }
+
+    /// Whether the member has a known profile and a model that is listed as available with the
+    /// required capabilities. Unlike [`Self::is_member_available`], cooldowns and stops are
+    /// not looked at.
+    pub fn is_member_configured(&self, target: &ResolvedRoute) -> bool {
+        self.profiles.contains_key(&target.profile) && self.is_eligible(&target.model_id)
     }
 
     fn is_eligible(&self, model_id: &str) -> bool {

@@ -91,6 +91,22 @@ impl OutputLimitCatalogs {
         self.lock().current.catalog.get().cloned().flatten()
     }
 
+    /// The catalog `run_id` resolves against, without pinning or loading: that of its pinned
+    /// generation once that has loaded (`None` if the load failed), otherwise the current one,
+    /// if loaded.
+    pub(super) fn loaded_catalog_for(
+        &self,
+        run_id: Option<&str>,
+    ) -> Option<Arc<catalog::ModelCatalog>> {
+        let state = self.lock();
+        run_id
+            .and_then(|run_id| state.pinned.get(run_id))
+            .and_then(|pinned| pinned.catalog.get())
+            .or_else(|| state.current.catalog.get())
+            .cloned()
+            .flatten()
+    }
+
     /// Reconfiguration carries this state over. A generation that failed to load is
     /// replaced for future runs so the new model retries, as a fresh model would.
     pub fn retry_unavailable(&self) {

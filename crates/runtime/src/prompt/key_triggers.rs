@@ -4,6 +4,10 @@
 //! 入力の順序に依存しないよう、名前のバイト列順で安定ソートし、同名は
 //! 先勝ちで重複排除する。
 
+use std::borrow::Cow;
+
+use crate::compose::FrozenImageTargets;
+
 /// keyTriggers の 1 エントリ。セクション名とその説明。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriggerSource {
@@ -64,6 +68,26 @@ pub fn default_role_triggers() -> Vec<TriggerSource> {
             }
         })
         .collect()
+}
+
+/// `triggers` without the default trigger of a role that `hidden` takes out of `delegate`.
+/// A trigger an agent or skill contributes under the same name stays.
+pub(crate) fn offered_triggers<'a>(
+    triggers: &'a [TriggerSource],
+    hidden: &FrozenImageTargets,
+) -> Cow<'a, [TriggerSource]> {
+    if !hidden.multimodal_looker {
+        return Cow::Borrowed(triggers);
+    }
+    let role = agents::Role::MultimodalLooker;
+    let (name, description) = (role.name(), role_purpose(role));
+    Cow::Owned(
+        triggers
+            .iter()
+            .filter(|source| source.name != name || source.description != description)
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Role の用途・起用条件を示す。ツールの仕様と可用性は各 ToolSpec に任せる。
@@ -185,6 +209,38 @@ mod tests {
         assert_eq!(count, 1);
         assert!(rendered.contains("- Worker: first-description"));
         assert!(!rendered.contains("second-description"));
+    }
+
+    #[test]
+    fn hiding_the_looker_drops_only_its_default_trigger() {
+        let mut triggers = default_role_triggers();
+        triggers.push(source("reviewing-skill", "skill-desc"));
+        let looker = agents::Role::MultimodalLooker.name();
+        triggers.push(source(looker, "agent-desc"));
+
+        let shown = offered_triggers(&triggers, &FrozenImageTargets::default());
+        assert_eq!(shown.as_ref(), triggers.as_slice());
+
+        let visual_only = FrozenImageTargets {
+            multimodal_looker: false,
+            worker_visual: true,
+        };
+        assert_eq!(
+            offered_triggers(&triggers, &visual_only).as_ref(),
+            triggers.as_slice()
+        );
+
+        let hidden = offered_triggers(
+            &triggers,
+            &FrozenImageTargets {
+                multimodal_looker: true,
+                worker_visual: false,
+            },
+        );
+        let mut expected = triggers.clone();
+        expected.retain(|entry| entry.name != looker || entry.description == "agent-desc");
+        assert_eq!(expected.len(), triggers.len() - 1);
+        assert_eq!(hidden.as_ref(), expected.as_slice());
     }
 
     // Given: 空のトリガー集合

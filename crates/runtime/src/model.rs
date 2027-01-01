@@ -1041,6 +1041,21 @@ pub trait AgentModel: Send + Sync {
     /// limits from it; admitted runs keep the data they started with.
     fn publish_model_catalog(&self, _catalog: std::sync::Arc<catalog::ModelCatalog>) {}
 
+    /// The image targets `delegate` does not offer to `run_id` (`None`: to a run that has not
+    /// started), judged from what is already loaded. `None` for a model that cannot tell.
+    fn hidden_image_targets(
+        &self,
+        _run_id: Option<&str>,
+    ) -> Option<crate::compose::FrozenImageTargets> {
+        None
+    }
+
+    /// Why a delegation to the image target `role` and `category` cannot be served now;
+    /// `None` when it can, or when the target has no image requirement.
+    fn image_target_refusal(&self, _role: Role, _category: Option<&str>) -> Option<String> {
+        None
+    }
+
     /// The shared output-limit catalog state, handed to a replacement model.
     fn output_limit_catalogs(&self) -> Option<crate::compose::OutputLimitCatalogs> {
         None

@@ -8,12 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use agents::Role;
 
+use crate::compose::FrozenImageTargets;
 use crate::prompt::assembly::{PromptPartKind, SystemPromptInput, assemble_system_prompt_parts};
 use crate::prompt::family::{
     ModelFamily, WORKER_DEEPSEEK_V41_FLASH_PRESET, WORKER_DEEPSEEK_V41_FLASH_SECTION, classify,
     is_deepseek_v41_flash,
 };
-use crate::prompt::key_triggers::TriggerSource;
+use crate::prompt::key_triggers::{TriggerSource, offered_triggers};
 use crate::prompt::model_preset::{
     FrozenBody, InitialPromptSelection, ModelPresetSource, PresetRef, Selection, Table,
 };
@@ -145,6 +146,18 @@ impl SystemPromptCatalog {
         model_id: &str,
         _chain: &[String],
     ) -> Result<Vec<CatalogSection>, SystemPromptCatalogError> {
+        self.system_prompt_sections_hiding(role, category, model_id, &Default::default())
+    }
+
+    /// [`Self::system_prompt_sections_for`] for a run that is not offered the delegation
+    /// targets `hidden` names.
+    pub(crate) fn system_prompt_sections_hiding(
+        &self,
+        role: Role,
+        category: Option<&str>,
+        model_id: &str,
+        hidden: &FrozenImageTargets,
+    ) -> Result<Vec<CatalogSection>, SystemPromptCatalogError> {
         let family = classify(model_id);
         let role_baseline = self.role_baselines.get(role.name()).ok_or_else(|| {
             SystemPromptCatalogError::MissingRoleBaseline {
@@ -187,7 +200,7 @@ impl SystemPromptCatalog {
             role_family_section: role_family.map(|part| part.text.as_str()),
             category_overlay,
             appendix: appendix.map(|part| part.text.as_str()),
-            triggers: &self.triggers,
+            triggers: &offered_triggers(&self.triggers, hidden),
         });
         Ok(parts
             .into_iter()
@@ -626,6 +639,40 @@ mod tests {
                 name: "Orchestrator".to_owned(),
                 description: "orchestrator-summary".to_owned(),
             }])
+    }
+
+    #[test]
+    fn hiding_the_looker_takes_its_trigger_out_of_the_system_prompt() {
+        let catalog = complete_builder()
+            .triggers(crate::prompt::default_role_triggers())
+            .build()
+            .unwrap();
+        let prompt = |looker_hidden| {
+            let hidden = crate::compose::FrozenImageTargets {
+                multimodal_looker: looker_hidden,
+                worker_visual: false,
+            };
+            catalog
+                .system_prompt_sections_hiding(Role::Orchestrator, None, "gpt-5", &hidden)
+                .unwrap()
+                .into_iter()
+                .map(|section| section.text)
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        let shown = prompt(false);
+        assert_eq!(
+            shown,
+            catalog
+                .system_prompt_for(Role::Orchestrator, None, "gpt-5")
+                .unwrap()
+        );
+
+        let line = shown
+            .lines()
+            .find(|line| line.starts_with("- MultimodalLooker:"))
+            .unwrap();
+        assert_eq!(prompt(true), shown.replace(&format!("{line}\n"), ""));
     }
 
     #[test]

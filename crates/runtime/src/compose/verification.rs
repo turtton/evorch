@@ -619,12 +619,17 @@ impl RoutedModel {
         }
     }
 
+    /// Whether the profile of `route` lists models and its model is not among them.
+    pub(super) fn is_unlisted(&self, route: &routing::ResolvedRoute) -> bool {
+        self.providers.get(&route.profile).is_some_and(|provider| {
+            !provider.profile.models.is_empty()
+                && !provider.profile.models.contains(&route.model_id)
+        })
+    }
+
     pub(super) fn route_failure(&self, route: &routing::ResolvedRoute) -> Option<RouteFailure> {
         let base = route.model_id.as_str();
-        if let Some(provider) = self.providers.get(&route.profile)
-            && !provider.profile.models.is_empty()
-            && !provider.profile.models.contains(&route.model_id)
-        {
+        if self.is_unlisted(route) {
             return Some(RouteFailure::Unlisted(format!(
                 "model `{}` is not listed for profile `{}`",
                 route.model_id, route.profile
