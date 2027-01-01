@@ -20,7 +20,7 @@ fn host_origin() -> AnswerOrigin {
     }
 }
 
-fn lead_origin(lead: RunId) -> AnswerOrigin {
+pub(super) fn lead_origin(lead: RunId) -> AnswerOrigin {
     AnswerOrigin::LaneLead {
         run_id: lead.to_string(),
         thread_id: "delivery-lead".into(),
@@ -28,7 +28,7 @@ fn lead_origin(lead: RunId) -> AnswerOrigin {
 }
 
 /// A question of `owner` in `lane`, bound to the lane's lead as `binding` says.
-fn ask(
+pub(super) fn ask(
     f: &Fixture,
     lane: &crate::lanes::LaneOpened,
     nonce: &str,
@@ -62,7 +62,12 @@ fn ask(
     id
 }
 
-fn decide(f: &Fixture, lane: &crate::lanes::LaneOpened, nonce: &str, action: LaneGroupAction) {
+pub(super) fn decide(
+    f: &Fixture,
+    lane: &crate::lanes::LaneOpened,
+    nonce: &str,
+    action: LaneGroupAction,
+) {
     f.storage
         .handle()
         .mutate_lane_question_group(LaneGroupMutation {
@@ -520,7 +525,7 @@ fn record(f: &Fixture, lane: &crate::lanes::LaneOpened) -> storage::lanes::LaneR
 }
 
 /// A person changes the lane's policy, which raises its management revision.
-fn change_policy(f: &Fixture, lane: &crate::lanes::LaneOpened) {
+pub(super) fn change_policy(f: &Fixture, lane: &crate::lanes::LaneOpened) {
     let revision = record(f, lane).management_revision;
     f.runtime
         .set_lane_policy(
@@ -790,6 +795,38 @@ async fn a_stale_queued_instruction_outside_the_claim_refuses_a_current_input() 
         old.notification_id
     ));
     assert_eq!(verdict(&f, &lane, &[&answer]), eligible(&answer));
+}
+
+/// Points the notice at a deleted thread, so the tombstone fence forbids updating its row.
+fn fence(f: &Fixture, notice: &LaneNotification, thread: &str) {
+    f.sql(&format!(
+        "UPDATE lane_notifications SET destination_thread_id='{thread}' WHERE notification_id='{}';
+         INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('{thread}','{thread}',50);",
+        notice.notification_id
+    ));
+}
+
+// Given: lanes whose oldest instruction the tombstone fence keeps, once of an earlier revision
+//        and once of the current one, with a current instruction behind it
+// When: the later instruction is judged as a wake of the finished root
+// Then: the fenced one still counts: only the current one lets the wake through
+#[tokio::test]
+async fn a_fenced_oldest_instruction_still_refuses_the_wake_unless_it_is_current() {
+    let mut f = Fixture::new();
+    let (lead, _) = f.lead().await;
+
+    let stale = f.lane(lead, "fenced-stale").await;
+    let first = supplement(&f, lead, &stale, "first");
+    change_policy(&f, &stale);
+    let second = supplement(&f, lead, &stale, "second");
+    fence(&f, &first, "thread-x");
+    assert_eq!(verdict(&f, &stale, &[&second]), STALE);
+
+    let current = f.lane(lead, "fenced-current").await;
+    let first = supplement(&f, lead, &current, "first");
+    let second = supplement(&f, lead, &current, "second");
+    fence(&f, &first, "thread-y");
+    assert_eq!(verdict(&f, &current, &[&second]), eligible(&second));
 }
 
 // Given: a claim with and without a lead input, of a lane that is closed or detached
