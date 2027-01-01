@@ -287,7 +287,7 @@ fn insert_notice(
     key: &str,
 ) -> Result<String, StorageError> {
     let original: Option<String> = conn.query_row(
-        "SELECT notification_id FROM lane_notifications WHERE lane_id=?1 AND management_revision=?2 AND event_kind=?3 AND semantic_key=?4",
+        "SELECT notification_id FROM lane_notifications WHERE source_kind='lane' AND source_key=?1 AND management_revision=?2 AND event_kind=?3 AND semantic_key=?4",
         params![notice.lane_id, notice.management_revision, event_kind, key], |r| r.get(0)).optional()?;
     if let Some(original) = original {
         return Ok(original);
