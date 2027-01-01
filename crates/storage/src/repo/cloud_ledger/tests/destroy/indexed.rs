@@ -572,6 +572,31 @@ fn a_text_thread_id_that_is_not_utf8_is_of_no_thread() {
     }
 }
 
+// Given: a ledger that lacks one of the destroy indexes or the outcome table
+// When: a lane is read, with no destroy whose outcome would be asked for
+// Then: the read is an error, not an answer
+#[test]
+fn a_missing_index_or_outcome_table_is_an_error() {
+    for broken in [
+        "DROP INDEX cloud_destroy_ops_env",
+        "DROP INDEX cloud_destroy_ops_thread",
+        "DROP INDEX cloud_destroy_ops_unattributed",
+        "DROP TABLE cloud_destroy_outcomes",
+    ] {
+        let (_f, db) = ready(1);
+        assert_eq!(state_at(&db, &thread(1), 1), State::Live);
+        db.conn.execute_batch(broken).unwrap();
+        assert!(
+            thread_incarnations(&db.conn, &thread(1)).is_err(),
+            "{broken}: listing"
+        );
+        assert!(
+            incarnation_state(&db.conn, &thread(1), 1).is_err(),
+            "{broken}: one"
+        );
+    }
+}
+
 // T9, L6 (2)
 // Given: lanes with a recorded destroy, a confirmed one and none
 // When: a destroy without a readable name has a blob as its thread ID

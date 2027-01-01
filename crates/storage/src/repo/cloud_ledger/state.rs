@@ -172,6 +172,8 @@ impl Evidence {
             })
             .collect();
         let outcome = outcome_sql();
+        // Prepared even with no destroy to ask about, so that a missing table is an error.
+        conn.prepare(&outcome)?;
         for op_id in lane_destroys {
             // A readable ID came out of SQLite's integer range.
             let row_id = i64::try_from(op_id)
