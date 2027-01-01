@@ -204,6 +204,33 @@ effect and nothing is reviewed. Only the executor binary builds tools without an
 Anything running in the environment can change or delete `.evorch`; the ledger does not
 protect against that (a new ledger has a new id).
 
+## The environment bundle
+
+An environment runs three files placed together: `evorch-tool-executor` and
+`evorch-process-guard` (static `x86_64-unknown-linux-musl`, mode 0555) and `guard-bundle.json`
+(0444). It is a guard bundle of its own: a release distribution build of `process-guard` and
+`remote-exec` with the single caller role `executor`. The guard accepts `--target` for this
+recipe only, and a glibc reader refuses the bundle.
+
+- Nix: `.#evorch-cloud-env` (x86_64-linux only). `evorch` and `evorch-core` carry it as
+  `libexec/evorch-cloud-env`, that is `../libexec/evorch-cloud-env` from the directory of the
+  core's real ELF (`remote_exec::install::SHIPPED_BUNDLE_DIR`). The product does not read it
+  yet. `EVORCH_CLOUD_ENV_BUNDLE` is read by tests only; whether the product honours it is
+  decided with the enable path.
+- CI: `product-artifact` uploads `cloud-env-bundle`, and the runtime test group installs it.
+
+By hand (`build` needs the musl std of the pinned toolchain and `musl-gcc`; the dev shell has
+neither):
+
+```sh
+scripts/cloud-env-bundle.sh build "$TMPDIR/cloud-env"
+scripts/cloud-env-bundle.sh verify --empty-root "$(command -v bwrap)" "$TMPDIR/cloud-env"
+scripts/tests/test_cloud_env_bundle.sh "$TMPDIR/cloud-env"
+```
+
+`install --source-sha <commit> <download> <dir>` restores the modes of a downloaded artifact
+and executes nothing of it before the commit and the receipts match.
+
 ## Testing
 
 The tests run against the local test provider with the real binary and a real guard bundle:
@@ -218,8 +245,14 @@ The `fault-injection` feature adds failure points, shorter deadlines (`.evorch/f
 and test tools inside the executor. No product build enables it;
 `evorch-tool-executor --build-info` reports `fault_injection=false` for a normal build.
 
+The end-to-end tests of a cloud run (`cargo nextest run --locked -p runtime --test cloud_executor`)
+use the distributed bundle when `EVORCH_CLOUD_ENV_BUNDLE` names its directory. The runtime test
+group of CI sets `EVORCH_REQUIRE_CLOUD_ENV_BUNDLE=1`, which fails them without it. Otherwise they
+put a bundle together from `EVORCH_PROCESS_GUARD_BUNDLE` and `EVORCH_TOOL_EXECUTOR_EXE` (or build
+the executor). The local provider keeps using this host's guard bundle in both cases.
+
 ## Not verified
 
 Against a real Sprites environment: flock, hard link and fsync behaviour, the guard's
-kernel features, and the cost of the fsyncs. A static musl build and its distribution are a
-later change.
+kernel features, and the cost of the fsyncs. The static bundle has not run in a real environment,
+and the cost of musl's allocator is not measured.
