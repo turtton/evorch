@@ -238,6 +238,8 @@ async fn queue_cell(trace: &Trace, queue: usize, rows: usize) {
     release_ack.send(()).unwrap();
     let result = op.finished().await;
 
+    // First: a drain that leaves the join to a later drop also changes the result.
+    trace.assert_joined_before_the_seal_decision();
     assert_sealed(&result, &host, &meta.restart_id);
     let sql = rusqlite::Connection::open(&host.storage_config().db_path).unwrap();
     let existing: usize = sql
@@ -276,7 +278,6 @@ async fn queue_cell(trace: &Trace, queue: usize, rows: usize) {
         ("final_flush_end", "bridge_worker_joined"),
         ("bridge_worker_joined", "subscriber_join_end"),
     ]);
-    trace.assert_joined_before_the_seal_decision();
 }
 
 async fn fault_cell(trace: &Trace, name: &str, panic_on: &'static str, expected: &str) {
