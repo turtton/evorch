@@ -4,14 +4,23 @@
 //! [`classify`] reads the answer of a control operation, [`ownership`] derives from the
 //! ledger which environments the lanes own, and [`observe`] reads one list of the provider.
 //! These are pure; sending, recording and applying to [`crate::cap`] belong to [`actor`].
+//!
+//! [`lease`] holds what the process knows about the use of environments, [`gate`] what the
+//! gate of one says, and [`clock`] the only clock the actor reads.
+
+use std::time::Duration;
 
 use cloud::EnvState;
 use storage::cloud_ledger::{ProviderTag, StartOutcomeTag};
 
 use crate::cap::{EnvKey, Evidence, ObligationId, ThreadKey};
+use gate::{AnomalyKind, CallId};
 
 pub mod actor;
 pub mod classify;
+pub mod clock;
+pub mod gate;
+pub mod lease;
 pub mod observe;
 pub mod ownership;
 
@@ -103,7 +112,22 @@ pub enum Unrecorded {
     RecordFailed,
 }
 
-/// Something in the ledger that limits what may be done, to be shown while it is there.
+/// Why an environment is not put to sleep by itself until a new actor, or a create or wake of
+/// it, shows otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoSleepOffReason {
+    NotCloud,
+    OtherProvider,
+    NotOpened,
+    OwnershipUnproven,
+    Quarantined,
+    /// The binding of the lane cannot be read.
+    BindingUnreadable,
+    /// The lane's last incarnation or its environment is not the tracked one.
+    Mismatch,
+}
+
+/// Something that limits what may be done, to be shown while it is there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Condition {
     /// A destroy, destroy outcome or end row that cannot be read, with the columns that can.
@@ -150,5 +174,39 @@ pub enum Condition {
         thread: ThreadKey,
         incarnation: u32,
         env: EnvKey,
+    },
+    /// A call that has not ended uses the environment: it is not put to sleep by itself.
+    GateHeld {
+        thread: ThreadKey,
+        incarnation: u32,
+        env: EnvKey,
+        call_id: CallId,
+        held_for: Duration,
+        overdue: bool,
+    },
+    /// The record of the calls of the environment is wrong: it is not put to sleep by itself.
+    ExecutionRecordAnomaly {
+        thread: ThreadKey,
+        incarnation: u32,
+        env: EnvKey,
+        kind: AnomalyKind,
+        /// The call that holds the gate, when one is named.
+        call_id: Option<CallId>,
+        held_for: Duration,
+        overdue: bool,
+    },
+    /// The gate cannot be read; it is read again from time to time.
+    GateReadRetrying {
+        thread: ThreadKey,
+        incarnation: u32,
+        env: EnvKey,
+        retrying_for: Duration,
+    },
+    /// The environment is not put to sleep by itself.
+    AutoSleepOff {
+        thread: ThreadKey,
+        incarnation: u32,
+        env: EnvKey,
+        reason: AutoSleepOffReason,
     },
 }
