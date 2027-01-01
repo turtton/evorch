@@ -60,6 +60,8 @@ TTFT は最初の意味のある出力 delta で測り、SDK の init や rate-l
 
 これは ADR 0003 の cache を correctness として扱う決定を取り消すものではない。**host が変更した prefix を「SDK の都合」として免責しない。** *(Superseded by Stage 4: the native gate was removed.)* native が存在する間は native の既存 gate もそのまま残す。
 
+Amended 2026-12-31 (todo 43, PR #2335): the Linux product no longer offers or accepts a planned restart: its restart leaf answers status only, as on aarch64-darwin; a planned-handoff entry is refused before any I/O without a cold fallback; the Linux `--describe-handoff` reports handoff format 3, so an older core's preflight refuses this build before capture or exec; and a planned adoption grants no tool-schema cache boundary (the AGENTS.md rule was removed). Clean stop, Update and cold recovery, the seal (2), the snapshot (5), the restart format, the schema and the protocol are unchanged; the remaining planned code is removed by later units. The "Verified planned core handoff" row of the table above no longer applies.
+
 ### 4. Sandbox、認証、配布
 
 - SDK の組み込み tool は空集合。`tools: []`、`strictMcpConfig: true`、host 指定の `mcpServers` のみ、`settingSources: []` 等を候補 pin で検証する。`allowedTools` だけを安全境界にしない。Bash、Read/Write、WebSearch、Agent、外部 MCP、hook、plugin、skill、project/user settings から tool や実行経路が増えてはならない。管理 policy と両立しなければ SDK 利用を停止し、組織 policy を迂回しない。SDK の permission callback は host 承認の代替ではない。

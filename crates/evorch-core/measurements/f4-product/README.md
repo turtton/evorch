@@ -1,5 +1,8 @@
 # F4-P: product fixture and first measurements
 
+> Amended 2026-12-31 (todo 43): stages 1 and 5 (the `preflight` chain and the exec cycle) were
+> removed with the product planned restart; recorded samples are historical.
+
 Base: `origin/main` 75de89fa (includes I0 #711, #713, #714, the planned-shutdown
 watchdog #716 and #717). Conditions were fixed and committed before the first
 run and extended by four addenda before the reruns: [conditions.md](conditions.md).

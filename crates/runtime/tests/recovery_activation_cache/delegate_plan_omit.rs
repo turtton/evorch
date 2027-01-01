@@ -54,19 +54,6 @@ fn the_recorded_delegate_is_the_one_the_module_fix_build_sent() {
 }
 
 #[tokio::test]
-async fn planned_delegate_plan_omit_boundary_reuses_the_new_prefix() {
-    for wire in WIRES {
-        for case in [
-            SchemaCase::PlanOmit,
-            SchemaCase::PlanOmitGpt,
-            SchemaCase::PlanOmitLaneRoot,
-        ] {
-            recover_case(false, true, true, false, wire, case).await;
-        }
-    }
-}
-
-#[tokio::test]
 async fn delegate_plan_omit_unchanged_catalog_has_no_boundary_and_reuses_the_prefix() {
     for wire in WIRES {
         for different_build in [false, true] {

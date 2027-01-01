@@ -149,9 +149,8 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_wait_description_change_is_tools_only_and_unchanged_catalog_is_not_a_boundary() {
+async fn planned_unchanged_wait_description_catalog_is_not_a_boundary() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(false, true, true, false, wire, SchemaCase::EvaluationWait).await;
         recover_case(
             false,
             true,
@@ -170,18 +169,8 @@ async fn non_handoff_wait_description_change_preserves_history_and_reuses_prefix
 }
 
 #[tokio::test]
-async fn planned_evaluator_descriptions_are_one_tools_only_boundary_and_unchanged_catalog_is_not_one()
- {
+async fn planned_unchanged_evaluator_description_catalog_is_not_a_boundary() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(
-            false,
-            true,
-            true,
-            false,
-            wire,
-            SchemaCase::EvaluationWaitEvaluator,
-        )
-        .await;
         recover_case(
             false,
             true,
@@ -191,6 +180,45 @@ async fn planned_evaluator_descriptions_are_one_tools_only_boundary_and_unchange
             SchemaCase::EvaluationWaitEvaluatorUnchanged,
         )
         .await;
+    }
+}
+
+/// The cache affinity key in the run's saved provider input. A conversation's key is derived from
+/// its thread, not from the run ID.
+pub(super) fn affinity_key(runtime: &AgentRuntime, run: RunId) -> String {
+    let intent = runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == run)
+        .unwrap();
+    let key = intent.provider_input.unwrap().affinity_key;
+    assert!(!key.is_empty());
+    key
+}
+
+/// Request `boundary` is the one expected tools-only boundary of a non-handoff restart; every
+/// other request after the first is diagnosed stable, and none has unexpected input.
+pub(super) fn assert_restart_tools_diagnoses(events: &[Event], count: usize, boundary: usize) {
+    support::assert_no_unexpected_input(events);
+    let diagnoses = support::agent_diagnoses(events);
+    assert_eq!(diagnoses.len(), count, "every Agent request is diagnosed");
+    for (index, diagnosis) in diagnoses.iter().enumerate().skip(1) {
+        let diagnosis = diagnosis.as_ref().expect("diagnosed");
+        if index == boundary {
+            assert_eq!(diagnosis.outcome, event_bus::CacheInputOutcome::Expected);
+            assert_eq!(
+                diagnosis.boundaries,
+                [event_bus::CacheBoundary::RestartTools]
+            );
+            assert_eq!(diagnosis.changed, [event_bus::CacheInputComponent::Tools]);
+        } else {
+            assert_eq!(
+                diagnosis.outcome,
+                event_bus::CacheInputOutcome::Stable,
+                "request {index}: {diagnosis:?}"
+            );
+        }
     }
 }
 
@@ -247,7 +275,7 @@ fn description(definition: &Value) -> &str {
 /// affinity are untouched, and the next turn reuses the new prefix.
 #[tokio::test]
 async fn evaluator_wait_descriptions_are_one_tools_only_boundary_and_reuse_the_new_prefix() {
-    for wire in [Wire::Responses, Wire::Codex] {
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
         non_handoff(wire).await;
     }
 }
@@ -256,6 +284,7 @@ async fn non_handoff(wire: Wire) {
     let h = harness_with_wire(
         wire,
         vec![
+            wait_liveness::legacy_call(),
             read_response(0),
             text_response("saved"),
             text_response("resumed"),
@@ -271,6 +300,8 @@ async fn non_handoff(wire: Wire) {
     let mut current = settings(&h);
     let route = current.routing.routes["orchestrator"].clone();
     current.routing.routes.insert("evaluator".into(), route);
+    current.agents.roles.evaluator.generation.temperature = Some(0.25);
+    current.agents.roles.evaluator.generation.max_tokens = Some(321);
     let config = storage::StorageConfig {
         db_path: h._directory.path().join("evaluator-wait.db"),
         ..Default::default()
@@ -298,7 +329,7 @@ async fn non_handoff(wire: Wire) {
         &config,
         Arc::new(BulkRead),
         tools.clone(),
-        Some(predecessor),
+        Some(predecessor.clone()),
     );
     let run = old
         .delegate_chat(
@@ -314,6 +345,7 @@ async fn non_handoff(wire: Wire) {
         )
         .unwrap();
     let mut events = through_phase(&mut old_receiver, run, AgentRunPhase::Waiting).await;
+    let affinity = affinity_key(&old, run);
     old.stop(run, runtime::StopScope::SelfOnly).unwrap();
     events.extend(through_phase(&mut old_receiver, run, AgentRunPhase::Stopped).await);
     old.wait(run).await.unwrap();
@@ -346,6 +378,7 @@ async fn non_handoff(wire: Wire) {
     new.send_message(run, "Continue to verify prefix reuse".into())
         .unwrap();
     events.extend(through_phase(&mut receiver, run, AgentRunPhase::Waiting).await);
+    assert_eq!(affinity_key(&new, run), affinity);
     new.cancel(run).unwrap();
     new.wait(run).await.unwrap();
 
@@ -356,15 +389,32 @@ async fn non_handoff(wire: Wire) {
         .filter(|request| request.path == wire.path())
         .map(|request| super::flat_tools_body(request.body))
         .collect::<Vec<_>>();
-    assert_eq!(requests.len(), 4);
-    let (sent, before, after, reuse) = (&requests[0], &requests[1], &requests[2], &requests[3]);
+    // legacy call asked, read asked, before, boundary, reuse
+    assert_eq!(requests.len(), 5);
+    let (sent, before, after, reuse) = (&requests[1], &requests[2], &requests[3], &requests[4]);
+    let history = if matches!(wire, Wire::ChatCompletions) {
+        "messages"
+    } else {
+        "input"
+    };
 
-    // The previous build's request carried the read-only result; it is in the sent prefix.
+    // The previous build's requests carried the old `wait` call and the read-only result; both
+    // are in the sent prefix.
     assert!(
         before.to_string().contains("result-0: 日本語とASCII"),
         "the first request after the tool call carries its result"
     );
-    assert_ne!(sent["input"], before["input"]);
+    assert!(before[history].to_string().contains("old-wait"));
+    assert_ne!(sent[history], before[history]);
+
+    // The whole catalog on the wire, before and after, is the expected one.
+    let successor = predecessor.successor_tools.lock().unwrap().clone();
+    let old_wire_catalog = super::nullable_oracle::predecessor(old_tools(&successor));
+    assert_transition(wire, &requests, 3, &old_wire_catalog, &successor);
+    assert!(before[history].as_array().unwrap().len() < after[history].as_array().unwrap().len());
+    for name in [START, REPORT] {
+        assert!(successor.iter().any(|tool| tool.name == name), "{name}");
+    }
 
     // Exactly the three descriptions differ, each side carrying its build's text: the previous
     // one written out above, the new one what the production tools declare, and `wait` the
@@ -387,41 +437,8 @@ async fn non_handoff(wire: Wire) {
     assert_eq!(wait_text(before), PREDECESSOR_WAIT);
     assert_eq!(wait_text(after), fixed_successor()[0].description);
     assert_ne!(wait_text(before), wait_text(after));
-    let mut expected_tools = super::nullable_oracle::sent_now_all(before["tools"].clone());
-    for (name, text) in [
-        (WAIT, wait_text(after)),
-        (START, production(START).unwrap()),
-        (REPORT, production(REPORT).unwrap()),
-    ] {
-        let at = expected_tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .position(|tool| tool["name"] == name || tool["function"]["name"] == name)
-            .unwrap();
-        let entry = &mut expected_tools[at];
-        let slot = if entry["description"].is_string() {
-            &mut entry["description"]
-        } else {
-            &mut entry["function"]["description"]
-        };
-        *slot = Value::String(text);
-    }
-    assert_eq!(
-        after["tools"], expected_tools,
-        "only the wait, eval_start and eval_report descriptions change"
-    );
-
-    // Sent history (with its ToolResult) is an unchanged prefix, and the instructions of the
-    // build that sent it stay although the successor's catalog says otherwise.
-    let (old_input, new_input) = (
-        before["input"].as_array().unwrap(),
-        after["input"].as_array().unwrap(),
-    );
-    assert!(
-        old_input.len() < new_input.len() && &new_input[..old_input.len()] == old_input.as_slice(),
-        "the catalog change must not rewrite sent history"
-    );
+    // The instructions of the build that sent the history stay although the successor's catalog
+    // says otherwise.
     for request in &requests {
         let wire_text = request.to_string();
         assert!(wire_text.contains(CONTRACT_BASELINE), "{wire_text}");
@@ -431,16 +448,16 @@ async fn non_handoff(wire: Wire) {
         );
     }
 
-    // Affinity is a real key and the same one before and after the boundary.
-    let key = after["prompt_cache_key"].as_str().unwrap_or_default();
-    assert!(!key.is_empty(), "the request carries no prompt_cache_key");
+    // The wire key is that affinity on every request. Chat Completions sends none, so the saved
+    // key above is its only evidence.
+    let wire_key = (!matches!(wire, Wire::ChatCompletions)).then_some(affinity.as_str());
     for request in &requests {
-        assert_eq!(request["prompt_cache_key"], after["prompt_cache_key"]);
+        assert_eq!(request["prompt_cache_key"].as_str(), wire_key);
     }
     let stable = |request: &Value| {
         let mut object = request.as_object().unwrap().clone();
         object.remove("tools");
-        object.remove("input");
+        object.remove(history);
         object
     };
     assert_eq!(stable(before), stable(after));
@@ -448,18 +465,27 @@ async fn non_handoff(wire: Wire) {
     // The next turn reuses the new prefix.
     assert_eq!(reuse["tools"], after["tools"]);
     assert_append_only(wire.protocol(), after, reuse).unwrap();
-    assert_append_only(wire.protocol(), sent, before).unwrap();
+    for pair in requests[..3].windows(2) {
+        assert_append_only(wire.protocol(), &pair[0], &pair[1]).unwrap();
+    }
 
     // The input-derived cache agrees: only the boundary request is cold, and the next one
     // reads the whole previous request.
     let usage = completed_requests(&events, run);
     assert_eq!(usage.len(), requests.len());
-    assert_eq!(usage[1].1, usage[0].0, "the old build reuses its prefix");
+    for at in 1..3 {
+        assert_eq!(
+            usage[at].1,
+            usage[at - 1].0,
+            "the old build reuses its prefix"
+        );
+    }
     assert!(
-        usage[2].1 < usage[1].0,
+        usage[3].1 < usage[2].0,
         "the changed catalog is a one-request cold boundary"
     );
-    assert_eq!(usage[3].1, usage[2].0);
+    assert_eq!(usage[4].1, usage[3].0);
+    assert_restart_tools_diagnoses(&events, requests.len(), 3);
     assert_eq!(h.mock.remaining_scripts(), 0);
 }
 

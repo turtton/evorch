@@ -1,5 +1,8 @@
 # F4-P measurement conditions (fixed before the first run)
 
+> Amended 2026-12-31 (todo 43): stages 1 and 5 (the `preflight` chain and the exec cycle) were
+> removed with the product planned restart; recorded samples are historical.
+
 This file is committed **before** any measurement run. Results are in the
 files next to it; they must be read against these conditions, which were not
 adjusted after seeing numbers.

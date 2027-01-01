@@ -15,7 +15,7 @@
 #      `publish_for_test`, which exists only under test builds.
 #   3. `MANAGEMENT_PUBLISHED` appears nowhere else.
 #   4. `admin_composition` is named only inside its own tree, by lib.rs as
-#      `pub mod admin_composition;`, and by main.rs and planned_entry.rs. An
+#      `pub mod admin_composition;`, and by main.rs. The
 #      entrypoint writes the fully qualified path (`use` and `as` are refused),
 #      calls `admin_composition::install(` at most once, and may also build
 #      `admin_composition::Inputs`.
@@ -37,7 +37,7 @@ capability_sha256=e7772a6afc6fe241acb868eb812d8ef12655f3440fc90711de4eeb759a62db
 capability=crates/evorch-core/src/admin_composition/capability.rs
 service=crates/workbench-host/src/admin/service.rs
 tree=crates/evorch-core/src/admin_composition
-entrypoints="crates/evorch-core/src/main.rs crates/evorch-core/src/planned_entry.rs"
+entrypoints="crates/evorch-core/src/main.rs"
 
 violations=()
 violate() { violations+=("VIOLATION: $*"); }
@@ -107,7 +107,7 @@ while IFS=$'\t' read -r file text; do
       violate "an entrypoint writes 'admin_composition::install(' or 'admin_composition::Inputs' fully qualified, with no use or alias: $file: $text"
     fi
   else
-    violate "admin_composition named outside its tree and the two entrypoints: $file: $text"
+    violate "admin_composition named outside its tree and the entrypoint: $file: $text"
   fi
 done < <(lines "${word}admin_composition${wordend}")
 for file in "${!installs[@]}"; do

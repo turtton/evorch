@@ -357,13 +357,6 @@ async fn handoff(seeded: bool) {
     }
 }
 
-/// E6: the run read no video and the history is eligible; the successor declares the tool at
-/// one tools-only boundary and the next turn reuses the new prefix (P).
-#[tokio::test]
-async fn a_planned_handoff_adds_the_video_declaration_at_one_tools_only_boundary() {
-    handoff(false).await;
-}
-
 /// E11 (handoff): an older ordinary call under a reserved name keeps the run without video
 /// reading: the update is not a boundary at all.
 #[tokio::test]

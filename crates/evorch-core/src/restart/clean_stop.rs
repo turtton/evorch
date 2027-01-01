@@ -219,11 +219,6 @@ impl RestartCoordinator {
         f(state.clean_stop.as_ref())
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn host_restart_gate(&self) -> runtime::quiesce::HostRestartGate {
-        self.0.gate.clone()
-    }
-
     /// `metadata` comes from the owning core (no ticket/successor). Take host
     /// resources synchronously before starting the detached finalizer.
     pub(crate) fn request_clean_stop_with_recipes(

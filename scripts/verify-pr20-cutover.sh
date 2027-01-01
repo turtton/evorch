@@ -3,6 +3,7 @@
 # build cold-starts on it, in the very same absolute paths.
 #
 # Manual / pre-merge verification only. NOT a CI job: it needs two real builds.
+# Planned restart was removed in todo 43; this harness does not verify it for the new build.
 #
 # usage:
 #   scripts/verify-pr20-cutover.sh \

@@ -61,20 +61,12 @@ harness = false
 required-features = ["bootstrap-test-support"]
 
 [[test]]
-name = "public_restart_exec"
-path = "tests/public_restart_exec.rs"
-
-[[test]]
 name = "public_restart_deny"
 path = "tests/public_restart_deny.rs"
 
 [[test]]
 name = "public_restart_product"
 path = "tests/public_restart_product.rs"
-
-[[test]]
-name = "public_retained_restart_cache"
-path = "src/admin_composition/public_retained_restart_cache.rs"
 
 [[test]]
 name = "abandoned_ownership"
@@ -207,10 +199,6 @@ path = "tests/ownerless_exclusion.rs"
 [[test]]
 name = "ownerless_stop"
 path = "tests/ownerless_stop.rs"
-
-[[test]]
-name = "planned_exec"
-path = "tests/planned_exec.rs"
 
 [[test]]
 name = "planned_exec_cache"

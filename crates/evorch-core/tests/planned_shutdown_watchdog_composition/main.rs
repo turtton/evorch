@@ -17,8 +17,6 @@ const CELLS: &[&str] = &[
     "cold_stopped_join",
     "cold_control_web",
     "cold_cleanup_returns",
-    "product_exec",
-    "product_planned_idle",
     "product_after_expiry",
     clean_stop::SIGNAL,
     clean_stop::EXPIRE,

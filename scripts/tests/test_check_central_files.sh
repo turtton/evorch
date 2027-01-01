@@ -537,23 +537,22 @@ expect ok "the web public restart placeholder exists" test -f "$W/tests/public_r
 expect ok "the web contract binary exists" test -f "$W/tests/public_restart_contracts.rs"
 expect ok "the core contract binary exists" test -f "$C/tests/public_restart_contracts.rs"
 # 5a-V V0-reg: explicit test-target registrations and the shared submodule roots.
-for target in public_restart_exec public_restart_deny public_restart_product; do
+for target in public_restart_deny public_restart_product; do
   expect ok "evorch-core registers $target" grep -q -A1 "^name = \"$target\"$" "$C/Cargo.toml"
 done
 expect ok "core-client-e2e registers public_restart_native" grep -q -A1 '^name = "public_restart_native"$' "$X/Cargo.toml"
 for target in \
-  "$C/tests/public_restart_exec.rs" "$C/tests/public_restart_deny.rs" \
+  "$C/tests/public_restart_deny.rs" \
   "$C/tests/public_restart_product.rs" "$X/tests/public_restart_native.rs"; do
   expect ok "V0-reg placeholder $target exists" test -f "$target"
 done
 # 5a-V's split targets admit each planned leaf to its owner only. The shared
 # module roots and V-cache's integration-owned binary remain outside every leaf.
-v_scope_keys=(pr5avexec pr5avdeny pr5avprod pr07b5acn)
+v_scope_keys=(pr5avdeny pr5avprod pr07b5acn)
 v_leaf_owners=(
-  pr5avexec pr5avdeny pr5avprod pr07b5acn
+  pr5avdeny pr5avprod pr07b5acn
 )
 v_leaf_paths=(
-  "$C/tests/public_restart_exec.rs"
   "$C/tests/public_restart_deny.rs"
   "$C/tests/public_restart_product.rs"
   "$X/tests/public_restart_native.rs"

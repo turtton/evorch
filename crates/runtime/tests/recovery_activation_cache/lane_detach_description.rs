@@ -30,10 +30,6 @@ pub(super) fn old_tools(current: &[ToolSpec]) -> Vec<ToolSpec> {
         .collect()
 }
 
-pub(super) fn legacy_call() -> ScriptedResponse {
-    call("old-inbox", "inbox", json!({}))
-}
-
 fn rewrite_description(name: &str, description: &str) -> Option<String> {
     if name != "lane_detach" {
         return None;
@@ -141,9 +137,8 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_lane_detach_description_boundary_and_unchanged_build_reuse() {
+async fn planned_lane_detach_description_unchanged_build_reuse() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(false, true, true, false, wire, SchemaCase::LaneDetach).await;
         for different_build in [false, true] {
             recover_case(
                 false,

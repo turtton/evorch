@@ -120,7 +120,7 @@ fn assert_predecessor(rig: &Rig, intent: &ResumeIntent) {
     assert!(lists.iter().all(|list| *list == mcp_tools(saved)));
 }
 
-async fn delegate_and_plan_wording(cold: bool) {
+async fn delegate_and_plan_wording() {
     let instructions = fixture::production_prompts(None);
     let role = Role::Orchestrator;
     let chat_config = || RunConfig {
@@ -146,36 +146,17 @@ async fn delegate_and_plan_wording(cold: bool) {
         *captured_pins.borrow_mut() = intent.route_pins;
         process
     };
-    let mut restarted = if cold {
-        let (run, original, session) =
-            chat_with_history_as(&rig, &mut rig.bus.subscribe(), role, chat_config()).await;
-        let opts = Cold {
-            run_config: Some(chat_config()),
-            consume_evidence: true,
-            next_process: Some(&next_process),
-            change: Some(&change),
-            ..Default::default()
-        };
-        let mut restarted = cold_boot_of(rig, run, original, session, opts, || {}).await;
-        until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
-        restarted
-    } else {
-        planned_handoff_of(
-            rig,
-            Handoff {
-                role,
-                run_config: chat_config(),
-                prompt: format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
-                changed: true,
-                executed: 1,
-                next_process: &next_process,
-                change: &change,
-                lane: None,
-            },
-            Ack::Seen,
-        )
-        .await
+    let (run, original, session) =
+        chat_with_history_as(&rig, &mut rig.bus.subscribe(), role, chat_config()).await;
+    let opts = Cold {
+        run_config: Some(chat_config()),
+        consume_evidence: true,
+        next_process: Some(&next_process),
+        change: Some(&change),
+        ..Default::default()
     };
+    let mut restarted = cold_boot_of(rig, run, original, session, opts, || {}).await;
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
     assert!(restarted.boundary_applied);
     let evidence = restarted.catalog_evidence.as_ref().unwrap();
     assert_ne!(
@@ -360,11 +341,6 @@ async fn delegate_and_plan_wording(cold: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_planned_handoff_onto_the_plan_omitting_delegate_resumes_the_same_sdk_session() {
-    delegate_and_plan_wording(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_cold_boot_onto_the_plan_omitting_delegate_resumes_the_same_sdk_session() {
-    delegate_and_plan_wording(true).await;
+    delegate_and_plan_wording().await;
 }

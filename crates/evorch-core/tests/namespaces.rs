@@ -7,7 +7,10 @@
 const NO_SUCH_OPERATION: &str = "no_such_operation";
 
 use serde_json::{Value, json};
-use std::{os::unix::fs::PermissionsExt, process::Stdio};
+use std::{
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    process::Stdio,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -245,5 +248,40 @@ fn unpublished_planned_entry_is_rejected_without_cold_boot_fallback() {
             !config.exists(),
             "unpublished handoff must not enter cold bootstrap"
         );
+    }
+}
+
+/// A complete planned-handoff entry with real inherited descriptors is refused before any
+/// config, state or runtime effect; it never continues as a cold boot.
+#[test]
+fn a_complete_planned_entry_is_refused_before_any_effect() {
+    let executable = std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let state = dir.path().join("state");
+    let runtime = dir.path().join("runtime");
+    let (lifetime, _lifetime_write) = std::io::pipe().unwrap();
+    let (ticket, _ticket_write) = std::io::pipe().unwrap();
+    // The child inherits both read ends.
+    for fd in [&lifetime, &ticket] {
+        rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty()).unwrap();
+    }
+    let mut command = std::process::Command::new(&executable);
+    command
+        .arg("--config-dir")
+        .arg(&config)
+        .args(["--handoff-lifetime-fd", &lifetime.as_raw_fd().to_string()])
+        .args(["--handoff-ticket-fd", &ticket.as_raw_fd().to_string()])
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_RUNTIME_DIR", &runtime);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("a planned handoff is not available"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for path in [config, state, runtime] {
+        assert!(!path.exists(), "{}", path.display());
     }
 }

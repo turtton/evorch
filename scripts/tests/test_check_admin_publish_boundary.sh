@@ -83,7 +83,7 @@ rejects 'a second declaration elsewhere'
 # admin_composition and install.
 reset; printf 'use crate::admin_composition::{Inputs, install};\nfn main() { install(inputs); }\n' > "$core/src/main.rs"
 rejects 'an imported install'
-reset; printf 'use crate::admin_composition::{\n    Inputs,\n    install,\n};\nfn main() { install(a); }\n' > "$core/src/planned_entry.rs"
+reset; printf 'use crate::admin_composition::{\n    Inputs,\n    install,\n};\nfn main() { install(a); }\n' > "$core/src/main.rs"
 rejects 'a multi-line import'
 reset; printf 'use crate::admin_composition::install as publish_management;\n' > "$core/src/main.rs"
 rejects 'an aliased install'
@@ -98,7 +98,7 @@ rejects 'a qualified call in another file'
 reset; printf 'pub mod admin_composition;\npub use admin_composition::install;\n' > "$core/src/lib.rs"
 rejects 'a re-export from lib.rs'
 reset; printf 'fn a() { evorch_core::admin_composition::install(&x); }\n' > "$core/src/planned_entry.rs"
-accepts 'one qualified install in each entrypoint'
+rejects 'a qualified install outside the entrypoint'
 reset; printf 'fn a() { evorch_core::admin_composition::install(&x); }\nfn b() { evorch_core::admin_composition::install(&y); }\n' > "$core/src/main.rs"
 rejects 'two calls in one entrypoint'
 reset; printf 'fn a() { evorch_core::admin_composition::install(&x); evorch_core::admin_composition::install(&y); }\n' > "$core/src/main.rs"

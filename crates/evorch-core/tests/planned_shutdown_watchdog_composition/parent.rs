@@ -74,14 +74,6 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
             child.0.stdin.as_mut().unwrap().write_all(b"exec\n")?;
             child.0.stdin.take();
         }
-        #[cfg(target_os = "linux")]
-        if matches!(case, "product_exec" | "product_planned_idle")
-            && serde_json::from_str::<serde_json::Value>(&line)
-                .ok()
-                .is_some_and(|v| v["status"] == "ready")
-        {
-            return product_success(case, child, root.path());
-        }
         if let Some(path) = line.strip_prefix("SCRATCH ") {
             scratch = Some(std::path::PathBuf::from(path.trim_end()));
         }
@@ -209,42 +201,6 @@ fn assert_watchdog_thread(pid: u32) {
         }
     }
     assert!(found, "OS watchdog must exist before exec");
-}
-#[cfg(target_os = "linux")]
-fn product_success(
-    case: &str,
-    mut child: Child,
-    root: &Path,
-) -> Result<(), workbench_host::bootstrap::BootstrapError> {
-    let identity = core_instance::ConfigIdentity::new(&root.join("config"))?;
-    let database = storage::Database::open(&storage::StorageConfig {
-        db_path: root.join("config/evorch-events.db"),
-        ..Default::default()
-    })?;
-    let tx = database.restart_transaction("predecessor")?.unwrap();
-    assert!(tx.ready_at_ms.is_some());
-    assert_eq!(
-        tx.adopted_epoch,
-        Some(tx.metadata.planned_target().unwrap().successor_epoch)
-    );
-    if case == "product_exec" {
-        let artifact = test_support::product_artifact::require_from_env();
-        assert_eq!(
-            std::fs::canonicalize(format!("/proc/{}/exe", child.0.id()))?,
-            artifact.exe.canonicalize()?
-        );
-        let record = identity.read_record()?.unwrap();
-        assert_eq!(
-            record.epoch,
-            tx.metadata.planned_target().unwrap().successor_epoch
-        );
-        product::hello(&record.socket, Some(record.epoch), identity.identity());
-        // No capture in the successor incarnation: TERM remains ordinary exit0.
-        product::term(&child);
-    }
-    product::wait(&mut child, 0);
-    println!("{case}: raw exec / inherited FD and mask validation / actual planned entry / exit0");
-    Ok(())
 }
 #[cfg(target_os = "linux")]
 fn cold_after_expiry(

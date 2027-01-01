@@ -35,13 +35,6 @@ enum Case {
 }
 
 #[tokio::test]
-async fn planned_handoff_adds_the_reminder_tools_once_to_a_conversation_worker() {
-    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        planned(wire, Case::DifferentBuild).await;
-    }
-}
-
-#[tokio::test]
 async fn planned_handoff_rejects_the_grant_from_the_same_build() {
     planned(Wire::ChatCompletions, Case::SameBuild).await;
 }

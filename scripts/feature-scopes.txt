@@ -131,8 +131,6 @@ pr16bov3 crates/evorch-core/tests/agent_observation_cache.rs
 # V1b-2a and V1b-2b have separate scopes for their disjoint composition leaves.
 # The remaining scopes follow the plan's test owners. None includes a shared root,
 # test registration, manifest, cache filter, CI group, or CI workflow.
-pr5avexec crates/evorch-core/tests/public_restart_exec.rs
-pr5avexec crates/evorch-core/tests/public_restart_exec/*
 pr5avdeny crates/evorch-core/tests/public_restart_deny.rs
 pr5avdeny crates/evorch-core/tests/public_restart_deny/*
 pr5avprod crates/evorch-core/tests/public_restart_product.rs

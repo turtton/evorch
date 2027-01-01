@@ -1,5 +1,7 @@
 # PR 20: current restart/recovery authority
 
+Amended 2026-12-31 (todo 43, PR #2335): the Linux product no longer offers or accepts a planned restart: its restart leaf answers status only, as on aarch64-darwin; a planned-handoff entry is refused before any I/O without a cold fallback; the Linux `--describe-handoff` reports handoff format 3, so an older core's preflight refuses this build before capture or exec; and a planned adoption grants no tool-schema cache boundary (the AGENTS.md rule was removed). Clean stop, Update and cold recovery, the seal (2), the snapshot (5), the restart format, the schema and the protocol are unchanged; the remaining planned code is removed by later units. Sections and test names below that describe the product planned restart and its real-exec tests are historical.
+
 ADR 0045 removed the process-owner registry, permits, handoff holds, worker and
 owner-blocked retry loop. Historical measurement notes below record the earlier
 implementation; their owner-specific assertions are not current contracts or

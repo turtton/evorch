@@ -2,8 +2,6 @@
 #![cfg(target_os = "linux")]
 #[path = "../shared-test-support/product_exec.rs"]
 mod product_exec;
-#[path = "../shared-test-support/public_restart_product.rs"]
-mod public_restart_product;
 use product_exec::{
     artifact::ProductArtifact,
     env::IsolatedEnv,
@@ -109,99 +107,6 @@ fn offline_apply_refuses_the_database_of_a_ready_core() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("database is in use"), "{error}");
-    stop(first);
-}
-struct Release(mock_openai::ResponseGate);
-impl Drop for Release {
-    fn drop(&mut self) {
-        self.0.release();
-    }
-}
-#[test]
-fn a_third_core_is_excluded_during_new_format_planned_exec() {
-    use workbench_client::restart::{
-        confirmation::confirm,
-        intent::{TargetSelector, plan_restart, request_restart},
-        session::RestartAdmin,
-    };
-    use workbench_protocol::{handshake::LocalSurface, namespaces::lifecycle::AdminId};
-    let artifact = ProductArtifact::require();
-    let env = IsolatedEnv::new();
-    let (gate, entered) = mock_openai::ResponseGate::new();
-    let _release = Release(gate.clone());
-    let mock = MockProvider::scripted(vec![
-        mock_openai::ScriptedResponse::text_stream("held", "mock-model", ["complete"])
-            .with_gate(gate.clone()),
-    ]);
-    env.write_product_config(&mock.base_url(), KEY_ENV);
-    let mut first = ProductLaunch::new(&artifact, &env).start().unwrap();
-    let ready = first.wait_ready_event().unwrap();
-    let original_pid = first.pid();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let before = runtime.block_on(async {
-        let desktop = public_restart_product::connect(
-            &ready.socket,
-            "exclusion-desktop",
-            LocalSurface::Desktop,
-        )
-        .await;
-        desktop
-            .command(public_restart_product::chat(
-                "exclusion-turn",
-                "hold at a safe point",
-            ))
-            .await
-            .unwrap();
-        entered.recv().unwrap();
-        let cli =
-            public_restart_product::connect(&ready.socket, "exclusion-cli", LocalSurface::Cli)
-                .await;
-        let before = cli.server_hello().instance_epoch.0;
-        let admin = RestartAdmin::new(&cli);
-        let binding = plan_restart(
-            &admin.targets().await.unwrap(),
-            &TargetSelector::Current,
-            AdminId::new("exclusion-restart").unwrap(),
-            false,
-        )
-        .unwrap();
-        admin
-            .send(request_restart(
-                binding,
-                confirm(false, true, false).unwrap(),
-            ))
-            .await
-            .unwrap();
-        let status = admin.status().await.unwrap();
-        assert!(
-            workbench_client::restart::intent::cancellable(status.status.phase),
-            "{status:?}"
-        );
-        rejected(&artifact, &env, &env.config_dir(), 2, None);
-        gate.release();
-        before
-    });
-    // This contender races the capture/exec, before the test observes successor Ready.
-    rejected(&artifact, &env, &env.config_dir(), 2, None);
-    let successor = first.wait_ready_event().unwrap();
-    assert_eq!(
-        first.pid(),
-        original_pid,
-        "planned restart is exec, not a second core"
-    );
-    runtime.block_on(async {
-        let cli = public_restart_product::connect(
-            &successor.socket,
-            "exclusion-successor",
-            LocalSurface::Cli,
-        )
-        .await;
-        assert!(cli.server_hello().instance_epoch.0 > before);
-    });
-    rejected(&artifact, &env, &env.config_dir(), 2, None);
     stop(first);
 }
 #[test]

@@ -115,15 +115,6 @@ pub(super) fn assert_question_kept(config: &storage::StorageConfig, run: RunId, 
 }
 
 #[tokio::test]
-async fn planned_ask_user_refs_boundary_reuses_the_new_prefix() {
-    for wire in WIRES {
-        for case in [SchemaCase::AskUserRefs, SchemaCase::AskUserRefsLane] {
-            recover_case(false, true, true, false, wire, case).await;
-        }
-    }
-}
-
-#[tokio::test]
 async fn ask_user_refs_unchanged_catalog_has_no_boundary_and_reuses_the_prefix() {
     for wire in WIRES {
         for different_build in [false, true] {
@@ -144,6 +135,25 @@ async fn ask_user_refs_unchanged_catalog_has_no_boundary_and_reuses_the_prefix()
 async fn the_same_build_claiming_an_ask_user_refs_difference_is_refused_without_a_request() {
     for wire in WIRES {
         recover_case(false, true, false, false, wire, SchemaCase::AskUserRefs).await;
+    }
+}
+
+/// A lane root's question needs a lane, so only a conversation root stores one.
+#[tokio::test]
+async fn non_handoff_ask_user_refs_restart_keeps_a_conversation_roots_question_pending() {
+    for wire in WIRES {
+        lane_report_refs::non_handoff_case_on(
+            lane_report_refs::Root::Conversation(assert_question_kept),
+            wire,
+            (legacy_call(), AUDITED),
+            wait_schema::PredecessorCatalog {
+                ask_user_refs: true,
+                ..Default::default()
+            },
+            old_tools,
+            assert_transition,
+        )
+        .await;
     }
 }
 

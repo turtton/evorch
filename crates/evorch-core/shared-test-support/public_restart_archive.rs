@@ -12,21 +12,14 @@ use product_exec::{
     launch::{KEY_ENV, ProductLaunch},
     wire::MockProvider,
 };
-use workbench_client::{
-    WorkbenchClient,
-    restart::{
-        confirmation::confirm,
-        intent::{TargetSelector, plan_restart, request_restart},
-        session::RestartAdmin,
-    },
-};
+use workbench_client::WorkbenchClient;
 use workbench_protocol::commands::{ContinueChat, StopChat};
 use workbench_protocol::{
     commands::Command,
     events::{Subscribe, SubscriptionScope},
     handshake::LocalSurface,
     ids::{ProjectId, ThreadId},
-    namespaces::{ConversationCommand, ExecutionCommand, lifecycle::AdminId},
+    namespaces::{ConversationCommand, ExecutionCommand},
 };
 
 #[test]
@@ -73,9 +66,10 @@ async fn events(client: &WorkbenchClient) -> workbench_client::Subscription {
 use super::public_clean_stop::{PublicSeal, boot, observe_exit, stop_on_socket};
 use product_exec::launch::{ProductProcess, Ready};
 
+/// A clean stop on the running core, with the client that saw its epoch.
 struct Transition {
     cli: WorkbenchClient,
-    seal: Option<PublicSeal>,
+    seal: PublicSeal,
 }
 
 impl Transition {
@@ -84,69 +78,42 @@ impl Transition {
         rt: &tokio::runtime::Runtime,
         artifact: &'a ProductArtifact,
         env: &'a IsolatedEnv,
-        mut product: ProductProcess<'a>,
+        product: ProductProcess<'a>,
     ) -> (ProductProcess<'a>, Ready) {
-        if let Some(seal) = &self.seal {
-            observe_exit(product);
-            seal.check_before_boot(&read_db(env));
-            let (product, ready) = boot(artifact, env);
-            let client = rt.block_on(common::connect(
-                &ready.socket,
-                "archive-cold-check",
-                LocalSurface::Cli,
-            ));
-            let epoch = client.server_hello().instance_epoch;
-            assert_ne!(epoch, self.cli.server_hello().instance_epoch);
-            seal.check_adopted(&read_db(env), epoch.get());
-            (product, ready)
-        } else {
-            let ready = product
-                .wait_ready_event()
-                .unwrap_or_else(|err| panic!("{err:?}: {}", product.process.stderr()));
-            (product, ready)
-        }
+        observe_exit(product);
+        self.seal.check_before_boot(&read_db(env));
+        let (product, ready) = boot(artifact, env);
+        let client = rt.block_on(common::connect(
+            &ready.socket,
+            "archive-cold-check",
+            LocalSurface::Cli,
+        ));
+        let epoch = client.server_hello().instance_epoch;
+        assert_ne!(epoch, self.cli.server_hello().instance_epoch);
+        self.seal.check_adopted(&read_db(env), epoch.get());
+        (product, ready)
     }
 }
 
-async fn restart(cold: bool, socket: &std::path::Path, operation: &str) -> Transition {
+async fn restart(socket: &std::path::Path, operation: &str) -> Transition {
     let cli = common::connect(socket, operation, LocalSurface::Cli).await;
-    if cold {
-        return Transition {
-            cli,
-            seal: Some(stop_on_socket(socket, operation).await),
-        };
+    Transition {
+        cli,
+        seal: stop_on_socket(socket, operation).await,
     }
-    let admin = RestartAdmin::new(&cli);
-    let binding = plan_restart(
-        &admin.targets().await.unwrap(),
-        &TargetSelector::Current,
-        AdminId::new(operation).unwrap(),
-        false,
-    )
-    .unwrap();
-    let req = request_restart(binding, confirm(false, true, false).unwrap());
-    admin
-        .send(req)
-        .await
-        .unwrap_or_else(|error| panic!("{operation}: {error:?}"));
-    Transition { cli, seal: None }
 }
 
 fn read_db(env: &IsolatedEnv) -> storage::Database {
     storage::Database::open_read_only(&env.config_dir().join("evorch-events.db")).unwrap()
 }
 
-fn verify_retained(cold: bool, env: &IsolatedEnv, count: usize, stderr: &str) {
-    use storage::recovery::restart::{RestartDisposition, RestartPhase};
+fn verify_retained(env: &IsolatedEnv, count: usize) {
+    use storage::recovery::restart::RestartDisposition;
     let db = read_db(env);
     let tx = db.restart_transactions().unwrap();
     assert_eq!(tx.len(), count, "{tx:?}");
     for t in tx {
-        if cold {
-            assert!(t.adopted_epoch.is_some());
-        } else {
-            assert_eq!(t.phase, RestartPhase::Completed, "{t:?}\n{stderr}");
-        }
+        assert!(t.adopted_epoch.is_some());
         assert_eq!(t.components.len(), 1, "{t:?}");
         let c = &t.components[0];
         assert_eq!(c.disposition, RestartDisposition::ArchivedWaiting, "{c:?}");
@@ -157,14 +124,10 @@ fn verify_retained(cold: bool, env: &IsolatedEnv, count: usize, stderr: &str) {
 
 #[test]
 fn cold_repeated_archive_and_idle_unarchive_keep_the_prefix() {
-    drive_archive(&ProductArtifact::require(), true);
+    drive_archive(&ProductArtifact::require());
 }
 
-pub fn drive(artifact: &ProductArtifact) {
-    drive_archive(artifact, false);
-}
-
-fn drive_archive(artifact: &ProductArtifact, cold: bool) {
+fn drive_archive(artifact: &ProductArtifact) {
     let env = IsolatedEnv::new();
     let (after_gate, after_arrivals) = ResponseGate::new();
     let (next_gate, next_arrivals) = ResponseGate::new();
@@ -187,7 +150,6 @@ fn drive_archive(artifact: &ProductArtifact, cold: bool) {
         .unwrap();
     let mut product = ProductLaunch::new(artifact, &env).start().unwrap();
     let ready = product.wait_ready_event().unwrap();
-    let pid = product.pid();
     let (run, first_epoch, retained_clients) = rt.block_on(async {
         let client = common::connect(&ready.socket, "archive-desktop", LocalSurface::Desktop).await;
         let mut events = events(&client).await;
@@ -202,7 +164,7 @@ fn drive_archive(artifact: &ProductArtifact, cold: bool) {
             .unwrap();
         common::until_waiting(&client, &mut events, run.as_str()).await;
         archive(&client, true).await;
-        let transition = restart(cold, &ready.socket, "archive-first-restart").await;
+        let transition = restart(&ready.socket, "archive-first-restart").await;
         (
             run,
             transition.cli.server_hello().instance_epoch,
@@ -211,14 +173,10 @@ fn drive_archive(artifact: &ProductArtifact, cold: bool) {
     });
     let (product, first) = retained_clients.1.successor(&rt, artifact, &env, product);
     drop(retained_clients);
-    verify_retained(cold, &env, 1, &product.process.stderr());
+    verify_retained(&env, 1);
     let retained_clients = rt.block_on(async {
         let client = common::connect(&first.socket, "first-successor", LocalSurface::Desktop).await;
-        if cold {
-            assert_ne!(client.server_hello().instance_epoch, first_epoch);
-        } else {
-            assert!(client.server_hello().instance_epoch > first_epoch);
-        }
+        assert_ne!(client.server_hello().instance_epoch, first_epoch);
         assert_eq!(provider.chat_requests().len(), 1);
         for command in [
             common::chat("refused-archived-send", "Do not start archived work."),
@@ -238,33 +196,22 @@ fn drive_archive(artifact: &ProductArtifact, cold: bool) {
             );
         }
         // No intervening Send, Continue, release or unarchive may make this pass.
-        let cli = restart(cold, &first.socket, "archive-second-restart").await;
+        let cli = restart(&first.socket, "archive-second-restart").await;
         (client, cli)
     });
     let (product, second) = retained_clients.1.successor(&rt, artifact, &env, product);
     let second_epoch = retained_clients.0.server_hello().instance_epoch;
     drop(retained_clients);
-    verify_retained(cold, &env, 2, &product.process.stderr());
-    if !cold {
-        assert_eq!(
-            pid,
-            product.pid(),
-            "both successors exec in the original process"
-        );
-    }
+    verify_retained(&env, 2);
     let third_clients = rt.block_on(async {
         let client =
             common::connect(&second.socket, "second-successor", LocalSurface::Desktop).await;
-        if cold {
-            assert_ne!(client.server_hello().instance_epoch, second_epoch);
-        } else {
-            assert!(client.server_hello().instance_epoch > second_epoch);
-        }
+        assert_ne!(client.server_hello().instance_epoch, second_epoch);
         assert_eq!(provider.chat_requests().len(), 1);
         archive(&client, false).await;
         // Binding-only unarchive must make the passive root a valid recipe
         // before the command replies, without an explicit Send or Continue.
-        let cli = restart(cold, &second.socket, "unarchived-idle-restart").await;
+        let cli = restart(&second.socket, "unarchived-idle-restart").await;
         assert_eq!(provider.chat_requests().len(), 1);
         (client, cli)
     });
@@ -273,11 +220,7 @@ fn drive_archive(artifact: &ProductArtifact, cold: bool) {
     drop(third_clients);
     rt.block_on(async {
         let client = common::connect(&third.socket, "third-successor", LocalSurface::Desktop).await;
-        if cold {
-            assert_ne!(client.server_hello().instance_epoch, third_epoch);
-        } else {
-            assert!(client.server_hello().instance_epoch > third_epoch);
-        }
+        assert_ne!(client.server_hello().instance_epoch, third_epoch);
         assert_eq!(provider.chat_requests().len(), 1);
         for (id, input, gate, arrivals) in [
             (
@@ -354,12 +297,12 @@ fn explicit_send_or_continue_to_designated_retained_wait_is_refused_before_publi
             .unwrap();
         common::until_waiting(&client, &mut events, run.as_str()).await;
         archive(&client, true).await;
-        let transition = restart(true, &ready.socket, "reserved-restart").await;
+        let transition = restart(&ready.socket, "reserved-restart").await;
         (run, (client, transition, events))
     });
     let (product, successor) = clients.1.successor(&rt, &artifact, &env, product);
     drop(clients);
-    verify_retained(true, &env, 1, &product.process.stderr());
+    verify_retained(&env, 1);
     let client = rt.block_on(async {
         let client = common::connect(
             &successor.socket,
@@ -418,7 +361,7 @@ fn explicit_send_or_continue_to_designated_retained_wait_is_refused_before_publi
     assert_append_only(CacheProtocol::OpenAi, &requests[0].body, &requests[1].body).unwrap();
 }
 
-pub enum RetainedStop {
+enum RetainedStop {
     Explicit,
     ColdCarry,
     FailedRetirement,
@@ -426,26 +369,18 @@ pub enum RetainedStop {
 
 #[test]
 fn cold_retained_explicit_stop_retires_without_wake() {
-    retained(&ProductArtifact::require(), RetainedStop::Explicit, true);
+    retained(&ProductArtifact::require(), RetainedStop::Explicit);
 }
 #[test]
 fn cold_retained_clean_stop_carries_without_wake() {
-    retained(&ProductArtifact::require(), RetainedStop::ColdCarry, true);
+    retained(&ProductArtifact::require(), RetainedStop::ColdCarry);
 }
 #[test]
 fn cold_failed_retirement_is_rejected_without_wake() {
-    retained(
-        &ProductArtifact::require(),
-        RetainedStop::FailedRetirement,
-        true,
-    );
+    retained(&ProductArtifact::require(), RetainedStop::FailedRetirement);
 }
 
-pub fn stop_retained(artifact: &ProductArtifact, kind: RetainedStop) {
-    retained(artifact, kind, false);
-}
-
-fn retained(artifact: &ProductArtifact, kind: RetainedStop, cold: bool) {
+fn retained(artifact: &ProductArtifact, kind: RetainedStop) {
     let env = IsolatedEnv::new();
     let provider = MockProvider::scripted(vec![ScriptedResponse::text_stream(
         "before-stop",
@@ -471,13 +406,13 @@ fn retained(artifact: &ProductArtifact, kind: RetainedStop, cold: bool) {
             .unwrap();
         common::until_waiting(&client, &mut stream, run.as_str()).await;
         archive(&client, true).await;
-        let cli = restart(cold, &ready.socket, "archive-restart-before-stop").await;
+        let cli = restart(&ready.socket, "archive-restart-before-stop").await;
         (run, (client, stream, cli))
     });
     let (product, after) = clients.2.successor(&rt, artifact, &env, product);
-    let first_id = clients.2.seal.as_ref().map(|seal| seal.id.clone());
+    let first_id = clients.2.seal.id.clone();
     drop(clients);
-    verify_retained(cold, &env, 1, &product.process.stderr());
+    verify_retained(&env, 1);
     let before_failure = if matches!(kind, RetainedStop::FailedRetirement) {
         let before = read_db(&env).resume_intent(run.as_str()).unwrap().unwrap();
         rusqlite::Connection::open(env.config_dir().join("evorch-events.db"))
@@ -536,7 +471,7 @@ fn retained(artifact: &ProductArtifact, kind: RetainedStop, cold: bool) {
     let public_seal = if matches!(kind, RetainedStop::ColdCarry) {
         let seal = rt.block_on(super::public_clean_stop::stop_on_socket(
             &after.socket,
-            "public-stop-after-planned",
+            "public-stop-after-restart",
         ));
         super::public_clean_stop::observe_exit(product);
         seal.check_before_boot(&read_db(&env));
@@ -569,9 +504,7 @@ fn retained(artifact: &ProductArtifact, kind: RetainedStop, cold: bool) {
         use storage::recovery::restart::{RestartDisposition, RestartPurpose};
         let clean = tx.iter().find(|tx| {
             matches!(tx.metadata.purpose, RestartPurpose::CleanStop)
-                && first_id
-                    .as_ref()
-                    .is_none_or(|id| tx.metadata.restart_id != id.as_str())
+                && tx.metadata.restart_id != first_id.as_str()
         });
         if matches!(kind, RetainedStop::ColdCarry) {
             assert!(

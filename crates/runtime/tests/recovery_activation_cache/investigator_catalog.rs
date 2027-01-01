@@ -297,15 +297,6 @@ async fn non_handoff(role: Role, wire: Wire, lite: bool) {
 }
 
 #[tokio::test]
-async fn planned_handoff_removes_the_withheld_common_tools_once_for_investigators() {
-    for role in [Role::Explorer, Role::WebResearcher] {
-        for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-            planned(role, wire, Planned::DifferentBuild).await;
-        }
-    }
-}
-
-#[tokio::test]
 async fn planned_handoff_rejects_the_role_grant_change_from_the_same_build() {
     for role in [Role::Explorer, Role::WebResearcher] {
         planned(role, Wire::ChatCompletions, Planned::SameBuild).await;

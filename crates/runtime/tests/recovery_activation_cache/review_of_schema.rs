@@ -66,9 +66,8 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_review_of_schema_boundary_reuses_the_successor_prefix() {
+async fn planned_review_of_schema_unchanged_build_reuse() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        recover_case(false, true, true, false, wire, SchemaCase::ReviewOf).await;
         for different_build in [false, true] {
             recover_case(
                 false,

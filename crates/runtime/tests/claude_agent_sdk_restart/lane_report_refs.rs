@@ -6,7 +6,7 @@
 //!
 //! The run is the real root of a lane (`create_lane` and `recover_unstarted_lanes`), not a chat
 //! with a lane scope: its recipe and the authority it is restored under are the lane's, and a cold
-//! boot checks them against the lane's ledger. Planned handoff and cold boot are both covered.
+//! boot checks them against the lane's ledger.
 //! The identity tests of `module_fix_delegate` prove the swapping wrapper itself changes nothing.
 use super::{
     delegate_plan_omit::{assert_live_holder, delegate_listed, saved_intent, system_from_wire},
@@ -212,7 +212,7 @@ fn assert_transition(change: Change, old: &[providers::ToolSpec], new: &[provide
     }
 }
 
-async fn lane_report_change(cold: bool, kind: Change) {
+async fn lane_report_change(kind: Change) {
     let instructions = fixture::production_prompts(None);
     let role = Role::Orchestrator;
     // The SDK rig sets no compaction, so the host adds no compaction guidance.
@@ -243,47 +243,22 @@ async fn lane_report_change(cold: bool, kind: Change) {
         *captured_pins.borrow_mut() = intent.route_pins;
         process
     };
-    let mut restarted = if cold {
-        turn_of(&rig, &mut events, run, &prompt).await;
-        turn_of(&rig, &mut events, run, "second question").await;
-        let original = rig.mock.requests().last().unwrap().clone();
-        assert_eq!(rig.mock.requests().len(), 4);
-        assert_eq!(rig.executed.count(), 1);
-        let session =
-            binding_of(&rig.copy_of(run).expect("the run has a copy"))["session_id"].clone();
-        let opts = Cold {
-            run_config: Some(lane_config()),
-            consume_evidence: true,
-            next_process: Some(&next_process),
-            change: Some(&change),
-            lane_thread: Some(thread),
-            ..Default::default()
-        };
-        let mut restarted = cold_boot_of(rig, run, original, session, opts, || {}).await;
-        until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
-        restarted
-    } else {
-        drop(events);
-        planned_handoff_of(
-            rig,
-            Handoff {
-                role,
-                run_config: lane_config(),
-                prompt,
-                changed: true,
-                executed: 1,
-                next_process: &next_process,
-                change: &change,
-                lane: Some(LaneRoot {
-                    run,
-                    thread,
-                    lane_scope: true,
-                }),
-            },
-            Ack::Seen,
-        )
-        .await
+    turn_of(&rig, &mut events, run, &prompt).await;
+    turn_of(&rig, &mut events, run, "second question").await;
+    let original = rig.mock.requests().last().unwrap().clone();
+    assert_eq!(rig.mock.requests().len(), 4);
+    assert_eq!(rig.executed.count(), 1);
+    let session = binding_of(&rig.copy_of(run).expect("the run has a copy"))["session_id"].clone();
+    let opts = Cold {
+        run_config: Some(lane_config()),
+        consume_evidence: true,
+        next_process: Some(&next_process),
+        change: Some(&change),
+        lane_thread: Some(thread),
+        ..Default::default()
     };
+    let mut restarted = cold_boot_of(rig, run, original, session, opts, || {}).await;
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
     // The ledger is the one the restored root answers to.
     let ledger = restarted
         .rig
@@ -405,22 +380,11 @@ async fn lane_report_change(cold: bool, kind: Change) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_planned_handoff_of_a_lane_root_onto_typed_report_refs_resumes_the_same_sdk_session() {
-    lane_report_change(false, Change::Refs).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_cold_boot_of_a_lane_root_onto_typed_report_refs_resumes_the_same_sdk_session() {
-    lane_report_change(true, Change::Refs).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_planned_handoff_of_a_lane_root_onto_byte_counted_report_limits_resumes_the_same_sdk_session()
- {
-    lane_report_change(false, Change::Description).await;
+    lane_report_change(Change::Refs).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_boot_of_a_lane_root_onto_byte_counted_report_limits_resumes_the_same_sdk_session() {
-    lane_report_change(true, Change::Description).await;
+    lane_report_change(Change::Description).await;
 }

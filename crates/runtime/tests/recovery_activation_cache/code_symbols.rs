@@ -111,47 +111,10 @@ fn tool_output(wire: Wire, request: &Value, call_id: &str) -> String {
         .to_owned()
 }
 
-pub(super) fn assert_transition(
-    wire: Wire,
-    requests: &[Value],
-    boundary: usize,
-    old: &[ToolSpec],
-    new: &[ToolSpec],
-) {
-    let before = &requests[boundary - 1];
-    let after = &requests[boundary];
-    assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
-    assert_eq!(new.iter().filter(|tool| tool.name == NAME).count(), 1);
-    assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
-    assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
-    // Only the expectation carries the mark the current build gives these tools.
-    let old = &super::nullable_oracle::expected_all(old);
-    assert_added_once(
-        wire,
-        false,
-        before,
-        after,
-        Some(&wait_schema::wire_tools(wire, old)),
-    );
-    assert!(tool_output(wire, after, "old-read").contains("result-3: 日本語とASCII"));
-    wait_liveness::assert_tools_only_boundary(wire, false, requests, boundary);
-}
-
 #[tokio::test]
-async fn planned_code_symbols_boundary_keeps_history_and_reuses_the_new_prefix() {
+async fn planned_code_symbols_change_from_the_same_build_is_refused() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        // The same build cannot change its catalog; only a different build carries the boundary.
-        for different_build in [false, true] {
-            recover_case(
-                false,
-                true,
-                different_build,
-                false,
-                wire,
-                SchemaCase::CodeSymbols,
-            )
-            .await;
-        }
+        recover_case(false, true, false, false, wire, SchemaCase::CodeSymbols).await;
     }
 }
 

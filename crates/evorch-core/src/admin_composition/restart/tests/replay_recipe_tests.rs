@@ -1,8 +1,8 @@
 //! Production composition -> Unix management request -> HostRecipeSource -> public coordinator.
 //! The producer gate holds capture reversible; cancellation proves the healthy
-//! loop resumes. public_restart_exec/cache cover the subsequent real exec/activation.
+//! loop resumes. public_restart_cache covers the subsequent cold activation.
 use super::{
-    Publication, binding, command, compose,
+    Publication, binding, command, compose_planned,
     composed::ComposedCore,
     support::{Conn, serve},
     target,
@@ -218,7 +218,7 @@ async fn public_restart_with_revoked_root(with_goal: bool) {
     assert!(model.1.set(core.host.storage_config().clone()).is_ok());
     target(&core).await;
     assert!(
-        matches!(compose(&core), Publication::Published),
+        matches!(compose_planned(&core), Publication::Published),
         "restart composition was not installed"
     );
     core.host.admin.publish_for_test();

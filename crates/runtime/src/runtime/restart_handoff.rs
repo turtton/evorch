@@ -853,12 +853,18 @@ impl AgentRuntime {
             .ok_or_else(|| error("no captured provider input"))
     }
     /// Returns no new capability after consumption, including unknown-ACK retries.
-    /// A failed/unknown consumption never grants a speculative boundary.
+    /// A failed/unknown consumption never grants a speculative boundary. Only a cold
+    /// adoption grants one: without it, evidence asking for a boundary is refused
+    /// before anything is recorded.
     pub fn consume_restart_tool_boundary(
         &self,
         evidence: RestartToolsEvidence,
         new: crate::quiesce::ProviderInput,
     ) -> Result<Option<PlannedToolSchemaBoundary>, RuntimeError> {
+        let cold = self.shared.cold_adoption.get();
+        if evidence.boundary && cold.is_none() {
+            return Err(error("only a cold adoption grants a tool-schema boundary"));
+        }
         let tx = self.read_adopted_recovery(false)?;
         let run = evidence.run_id.parse::<RunId>().map_err(error)?;
         let old = self.captured_provider_input(&tx, run, &evidence.incarnation)?;
@@ -899,9 +905,9 @@ impl AgentRuntime {
                 )
                 .map_err(error)?;
         }
-        if !evidence.boundary {
+        let Some(cold) = cold.filter(|_| evidence.boundary) else {
             return Ok(None);
-        }
+        };
         let tx = self.read_adopted_recovery(false)?;
         let consumed = providers::sdk_boundary::RestartFact {
             old_build: Some(evidence.old_build.clone()),
@@ -915,18 +921,12 @@ impl AgentRuntime {
                 providers::provider::claude_agent_sdk::effective_catalog_digest(&new.request.tools),
             ),
         };
-        let mutation = match self.shared.cold_adoption.get() {
-            Some(cold) => RestartMutation::ConsumeColdTools {
-                run_id: evidence.run_id,
-                incarnation: evidence.incarnation,
-                boot: cold.boot.storage_evidence().clone(),
-                seal_revision: cold.seal.revision(),
-                seal_digest: cold.seal.digest().into(),
-            },
-            None => RestartMutation::ConsumeTools {
-                run_id: evidence.run_id,
-                incarnation: evidence.incarnation,
-            },
+        let mutation = RestartMutation::ConsumeColdTools {
+            run_id: evidence.run_id,
+            incarnation: evidence.incarnation,
+            boot: cold.boot.storage_evidence().clone(),
+            seal_revision: cold.seal.revision(),
+            seal_digest: cold.seal.digest().into(),
         };
         store
             .handle

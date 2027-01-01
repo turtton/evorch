@@ -74,13 +74,6 @@ pub(super) fn assert_transition(
 }
 
 #[tokio::test]
-async fn planned_lane_report_refs_boundary_reuses_the_new_prefix() {
-    for wire in WIRES {
-        recover_case(false, true, true, false, wire, SchemaCase::LaneReportRefs).await;
-    }
-}
-
-#[tokio::test]
 async fn lane_report_refs_unchanged_catalog_has_no_boundary_and_reuses_the_prefix() {
     for wire in WIRES {
         for different_build in [false, true] {
@@ -121,10 +114,39 @@ async fn non_handoff_lane_report_refs_restart_keeps_history_and_reuses_prefix() 
     }
 }
 
+/// The root that is restarted.
+#[derive(Clone, Copy)]
+pub(super) enum Root {
+    Lane,
+    /// A conversation root; the check reads what the run stored and the first request after the
+    /// restart.
+    Conversation(fn(&storage::StorageConfig, RunId, &Value)),
+}
+
 /// A lane root restarted without a handoff onto this build's changed tool: `legacy` is the call
 /// the previous build made and its audit key, `predecessor` is that build's catalog, `old_tools`
 /// states it and `assert_transition` checks the boundary.
 pub(super) async fn non_handoff_case(
+    wire: Wire,
+    legacy: (ScriptedResponse, module_fix_category::Audited),
+    predecessor: wait_schema::PredecessorCatalog,
+    old_tools: fn(&[ToolSpec]) -> Vec<ToolSpec>,
+    assert_transition: fn(Wire, &[Value], usize, &[ToolSpec], &[ToolSpec]),
+) {
+    non_handoff_case_on(
+        Root::Lane,
+        wire,
+        legacy,
+        predecessor,
+        old_tools,
+        assert_transition,
+    )
+    .await;
+}
+
+/// [`non_handoff_case`] for either kind of root.
+pub(super) async fn non_handoff_case_on(
+    root: Root,
     wire: Wire,
     (legacy, audited): (ScriptedResponse, module_fix_category::Audited),
     predecessor: wait_schema::PredecessorCatalog,
@@ -166,9 +188,10 @@ pub(super) async fn non_handoff_case(
     );
     let mut old_audit = old.event_bus().subscribe();
     let chat = || RunConfig {
+        conversation: matches!(root, Root::Conversation(_)),
         interactive: true,
         keep_alive: true,
-        lane_scope: Some(event_bus::LaneScope::Lane),
+        lane_scope: matches!(root, Root::Lane).then_some(event_bus::LaneScope::Lane),
         ..Default::default()
     };
     let run = old
@@ -189,6 +212,10 @@ pub(super) async fn non_handoff_case(
     let (new, _new_model, mut receiver) =
         process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));
     let mut new_audit = new.event_bus().subscribe();
+    if matches!(root, Root::Conversation(_)) {
+        // The core renews the trusted thread binding before it resumes a conversation.
+        new.bind_thread_root("wire-recovery-thread", run).unwrap();
+    }
     new.resume_chat(run, chat()).unwrap();
     events.extend(through_phase(&mut receiver, run, AgentRunPhase::Waiting).await);
     new.send_message(run, "Resume with current build".into())
@@ -211,6 +238,9 @@ pub(super) async fn non_handoff_case(
     assert!(usage[3].1 < usage[2].0, "changed tools really are cold");
     for (a, b) in [(0, 1), (1, 2), (3, 4)] {
         assert!(usage[b].1 >= usage[a].0, "requests {a} and {b}");
+    }
+    if let Root::Conversation(check) = root {
+        check(&config, run, &requests[3]);
     }
     module_fix_category::assert_reexecution_absent_for(
         audited,

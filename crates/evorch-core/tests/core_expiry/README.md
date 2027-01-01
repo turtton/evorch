@@ -73,9 +73,9 @@ pidfds and a subreaper, never an unbounded `waitid`.
   `...::capture_and_signal_are_order_independent_and_a_duplicate_does_not_extend`
   (a duplicate signal/capture must keep `PLANNED + 700`). With W4 applied both
   FAIL (the baseline runs 18/18 PASS); recorded in the PR.
-* **Other incarnation** (an exec'd successor does not inherit the capture): left
-  to `planned_shutdown_watchdog_composition::product_exec` (product ELF).
-  Not duplicated here.
+* **Other incarnation** (an exec'd successor does not inherit the capture): the
+  `planned_shutdown_watchdog_composition::product_exec` cell that covered it was
+  removed by todo 43 with the product planned restart. Not duplicated here.
 * **Per-root reaping at expiry.** The 11 roots (8 ChildKinds, StdioSession, PTY,
   js-worker) are each proven reaped after core SIGKILL by `core_sigkill` (B3-06).
   This leaf exercises one representative guard-owned root (ChildKind::Other via

@@ -28,9 +28,11 @@ mod recipes;
 use super::RestartCoordinator;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub use recipes::*;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// The restart leaf the product installs on Linux and aarch64-darwin. Linux names it by this
+/// module, beside the in-process planned coordinator that only fixtures compose now.
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "public/status_only.rs"]
-mod status_only;
+pub mod status_only;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use status_only::*;
 #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
