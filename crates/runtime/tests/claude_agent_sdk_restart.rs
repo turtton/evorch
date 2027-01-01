@@ -31,6 +31,8 @@ mod ask_user_refs;
 mod ask_user_refs_fixture;
 #[path = "claude_agent_sdk_restart/finished_commit.rs"]
 mod finished_commit;
+#[path = "claude_agent_sdk_restart/image_targets.rs"]
+mod image_targets;
 #[path = "claude_agent_sdk_restart/lane_report_refs.rs"]
 mod lane_report_refs;
 #[path = "lane_report_refs_fixture/mod.rs"]

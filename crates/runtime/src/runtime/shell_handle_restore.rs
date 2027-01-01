@@ -136,6 +136,7 @@ mod tests {
             host_inputs: Vec::new(),
             cache_observation: None,
             reasoning_pin: None,
+            image_targets: Default::default(),
             sdk_unsent_basis: false,
             cloud_interruptions: None,
             sdk_wake: Default::default(),

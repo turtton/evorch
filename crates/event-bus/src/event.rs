@@ -577,6 +577,10 @@ pub mod diagnostic_codes {
     /// changed. The detail names the run and the kind of damage, never a value.
     pub const REASONING_PIN_UNREADABLE: &str = "ReasoningPinUnreadable";
 
+    /// A restored run's marker of a delegation target it is not offered holds a value that no
+    /// build writes: the run keeps going and the target stays not offered.
+    pub const SAVED_IMAGE_TARGET_MARKER_UNREADABLE: &str = "SAVED_IMAGE_TARGET_MARKER_UNREADABLE";
+
     /// A restore of a run with interrupted cloud tool calls found recovery state it cannot
     /// vouch for (ADR 0056 §10): a person should check it. The restore goes on. The detail is
     /// fixed vocabulary naming the findings, never model text.
@@ -695,6 +699,7 @@ pub mod diagnostic_codes {
         CONVERSATION_PLAN_LINK_FAILED,
         RESTART_COLD_NEEDS_ATTENTION,
         REASONING_PIN_UNREADABLE,
+        SAVED_IMAGE_TARGET_MARKER_UNREADABLE,
         CLOUD_RECOVERY_ATTENTION,
     ];
 }

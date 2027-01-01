@@ -261,6 +261,17 @@ pub(super) async fn seal_chat(
     writer: &storage::StorageHandle,
     old_build: String,
 ) -> RestartTransaction {
+    seal_runs(old, &[run], identity, writer, old_build).await
+}
+
+/// [`seal_chat`] for every run the stopping process holds.
+pub(super) async fn seal_runs(
+    old: &AgentRuntime,
+    runs: &[RunId],
+    identity: &ConfigIdentity,
+    writer: &storage::StorageHandle,
+    old_build: String,
+) -> RestartTransaction {
     let attempt = old.begin_clean_stop().unwrap();
     old.wait_quiesced().await.unwrap();
     // This scenario exercises completed checkpoints, not deadline expiry.
@@ -282,16 +293,19 @@ pub(super) async fn seal_chat(
     let tx = writer
         .mutate_restart(id.into(), None, RestartMutation::Create(Box::new(metadata)))
         .unwrap();
-    let recipes = BTreeMap::from([(
-        run,
-        RecoveryRecipe {
-            settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
-            policy: ResumePolicy::CoreOwned,
-            goal_id: None,
-            lane: None,
-            descriptor: None,
-        },
-    )]);
+    let recipes = runs
+        .iter()
+        .map(|run| {
+            let recipe = RecoveryRecipe {
+                settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+                policy: ResumePolicy::CoreOwned,
+                goal_id: None,
+                lane: None,
+                descriptor: None,
+            };
+            (*run, recipe)
+        })
+        .collect::<BTreeMap<_, _>>();
     let captured = old
         .write_clean_stop_capture(&capture, &recipes, &BTreeSet::new(), &BTreeSet::new(), tx)
         .unwrap();

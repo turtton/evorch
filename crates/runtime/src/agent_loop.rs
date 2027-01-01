@@ -244,6 +244,8 @@ pub(crate) struct LoopState {
     pub(crate) recorded_restart_checkpoint: std::sync::atomic::AtomicBool,
     pub(crate) clean_retired: bool,
     pub(crate) tool_descriptions: Option<crate::tool_descriptions::FrozenToolDescriptions>,
+    /// The delegation targets this run is not offered, fixed at its start and saved with it.
+    pub(crate) image_targets: crate::restore::SavedImageTargets,
     pub(crate) recovery_waits: Vec<crate::quiesce::DurableWait>,
     pub(crate) delegate_wait_calls: Vec<crate::quiesce::DelegateWaitCall>,
     /// Native video reading of this run (nothing of it is stored with the run).
@@ -432,6 +434,7 @@ impl LoopState {
         };
         Self {
             tool_descriptions: None,
+            image_targets: Default::default(),
             recovery_waits: Vec::new(),
             delegate_wait_calls: Vec::new(),
             video: Default::default(),
@@ -610,6 +613,10 @@ pub(crate) async fn run_agent(
     let tool_descriptions = restored
         .as_ref()
         .and_then(|state| state.tool_descriptions.clone());
+    let image_targets = restored
+        .as_ref()
+        .map(crate::restore::RestoredState::saved_image_targets)
+        .unwrap_or_default();
     let recovery_waits = restored
         .as_ref()
         .map(|s| s.recovery_waits.clone())
@@ -840,6 +847,8 @@ pub(crate) async fn run_agent(
     }
     state.inherited_mcp_snapshot = mcp_snapshot;
     state.tool_descriptions = tool_descriptions;
+    image_targets.report_unreadable(state.task.run_id, &state.shared.bus);
+    state.image_targets = image_targets;
     state.budget.spawn_credits = state.task.config.spawn_credits.clone();
     if let Some(notice) = presented_completion {
         crate::meta::ChildProgress::new(&notice.child.to_string(), Some(notice.generation))
@@ -1133,6 +1142,14 @@ pub(crate) async fn run_agent(
                 return;
             }
         }
+        // Judged once for a new run, before anything of it depends on the answer (issue #1956).
+        // A restored run keeps what it saved.
+        if !is_restored && state.policy.authorize("delegate").is_ok() {
+            let run_id = state.task.run_id.to_string();
+            let hidden = state.shared.startup_model.hidden_image_targets(Some(&run_id));
+            state.image_targets =
+                crate::restore::SavedImageTargets::hiding(hidden.unwrap_or_default());
+        }
         // tool_specs は state.policy と skill 接続状態 (state.skills()) の両方から
         // 決まるため、LoopState 構築後に確定させる。
         let initially_selected = if !is_restored
@@ -1244,6 +1261,7 @@ pub(crate) async fn run_agent(
                     state.task.parent.is_none(),
                     Some(state.run_config()),
                 ),
+                image_targets: state.image_targets.hidden(),
             },
         );
         // The catalog this loop sends is known: a run restored without an activation proves its
@@ -1324,6 +1342,7 @@ pub(crate) async fn run_agent(
                 &mut state.context,
                 &mut state.project_rule_injections,
                 selection.as_ref(),
+                state.image_targets.hidden(),
             ) {
                 // fail-closed: System プロンプトの解決に失敗した run はモデル呼び出し前に
                 // Error へ遷移する。reason はカタログ / skill の型付きエラー Display であり、
@@ -1489,6 +1508,7 @@ pub(crate) fn shared_active_root(
 /// Context Inspector と共有する単一の組立経路)。すべて無指定なら何もせず
 /// v0.1 の履歴構成を保つ。解決に失敗した場合は型付きエラーを返し、履歴へは
 /// System メッセージを追加しない (fail-closed)。
+#[allow(clippy::too_many_arguments)]
 fn push_initial_system_message(
     shared: &LoopShared,
     task: &RunTask,
@@ -1497,6 +1517,7 @@ fn push_initial_system_message(
     context: &mut AgentContext,
     injections: &mut crate::rules::ProjectRuleInjections,
     selected: Option<&crate::InitialPromptSelection>,
+    image_targets: crate::compose::FrozenImageTargets,
 ) -> Result<(), InitialSystemPromptError> {
     let (mut sections, prepared_injections, table) = base_context::prepare_system_sections(
         shared,
@@ -1509,6 +1530,7 @@ fn push_initial_system_message(
             active_root: rules_session.and_then(|session| session.active_root.as_deref()),
             allowed_directories,
             intake: task.config.purpose.intake_kind(),
+            image_targets,
         },
         selected,
     )?;

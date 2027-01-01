@@ -35,6 +35,7 @@ mod delegate_plan_omit;
 mod evaluation_wait;
 mod evaluator_report;
 mod evaluator_start_description;
+mod image_targets_cache;
 mod investigator_catalog;
 mod lane_answer_description;
 mod lane_brief_description;

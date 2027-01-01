@@ -190,8 +190,17 @@ fn shared_chain(
     )
 }
 
+/// What a new run is not offered. On the same facts, dispatch refuses exactly those.
 fn hidden(model: &RoutedModel) -> FrozenImageTargets {
-    model.hidden_image_targets(None).unwrap()
+    let hidden = model.hidden_image_targets(None).unwrap();
+    let refused = |role, category| model.image_target_refusal(role, category).is_some();
+    assert_eq!(
+        refused(Role::MultimodalLooker, None),
+        hidden.multimodal_looker
+    );
+    assert_eq!(refused(Role::Worker, Some("visual")), hidden.worker_visual);
+    assert!(!refused(Role::Worker, None));
+    hidden
 }
 
 #[test]

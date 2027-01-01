@@ -169,6 +169,7 @@ fn fixture_for_runtime(
         mcp_cancellation: None,
         inherited_mcp_snapshot: None,
         tool_descriptions: None,
+        image_targets: Default::default(),
         task: RunTask {
             startup_failure: None,
             recovery_model: None,

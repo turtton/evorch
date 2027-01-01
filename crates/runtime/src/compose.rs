@@ -3680,7 +3680,7 @@ const fn routed_roles() -> [Role; 4] {
     ]
 }
 
-const fn role_key(role: Role) -> &'static str {
+pub(crate) const fn role_key(role: Role) -> &'static str {
     match role {
         Role::Orchestrator => "orchestrator",
         Role::Explorer => "explorer",
@@ -3712,6 +3712,7 @@ mod resident_launch;
 mod structured;
 mod verification;
 pub use image_targets::FrozenImageTargets;
+pub(crate) use image_targets::image_target_unavailable;
 pub use live::{SwitchableModel, UnconfiguredModel};
 pub use output_limits::OutputLimitCatalogs;
 pub use reasoning_pins::ReasoningPins;

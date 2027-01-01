@@ -394,6 +394,25 @@ fn delegate_target_schema() -> Value {
     delegate_target_schema_for(&FrozenImageTargets::default())
 }
 
+/// Takes the targets `hidden` names out of `delegate`'s spec; other specs are left as they are.
+pub(crate) fn hide_image_targets(spec: &mut ToolSpec, hidden: &FrozenImageTargets) {
+    if spec.name == "delegate" {
+        spec.input_schema["properties"]["target"] = delegate_target_schema_for(hidden);
+    }
+}
+
+/// Whether `spec` is a `delegate` that offers `multimodal_looker`.
+pub(crate) fn delegate_offers_looker(spec: &ToolSpec) -> bool {
+    spec.name == "delegate"
+        && spec.input_schema["properties"]["target"]["anyOf"]
+            .as_array()
+            .is_some_and(|branches| {
+                branches
+                    .iter()
+                    .any(|branch| branch["properties"]["role"]["const"] == "multimodal_looker")
+            })
+}
+
 /// The `target` schema of a run that is not offered the targets `hidden` names.
 fn delegate_target_schema_for(hidden: &FrozenImageTargets) -> Value {
     let offered = config::agent_roles::delegate_spellings()

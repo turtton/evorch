@@ -15,6 +15,7 @@ pub(crate) use waiting::validate_recovery_waits;
 mod diagnostics;
 mod escalation;
 mod fork_seed;
+mod image_targets;
 mod legacy_team;
 pub(crate) mod lifecycle;
 pub(crate) mod provenance;
@@ -25,6 +26,8 @@ pub use diagnostics::RunRestoreDiagnostics;
 pub use escalation::PendingEscalation;
 pub(crate) use escalation::persist_escalation_seed;
 pub use fork_seed::ChatForkSeed;
+pub use image_targets::SavedImageTargetMarker;
+pub(crate) use image_targets::SavedImageTargets;
 pub use sdk_unsent::SdkUnsentFirst;
 pub(crate) use sdk_unsent::holds_no_answer;
 
@@ -85,6 +88,8 @@ pub(crate) struct RestoredState {
     pub(crate) cache_observation: Option<providers::cache_observation::CacheObservationSnapshot>,
     /// The run's saved reasoning pin, exactly as saved: only the pin store reads it.
     pub(crate) reasoning_pin: Option<providers::reasoning_pin::SavedReasoningPin>,
+    /// The delegation targets the run is not offered, exactly as saved.
+    pub(crate) image_targets: SavedImageTargets,
     /// This run's SDK session was never written to by anything before this restore: set only
     /// when the continuation gate proved the run's saved record of a refused first SDK request
     /// (see [`SdkUnsentFirst`]) and admission consumed it. Never saved, never carried by a fork,
@@ -127,6 +132,11 @@ impl RestoredState {
     ) -> crate::agent_loop::RunTask {
         task.restored = Some(self);
         task
+    }
+
+    /// The saved markers of the delegation targets the run is not offered.
+    pub(crate) fn saved_image_targets(&self) -> SavedImageTargets {
+        self.image_targets.clone()
     }
 
     /// The run's saved reasoning pin record, as saved (see [`RestoredState::reasoning_pin`]).
@@ -239,6 +249,10 @@ impl RestoredState {
             host_inputs: serde_json::from_str(&record.host_inputs_json).unwrap_or_default(),
             cache_observation: descriptor.cache_observation,
             reasoning_pin: descriptor.reasoning_pin,
+            image_targets: SavedImageTargets {
+                multimodal_looker: descriptor.hides_multimodal_looker,
+                worker_visual: descriptor.hides_worker_visual,
+            },
             sdk_unsent_basis: false,
             cloud_interruptions: descriptor.cloud_interruptions,
             sdk_wake: Default::default(),
@@ -347,6 +361,21 @@ pub struct RunRestoreDescriptor {
         deserialize_with = "providers::reasoning_pin::deserialize_present"
     )]
     pub reasoning_pin: Option<providers::reasoning_pin::SavedReasoningPin>,
+    /// Present when the run is not offered `multimodal_looker` (issue #1956). Only an absent
+    /// field means it is offered; see [`SavedImageTargetMarker`].
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "image_targets::deserialize_present"
+    )]
+    pub hides_multimodal_looker: Option<SavedImageTargetMarker>,
+    /// The same for the `visual` category of `worker`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "image_targets::deserialize_present"
+    )]
+    pub hides_worker_visual: Option<SavedImageTargetMarker>,
     /// The Error end of a run whose reasoning effort was refused before anything was sent to its
     /// SDK session. An unreadable record reads as none; the field is consumed by the admission of
     /// the continuation it allows.
@@ -1081,6 +1110,8 @@ fn write_snapshot_gated(
             .model
             .reasoning_pins()
             .and_then(|pins| pins.snapshot(&state.caller_run_id().to_string())),
+        hides_multimodal_looker: state.image_targets.multimodal_looker.clone(),
+        hides_worker_visual: state.image_targets.worker_visual.clone(),
         // Only the Error end of the run's own refusal, with the history the refusal left whole.
         sdk_unsent_first: (state.unsent_first_pending
             && terminal_phase == "Error"
