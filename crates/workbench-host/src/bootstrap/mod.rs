@@ -28,6 +28,7 @@ mod learning_tests;
 pub mod models;
 #[cfg(test)]
 mod online_retention_tests;
+#[cfg(any(test, feature = "test-support"))]
 pub mod planned;
 pub mod planned_exit;
 mod project_models;
@@ -200,6 +201,7 @@ pub struct BootstrappedHost {
     pub recovery_diagnostics: Option<Arc<dyn core_startup::CoreStartupDiagnostics>>,
     clean_exit_owned: bool,
     deferred: Option<DeferredStartup>,
+    #[cfg(any(test, feature = "test-support"))]
     planned_sandbox: Option<Arc<sandbox::PlannedSandbox>>,
     area_tasks: AreaTasks,
     discord: Option<Arc<crate::discord::DiscordHost>>,
@@ -213,7 +215,6 @@ pub struct BootstrappedHost {
     pub composition: CompositionInventory,
     history_owner: Option<storage::history::background::Owner>,
     bridge: Option<OwnedStorageBridge>,
-    planned_exit: Option<Arc<tokio::sync::Mutex<planned_exit::PlannedExit>>>,
     reclaim: Option<runtime::thread_retention::ReclaimExecutor>,
     auto_archive: Option<crate::thread_retention::AutoArchiveOwner>,
     // The lifecycle snapshots this gate even when worker startup is deferred.
@@ -339,6 +340,7 @@ impl BootstrappedHost {
             None,
             None,
             Some(recovery),
+            #[cfg(any(test, feature = "test-support"))]
             None,
             Some(identity),
             false,
@@ -362,6 +364,7 @@ impl BootstrappedHost {
             None,
             None,
             None,
+            #[cfg(any(test, feature = "test-support"))]
             None,
             Some(identity),
             true,
@@ -395,6 +398,7 @@ impl BootstrappedHost {
             adapters,
             observe,
             recovery,
+            #[cfg(any(test, feature = "test-support"))]
             None,
             None,
             false,
@@ -404,6 +408,7 @@ impl BootstrappedHost {
         .await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn open_adopted_for_core(
         claimed: planned::AdoptedBootstrap,
     ) -> Result<Self, BootstrapError> {
@@ -418,7 +423,6 @@ impl BootstrappedHost {
             Some(claimed),
             None,
             false,
-            #[cfg(any(test, feature = "test-support"))]
             None,
         )
         .await
@@ -440,27 +444,6 @@ impl BootstrappedHost {
             Some(claimed),
             None,
             false,
-            None,
-        )
-        .await
-    }
-
-    pub async fn open_adopted_for_core_with_identity(
-        claimed: planned::AdoptedBootstrap,
-        identity: &str,
-    ) -> Result<Self, BootstrapError> {
-        let options = claimed.storage.options.clone();
-        Self::open_staged(
-            options,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(claimed),
-            Some(identity),
-            false,
-            #[cfg(any(test, feature = "test-support"))]
             None,
         )
         .await
@@ -495,15 +478,21 @@ impl BootstrappedHost {
         adapters: Option<lane_pr::PullRequestAdapters>,
         observe: Option<RuntimeObserver>,
         recovery: Option<&dyn core_startup::CoreStartupHook>,
-        claimed: Option<planned::AdoptedBootstrap>,
+        #[cfg(any(test, feature = "test-support"))] claimed: Option<planned::AdoptedBootstrap>,
         cpu_identity: Option<&str>,
         defer_cold: bool,
         #[cfg(any(test, feature = "test-support"))] test_sandbox: Option<Arc<dyn sandbox::Sandbox>>,
     ) -> Result<Self, BootstrapError> {
         #[cfg(any(test, feature = "test-support"))]
         let manual_retention_fixture = seams.is_some();
+        #[cfg(any(test, feature = "test-support"))]
         let planned = claimed.is_some();
+        #[cfg(any(test, feature = "test-support"))]
         let successor_epoch = claimed.as_ref().map(|c| c.successor_epoch());
+        #[cfg(not(any(test, feature = "test-support")))]
+        let planned = false;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let successor_epoch: Option<u64> = None;
         let spawn_ledger = sandbox::SpawnLedger::new();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if providers::provider::claude_agent_sdk::PLATFORM_ENABLED {
@@ -533,18 +522,8 @@ impl BootstrappedHost {
         }
         let adapters =
             adapters.unwrap_or_else(|| lane_pr::PullRequestAdapters::owned(spawn_ledger.clone()));
-        let (
-            config,
-            bus,
-            storage_config,
-            storage,
-            leases,
-            writer_leases,
-            seed,
-            scratch,
-            claimed_archive,
-            planned_collector,
-        ) = if let Some(claimed) = claimed {
+        #[cfg(any(test, feature = "test-support"))]
+        let adopted = claimed.map(|claimed| {
             let planned::PlannedStorage {
                 config,
                 bus,
@@ -568,6 +547,34 @@ impl BootstrappedHost {
                 Some(claimed.scratch_archive),
                 Some(collector),
             )
+        });
+        // Only test builds can adopt a planned bootstrap; the type names what `seed` composes.
+        #[cfg(not(any(test, feature = "test-support")))]
+        let adopted: Option<(
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            Option<runtime::compose::StartupRuntime>,
+            _,
+            _,
+            _,
+        )> = None;
+        let (
+            config,
+            bus,
+            storage_config,
+            storage,
+            leases,
+            writer_leases,
+            seed,
+            scratch,
+            claimed_archive,
+            planned_collector,
+        ) = if let Some(parts) = adopted {
+            parts
         } else {
             let config = config::Config::load_strict(&config::LoadOptions {
                 user_config_dir: Some(options.config_dir.clone()),
@@ -1192,6 +1199,7 @@ impl BootstrappedHost {
             discord,
             archive_grace,
             deferred: None,
+            #[cfg(any(test, feature = "test-support"))]
             planned_sandbox,
             spawn_ledger,
             mcp,
@@ -1201,7 +1209,6 @@ impl BootstrappedHost {
             #[cfg(any(test, feature = "test-support"))]
             composition,
             bridge: Some(bridge),
-            planned_exit: None,
             reclaim: None,
             auto_archive: None,
             retention_producer: Default::default(),
@@ -1292,6 +1299,7 @@ impl BootstrappedHost {
 
     /// Probe is owned by the same ledger as the successor runtime. No producers
     /// or graph activation may start until this explicit Ready-stage check passes.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn probe_after_ready(&self) -> Result<(), BootstrapError> {
         if self
             .runtime
@@ -1307,14 +1315,10 @@ impl BootstrappedHost {
         }
         Ok(())
     }
-    pub fn planned_probe_stats(&self) -> Option<sandbox::ledger::ChildStats> {
-        self.planned_sandbox
-            .as_ref()
-            .map(|s| s.ledger().child_stats())
-    }
 
     /// The core calls this only after its durable Ready readback and boot guard.
     /// A pending host never scans or activates a graph, or starts a producer.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn activate_after_ready(
         &mut self,
         recovery: &dyn core_startup::CoreStartupHook,
@@ -1568,7 +1572,6 @@ impl BootstrappedHost {
         if let Some(bridge) = &mut self.bridge {
             lane_pr::remember(&mut failure, bridge.flush());
         }
-        lane_pr::remember(&mut failure, self.cleanup_planned_exit().await);
         // Stop the archive worker and collector after producer/drain/release handling.
         lane_pr::remember(&mut failure, self.scratch_archive.stop_cleanup());
         let projection = self.host.lock().unwrap().projection().clone();

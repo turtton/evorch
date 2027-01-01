@@ -1,20 +1,8 @@
-//! Planned exit retains runtime resources and the SQLite writer. The index
-//! owner alone stops at StopRequested, before the storage barrier. The coordinator
-//! retains this object even on failure.
+//! Exit resources owned by the clean stop: runtime resources and the SQLite
+//! writer. The index owner alone stops at StopRequested, before the storage barrier.
 use super::*;
-mod holds;
-pub use holds::RestartTransactionGuard;
 use recorder::storage_bridge::DrainReport;
-use std::time::Duration;
 use tokio::task::JoinHandle;
-
-// D-2b design values, unchanged.
-const REAP_LIMIT: Duration = Duration::from_secs(1);
-const JOIN_LIMIT: Duration = Duration::from_secs(1);
-// One budget for flush + subscriber/bridge-worker join + writer barrier.
-// D-2c-3 observed a healthy local maximum flush ACK of 3.8054s; 10s allows
-// headroom, not a fleet-tail guarantee. Expiry prohibits M2, never cancels I/O.
-const STORAGE_DRAIN_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ExitStage {
@@ -22,13 +10,6 @@ pub enum ExitStage {
     StopRequested = 2,
     ChildrenReaped = 3,
     WorkersJoined = 4,
-    StorageDrained = 5,
-    TargetChecked = 6,
-    TransactionChecked = 7,
-    Armed = 8,
-    ExecPrepared = 9,
-    SignalsStopped = 10,
-    WorkersStopped = 11,
 }
 struct Workers {
     services: services::BackgroundServices,
@@ -38,13 +19,9 @@ struct Workers {
     tasks: Vec<JoinHandle<()>>,
 }
 type RestartDrainReports = (DrainReport, DrainReport);
-type StorageDrainTask = JoinHandle<(
-    OwnedStorageBridge,
-    Result<Option<RestartDrainReports>, String>,
-)>;
 
-/// Owned, non-serializable cleanup state. No method grants exec permission.
-/// A timed-out join remains in this owner; no abort/detach/discard fallback.
+/// Exit resources owned by the clean stop. Owned, non-serializable state.
+/// An interrupted join remains in this owner; no abort/detach/discard fallback.
 pub struct PlannedExit {
     ledger: sandbox::SpawnLedger,
     runtime: AgentRuntime,
@@ -53,68 +30,11 @@ pub struct PlannedExit {
     joining: Option<JoinHandle<(Workers, Result<(), String>)>>,
     fence: Option<JoinHandle<()>>,
     bridge: Option<OwnedStorageBridge>,
-    flushing: Option<StorageDrainTask>,
     writer: storage::StorageHandle,
-    completed: Option<ExitStage>,
-    failure: Option<String>,
     workers_result: Option<Result<(), String>>,
-    cleanup_result: Option<Result<(), String>>,
-    holds: Arc<RestartTransactionGuard>,
     scratch_archive: Arc<runtime::scratch::archive::ArchiveService>,
 }
 impl BootstrappedHost {
-    /// The bridge moved here, so ordinary shutdown must reclaim it before
-    /// releasing storage/scratch resources. As before, this cleanup wait has no deadline.
-    pub(super) async fn cleanup_planned_exit(&mut self) -> Result<(), String> {
-        if let Some(resources) = &self.planned_exit {
-            tracing::debug!(target: "restart_drain", phase = "planned_shutdown_cleanup_begin");
-            let result = resources.lock().await.cleanup().await;
-            tracing::debug!(target: "restart_drain", phase = "planned_shutdown_cleanup_end");
-            result
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Validate before the coordinator mutex: host Stop takes host -> coordinator,
-    /// so capture must never take these locks in the reverse order.
-    pub fn validate_planned_exit(&self, gate: &restart::HostRestartGate) -> Result<(), String> {
-        let own = self.host.lock().unwrap().service().restart_gate();
-        if !gate.same_instance(&own)
-            || own.phase() != restart::HostRestartPhase::Sealed
-            || self.bridge.is_none()
-        {
-            return Err("planned exit requires this host and an owned bridge".into());
-        }
-        Ok(())
-    }
-    /// Transfer AFTER the atomic capture mutex is released. A concurrent shutdown
-    /// must not strand the irreversible attempt without its cleanup resources.
-    pub fn take_planned_exit(
-        &mut self,
-        gate: &restart::HostRestartGate,
-    ) -> Result<Arc<tokio::sync::Mutex<PlannedExit>>, String> {
-        let command = self.host.lock().unwrap();
-        let own = command.service().restart_gate();
-        if !gate.same_instance(&own)
-            || !matches!(
-                own.phase(),
-                restart::HostRestartPhase::Capturing
-                    | restart::HostRestartPhase::FailedClosed
-                    | restart::HostRestartPhase::ShuttingDown
-            )
-        {
-            return Err("planned exit requires this host's sealed admission".into());
-        }
-        drop(command);
-        if let Some(mut history) = self.history_owner.take() {
-            history.stop();
-        }
-        let resources = Arc::new(tokio::sync::Mutex::new(self.take_exit_resources()?));
-        self.planned_exit = Some(resources.clone());
-        Ok(resources)
-    }
-
     pub fn take_clean_stop_exit(
         &mut self,
         gate: &restart::HostRestartGate,
@@ -138,7 +58,7 @@ impl BootstrappedHost {
         gate: &restart::HostRestartGate,
     ) -> Result<(), String> {
         let own = self.host.lock().unwrap().service().restart_gate();
-        if gate.same_instance(&own) && self.planned_exit.is_none() && self.bridge.is_some() {
+        if gate.same_instance(&own) && self.bridge.is_some() {
             Ok(())
         } else {
             Err("clean stop does not own host shutdown".into())
@@ -172,16 +92,8 @@ impl BootstrappedHost {
             joining: None,
             fence: None,
             bridge: Some(bridge),
-            flushing: None,
-            writer: writer.clone(),
-            completed: None,
-            failure: None,
+            writer,
             workers_result: None,
-            cleanup_result: None,
-            holds: Arc::new(RestartTransactionGuard::new(
-                self.restart_storage.clone(),
-                writer,
-            )),
         })
     }
 }
@@ -201,7 +113,7 @@ impl CleanStopExit {
             ExitStage::SpawnFenceClosed,
             ExitStage::ChildrenReaped,
         ] {
-            remember(&mut failure, self.0.run_stage(stage, false).await);
+            remember(&mut failure, self.0.run_stage(stage).await);
         }
         failure.map_or(Ok(()), Err)
     }
@@ -209,7 +121,7 @@ impl CleanStopExit {
     /// Only call after run owners are joined; the bridge must see their last
     /// events before it stops. The qualified Barrier is the caller's next step.
     pub async fn drain(&mut self) -> Result<(), String> {
-        let workers = self.0.run_stage(ExitStage::WorkersJoined, false).await;
+        let workers = self.0.run_stage(ExitStage::WorkersJoined).await;
         let history = if let Some(mut history) = self.1.take() {
             tokio::task::spawn_blocking(move || history.stop())
                 .await
@@ -280,113 +192,15 @@ fn drain_restart_bridge(bridge: &mut OwnedStorageBridge) -> Result<RestartDrainR
     Ok((checked(flushed)?, checked(tail)?))
 }
 
-fn warn_planned_drain_rejections(flushed: &DrainReport, tail: &DrainReport) {
-    if let Some(sample) = flushed.first_oversize().or_else(|| tail.first_oversize()) {
-        let rejected = flushed
-            .rejected_oversize()
-            .saturating_add(tail.rejected_oversize());
-        tracing::warn!(
-            target: "evorch_core::restart_diagnostic",
-            rejected,
-            kind = sample.kind,
-            subkind = sample.subkind,
-            actual = sample.actual,
-            max = sample.max,
-            "planned restart drained storage after oversized stream events were rejected"
-        );
-    }
-    if let Some(sample) = flushed.first_secret().or_else(|| tail.first_secret()) {
-        let rejected = flushed
-            .rejected_secret()
-            .saturating_add(tail.rejected_secret());
-        tracing::warn!(
-            target: "evorch_core::restart_diagnostic",
-            rejected,
-            kind = sample.kind,
-            subkind = sample.subkind,
-            field = sample.field,
-            rule = %sample.rule,
-            "planned restart drained storage after secret guard rejected stream events"
-        );
-    }
-}
-
 impl PlannedExit {
-    pub fn scratch_archive(&self) -> Arc<runtime::scratch::archive::ArchiveService> {
+    fn scratch_archive(&self) -> Arc<runtime::scratch::archive::ArchiveService> {
         self.scratch_archive.clone()
     }
-    pub fn completed(&self) -> Option<ExitStage> {
-        self.completed
-    }
-    pub fn writer(&self) -> storage::StorageHandle {
+    fn writer(&self) -> storage::StorageHandle {
         self.writer.clone()
     }
-    /// Run M2 1..5 in order. The callback checks the coordinator shutdown/exec
-    /// prohibition latch both before and after each stage. It is not a receipt
-    /// authorizing stage 6 or exec; the caller MUST remain failed-closed there.
-    pub async fn first_five(
-        &mut self,
-        mut checkpoint: impl FnMut(Option<ExitStage>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
-        }
-        let result = self.run(&mut checkpoint).await;
-        if let Err(error) = &result {
-            self.failure = Some(error.clone());
-        }
-        result
-    }
-    /// Independent resource reclamation, never an M2 progress/exec receipt.
-    /// No business resume. A timed-out M2 join is awaited to actual completion.
-    /// The host and coordinator share this owner, including its sticky result.
-    pub async fn cleanup(&mut self) -> Result<(), String> {
-        // Retry uncertain durable invalidation/hold removal even when ordinary
-        // resource cleanup has a sticky result. Never reopen business work.
-        let holds = self.holds.clone();
-        let holds_result = tokio::task::spawn_blocking(move || holds.cleanup())
-            .await
-            .map_err(|_| "hold cleanup worker panicked".to_owned())
-            .and_then(|r| r);
-        if let Some(result) = &self.cleanup_result {
-            return result.clone().and(holds_result);
-        }
-        self.failure
-            .get_or_insert_with(|| "resource cleanup has begun; M2 prohibited".into());
-        let mut failure = holds_result.err();
-        // Stop producers first even when capture failed before stage 1.
-        remember(
-            &mut failure,
-            self.run_stage(ExitStage::StopRequested, false).await,
-        );
-        for stage in [
-            ExitStage::SpawnFenceClosed,
-            ExitStage::ChildrenReaped,
-            ExitStage::WorkersJoined,
-            ExitStage::StorageDrained,
-        ] {
-            if self.completed.is_some_and(|done| done >= stage) {
-                continue;
-            }
-            remember(&mut failure, self.run_stage(stage, false).await);
-        }
-        let result = failure.map_or(Ok(()), Err);
-        self.cleanup_result = Some(result.clone());
-        result
-    }
-    pub fn restart_transaction_guard(&self) -> Arc<RestartTransactionGuard> {
-        self.holds.clone()
-    }
-    async fn run_stage(&mut self, stage: ExitStage, bounded: bool) -> Result<(), String> {
+    async fn run_stage(&mut self, stage: ExitStage) -> Result<(), String> {
         match stage {
-            ExitStage::TargetChecked
-            | ExitStage::TransactionChecked
-            | ExitStage::Armed
-            | ExitStage::ExecPrepared
-            | ExitStage::SignalsStopped
-            | ExitStage::WorkersStopped => {
-                return Err("later stages belong to the coordinator".into());
-            }
             ExitStage::SpawnFenceClosed => {
                 let ledger = self.ledger.clone();
                 let task = self.fence.get_or_insert_with(|| {
@@ -419,17 +233,10 @@ impl PlannedExit {
             }
             ExitStage::ChildrenReaped => {
                 self.ledger.stop_all_children();
-                if bounded {
-                    tokio::time::timeout(REAP_LIMIT, self.ledger.reap_all_children())
-                        .await
-                        .map_err(|_| "owned child reap deadline exceeded")?
-                        .map_err(|_| "owned child reap unconfirmed")?;
-                } else {
-                    self.ledger
-                        .reap_all_children()
-                        .await
-                        .map_err(|_| "owned child reap unconfirmed")?;
-                }
+                self.ledger
+                    .reap_all_children()
+                    .await
+                    .map_err(|_| "owned child reap unconfirmed")?;
             }
             ExitStage::WorkersJoined => {
                 if let Some(result) = &self.workers_result {
@@ -486,13 +293,7 @@ impl PlannedExit {
                         (workers, failure.map_or(Ok(()), Err))
                     }));
                 }
-                let joined = if bounded {
-                    tokio::time::timeout(JOIN_LIMIT, self.joining.as_mut().unwrap())
-                        .await
-                        .map_err(|_| "owned worker join deadline exceeded")?
-                } else {
-                    self.joining.as_mut().unwrap().await
-                };
+                let joined = self.joining.as_mut().unwrap().await;
                 self.joining = None;
                 let result = match joined {
                     Ok((workers, result)) => {
@@ -504,75 +305,6 @@ impl PlannedExit {
                 self.workers_result = Some(result.clone());
                 result?;
             }
-            ExitStage::StorageDrained => {
-                if self.flushing.is_none() {
-                    let mut bridge = self.bridge.take().ok_or("planned bridge missing")?;
-                    self.flushing = Some(tokio::task::spawn_blocking(move || {
-                        let writer_barrier = |bridge: &OwnedStorageBridge| {
-                            tracing::debug!(target: "restart_drain", phase = "writer_barrier_begin");
-                            let result = bridge.handle().barrier().map_err(|e| e.to_string());
-                            tracing::debug!(target: "restart_drain", phase = "writer_barrier_end", ok = result.is_ok());
-                            result
-                        };
-                        let result = if bounded {
-                            drain_restart_bridge(&mut bridge).and_then(|reports| {
-                                writer_barrier(&bridge)?;
-                                Ok(Some(reports))
-                            })
-                        } else {
-                            // A new cleanup drain is strict and still attempts
-                            // both the subscriber join and writer barrier on failure.
-                            let mut failure = None;
-                            remember(&mut failure, bridge.flush().map_err(|e| e.to_string()));
-                            remember(
-                                &mut failure,
-                                bridge.try_shutdown().map_err(|e| e.to_string()),
-                            );
-                            remember(&mut failure, writer_barrier(&bridge));
-                            failure.map_or(Ok(None), Err)
-                        };
-                        (bridge, result)
-                    }));
-                }
-                let joined = if bounded {
-                    // Borrow the handle: timeout drops only this wait, not the
-                    // task/bridge. FailedClosed cleanup awaits this exact task
-                    // without a new budget; late success cannot advance M2.
-                    tokio::time::timeout(STORAGE_DRAIN_LIMIT, self.flushing.as_mut().unwrap())
-                        .await
-                        .map_err(|_| "storage drain deadline exceeded")?
-                } else {
-                    self.flushing.as_mut().unwrap().await
-                };
-                self.flushing = None;
-                let (bridge, result) = joined.map_err(|_| "planned bridge worker panicked")?;
-                self.bridge = Some(bridge);
-                let reports = result?;
-                if bounded && let Some((flushed, tail)) = reports {
-                    warn_planned_drain_rejections(&flushed, &tail);
-                }
-            }
-        }
-        Ok(())
-    }
-    async fn run(
-        &mut self,
-        checkpoint: &mut impl FnMut(Option<ExitStage>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        for stage in [
-            ExitStage::SpawnFenceClosed,
-            ExitStage::StopRequested,
-            ExitStage::ChildrenReaped,
-            ExitStage::WorkersJoined,
-            ExitStage::StorageDrained,
-        ] {
-            if self.completed.is_some_and(|done| done >= stage) {
-                continue;
-            }
-            checkpoint(self.completed)?;
-            self.run_stage(stage, true).await?;
-            self.completed = Some(stage);
-            checkpoint(self.completed)?;
         }
         Ok(())
     }
