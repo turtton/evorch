@@ -4,8 +4,10 @@
 //! comes from the address ([`Route`]), so the back button of the phone or the browser goes up one
 //! screen.
 use egui::{Align, Layout, Rect, Sense, Ui, UiBuilder, vec2};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use workbench_protocol::ids::{ProjectId, ThreadId};
+use workbench_protocol::namespaces::execution::LearningStage;
 use workbench_protocol::views::ThreadState;
 
 use super::Route;
@@ -14,12 +16,18 @@ use crate::core_client::cache::{Cache, Revision};
 use crate::core_client::connection::Action;
 use crate::core_client::conversation;
 use crate::core_client::decisions::{self, Counts};
+use crate::core_client::features::execution::learning_stage_label;
 use crate::core_client::features::pull_requests::PullRequestIntent;
-use crate::core_client::features::workspace::{Intent, LaneGroup, NarrowLine, NarrowSection};
+use crate::core_client::features::workspace::{
+    Intent, LaneGroup, NarrowLine, NarrowSection, RunIndex, narrow_row_state,
+};
 use crate::core_client::features::{FeatureId, Navigation, Selection};
 use crate::core_client::shell::{CoreTab, Effect, Viewer};
 use crate::core_client::transcript::touch_scroll;
-use crate::panes::sidebar_widgets::{Attention, RowAttention};
+use crate::panes::phase_glyph::{GLYPH_SIZE, Glyph, glyph};
+use crate::panes::sidebar_widgets::{
+    Attention, RowAttention, RowStatus, learning_glyph, learning_note,
+};
 use crate::theme::icons;
 use crate::theme::text::{h3, muted};
 use crate::theme::tokens::*;
@@ -587,16 +595,103 @@ fn plural(count: usize, word: &str) -> String {
     format!("{count} {word}{}", if count == 1 { "" } else { "s" })
 }
 
-/// What a row of the threads list says of a thread's state, in the desktop's words and colors.
-fn phase(state: ThreadState) -> crate::theme::tokens::ThreadRunPhase {
-    use crate::theme::tokens::ThreadRunPhase as Phase;
-    match state {
-        ThreadState::Idle => Phase::Idle,
-        ThreadState::Running => Phase::Running,
-        ThreadState::WaitingForUser => Phase::Question,
-        ThreadState::WaitingForApproval => Phase::Approval,
-        ThreadState::Failed => Phase::Error,
+/// What stands after the title of a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+    Dot(ThreadRunPhase),
+    Learning,
+    LearningFailed,
+}
+
+/// What a row of the threads list says of its thread: the state the sidebar's row has, in
+/// words, or the learning from its root run in the state's place.
+struct RowWords {
+    mark: Mark,
+    text: &'static str,
+    /// The words for the row's accessible name, which has no bulb or triangle to go by.
+    spoken: Cow<'static, str>,
+}
+
+impl RowWords {
+    /// `asks` tells that the row, or a lane it does not show, asks for the person: its learning
+    /// is not shown then, as in the sidebar.
+    fn new(
+        status: RowStatus,
+        learning: Option<LearningStage>,
+        thread: ThreadState,
+        asks: bool,
+    ) -> Self {
+        let state = |phase| Self {
+            mark: Mark::Dot(phase),
+            text: phase_label(phase),
+            spoken: phase_label(phase).into(),
+        };
+        // The row has one place for words: what the thread asks of the person comes first.
+        match thread {
+            ThreadState::WaitingForUser => return state(ThreadRunPhase::Question),
+            ThreadState::WaitingForApproval => return state(ThreadRunPhase::Approval),
+            ThreadState::Idle | ThreadState::Running | ThreadState::Failed => {}
+        }
+        if let Some(stage) = learning.filter(|_| !asks) {
+            let label = learning_stage_label(stage);
+            return Self {
+                mark: Mark::Learning,
+                // "waiting" alone would read as waiting for the person.
+                text: match stage {
+                    LearningStage::Waiting => "Learning: waiting",
+                    _ => label,
+                },
+                spoken: learning_note(status, label).into(),
+            };
+        }
+        match status {
+            RowStatus::DoneLearningFailed if !asks => Self {
+                mark: Mark::LearningFailed,
+                text: "Learning failed",
+                spoken: "Done · Learning failed".into(),
+            },
+            RowStatus::FailedAutoRestart => Self {
+                mark: Mark::Dot(ThreadRunPhase::Error),
+                text: "Failed · restarted automatically",
+                spoken: "Failed · restarted automatically".into(),
+            },
+            RowStatus::Running => state(ThreadRunPhase::Running),
+            RowStatus::Failed => state(ThreadRunPhase::Error),
+            RowStatus::Done | RowStatus::DoneLearningFailed => state(ThreadRunPhase::Done),
+            // The sidebar marks nothing on a thread that never ran; nothing of it works.
+            RowStatus::Other => state(ThreadRunPhase::Idle),
+            RowStatus::Idle | RowStatus::Asking | RowStatus::Stopped => {
+                state(status.settled_phase().unwrap_or(ThreadRunPhase::Idle))
+            }
+        }
     }
+
+    fn color(&self) -> egui::Color32 {
+        match self.mark {
+            Mark::Dot(phase) => phase_color(phase),
+            Mark::Learning | Mark::LearningFailed => palette().TEXT_MUTED,
+        }
+    }
+}
+
+/// The title, cut so that `mark` still has its place before what stands at the row's end.
+fn title_with_mark(ui: &mut Ui, title: &str, mark: Mark) {
+    let size = match mark {
+        Mark::Dot(_) => DOT_SIZE,
+        Mark::Learning | Mark::LearningFailed => GLYPH_SIZE,
+    };
+    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        let room = ui.available_width() - size - ui.spacing().item_spacing.x;
+        ui.scope(|ui| {
+            ui.set_max_width(room.max(0.0));
+            ui.add(egui::Label::new(title).truncate());
+        });
+        match mark {
+            Mark::Dot(phase) => crate::theme::widgets::status_dot(ui, phase_color(phase)),
+            Mark::Learning => learning_glyph(ui),
+            Mark::LearningFailed => glyph(ui, Glyph::Triangle, palette().TEXT_MUTED),
+        }
+    });
 }
 
 /// What a row of the threads list can be asked for.
@@ -756,6 +851,7 @@ fn threads(
     });
     viewer.pass.share_lane_menu();
     let [live, shelved] = sections(ui.ctx(), viewer, project, rows, archived);
+    let runs = RunIndex::new(cache);
     let mut navigation = None;
     let mut asks: Vec<(String, Intent)> = Vec::new();
     // Rename was chosen in a row's menu: the sheet is opened after the list is drawn.
@@ -805,7 +901,6 @@ fn threads(
                 }
             };
             let thread = &cache.threads[id.as_str()];
-            let state = phase(thread.state);
             let p = palette();
             // Lanes not shown keep what they ask on their lead's row, as in the sidebar.
             let attention = Attention {
@@ -816,45 +911,32 @@ fn threads(
             .merge(Attention {
                 unread: false,
                 ..hidden
-            })
-            .resolve();
-            let tone = attention.colors(&p).map(|(_, tone)| tone);
-            // Only a root that an automatic wake restarted and that failed again is marked: a
-            // plain failure is drawn as it was. The summary of the thread never says Failed (it
-            // says Idle, or Running while subagents work), so the root decides; a question or an
-            // approval keeps its place.
-            let restarted = !state.needs_user()
-                && crate::core_client::features::workspace::restarted_automatically(
-                    cache,
-                    id.as_str(),
-                );
-            let state = if restarted {
-                crate::theme::tokens::ThreadRunPhase::Error
-            } else {
-                state
-            };
-            let state_text = if restarted {
-                "Failed · restarted automatically"
-            } else {
-                phase_label(state)
-            };
-            let label = format!("{}, {}", thread.title, state_text);
+            });
+            let tone = attention.resolve().colors(&p).map(|(_, tone)| tone);
+            // The summary's own state says Running while the root only waits for the next
+            // message, and never says Failed: the runs decide, as in the sidebar.
+            let state = narrow_row_state(viewer.pass.workspace(), &runs, thread);
+            let words = RowWords::new(state.status, state.learning, thread.state, attention.asks());
+            let label = format!("{}, {}", thread.title, words.spoken);
             let key = ("thread", &thread.id);
             let response = indented_touch_row(ui, lane_indent(depth), key, &label, tone, |ui| {
                 ui.label(icon_text(icons::CARET_RIGHT));
                 ui.label(
-                    egui::RichText::new(state_text)
+                    egui::RichText::new(words.text)
                         .size(FONT_SMALL)
-                        .color(phase_color(state)),
+                        .color(words.color()),
                 );
                 if thread.lane {
                     ui.label(muted("Lane"));
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(egui::Label::new(thread.title.as_str()).truncate());
-                    crate::theme::widgets::status_dot(ui, phase_color(state));
-                });
+                title_with_mark(ui, &thread.title, words.mark);
             });
+            if ui.is_rect_visible(response.rect)
+                && let Some(root) = state.learning_root()
+                && let Some(workspace) = viewer.pass.workspace_mut()
+            {
+                workspace.want_learning(id, root);
+            }
             row_menu(id, &response);
             if response.clicked() {
                 out.go = Some(Route::Conversation(thread.id.clone()));

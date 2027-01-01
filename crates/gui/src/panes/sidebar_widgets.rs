@@ -13,13 +13,13 @@ use egui::{
     WidgetInfo,
 };
 
-use super::phase_glyph::{Glyph, glyph};
+use super::phase_glyph::{GLYPH_SIZE, Glyph, glyph};
 use crate::theme::icons;
 use crate::theme::text::medium;
 use crate::theme::text::muted;
 use crate::theme::tokens::{
     FONT_ICON, FONT_SMALL, Palette, ROW_DENSE, SP_1, SP_2, ThreadRunPhase, palette, phase_color,
-    phase_hint,
+    phase_hint, phase_label,
 };
 use crate::theme::widgets::{
     RowTone, accessible, compact_row, ghost, icon_button, icon_text, pending_button, row_title,
@@ -70,6 +70,11 @@ impl Attention {
         }
     }
 
+    /// The person has to answer or approve something.
+    pub const fn asks(self) -> bool {
+        self.question || self.approval
+    }
+
     pub fn resolve(self) -> RowAttention {
         [
             (self.question, RowAttention::Question),
@@ -114,8 +119,8 @@ pub const APPROVAL_HIDDEN_NOTE: &str =
 /// What a Done row says, in place of its check, when the learning from its root run failed or
 /// was interrupted.
 pub const LEARNING_FAILED_NOTE: &str = "Learning failed or interrupted";
-/// What the bulb of a row says, before the stage, while the learning from its root run is in
-/// progress.
+/// What the bulb of a row says, between the state it stands for and the stage, while the
+/// learning from its root run is in progress.
 pub const LEARNING_PROGRESS_NOTE: &str = "Learning in progress";
 pub const UNREAD_NOTE: &str = "Unread report";
 pub const UNREAD_HIDDEN_NOTE: &str = "Unread report in a collapsed child thread";
@@ -564,7 +569,7 @@ pub enum RowStatus {
 
 impl RowStatus {
     /// The phase whose glyph and words a settled row shows.
-    const fn settled_phase(self) -> Option<ThreadRunPhase> {
+    pub const fn settled_phase(self) -> Option<ThreadRunPhase> {
         match self {
             Self::Idle => Some(ThreadRunPhase::Idle),
             Self::Asking => Some(ThreadRunPhase::Question),
@@ -679,19 +684,25 @@ pub fn thread_status_icon(ui: &mut Ui, status: RowStatus, attention: Attention, 
     }
 }
 
-/// The mark of learning in progress, telling its `stage` on hover.
-fn learning_bulb(ui: &mut Ui, stage: &str) {
-    let response = ui.add(
-        egui::Label::new(
-            RichText::new(icons::LIGHTBULB)
-                .size(FONT_SMALL + 2.0)
-                .color(palette().TEXT_MUTED),
-        )
-        .sense(Sense::hover()),
+/// The bulb of learning in progress, in the frame of the state's glyph that it replaces.
+pub fn learning_glyph(ui: &mut Ui) -> Response {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(GLYPH_SIZE), Sense::hover());
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        icons::LIGHTBULB,
+        egui::FontId::proportional(GLYPH_SIZE),
+        palette().TEXT_MUTED,
     );
-    let label = format!("{LEARNING_PROGRESS_NOTE}: {stage}");
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), &label));
-    response.on_hover_text(label);
+    response
+}
+
+/// The words for the bulb of a row: the state it stands for, which it hides, and the `stage`.
+pub fn learning_note(status: RowStatus, stage: &str) -> String {
+    match status.settled_phase() {
+        Some(phase) => format!("{} · {LEARNING_PROGRESS_NOTE}: {stage}", phase_label(phase)),
+        None => format!("{LEARNING_PROGRESS_NOTE}: {stage}"),
+    }
 }
 
 pub fn running_spinner(ui: &mut Ui, label: &str, color: Color32) {
@@ -813,8 +824,8 @@ pub fn pin_button(ui: &mut Ui, pinned: bool, progress: Option<&str>) -> Response
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TrailingView {
     pub status: RowStatus,
-    /// The stage of the learning from the root run while it is in progress: a bulb stands
-    /// before the state mark.
+    /// The stage of the learning from the root run while it is in progress: a bulb stands in
+    /// the place of the settled state's glyph, unless the row asks for the person.
     pub learning: Option<&'static str>,
     /// The row's own attention; `external` picks the spinner's color.
     pub own: Attention,
@@ -857,11 +868,16 @@ pub fn trailing_controls(ui: &mut Ui, view: TrailingView) -> TrailingClicks {
     let mut clicks = TrailingClicks::default();
     // Runtime/question indicators stay at the trailing edge.
     ui.spacing_mut().item_spacing.x = SP_1;
-    thread_status_icon(ui, status, own, hidden.attention);
-    // Added after the state marks, so it stands to their left. It is no state of the thread:
-    // a question or an unread report does not take its place.
-    if let Some(stage) = learning {
-        learning_bulb(ui, stage);
+    match learning.filter(|_| !own.merge(hidden.attention).asks()) {
+        Some(stage) => {
+            // Nothing of the settled state; an unread report keeps its dot, right of the bulb.
+            thread_status_icon(ui, RowStatus::Other, own, hidden.attention);
+            let label = learning_note(status, stage);
+            let response = learning_glyph(ui);
+            response.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), &label));
+            response.on_hover_text(label);
+        }
+        None => thread_status_icon(ui, status, own, hidden.attention),
     }
     ui.add_space(SP_1);
     ui.spacing_mut().item_spacing.x = 0.0;
@@ -1797,43 +1813,78 @@ mod tests {
         .collect()
     }
 
-    // Given: Idle and Done rows with their learning in progress, plain and with an unread
-    //        report or a question
+    // Given: Idle and Done rows with their learning in progress, plain and with an unread report
     // When: their trailing edge is drawn, and the pointer rests on the bulb
-    // Then: the state marks are those of the row without the learning, a bulb named with the
-    //       stage stands to their left, and hovering it shows the stage
+    // Then: the bulb stands exactly where the state's glyph does without the learning; an unread
+    //       report keeps its dot, with the bulb to its left; hovering tells the state and stage
     #[test]
-    fn a_learning_in_progress_puts_a_bulb_before_the_state_mark() {
+    fn a_learning_in_progress_puts_a_bulb_in_the_place_of_the_state_mark() {
         let unread = Attention {
             unread: true,
             ..Attention::default()
         };
-        let question = Attention {
-            question: true,
-            ..Attention::default()
-        };
-        let label = "Learning in progress: extracting";
-        for status in [RowStatus::Idle, RowStatus::Done] {
-            for own in [Attention::default(), unread, question] {
+        for (status, name) in [(RowStatus::Idle, "Idle"), (RowStatus::Done, "Done")] {
+            let label = format!("{name} · Learning in progress: extracting");
+            for own in [Attention::default(), unread] {
                 let plain = trailing(status, own, Attention::default());
-                assert!(plain.query_by_label(label).is_none());
+                assert!(plain.query_by_label(&label).is_none());
                 let mut learning =
                     trailing_learning(status, Some("extracting"), own, Attention::default());
-                let states = marks(&learning);
-                assert_eq!(states, marks(&plain), "{status:?} {own:?}");
-                let bulb = learning.get_by_label(label).rect();
-                for state in &states {
-                    assert!(
-                        bulb.right() <= learning.get_by_label(state).rect().left(),
-                        "the bulb stands left of {state:?}"
-                    );
+                let bulb = learning.get_by_label(&label).rect();
+                if own.unread {
+                    assert_eq!(marks(&learning), ["Thread status: Unread report"]);
+                    let dot = learning.get_by_label("Thread status: Unread report");
+                    assert!(bulb.right() <= dot.rect().left());
+                } else {
+                    assert!(marks(&learning).is_empty(), "{:?}", marks(&learning));
+                    assert_eq!(bulb, plain.get_by_label(&marks(&plain)[0]).rect());
+                    for button in ["Archive", "☆"] {
+                        assert_eq!(
+                            learning.get_by_label(button).rect(),
+                            plain.get_by_label(button).rect(),
+                            "{button} does not move"
+                        );
+                    }
                 }
                 learning.event(egui::Event::PointerMoved(bulb.center()));
                 learning.run_steps(10);
                 assert_eq!(
-                    learning.query_all_by_label(label).count(),
+                    learning.query_all_by_label(&label).count(),
                     2,
                     "the bulb and its hover text"
+                );
+            }
+        }
+    }
+
+    // Given: Idle and Done rows with their learning in progress, which ask for an answer or an
+    //        approval themselves or through a collapsed child
+    // When: their trailing edge is drawn
+    // Then: they show what the row without the learning shows, and no bulb
+    #[test]
+    fn a_row_that_asks_for_the_person_shows_no_bulb() {
+        let question = Attention {
+            question: true,
+            ..Attention::default()
+        };
+        let approval = Attention {
+            approval: true,
+            ..Attention::default()
+        };
+        let none = Attention::default();
+        for status in [RowStatus::Idle, RowStatus::Done] {
+            for (own, hidden) in [
+                (question, none),
+                (approval, none),
+                (none, question),
+                (none, approval),
+            ] {
+                let learning = trailing_learning(status, Some("extracting"), own, hidden);
+                assert_eq!(marks(&learning), marks(&trailing(status, own, hidden)));
+                assert!(
+                    learning
+                        .query_by_label_contains(super::LEARNING_PROGRESS_NOTE)
+                        .is_none()
                 );
             }
         }

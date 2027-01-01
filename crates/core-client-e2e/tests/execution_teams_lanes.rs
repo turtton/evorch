@@ -2760,7 +2760,7 @@ async fn a_boundary_learning_stage_shows_on_its_own_threads_screen_across_a_reco
     turns_reached(&world.model, requests_before + 1).await;
 
     let source = world.lead.to_string();
-    let stage = "Learning in progress: extracting";
+    let stage = "Idle · Learning in progress: extracting";
     // The window shows another thread: the mark is on the learning thread's own row.
     let mut desktop = Desktop::page(
         world.shared.clone(),
@@ -2872,7 +2872,7 @@ async fn a_boundary_learning_stage_follows_its_job_from_extracting_to_done_witho
     };
 
     // The extractor is held: the screen shows the job extracting, and nothing further.
-    let stage = |label: &str| format!("Learning in progress: {label}");
+    let stage = |label: &str| format!("Idle · Learning in progress: {label}");
     let mut desktop = Desktop::page(
         world.shared.clone(),
         world.actions.clone(),
