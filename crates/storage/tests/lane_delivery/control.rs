@@ -19,6 +19,8 @@ mod management;
 mod plan_link;
 #[path = "question_groups.rs"]
 mod question_groups;
+#[path = "record_issues.rs"]
+mod record_issues;
 #[path = "typed_refs.rs"]
 mod typed_refs;
 #[path = "unreadable_report.rs"]

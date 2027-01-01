@@ -7,14 +7,17 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
+mod classify;
 mod delivery;
 mod guards;
+mod issues;
 mod question_groups;
 mod recovery;
 mod user_answers;
 mod waiting;
 pub(crate) use delivery::*;
 pub(crate) use guards::*;
+pub(crate) use issues::record_issues;
 pub(crate) use question_groups::unreceived_question_groups;
 pub(crate) use recovery::*;
 pub(crate) use user_answers::unreceived_user_answers;
@@ -80,6 +83,23 @@ fn management(current: u64, expected: u64) -> Result<(), StorageError> {
     }
     Ok(())
 }
+
+/// Every event kind [`semantic`] writes. A stored row of any other kind is one this build does
+/// not know.
+const KNOWN_LANE_EVENT_KINDS: [&str; 12] = [
+    "question",
+    "answer",
+    "user_answered",
+    "ready",
+    "failed",
+    "closed",
+    "nudge",
+    "milestone",
+    "intervention",
+    "instruction",
+    "handover",
+    crate::lane_delivery::INSTRUCTIONS_WITHDRAWN,
+];
 
 /// Semantic identity is independent of report sequence, summary and delivery batch.
 fn semantic(kind: &LaneNotificationKind) -> Result<(&'static str, String), StorageError> {
