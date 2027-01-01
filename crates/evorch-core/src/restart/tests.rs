@@ -5,6 +5,8 @@ mod cancel_window;
 pub(super) use cancel_window::CancelWindowHooks;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod clean_stop;
+#[cfg(target_os = "linux")]
+mod clean_stop_drain;
 pub(crate) mod finalization;
 #[cfg(target_os = "linux")]
 mod force;
