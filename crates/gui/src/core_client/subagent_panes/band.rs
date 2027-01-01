@@ -12,7 +12,7 @@ use crate::panes::phase_glyph::phase_glyph;
 use crate::panes::tab_attention::{PaneAttention, tab_title, thread_phase_attention};
 use crate::theme::text::{muted, section};
 use crate::theme::tokens::{ThreadRunPhase, phase_hint};
-use crate::theme::widgets::ghost;
+use crate::theme::widgets::{ghost, status_label_color};
 
 /// How many characters of a name a chip of the wide row shows; the whole name is its hover
 /// text and its accessible name.
@@ -191,7 +191,11 @@ fn candidate(ui: &mut Ui, candidate: &Candidate, selected: bool, shorten_name: b
             candidate.name.clone()
         };
         let text = match candidate.attention().color() {
-            Some(color) => RichText::new(format!("• {name}")).color(color),
+            Some(color) => RichText::new(format!("• {name}")).color(status_label_color(
+                ui.visuals(),
+                selected,
+                color,
+            )),
             None => RichText::new(name),
         };
         let response = ui.selectable_label(selected, text);
@@ -348,6 +352,35 @@ mod tests {
             });
         harness.run();
         (harness, took.get())
+    }
+
+    // Given: an unread finished subagent that failed, and one with other news, in every preset
+    // When: its entry is drawn, selected or not
+    // Then: its name reads at 4.5:1 on what is painted under it
+    #[test]
+    fn an_unread_entry_is_readable_selected_or_not_in_every_preset() {
+        use crate::theme::style::{ThemePreset, install_preset, tests::drawn_contrast};
+        for preset in ThemePreset::ALL {
+            for unread in candidates().into_iter().filter(|item| item.unread) {
+                for selected in [false, true] {
+                    let (item, phase) = (unread.clone(), unread.phase);
+                    let mut harness =
+                        Harness::builder()
+                            .allow_missing_glyphs()
+                            .build_ui(move |ui| {
+                                install_preset(ui.ctx(), preset);
+                                candidate(ui, &item, selected, true);
+                            });
+                    harness.run_steps(3);
+                    let ratio =
+                        drawn_contrast(&harness, unread.run.as_str(), preset.palette().CANVAS);
+                    assert!(
+                        ratio >= 4.5,
+                        "{preset:?} {phase:?}, selected {selected}: {ratio}"
+                    );
+                }
+            }
+        }
     }
 
     // Given: a band whose candidates ended three ways, two of them unread

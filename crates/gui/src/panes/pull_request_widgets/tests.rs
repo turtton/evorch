@@ -523,3 +523,92 @@ mod description {
         assert!(!drawn.has_label_containing("# "), "markers are not text");
     }
 }
+
+// Given: a pull request with a failed check, in every preset
+// When: its "Checks" tab is drawn, open or not
+// Then: the tab's name reads at 4.5:1 on what is painted under it
+#[test]
+fn the_checks_tab_of_a_failed_pull_request_is_readable_in_every_preset() {
+    use crate::theme::style::{ThemePreset, install_preset, tests::drawn_contrast};
+    for preset in ThemePreset::ALL {
+        for open in [PrTab::Overview, PrTab::Checks] {
+            let mut harness = Harness::builder()
+                .allow_missing_glyphs()
+                .build_ui(move |ui| {
+                    install_preset(ui.ctx(), preset);
+                    let facts = FactsRows {
+                        state: PullRequestState::Open,
+                        base_branch: "main",
+                        head_branch: "topic",
+                        head_sha: "abc",
+                        review: ReviewDecision::None,
+                        checks: vec![CheckRow {
+                            name: "test",
+                            status: "completed",
+                            conclusion: Some("failure"),
+                        }],
+                        checks_complete: true,
+                    };
+                    let view = BarView {
+                        number: Some(7),
+                        label: None,
+                        title: None,
+                        body: None,
+                        diff_totals: None,
+                        tab: open,
+                        links: Vec::new(),
+                        switch: false,
+                        selected: None,
+                        glyph: PrGlyph::Failing,
+                        ci: String::new(),
+                        statuses: Vec::new(),
+                        fetched_at_ns: None,
+                        failure_message: None,
+                        facts: None,
+                        local_head: None,
+                        mismatches: Vec::new(),
+                        auto_fix: None,
+                        expanded: true,
+                        now_ns: 0,
+                        actions_enabled: true,
+                    };
+                    tab_button(ui, &view, &facts, PrTab::Checks, &mut None);
+                });
+            harness.run_steps(3);
+            let ratio = drawn_contrast(&harness, "Checks", preset.palette().CANVAS);
+            assert!(ratio >= 4.5, "{preset:?}, {open:?} open: {ratio}");
+        }
+    }
+}
+
+// Given: a suggested pull request on every ground, in every preset
+// When: its "Link PR" button is at rest, hovered and focused
+// Then: the button's text reads at 4.5:1 on what is painted under it
+#[test]
+fn link_pr_is_readable_on_every_ground_in_every_preset() {
+    use crate::theme::style::{
+        ThemePreset, install_preset,
+        tests::{drawn_contrast, grounds},
+    };
+    for preset in ThemePreset::ALL {
+        for (ground, fill) in grounds(&preset.palette()) {
+            let mut harness = Harness::builder()
+                .allow_missing_glyphs()
+                .build_ui(move |ui| {
+                    install_preset(ui.ctx(), preset);
+                    candidate_offer(ui, "o/r#7", true);
+                });
+            for state in ["at rest", "hovered", "focused"] {
+                let button = harness.get_by_label("Link PR o/r#7");
+                match state {
+                    "hovered" => button.hover(),
+                    "focused" => button.focus(),
+                    _ => {}
+                }
+                harness.run_steps(3);
+                let ratio = drawn_contrast(&harness, LINK_LABEL, fill);
+                assert!(ratio >= 4.5, "{preset:?} {state} on {ground}: {ratio}");
+            }
+        }
+    }
+}

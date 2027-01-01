@@ -313,7 +313,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn grounds(p: &Palette) -> [(&'static str, Color32); 8] {
+    pub(crate) fn grounds(p: &Palette) -> [(&'static str, Color32); 8] {
         [
             ("CANVAS", p.CANVAS),
             ("SURFACE", p.SURFACE),
@@ -540,6 +540,43 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// The contrast of the text that contains `label` with the last opaque fill painted under it,
+    /// or with `ground` where there is none. Panics when the text is not drawn.
+    pub(crate) fn drawn_contrast(
+        harness: &egui_kittest::Harness<'_>,
+        label: &str,
+        ground: Color32,
+    ) -> f32 {
+        let shapes = &harness.output().shapes;
+        let (at, text) = shapes
+            .iter()
+            .enumerate()
+            .find_map(|(at, clipped)| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text().contains(label) => Some((at, text)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label:?} is not drawn"));
+        let own = text.galley.job.sections[0].format.color;
+        let color = text
+            .override_text_color
+            .unwrap_or(if own == Color32::PLACEHOLDER {
+                text.fallback_color
+            } else {
+                own
+            });
+        let center = text.visual_bounding_rect().center();
+        let under = shapes[..at]
+            .iter()
+            .rev()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill.is_opaque() && rect.rect.contains(center) => {
+                    Some(rect.fill)
+                }
+                _ => None,
+            });
+        contrast_ratio(color, under.unwrap_or(ground))
     }
 
     pub(crate) fn contrast_ratio(foreground: Color32, background: Color32) -> f32 {
