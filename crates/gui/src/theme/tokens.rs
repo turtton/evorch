@@ -38,7 +38,8 @@ pub struct Palette {
     pub INPUT: Color32,
     pub ACCENT: Color32,
     pub ACCENT_FG: Color32,
-    /// Link text. Graphite's `ACCENT` is too dark to be read as text (under 4.5:1 on its grounds).
+    /// Link text, and a button's label in the accent colour. Graphite's `ACCENT` is too dark to be
+    /// read as text (under 4.5:1 on its grounds).
     pub LINK: Color32,
     pub HOVER_ROW: Color32,
     pub ACTIVE_ROW: Color32,

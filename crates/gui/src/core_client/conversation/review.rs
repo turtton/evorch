@@ -238,7 +238,7 @@ pub(super) fn shield(ui: &mut Ui, view: &ShieldView) -> bool {
         if now.value.mode == SandboxEscalationMode::Yolo {
             caption = caption.color(palette().WARNING_FG);
         } else if now.source != Source::Global {
-            caption = caption.color(palette().ACCENT);
+            caption = caption.color(palette().LINK);
         }
     }
     let response = ui
@@ -256,7 +256,7 @@ pub(super) fn shield(ui: &mut Ui, view: &ShieldView) -> bool {
         ui.label(
             egui::RichText::new("\u{25CF}")
                 .size(FONT_SMALL)
-                .color(palette().ACCENT),
+                .color(palette().LINK),
         );
     }
     response.clicked()
@@ -391,5 +391,63 @@ pub(super) fn dialog(
     }
     if close {
         pane.review_dialog = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    use super::*;
+    use crate::theme::style::{
+        ThemePreset, install_preset,
+        tests::{drawn_contrast, grounds},
+    };
+
+    // Given: a thread with a setting of its own, chosen or carried over, on every ground, in every
+    //        preset
+    // When: the shield is at rest, hovered and focused, framed or as a ghost button
+    // Then: its text reads at 4.5:1 on what is painted under it
+    #[test]
+    fn the_shield_of_a_thread_with_its_own_setting_is_readable_in_every_preset() {
+        for preset in ThemePreset::ALL {
+            for (ground, fill) in grounds(&preset.palette()) {
+                for (source, ghost) in [(Source::Own, false), (Source::Carried, true)] {
+                    let mut harness =
+                        Harness::builder()
+                            .allow_missing_glyphs()
+                            .build_ui(move |ui| {
+                                install_preset(ui.ctx(), preset);
+                                if ghost {
+                                    crate::theme::widgets::ghost_hover(ui);
+                                }
+                                let value = SandboxEscalationFeature {
+                                    mode: SandboxEscalationMode::Auto,
+                                    escalate_to_user_on_deny: false,
+                                };
+                                let view = ShieldView {
+                                    current: Some(Standing { value, source }),
+                                    connected: true,
+                                    status: String::new(),
+                                };
+                                shield(ui, &view);
+                            });
+                    for state in ["at rest", "hovered", "focused"] {
+                        let button = harness.get_by_label_contains("Sandbox review: Auto");
+                        match state {
+                            "hovered" => button.hover(),
+                            "focused" => button.focus(),
+                            _ => {}
+                        }
+                        harness.run_steps(3);
+                        let ratio = drawn_contrast(&harness, "Auto", fill);
+                        assert!(
+                            ratio >= 4.5,
+                            "{preset:?} {source:?} {state} on {ground}: {ratio}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

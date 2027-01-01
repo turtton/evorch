@@ -45,7 +45,7 @@ The Web UI uses the same dark presets; it does not switch to a separate light th
 ネイティブ（トークン名は §9.1）:
 
 - **面の階層**: `CANVAS`（ペイン背景）< `SURFACE` < `SURFACE_RAISED`（コード・通常ボタン・タブ active）< `OVERLAY`（ウィンドウ・モーダル背景）。入力欄は `INPUT`。`visuals_for` の割当: panel_fill=`CANVAS`、window_fill=`OVERLAY`、faint_bg=`SURFACE`、code_bg=`SURFACE_RAISED`、extreme_bg / text_edit_bg=`INPUT`。
-- **文字**: 通常 `TEXT`、弱い `TEXT_MUTED`。アクセント面上は `ACCENT_FG`。リンクは `LINK`（どの面でも 4.5:1 以上。Graphite の `ACCENT` は文字としては暗いため分ける。`links_reach_aa_on_every_ground_in_every_preset`）。
+- **文字**: 通常 `TEXT`、弱い `TEXT_MUTED`。アクセント面上は `ACCENT_FG`。リンクは `LINK`（どの面でも 4.5:1 以上。Graphite の `ACCENT` は文字としては暗いため分ける。`links_reach_aa_on_every_ground_in_every_preset`）。アクセント色のボタン文字（"Link PR" など）も `LINK`。
 - **行の状態**: hover `HOVER_ROW`、active `ACTIVE_ROW`、選択 `SELECTED_ROW`（使われる箇所は限定的: TokyoNight・CatppuccinMocha のテキスト選択背景（§2.2）、plan の選択行、model picker の選択行。値は §9.1）。
 - **意味色**: error / warning / success / info / running / waiting。error と warning は「基本色（`ERROR` `WARNING`）」「前景（`*_FG`）」「面（`*_SURFACE`）」の 3 段を持つ。状態を文字・アイコン・進捗の色で伝えるときは**前景（`*_FG`）と `SUCCESS` / `RUNNING` / `WAITING`** を使い、状態の割当は §7.1・§7.2 を参照する。基本色は状態語の色の基準ではなく、認証状態が `ERROR`、添付失敗の枠が `WARNING` のように一部の枠・強調に残っている。実際の画面は主に `*_FG` と `*_SURFACE` の組を使う。
 - **値ではなく役割でトークンを分ける**: 2 つのトークンが片方のテーマで偶然同値でも、役割が違えば別トークンのまま残す（例: `INFO` と `WAITING` は Graphite と TokyoNight で同値だが「情報」と「待機」は別の意味。`BORDER` は Graphite では `OVERLAY`、TokyoNight では `SURFACE_RAISED` と同値になるだけ）。統合してよいのは、利用先が同じで将来も独立に選ぶ理由がないときだけ。かつてあった `SIDEBAR` は、サイドバーの面が dock のタブ本体と同じ `CANVAS` で、どこからも読まれていなかったため削除した。
@@ -265,7 +265,7 @@ Use the shared run, question, approval, and notice widgets. Keep connection and 
 | `INPUT` | `#1e1e1e` | `#16161e` | `#11111b` | 入力背景 |
 | `ACCENT` | `#346bf1` | `#7aa2f7` | `#89b4fa` | アクセント |
 | `ACCENT_FG` | `#ffffff` | `#1a1b26` | `#1e1e2e` | アクセント上の文字 |
-| `LINK` | `#60a5fa` | `#7aa2f7` | `#89b4fa` | リンクの文字 |
+| `LINK` | `#60a5fa` | `#7aa2f7` | `#89b4fa` | リンクの文字、アクセント色のボタン文字 |
 | `HOVER_ROW` | `#131313` | `#1f2335` | `#282839` | hover 行 |
 | `ACTIVE_ROW` | `#1a1b1b` | `#283457` | `#3b3d4f` | active 行・フォーカス中タブ |
 | `SELECTED_ROW` | `#111111` | `#283457` | `#3b3d4f` | 選択行 |
@@ -290,7 +290,7 @@ Use the shared run, question, approval, and notice widgets. Keep connection and 
 
 ### 9.2 ネイティブ: テーマ別の選択色（`style.rs` `visuals_for`）
 
-§2.2 の表（Graphite / HighContrast / TokyoNight / CatppuccinMocha で `selection.bg_fill` と `selection.stroke` が異なる）。HighContrast の違いはこの選択色だけで、Palette は Graphite と同じ。選択文字は全プリセットで 4.5:1 以上（`selected_text_contrasts_with_the_selection_fill`）。選択 stroke は、フォーカス中の入力欄の枠、選択中のアイコンボタン、ブラウザのタブ名では塗りなしで暗い面に直接描かれる。塗りだけに合わせて暗い色にしない。
+§2.2 の表（Graphite / HighContrast / TokyoNight / CatppuccinMocha で `selection.bg_fill` と `selection.stroke` が異なる）。HighContrast の違いはこの選択色だけで、Palette は Graphite と同じ。選択文字は全プリセットで 4.5:1 以上（`selected_text_contrasts_with_the_selection_fill`）。ステータス色のラベルは選択中だけ `status_label_color` を通し、Graphite / HighContrast では選択文字の色にする（塗りの上ではどのステータス色も 4.5:1 に届かない）。選択 stroke は、フォーカス中の入力欄の枠、選択中のアイコンボタン、ブラウザのタブ名では塗りなしで暗い面に直接描かれる。塗りだけに合わせて暗い色にしない。
 
 ### 9.3 ネイティブ: 寸法・文字・時間
 

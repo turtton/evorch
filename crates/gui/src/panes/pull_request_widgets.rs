@@ -22,7 +22,7 @@ use crate::format;
 use crate::theme::icons;
 use crate::theme::text::{h3, medium, muted, semibold};
 use crate::theme::tokens::*;
-use crate::theme::widgets::{ghost, primary_button, surface_frame};
+use crate::theme::widgets::{ghost, primary_button, status_label_color, surface_frame};
 
 /// Facts older than this, in a window that tracks the thread, read as stale: the poll
 /// interval is at most five minutes, so a snapshot this old means polling is not working.
@@ -1560,7 +1560,11 @@ fn tab_button(
     let selected = view.tab == tab;
     let mut text = RichText::new(tab.label());
     if tab == PrTab::Checks && facts.checks.iter().any(CheckRow::failed) {
-        text = text.color(palette().ERROR_FG);
+        text = text.color(status_label_color(
+            ui.visuals(),
+            selected,
+            palette().ERROR_FG,
+        ));
     }
     if ui.selectable_label(selected, text).clicked() && !selected {
         *asked = Some(BarChoice::SelectTab(tab));
@@ -2193,7 +2197,7 @@ pub fn candidate_offer(ui: &mut Ui, label: &str, enabled: bool) -> Option<Candid
     ui.label(label);
     let link = ui.add_enabled(
         enabled,
-        ghost(RichText::new(LINK_LABEL).color(palette().ACCENT)),
+        ghost(RichText::new(LINK_LABEL).color(palette().LINK)),
     );
     link.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, enabled, format!("{LINK_LABEL} {label}"))

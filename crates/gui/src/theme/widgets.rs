@@ -758,6 +758,18 @@ pub fn selected_text_color(visuals: &egui::Visuals, on_accent: Color32) -> Color
     }
 }
 
+/// The text colour of a label that shows a status by its colour. No status colour can be read on
+/// the strong selection fill of Graphite and High Contrast, so there a selected label takes the
+/// selection's own text colour. The other presets select with `SELECTED_ROW`, where it can be read.
+pub fn status_label_color(visuals: &egui::Visuals, selected: bool, status: Color32) -> Color32 {
+    let p = palette();
+    if selected && visuals.selection.bg_fill != p.SELECTED_ROW {
+        selected_text_color(visuals, p.ACCENT_FG)
+    } else {
+        status
+    }
+}
+
 pub fn readable_selection(ui: &mut Ui) {
     let color = selected_text_color(ui.visuals(), palette().ACCENT_FG);
     ui.visuals_mut().selection.stroke.color = color;
