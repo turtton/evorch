@@ -1,4 +1,4 @@
--- test-only reconstruction of the v131 schema (no idle destroy cause and no environment use
+-- test-only reconstruction of the v132 schema (no idle destroy cause and no environment use
 -- records), not a production compatibility path.
 DROP TABLE cloud_env_uses;
 DROP TRIGGER cloud_destroy_ops_admit;

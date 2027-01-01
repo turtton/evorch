@@ -44,11 +44,11 @@ fn destroy_rows(db: &Connection) -> Vec<Vec<Value>> {
         .unwrap()
 }
 
-/// A v131 database with a close's destroy, a human's destroy and a destroy row that no build
+/// A v132 database with a close's destroy, a human's destroy and a destroy row that no build
 /// can write.
-fn v131_with_destroys() -> Connection {
+fn v132_with_destroys() -> Connection {
     let db = Connection::open_in_memory().unwrap();
-    apply_up_to(&db, 131).unwrap();
+    apply_up_to(&db, 132).unwrap();
     db.execute_batch(
         "INSERT INTO cloud_environments(thread_id,lane_id,provider,project_key,bound_at_ns)
          VALUES ('t','l','fly','/work/project',1),
@@ -83,17 +83,17 @@ fn v131_with_destroys() -> Connection {
 }
 
 // S1
-// Given: a v131 database with healthy destroy rows and a broken one
-// When: v132 is applied and undone
+// Given: a v132 database with healthy destroy rows and a broken one
+// When: v133 is applied and undone
 // Then: only the use table, its triggers, one column and the admission trigger change; the
 // rows stay, healthy ones read as before and the broken one stays unreadable
 #[test]
-fn v132_keeps_destroy_rows_and_is_removable() {
-    let db = v131_with_destroys();
+fn v133_keeps_destroy_rows_and_is_removable() {
+    let db = v132_with_destroys();
     let before = objects(&db);
     let rows = destroy_rows(&db);
 
-    apply_up_to(&db, 132).unwrap();
+    apply_up_to(&db, 133).unwrap();
     let after = objects(&db);
     assert_eq!(
         without(&after, &[ADDED.as_slice(), &CHANGED].concat()),
@@ -133,7 +133,7 @@ fn v132_keeps_destroy_rows_and_is_removable() {
             .any(|read| matches!(read, DestroyRead::Unreadable { op_id: Some(3), .. }))
     );
 
-    db.execute_batch(include_str!("../../undo/undo_v132.sql"))
+    db.execute_batch(include_str!("../../undo/undo_v133.sql"))
         .unwrap();
     assert_eq!(objects(&db), before);
     assert_eq!(destroy_rows(&db), rows);

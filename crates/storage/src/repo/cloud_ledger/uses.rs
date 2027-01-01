@@ -1,4 +1,4 @@
-//! SQL and row decoding of the cloud environment use records (`v132.sql`): one row per
+//! SQL and row decoding of the cloud environment use records (`v133.sql`): one row per
 //! incarnation, inserted once and then updated in place.
 
 use rusqlite::types::ValueRef;

@@ -1,4 +1,4 @@
-//! SQL and row decoding of the cloud destroy and end records (`v126.sql`, `v132.sql`).
+//! SQL and row decoding of the cloud destroy and end records (`v126.sql`, `v133.sql`).
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
