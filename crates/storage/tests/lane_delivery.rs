@@ -25,6 +25,8 @@ mod legacy_notice;
 mod recovery;
 #[path = "lane_delivery/rollback.rs"]
 mod rollback;
+#[path = "lane_delivery/unreadable_neighbours.rs"]
+mod unreadable_neighbours;
 #[path = "lane_delivery/waking_batch.rs"]
 mod waking_batch;
 #[path = "lane_delivery/withdrawn_notice.rs"]

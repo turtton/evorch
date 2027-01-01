@@ -127,8 +127,8 @@ pub(super) fn readable<T>(result: Result<T, StorageError>) -> Result<Option<T>, 
     }
 }
 
-/// The question still waits for this lead, and the notice of its current route is either
-/// acknowledged or pending in a form the next claim can deliver.
+/// The question still waits for this lead, and the notice of its current route is
+/// acknowledged, provably received, or pending in a form the next claim can deliver.
 fn has_own_notice(
     conn: &Connection,
     lane: &LaneRecord,
@@ -152,30 +152,48 @@ fn has_own_notice(
         routing_revision: route.routing_revision,
     };
     let (event_kind, key) = semantic(&kind)?;
-    let row: Option<(String, String, String, String)> = conn
-        .query_row(
-            "SELECT notification_id,destination_thread_id,state,payload FROM lane_notifications WHERE source_kind='lane' AND source_key=?1 AND management_revision=?2 AND event_kind=?3 AND semantic_key=?4",
-            params![lane.lane_id, lane.management_revision, event_kind, key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((notification_id, destination, state, payload)) = row else {
+    let mut statement = conn.prepare(&format!(
+        "SELECT {LANE_ROW_COLUMNS},n.state,n.receipt_prompt_id IS NOT NULL,
+           EXISTS(SELECT 1 FROM host_input_receipts r WHERE r.prompt_id=n.receipt_prompt_id AND {proof}),
+           EXISTS(SELECT 1 FROM lane_notifications o WHERE o.receipt_prompt_id='{prefix}'||n.notification_id)
+         FROM lane_notifications n WHERE n.source_kind='lane' AND n.source_key=?1 AND n.management_revision=?2 AND n.event_kind=?3 AND n.semantic_key=?4",
+        prefix = LaneNotification::RECEIPT_PREFIX,
+        proof = receipt_proof_sql(
+            LaneNotification::RECEIPT_PREFIX,
+            LaneNotification::PROVENANCE_KIND
+        ),
+    ))?;
+    let mut rows = statement.query(params![
+        lane.lane_id,
+        lane.management_revision,
+        event_kind,
+        key
+    ])?;
+    let Some(row) = rows.next()? else {
         return Ok(false);
     };
-    if destination != lead {
+    let columns = LaneRowColumns::read(row, 0)?;
+    if columns.destination_thread_id.as_deref() != Some(lead) {
         return Ok(false);
     }
-    Ok(match state.as_str() {
-        "acked" => true,
-        // The next claim sets aside an unreceived notice it cannot decode, so such a row
-        // must not stand in for the milestone too.
-        "pending" => parse::<LaneNotification>(&payload).is_ok_and(|notice| {
-            notice.notification_id == notification_id
-                && notice.kind == kind
-                && notice.lane_id == lane.lane_id
-                && notice.management_revision == lane.management_revision
-                && notice.destination_thread_id == lead
-        }),
+    let state: Option<String> = column(row, 7)?;
+    let received: bool = row.get(8)?;
+    let proven: bool = row.get(9)?;
+    let taken: bool = row.get(10)?;
+    Ok(match state.as_deref() {
+        Some("acked") => true,
+        Some("pending") if received => proven,
+        // The next claim does not deliver one whose receipt ID is taken, and sets aside one it
+        // cannot read, so neither may stand in for the milestone.
+        Some("pending") => {
+            !taken
+                && read_lane_row(&columns, None).is_ok_and(|notice| {
+                    notice.kind == kind
+                        && notice.lane_id == lane.lane_id
+                        && notice.management_revision == lane.management_revision
+                        && notice.destination_thread_id == lead
+                })
+        }
         _ => false,
     })
 }
