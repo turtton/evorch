@@ -1573,6 +1573,7 @@ impl ConfigStore {
         std::fs::rename(&temporary, &path).map_err(|error| remove(io(error)))?;
         crate::discord::host::observe_saved(&self.dir);
         crate::github::designation::saved(&self.dir, text);
+        crate::github::host::observe_saved(&self.dir);
         // Best effort: the file is replaced already, so a directory that cannot be synced
         // does not fail the save.
         #[cfg(unix)]

@@ -398,3 +398,38 @@ async fn an_injected_final_refusal_is_dropped_without_the_unverified_reason() {
     assert_eq!(dropped.state, InputReceiptState::Dropped);
     assert_eq!(dropped.not_delivered, None);
 }
+
+// Given: a current Discord intake and an installed GitHub host whose binding names its thread
+// When: the owner sends a message
+// Then: the one resolution is still Discord's, and the root is a Discord intake
+#[tokio::test]
+async fn discord_current_intake_resolution_unchanged() {
+    let gm = Gm::new(false);
+    let rig = Rig::with_agent_model(false, gm.clone()).await;
+    let config = rig.config_dir().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[github.bindings.app]\nenabled = true\nproject_root = \"{}\"\nintake_thread = \"{THREAD}\"\nrepos = [\"octo/app\"]\n",
+            rig.root().display()
+        ),
+    )
+    .unwrap();
+    let _github =
+        crate::github::host::install(&rig.runtime, &rig.config_dir(), rig.storage.handle());
+    assert!(crate::github::host::intake_config(&rig.config_dir(), THREAD).is_none());
+    let mut host = command_host(&rig);
+
+    let run = send(&rig, &mut host, "sub-1");
+
+    assert_eq!(gm.next_turn().await, run);
+    assert_eq!(
+        rig.runtime.saved_intake_kind(&run),
+        Some(runtime::IntakeKind::Discord)
+    );
+    rig.runtime
+        .stop(run_of(&run), runtime::StopScope::SelfOnly)
+        .unwrap();
+    rig.runtime.wait(run_of(&run)).await.unwrap();
+}

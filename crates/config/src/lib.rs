@@ -65,7 +65,9 @@ pub use discord_trust::{
 pub use editor_catalog::editor_catalog_json;
 pub use error::ConfigError;
 pub use github_generation::GithubGeneration;
-pub use github_read::{GithubRead, GithubUnobservable, parse_github_text, read_github};
+pub use github_read::{
+    GithubRead, GithubUnobservable, parse_github_text, read_github, read_main_text,
+};
 pub use include::{IncludeReport, legacy_step as legacy_include_step};
 pub use load::{
     LoadOptions, PROJECT_CONFIG_DIR, discord_binding_defining_files, inspect_includes,

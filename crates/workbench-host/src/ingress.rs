@@ -427,8 +427,12 @@ impl CommandHost {
     /// Refuses input to a thread reserved for a GitHub intake that is not current, before the
     /// request writes anything.
     fn refuse_reserved(&self, thread: &str) -> Result<(), WorkbenchError> {
-        match crate::github::designation::refusal(self.config_dir(), self.service.runtime(), thread)
-        {
+        match crate::github::designation::refusal(
+            self.config_dir(),
+            self.service.runtime(),
+            thread,
+            true,
+        ) {
             Some(reason) => Err(reject_error(RejectKind::Fenced, reason)),
             None => Ok(()),
         }
@@ -1218,6 +1222,7 @@ impl CommandHost {
                 self.config_dir(),
                 self.service.runtime(),
                 &chat.thread_id,
+                true,
             )
         {
             return Executed::Events(vec![HostEvent::chat_rejected(

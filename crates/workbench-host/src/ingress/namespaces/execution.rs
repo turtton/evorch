@@ -250,8 +250,16 @@ impl CommandHost {
                 }),
             )
         } else {
-            // Starting a root does not pass `send_chat`.
-            self.refuse_reserved(thread.as_str())?;
+            // Starting a root does not pass `send_chat`, and the root started here is an ordinary
+            // one: a current GitHub intake of the thread does not let it through.
+            if let Some(reason) = crate::github::designation::refusal(
+                self.config_dir(),
+                self.service.runtime(),
+                thread.as_str(),
+                false,
+            ) {
+                return Err(reject_error(RejectKind::Fenced, reason));
+            }
             if start.thread.is_none()
                 && let Some(project) = self.project_for_root(&root)
             {

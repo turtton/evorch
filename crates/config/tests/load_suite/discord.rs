@@ -491,3 +491,21 @@ fn a_chosen_role_alone_quiets_its_holders_and_a_blocked_rule_for_it_hides_them()
     assert_eq!(judge(&quarantine_only(true), &["400"]), Visibility::Hidden);
     assert_eq!(judge(&quarantine_only(true), &["401"]), Visibility::Normal);
 }
+
+// Given: a Phase 1 binding that names its intake thread
+// When: the settings are loaded
+// Then: the closed binding says which thread it names and nothing else of the load changes
+#[test]
+fn phase_one_binding_exposes_intake_thread_and_discord_load_unchanged() {
+    let dir = user_dir(PHASE_ONE);
+    let config = strict(&dir).unwrap();
+    assert_eq!(
+        config.discord_closed[0].intake_thread.as_deref(),
+        Some("thread-old")
+    );
+    let without = user_dir(&PHASE_ONE.replace("intake_thread = \"thread-old\"\n", ""));
+    let unnamed = strict(&without).unwrap();
+    assert_eq!(unnamed.discord_closed[0].intake_thread, None);
+    assert_eq!(config.discord, unnamed.discord);
+    assert!(config.discord.bindings.is_empty());
+}
