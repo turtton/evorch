@@ -5,7 +5,7 @@
 # (Chat Completions, Responses and Codex; approval is not a cache boundary).
 # The entire cache_preservation_e2e binary also registers plan_cache,
 # plan_boundary_cache and recovery_activation_cache::plan_schema (including
-# planned catalog switch and non-handoff restart). Do not select just their
+# the cold catalog switch and non-handoff restart). Do not select just their
 # names: the other scenarios in that binary remain cache contracts too.
 # core_settings_cache is the baseline the integration PR S0 registered; PR 10 adds
 # scenarios to it. nextest rejects a binary name that matches nothing, so the
@@ -23,7 +23,6 @@
 # integration PR (a placeholder file each, with the normal-turn prefix scenario that
 # the integration PR's own foundation can already assert); they are never merged into
 # an existing binary and no leaf renames them.
-# The public_restart_cache binary also registers the command-resolved product handoff.
 # planned_exec_cache keeps only the logical retained, retired and archived-child recovery
 # scenarios (Workspace unarchive of a categorized Worker with a pending child delivery,
 # explicit retained delivery, retired history); its real-exec scenarios have cold twins
