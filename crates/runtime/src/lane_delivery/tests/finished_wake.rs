@@ -797,6 +797,86 @@ async fn a_stale_queued_instruction_outside_the_claim_refuses_a_current_input() 
     assert_eq!(verdict(&f, &lane, &[&answer]), eligible(&answer));
 }
 
+/// The lane's thread claims what it may be delivered and gives it back; the claimed IDs.
+fn claim_and_release(f: &Fixture, lane: &crate::lanes::LaneOpened) -> Vec<String> {
+    let store = f.storage.handle();
+    let owner = LaneDeliveryTarget {
+        root_run_id: lane.root_run_id,
+        generation: 1,
+        authority: authority(),
+    }
+    .owner();
+    let epoch = store
+        .bind_lane_delivery_destination(
+            lane.thread_id.clone(),
+            store
+                .lane_delivery_destination(lane.thread_id.clone())
+                .unwrap()
+                .map_or(0, |destination| destination.epoch),
+            owner.clone(),
+            LaneDestinationAction::Bind,
+        )
+        .unwrap();
+    let LaneClaimResult::Claimed(claim) = store
+        .claim_lane_deliveries(LaneClaimRequest {
+            destination_thread_id: lane.thread_id.clone(),
+            expected_destination_epoch: epoch,
+            owner,
+            token: format!("claim-{}", lane.lane_id),
+            now_ns: 100,
+            lease_until_ns: i64::MAX,
+            allow_non_waking: false,
+        })
+        .unwrap()
+    else {
+        panic!("the queued instruction is claimed");
+    };
+    let claimed = claim
+        .notifications
+        .iter()
+        .map(|notice| notice.notification_id.clone())
+        .collect();
+    store
+        .nack_lane_delivery(claim, LaneDeliveryNack::BindingConflict, 101)
+        .unwrap();
+    claimed
+}
+
+// Given: lanes whose oldest instruction was accepted before a policy change, one of them then
+//        unreadable, with a current instruction behind it
+// When: the lane's thread claims and releases, and the later instruction is judged as a wake
+// Then: the unreadable one is withdrawn and no longer refuses it; the restamped one still does
+#[tokio::test]
+async fn a_withdrawn_oldest_instruction_no_longer_refuses_the_next_input() {
+    let mut f = Fixture::new();
+    let (lead, _) = f.lead().await;
+
+    let damaged = f.lane(lead, "withdrawn-oldest").await;
+    let first = supplement(&f, lead, &damaged, "first");
+    change_policy(&f, &damaged);
+    let second = supplement(&f, lead, &damaged, "second");
+    f.sql(&format!(
+        "UPDATE lane_notifications SET payload='not json' WHERE notification_id='{}'",
+        first.notification_id
+    ));
+    assert_eq!(verdict(&f, &damaged, &[&second]), STALE);
+    assert_eq!(
+        claim_and_release(&f, &damaged),
+        [second.notification_id.as_str()]
+    );
+    assert_eq!(verdict(&f, &damaged, &[&second]), eligible(&second));
+
+    let restamped = f.lane(lead, "restamped-oldest").await;
+    let first = supplement(&f, lead, &restamped, "first");
+    change_policy(&f, &restamped);
+    let second = supplement(&f, lead, &restamped, "second");
+    assert_eq!(
+        claim_and_release(&f, &restamped),
+        [first.notification_id.as_str()]
+    );
+    assert_eq!(verdict(&f, &restamped, &[&second]), STALE);
+}
+
 /// Points the notice at a deleted thread, so the tombstone fence forbids updating its row.
 fn fence(f: &Fixture, notice: &LaneNotification, thread: &str) {
     f.sql(&format!(
