@@ -3,7 +3,7 @@ use workbench_client::{
     ClientError, TransportError,
     restart::{
         confirmation::confirm,
-        intent::{TargetSelector, plan_restart, request_restart},
+        recovery::discard_quarantined,
         session::{AdminError, RestartAdmin},
     },
 };
@@ -13,6 +13,10 @@ use workbench_protocol::{
     envelope::{ReplyPayload, ReplyResult, RequestBody},
     namespaces::lifecycle::{
         AdminId, AdminOperationState, AdminOutcome, AdminReceipt, LifecycleReply, LifecycleResult,
+        quarantine::{
+            QuarantineClaim, QuarantineCompletion, QuarantineDetail, QuarantineEligibility,
+            QuarantineItem, QuarantineReason,
+        },
         restart::{RestartReply, RestartTarget, RestartTargets},
     },
     queries::QueryReply,
@@ -31,6 +35,24 @@ fn targets() -> RestartTargets {
     }
 }
 
+fn quarantined() -> QuarantineDetail {
+    QuarantineDetail {
+        item: QuarantineItem {
+            graph_id: AdminId::new("q-1").unwrap(),
+            revision: Revision(3),
+            cold: true,
+            restart_tx_id: AdminId::new("tx-q").unwrap(),
+            capture_id: AdminId::new("capture-q").unwrap(),
+            reason: QuarantineReason::ColdBoot,
+            eligibility: QuarantineEligibility::Open,
+            claim: QuarantineClaim::Absent,
+            completion: QuarantineCompletion::NotStarted,
+            members: 2,
+        },
+        core_epoch: InstanceEpoch(7),
+    }
+}
+
 fn receipt(op: &str, state: AdminOperationState, outcome: AdminOutcome) -> AdminReceipt {
     AdminReceipt {
         operation_id: AdminId::new(op).unwrap(),
@@ -43,14 +65,11 @@ fn receipt(op: &str, state: AdminOperationState, outcome: AdminOutcome) -> Admin
 #[tokio::test]
 async fn a_command_whose_reply_is_lost_is_unknown_and_is_never_sent_again() {
     let (client, mut server) = connected().await;
-    let binding = plan_restart(
-        &targets(),
-        &TargetSelector::Current,
+    let command = discard_quarantined(
+        &quarantined(),
         AdminId::new("op-1").unwrap(),
-        false,
-    )
-    .unwrap();
-    let command = request_restart(binding, confirm(false, true, false).unwrap());
+        confirm(false, true, false).unwrap(),
+    );
     let call = tokio::spawn({
         let client = client.clone();
         async move { RestartAdmin::new(&client).send(command).await }
@@ -78,14 +97,11 @@ async fn a_command_whose_reply_is_lost_is_unknown_and_is_never_sent_again() {
 #[tokio::test]
 async fn the_receipt_comes_from_the_accepted_result() {
     let (client, mut server) = connected().await;
-    let binding = plan_restart(
-        &targets(),
-        &TargetSelector::Current,
+    let command = discard_quarantined(
+        &quarantined(),
         AdminId::new("op-2").unwrap(),
-        false,
-    )
-    .unwrap();
-    let command = request_restart(binding, confirm(false, true, false).unwrap());
+        confirm(false, true, false).unwrap(),
+    );
     let call = tokio::spawn({
         let client = client.clone();
         async move { RestartAdmin::new(&client).send(command).await }

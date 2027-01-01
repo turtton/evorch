@@ -22,11 +22,7 @@ use serde_json::Value;
 use std::path::Path;
 use workbench_client::{
     ClientConfig, UnixTransport, WorkbenchClient,
-    restart::{
-        confirmation::confirm,
-        intent::request_restart,
-        session::{AdminError, RestartAdmin},
-    },
+    restart::session::{AdminError, RestartAdmin},
 };
 use workbench_protocol::namespaces::lifecycle::restart::{RestartManagementStatus, RestartRequest};
 use workbench_protocol::{
@@ -403,8 +399,8 @@ pub struct Refusals {
 /// goes on.
 pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
     use workbench_protocol::namespaces::lifecycle::{
-        LifecycleCommand,
-        restart::{RequestRestart, RestartBinding, RestartCommand},
+        LifecycleCommand, LifecycleQuery,
+        restart::{RequestRestart, RestartBinding, RestartCommand, RestartQuery},
     };
     let env = IsolatedEnv::new();
     let (gate, arrivals) = ResponseGate::new();
@@ -450,7 +446,6 @@ pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
                 operation_id: AdminId::new(operation).unwrap(),
                 interrupt_on_timeout: false,
             };
-            let proof = confirm(false, true, false).unwrap();
             let unconfirmed = Command::Lifecycle(LifecycleCommand::Restart(
                 RestartCommand::Request(RestartRequest::Planned(RequestRestart {
                     binding: binding("refusal-unconfirmed"),
@@ -458,10 +453,21 @@ pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
                 })),
             ));
             let mut statuses = vec![];
-            let targets = admin.targets().await.expect_err("targets are refused");
+            let targets = admin_client
+                .query(Query::Lifecycle(LifecycleQuery::Restart(
+                    RestartQuery::Targets,
+                )))
+                .await
+                .map_err(AdminError::from)
+                .expect_err("targets are refused");
             statuses.push(admin.status().await.unwrap());
             let confirmed = admin
-                .send(request_restart(binding("refusal-confirmed"), proof))
+                .send(Command::Lifecycle(LifecycleCommand::Restart(
+                    RestartCommand::Request(RestartRequest::Planned(RequestRestart {
+                        binding: binding("refusal-confirmed"),
+                        confirmed: true,
+                    })),
+                )))
                 .await
                 .expect_err("a planned request is refused");
             statuses.push(admin.status().await.unwrap());
