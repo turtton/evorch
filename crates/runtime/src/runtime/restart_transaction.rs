@@ -954,6 +954,7 @@ impl AgentRuntime {
     /// The only recovery eligibility installation takes opaque physical evidence.
     /// An uncertain write is resolved by same-ID readback; any unresolved error
     /// returns ownership of the proof so the caller can retry without minting one.
+    #[cfg(any(test, feature = "recovery-test-support"))]
     pub fn adopt_restart_handoff(
         &self,
         proof: core_instance::InheritedHandoffProof,
@@ -980,6 +981,7 @@ impl AgentRuntime {
             })
         })
     }
+    #[cfg(any(test, feature = "recovery-test-support"))]
     fn validate_restart_adoption(
         &self,
         proof: &core_instance::InheritedHandoffProof,
