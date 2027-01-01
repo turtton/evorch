@@ -370,7 +370,8 @@ async fn only_owned_environments_of_open_lanes_are_looked_at() {
     fixture.own(5).await;
     fixture.plant(
         "cloud_destroy_ops",
-        "INSERT INTO cloud_destroy_ops VALUES \
+        "INSERT INTO cloud_destroy_ops(op_id,form,provider,env_name,thread_id,incarnation,\
+         origin,surface,client_id,epoch,recorded_at_ns) VALUES \
          (41,'lane','local','BAD','thread-5',1,'lane_close',NULL,NULL,1,1)",
     );
     fixture.create_environment(9).await;

@@ -149,8 +149,12 @@ fn plant_destroy(db: &Database, values: &str) {
     plant(&db.conn, "cloud_destroy_ops", &destroy_insert(values));
 }
 
+/// Every column a v126 destroy row has; `host_cause` stays NULL.
+const DESTROY_INSERT_COLUMNS: &str = "op_id, form, provider, env_name, thread_id, \
+    incarnation, origin, surface, client_id, epoch, recorded_at_ns";
+
 fn destroy_insert(values: &str) -> String {
-    format!("INSERT INTO cloud_destroy_ops VALUES ({values})")
+    format!("INSERT INTO cloud_destroy_ops({DESTROY_INSERT_COLUMNS}) VALUES ({values})")
 }
 
 fn refused_with(conn: &Connection, sql: &str, expected: &str) {
@@ -201,11 +205,17 @@ fn destroy_and_end_rows_are_never_changed_removed_or_replaced() {
     );
     for (sql, expected) in [
         (
-            format!("INSERT OR REPLACE INTO cloud_destroy_ops VALUES ({same_op})"),
+            format!(
+                "INSERT OR REPLACE INTO cloud_destroy_ops({DESTROY_INSERT_COLUMNS}) \
+                 VALUES ({same_op})"
+            ),
             "cloud destroy refused",
         ),
         (
-            format!("INSERT OR REPLACE INTO cloud_destroy_ops VALUES ({same_name})"),
+            format!(
+                "INSERT OR REPLACE INTO cloud_destroy_ops({DESTROY_INSERT_COLUMNS}) \
+                 VALUES ({same_name})"
+            ),
             "cloud destroy refused",
         ),
         (

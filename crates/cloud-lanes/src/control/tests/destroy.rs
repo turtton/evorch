@@ -473,7 +473,8 @@ async fn a_broken_destroy_of_a_thread_stops_only_its_lane() {
     fixture.own(4).await;
     fixture.plant(
         "cloud_destroy_ops",
-        "INSERT INTO cloud_destroy_ops VALUES \
+        "INSERT INTO cloud_destroy_ops(op_id,form,provider,env_name,thread_id,incarnation,\
+         origin,surface,client_id,epoch,recorded_at_ns) VALUES \
          (41,'lane','local','BAD','thread-4',1,'lane_close',NULL,NULL,1,1)",
     );
     let control = fixture.open().await;
@@ -511,7 +512,8 @@ async fn a_broken_destroy_of_no_thread_stops_every_automatic_destroy() {
     fixture.own(2).await;
     fixture.plant(
         "cloud_destroy_ops",
-        "INSERT INTO cloud_destroy_ops VALUES \
+        "INSERT INTO cloud_destroy_ops(op_id,form,provider,env_name,thread_id,incarnation,\
+         origin,surface,client_id,epoch,recorded_at_ns) VALUES \
          (42,'lane','local','WORSE',x'00',1,'lane_close',NULL,NULL,1,1)",
     );
     let control = fixture.open().await;
@@ -556,7 +558,8 @@ async fn a_destroy_the_ledger_refuses_is_not_sent() {
     let control = fixture.open().await;
     fixture.plant(
         "cloud_destroy_ops",
-        "INSERT INTO cloud_destroy_ops VALUES \
+        "INSERT INTO cloud_destroy_ops(op_id,form,provider,env_name,thread_id,incarnation,\
+         origin,surface,client_id,epoch,recorded_at_ns) VALUES \
          (44,'lane','local','env-1','thread-1',1,'lane_close',NULL,NULL,1,1), \
          (45,'lane','local','env-2','thread-2',1,'lane_close',NULL,NULL,1,'bad')",
     );
