@@ -23,6 +23,8 @@ mod recovery;
 mod rollback;
 #[path = "lane_delivery/waking_batch.rs"]
 mod waking_batch;
+#[path = "lane_delivery/withdrawn_notice.rs"]
+mod withdrawn_notice;
 
 struct Fixture {
     _dir: tempfile::TempDir,

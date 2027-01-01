@@ -196,7 +196,7 @@ fn presented(events: &mut event_bus::EventReceiver) -> Vec<(event_bus::Presented
         .collect()
 }
 /// The saved conversation's harness notices, in order.
-fn harness_texts(f: &Fixture, run: RunId) -> Vec<String> {
+pub(super) fn harness_texts(f: &Fixture, run: RunId) -> Vec<String> {
     let record = f
         .runtime
         .shared
@@ -278,67 +278,125 @@ async fn commit_failure_retries_same_id_and_ack_failure_never_reappends() {
     f.runtime.cancel(run).unwrap();
     f.runtime.wait(run).await.unwrap();
 }
+/// A lane of the lead on a cluster, and how far this core has accepted the cluster's journal.
+pub(super) struct ClusterJournal {
+    binding: String,
+    cursor: u64,
+    anchor: Option<storage::federation_link::Anchor>,
+}
+
+impl ClusterJournal {
+    pub(super) fn open(f: &Fixture) -> Self {
+        use storage::federation_link::*;
+        let h = f.storage.handle();
+        f.sql("INSERT OR IGNORE INTO threads(thread_id,archived,created_at_ns,updated_at_ns,source) VALUES ('delivery-lead',0,1,1,'runtime')");
+        let binding = h
+            .federation_ensure_binding("homelab".into(), "ctx".into(), "evorch".into())
+            .unwrap();
+        h.federation_open_intent(NewFedLane {
+            lane_id: "fed-lane-shown".into(),
+            lead_thread_id: "delivery-lead".into(),
+            creation_key: "shown".into(),
+            request_hash: "hash".into(),
+            binding_id: binding.clone(),
+            remote_project_id: "project".into(),
+            policy: "attached".into(),
+            objective_preview: "work".into(),
+            open_payload_json: "{}".into(),
+            at_ns: 5,
+        })
+        .unwrap();
+        h.federation_register_result(
+            binding.clone(),
+            Registration {
+                instance_id: "instance".into(),
+                head_seq: 0,
+                anchor: None,
+            },
+            1,
+        )
+        .unwrap();
+        Self {
+            binding,
+            cursor: 0,
+            anchor: None,
+        }
+    }
+
+    /// Accepts the journal's next page: one row per kind and body, each body given the fields
+    /// a cluster adds to every one.
+    pub(super) fn accept(&mut self, f: &Fixture, notices: Vec<(&str, serde_json::Value)>) {
+        use sha2::{Digest, Sha256};
+        use storage::federation_link::*;
+        let rows: Vec<_> = (self.cursor + 1..)
+            .zip(notices)
+            .map(|(seq, (kind, mut body))| {
+                body["kind"] = kind.into();
+                body["lane_id"] = "remote".into();
+                body["local_lane_id"] = "fed-lane-shown".into();
+                let body = body.to_string();
+                IncomingRow {
+                    seq,
+                    notice_id: format!("notice-{seq}"),
+                    remote_lane_id: "remote".into(),
+                    local_lane_id: "fed-lane-shown".into(),
+                    kind: kind.into(),
+                    terminal: false,
+                    body_sha256: format!("{:x}", Sha256::digest(body.as_bytes())),
+                    body_json: body,
+                }
+            })
+            .collect();
+        let count = rows.len();
+        let last = rows.last().unwrap();
+        let (head, anchor) = (
+            last.seq,
+            Anchor {
+                notice_id: last.notice_id.clone(),
+                body_sha256: last.body_sha256.clone(),
+            },
+        );
+        let page = IncomingPage {
+            head_seq: head,
+            anchor: self.anchor.replace(anchor),
+            rows,
+        };
+        let outcome = f
+            .storage
+            .handle()
+            .federation_accept_page(
+                self.binding.clone(),
+                self.cursor,
+                "instance".into(),
+                page,
+                1,
+            )
+            .unwrap();
+        self.cursor = head;
+        assert_eq!(
+            outcome,
+            AcceptOutcome::Accepted {
+                cursor: head,
+                rows: count,
+                quarantined: 0
+            }
+        );
+    }
+}
+
 /// Two notices a cluster journaled for a lane of the lead, accepted by this core.
 fn accept_cluster_notices(f: &Fixture) {
-    use sha2::{Digest, Sha256};
-    use storage::federation_link::*;
-    let h = f.storage.handle();
-    f.sql("INSERT OR IGNORE INTO threads(thread_id,archived,created_at_ns,updated_at_ns,source) VALUES ('delivery-lead',0,1,1,'runtime')");
-    let binding = h
-        .federation_ensure_binding("homelab".into(), "ctx".into(), "evorch".into())
-        .unwrap();
-    h.federation_open_intent(NewFedLane {
-        lane_id: "fed-lane-shown".into(),
-        lead_thread_id: "delivery-lead".into(),
-        creation_key: "shown".into(),
-        request_hash: "hash".into(),
-        binding_id: binding.clone(),
-        remote_project_id: "project".into(),
-        policy: "attached".into(),
-        objective_preview: "work".into(),
-        open_payload_json: "{}".into(),
-        at_ns: 5,
-    })
-    .unwrap();
-    h.federation_register_result(
-        binding.clone(),
-        Registration {
-            instance_id: "instance".into(),
-            head_seq: 0,
-            anchor: None,
-        },
-        1,
-    )
-    .unwrap();
-    let rows = (1..=2)
-        .map(|seq| {
-            let body = serde_json::json!({
-                "kind": "ready", "lane_id": "remote", "local_lane_id": "fed-lane-shown",
-                "summary": format!("notice {seq}"),
+    ClusterJournal::open(f).accept(
+        f,
+        (1..=2)
+            .map(|seq| {
+                (
+                    "ready",
+                    serde_json::json!({ "summary": format!("notice {seq}") }),
+                )
             })
-            .to_string();
-            IncomingRow {
-                seq,
-                notice_id: format!("notice-{seq}"),
-                remote_lane_id: "remote".into(),
-                local_lane_id: "fed-lane-shown".into(),
-                kind: "ready".into(),
-                terminal: false,
-                body_sha256: format!("{:x}", Sha256::digest(body.as_bytes())),
-                body_json: body,
-            }
-        })
-        .collect();
-    let page = IncomingPage {
-        head_seq: 2,
-        anchor: None,
-        rows,
-    };
-    assert!(matches!(
-        h.federation_accept_page(binding, 0, "instance".into(), page, 1)
-            .unwrap(),
-        AcceptOutcome::Accepted { rows: 2, .. }
-    ));
+            .collect(),
+    );
 }
 /// The receipts announced since the last call, and the presented inputs.
 fn announced(

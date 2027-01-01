@@ -64,6 +64,17 @@ fn describe(notice: &LaneNotification, shown: &Shown<'_>) -> (&'static str, Opti
         LaneNotificationKind::Handover {
             status, summary, ..
         } => ("handover", Some(with_status(status.as_str(), summary))),
+        LaneNotificationKind::InstructionsWithdrawn {
+            withdrawn_instructions,
+            cause,
+            ..
+        } => (
+            storage::lane_delivery::INSTRUCTIONS_WITHDRAWN,
+            Some(format!(
+                "{withdrawn_instructions} undelivered instructions withdrawn ({})",
+                cause.as_str()
+            )),
+        ),
         LaneNotificationKind::Answer { question_id, .. } => {
             ("answer", Some(format!("answer {question_id}")))
         }

@@ -15,6 +15,22 @@ use crate::lanes::{
 pub(super) type LaneJob = Box<dyn FnOnce(&Connection) + Send>;
 
 impl StorageHandle {
+    /// Queues a notice as the lane ledger does, for tests of a notice that no product path
+    /// makes. A remote lead's notice is written to its journal.
+    ///
+    /// # Errors
+    /// Returns an error for a stale or unknown lane, a removed thread, SQLite failure or a
+    /// closed writer.
+    #[cfg(feature = "test-support")]
+    pub fn enqueue_lane_notice_for_test(
+        &self,
+        notice: crate::lane_delivery::LaneNotification,
+    ) -> Result<String, StorageError> {
+        self.lane_job(true, move |conn| {
+            crate::repo::lane_delivery::enqueue_for_test(conn, notice)
+        })
+    }
+
     fn lane_write<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Connection) -> Result<T, StorageError> + Send + 'static,

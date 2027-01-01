@@ -2978,11 +2978,13 @@ impl crate::agent_loop::LoopState {
         }
         let mut observed = Vec::new();
         for ((notice, read), entry) in missing.iter().zip(&reports).zip(&mut shown) {
-            // A hand-over is its reference line: its short summary is already there. A
-            // question's detail is the group line under its reference.
+            // A hand-over or a withdrawal is its reference line, which already says all there
+            // is. A question's detail is the group line under its reference.
             if matches!(
                 notice.kind,
-                LaneNotificationKind::Handover { .. } | LaneNotificationKind::Question { .. }
+                LaneNotificationKind::Handover { .. }
+                    | LaneNotificationKind::Question { .. }
+                    | LaneNotificationKind::InstructionsWithdrawn { .. }
             ) {
                 continue;
             }
@@ -3038,12 +3040,10 @@ impl crate::agent_loop::LoopState {
             text_digest: AcceptedInput::digest_of(&body),
         });
         candidate.push_user(&body);
-        // A batch of nothing but hand-overs leaves no presentation: a completed lead that
+        // A batch of nothing but passive notices leaves no presentation: a completed lead that
         // later restores must not be started again by a notice that never woke it. (A manual
         // resume continues from the saved conversation, which holds the text.)
-        let presents = !missing
-            .iter()
-            .all(|n| matches!(n.kind, LaneNotificationKind::Handover { .. }));
+        let presents = !missing.iter().all(|n| n.kind.is_passive());
         if presents {
             let nudge_episode_ids = missing
                 .iter()

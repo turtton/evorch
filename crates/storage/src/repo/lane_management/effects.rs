@@ -157,8 +157,14 @@ fn retain(event_kind: &str, destination: &str, new: &LaneRecord, same_lead: bool
         // already-committed words to this lane, delivered once and in order.
         "answer" | "instruction" if to_lane => Fate::Restamp,
         "nudge" if same_lead && to_lane => Fate::Restamp,
-        "question" | "ready" | "failed" | "closed" | "user_answered" | "intervention"
+        "question"
+        | "ready"
+        | "failed"
+        | "closed"
+        | "user_answered"
+        | "intervention"
         | "handover"
+        | crate::lane_delivery::INSTRUCTIONS_WITHDRAWN
             if same_lead && to_lead =>
         {
             Fate::Restamp
