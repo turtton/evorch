@@ -756,6 +756,26 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         Keep,
         "binding identity and generation, not thread content; kept when its intake thread is deleted",
     ),
+    (
+        "github_poll_state",
+        Keep,
+        "round token and rotation of a binding; a deleted or re-registered intake thread must not reset them",
+    ),
+    (
+        "github_scan_state",
+        Keep,
+        "read positions of a binding's repositories, not thread content",
+    ),
+    (
+        "github_notices",
+        ReclaimThread,
+        "item numbers and author logins waiting for the deleted intake thread",
+    ),
+    (
+        "github_wake_slots",
+        Keep,
+        "wake budget of a binding; deleting an intake thread must not reset it",
+    ),
 ];
 
 #[cfg(test)]

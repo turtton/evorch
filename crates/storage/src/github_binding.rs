@@ -41,6 +41,9 @@ pub struct ObservedBinding {
     pub binding_key: String,
     /// `None` for a binding that cannot be used: a stored identity is kept.
     pub identity: Option<GithubBindingIdentity>,
+    /// The repositories of a usable binding. `None` for one that cannot be used: nothing
+    /// read for it is dropped.
+    pub repos: Option<Vec<String>>,
     pub config_fp: String,
 }
 

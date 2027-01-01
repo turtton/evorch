@@ -92,6 +92,10 @@ pub enum BlockOrigin {
     DiscordNotice {
         notification_ids: Vec<String>,
     },
+    /// A GitHub new-item notice: external activity, never native human text.
+    GithubNotice {
+        notification_ids: Vec<String>,
+    },
     /// A Discord candidate shown to a lead: outside activity, never native human text and never the
     /// owner's request.
     DiscordCandidate {

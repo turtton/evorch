@@ -480,7 +480,7 @@ fn run_tombstoned(conn: &Connection, run_id: &str) -> Result<bool, StorageError>
         .query_row([run_id], |row| row.get(0))?)
 }
 
-fn thread_tombstoned(conn: &Connection, thread_id: &str) -> Result<bool, StorageError> {
+pub(crate) fn thread_tombstoned(conn: &Connection, thread_id: &str) -> Result<bool, StorageError> {
     Ok(conn
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM thread_tombstones WHERE thread_id = ?1)")?
         .query_row([thread_id], |row| row.get(0))?)

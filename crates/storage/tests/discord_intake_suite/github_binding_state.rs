@@ -105,6 +105,7 @@ fn bound(key: &str, thread: &str, config_fp: &str) -> ObservedBinding {
             intake_thread: Some(thread.into()),
         }),
         config_fp: config_fp.into(),
+        repos: None,
     }
 }
 
@@ -113,6 +114,7 @@ fn closed(key: &str) -> ObservedBinding {
         binding_key: key.into(),
         identity: None,
         config_fp: "closed".into(),
+        repos: None,
     }
 }
 

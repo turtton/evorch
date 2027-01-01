@@ -1177,6 +1177,7 @@ fn a_reminder_pending_before_the_upgrade_is_delivered_once_unchanged() {
     let conn = db.sql();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../../undo/undo_v132.sql"),
         include_str!("../../undo/undo_v131.sql"),
         include_str!("../../undo/undo_v130.sql"),
         include_str!("../../undo/undo_v129.sql"),

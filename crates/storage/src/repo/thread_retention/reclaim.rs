@@ -1290,12 +1290,14 @@ fn take_lane_rows(tx: &Transaction<'_>, thread: &str) -> Result<Work, StorageErr
             });
         }
     }
-    // Older-format offline conversion has no Discord rows. Notices go before their scan row.
+    // Older-format offline conversion has no Discord or GitHub rows. Discord notices go before
+    // their scan row.
     for (table, key) in [
         ("discord_notices", "destination_thread_id"),
         ("discord_threads", "destination_thread_id"),
         ("discord_scan_state", "destination_thread_id"),
         ("discord_intake_attention", "destination_thread_id"),
+        ("github_notices", "intake_thread"),
     ] {
         let present: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
@@ -2004,6 +2006,40 @@ pub(crate) fn jobs_in_state(
 #[cfg(test)]
 mod lane_delivery_tests {
     use super::*;
+
+    // Given: notices of an intake thread and of another one
+    // When: the first thread is deleted and reclaimed
+    // Then: only its notices are removed
+    #[test]
+    fn thread_reclaim_removes_github_notices() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::migrations::apply_migrations(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO github_notices(notice_id,binding_key,intake_thread,generation,repo,kind,
+             number,state_at_ns) VALUES ('n1','a','gone',1,'o/r','issue',1,1),
+             ('n2','b','kept',1,'o/r','issue',1,1);
+             INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns)
+             VALUES ('gone','family',10);",
+        )
+        .unwrap();
+        loop {
+            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).unwrap();
+            let work = take_lane_rows(&tx, "gone").unwrap();
+            tx.commit().unwrap();
+            if work.rows == 0 {
+                break;
+            }
+        }
+        let left: Vec<String> = conn
+            .prepare("SELECT notice_id FROM github_notices")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, ["n2"]);
+    }
+
     #[test]
     fn deleting_a_destination_reclaims_cross_thread_delivery_rows_in_bounded_steps() {
         let conn = Connection::open_in_memory().unwrap();
