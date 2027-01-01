@@ -637,6 +637,12 @@ pub(crate) fn reserve(
             retired += 1;
             continue;
         }
+        if stored.row.project_key != claim.project_key
+            || stored.row.intake_thread != claim.intake_thread
+        {
+            set_aside(&tx, &[stored.rowid], key, claim.now_ns, &mut diagnostics)?;
+            continue;
+        }
         let held = matches!(
             (&budget, stored.held_epoch),
             (Ok(budget), Some(epoch)) if epoch >= budget.epoch
