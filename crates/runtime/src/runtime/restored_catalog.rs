@@ -523,6 +523,36 @@ mod tests {
         )));
     }
 
+    // Given: evidence of a session of build A whose `delegate` omitted image targets, and build B
+    //        that composes `delegate` again
+    // When: the change is derived
+    // Then: composed from the same saved markers it is unchanged; offering them again is not
+    #[test]
+    fn a_delegate_rebuilt_from_its_saved_offer_is_unchanged() {
+        let composed = |hidden: crate::compose::FrozenImageTargets| {
+            let mut delegate = crate::meta::tool_spec("delegate");
+            crate::meta::hide_image_targets(&mut delegate, &hidden);
+            let mut tools = catalog(&[]);
+            tools.push(delegate);
+            tools
+        };
+        for (multimodal_looker, worker_visual) in [(true, true), (true, false), (false, true)] {
+            let sent = composed(crate::compose::FrozenImageTargets {
+                multimodal_looker,
+                worker_visual,
+            });
+            let saved = saved_by("build-a", PROTOCOL, &policy(), &sent, &sent);
+            let derived = |tools: &[providers::ToolSpec]| {
+                derive_for(&saved, Some("build-b"), PROTOCOL, &policy(), tools, tools)
+            };
+            assert_eq!(derived(&sent), Err(Decline::Unchanged));
+            assert_ne!(
+                derived(&composed(Default::default())),
+                Err(Decline::Unchanged)
+            );
+        }
+    }
+
     // Given: evidence whose body does not hold what the record names, one of another format, and
     //        one that is not a body at all
     // When: the change is derived

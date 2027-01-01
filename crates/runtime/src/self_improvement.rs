@@ -152,6 +152,8 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // restore: a saved reasoning-settings record could not be read; a record of data damage
         // for the user (an explicit effort is refused until changed), not an input about the model.
         REASONING_PIN_UNREADABLE => Ignored,
+        // restore: a saved delegation marker could not be read; data damage, like the one above.
+        SAVED_IMAGE_TARGET_MARKER_UNREADABLE => Ignored,
         // restore: unverifiable cloud recovery state for the user to check; a fact about the
         // environment and stored records, not about the model or harness.
         CLOUD_RECOVERY_ATTENTION => Ignored,

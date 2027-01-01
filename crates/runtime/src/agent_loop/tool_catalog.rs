@@ -13,6 +13,8 @@ pub(crate) struct CatalogOptions<'a> {
     /// The run is a conversation root outside a lane: its `send` also answers a Discord candidate
     /// (ADR 0049, P5). Fixed by the run's class alone, never by a route, a candidate or a setting.
     pub candidate_send: bool,
+    /// The delegation targets this run is not offered: `delegate`'s target schema omits them.
+    pub image_targets: crate::compose::FrozenImageTargets,
 }
 
 /// What the `send` of a conversation root outside a lane adds to its description: how a candidate of
@@ -45,6 +47,11 @@ pub(crate) fn compose(
                 spec.description.clone_from(description);
                 spec.description_overridden = true;
             }
+        }
+    }
+    if options.image_targets != Default::default() {
+        for spec in &mut specs {
+            crate::meta::hide_image_targets(spec, &options.image_targets);
         }
     }
     let mut specs = visible_tool_specs(specs, policy, options.skills, options.child, options.web);
@@ -208,6 +215,7 @@ mod tests {
                         run_js_settings: &settings,
                         family: crate::ModelFamily::Gpt,
                         candidate_send,
+                        image_targets: Default::default(),
                     },
                 )
             };
@@ -307,6 +315,7 @@ mod tests {
                             run_js_settings: &settings,
                             family: crate::ModelFamily::Gpt,
                             candidate_send: false,
+                            image_targets: Default::default(),
                         },
                     )
                 };
@@ -386,6 +395,7 @@ mod tests {
                     run_js_settings: &settings,
                     family: crate::ModelFamily::Gpt,
                     candidate_send: false,
+                    image_targets: Default::default(),
                 },
             )
         };
@@ -465,7 +475,8 @@ mod tests {
                                 run_js: enabled,
                                 run_js_settings: &settings,
                                 family: crate::ModelFamily::Gpt,
-                                candidate_send: false
+                                candidate_send: false,
+                                image_targets: Default::default(),
                             }
                         ),
                         legacy
@@ -537,6 +548,7 @@ mod tests {
                             run_js_settings: &settings,
                             family: crate::ModelFamily::Gpt,
                             candidate_send: false,
+                            image_targets: Default::default(),
                         },
                     );
                     assert_eq!(composed, legacy);

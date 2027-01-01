@@ -338,6 +338,10 @@ impl AgentRuntime {
                 // reconstructed route pins, without installing them in the live model.
                 Some(input.edit_tool),
                 crate::restore::video_history_of(state.as_ref()),
+                state
+                    .as_ref()
+                    .map(|state| state.image_targets.hidden())
+                    .unwrap_or_default(),
             )?;
             let build = &boot.identity().build;
             if build == &tx.metadata.old_build {

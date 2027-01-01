@@ -193,6 +193,8 @@ pub(crate) struct SystemInputs<'a> {
     /// An intake run: its system carries no repository instructions and no directories,
     /// and tells it what it is for instead of how to coordinate work.
     pub(crate) intake: Option<crate::IntakeKind>,
+    /// The delegation targets the run is not offered: keyTriggers omit them.
+    pub(crate) image_targets: crate::compose::FrozenImageTargets,
 }
 
 /// Resolve the initial system message as ordered sections: preamble, catalog, skills,
@@ -244,7 +246,12 @@ pub(crate) fn prepare_system_sections(
         ));
     }
     if let Some(catalog) = shared.system_prompts.as_ref() {
-        for part in catalog.system_prompt_sections_for(inputs.role, inputs.category, &model_id)? {
+        for part in catalog.system_prompt_sections_hiding(
+            inputs.role,
+            inputs.category,
+            &model_id,
+            &inputs.image_targets,
+        )? {
             if selected.is_some()
                 && matches!(
                     part.kind,

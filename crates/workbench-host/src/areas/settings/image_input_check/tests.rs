@@ -113,6 +113,67 @@ async fn warnings_do_not_move_the_size_bound_of_the_view() {
     assert!(!view_fits(&over, "default", MAX_VIEW_BYTES));
 }
 
+// Given: one file whose looker and `visual` models are set to accept images or not
+// When: the settings view is read and a model is composed from the same file
+// Then: the warnings say the setting is false exactly for the targets a new run is not offered
+#[tokio::test]
+async fn the_warnings_agree_with_what_a_new_run_is_offered() {
+    for sees in [false, true] {
+        let text = format!(
+            "version = 3\n\
+             [providers.local]\n\
+             type = \"openai-compatible\"\n\
+             base_url = \"http://localhost:1/v1\"\n\
+             api_key_env = \"KEY\"\n\
+             models = [{{ id = \"m\", enabled = true, image_input = {sees} }}]\n\
+             default_model = \"m\"\n\
+             [routing.routes]\n\
+             multimodal_looker = [{{ profile = \"local\" }}]\n\
+             worker = [{{ profile = \"local\" }}]\n"
+        );
+        let view = view_of_file(&text);
+        let warned = |warnings: &[ImageInputWarning]| {
+            warnings
+                .iter()
+                .any(|warning| warning.status == ImageInputStatus::SettingFalse)
+        };
+        let (looker, visual) = view.image_input.as_ref().map_or((false, false), |check| {
+            (warned(&check.multimodal_looker), warned(&check.visual))
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), &text).unwrap();
+        let config = config::Config::load(&config::LoadOptions {
+            user_config_dir: Some(dir.path().to_path_buf()),
+            read_env: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let model = runtime::compose::compose_routed_model(
+            &config,
+            routing::ComposeDeps {
+                credential_store: Arc::new(
+                    sandbox::credential::FileCredentialStore::open(dir.path().join("credentials"))
+                        .unwrap(),
+                ),
+                event_bus: None,
+                env: Arc::new(routing::MapEnv::from_iter([("KEY", "offline-test-key")])),
+                catalog: model::ModelCatalog::new(),
+                factory: routing::factory::FactoryOptions::default(),
+            },
+            Some(dir.path().join("catalog")),
+        )
+        .unwrap();
+        let hidden = runtime::AgentModel::hidden_image_targets(model.as_ref(), None).unwrap();
+
+        assert_eq!((looker, visual), (!sees, !sees));
+        assert_eq!(
+            (hidden.multimodal_looker, hidden.worker_visual),
+            (looker, visual)
+        );
+    }
+}
+
 /// The largest editable view: every route with every candidate, padded to the size bound.
 fn largest_view() -> BindingSettingsView {
     let candidate = RouteCandidateView {

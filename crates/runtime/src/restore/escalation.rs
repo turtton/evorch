@@ -42,6 +42,8 @@ pub(crate) fn persist_escalation_seed(
         model_system: None,
         cache_observation: None,
         reasoning_pin: None,
+        hides_multimodal_looker: None,
+        hides_worker_visual: None,
         sdk_unsent_first: None,
         end_cause: None,
         review_basis: None,

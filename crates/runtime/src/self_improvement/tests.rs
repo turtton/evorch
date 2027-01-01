@@ -127,6 +127,7 @@ fn all_real_diagnostic_codes_and_unknown_are_pinned() {
         ("NestedOrchestratorRejected", Ignored),
         ("ReviewRouteOverlap", Ignored),
         ("ReasoningPinUnreadable", Ignored),
+        ("SAVED_IMAGE_TARGET_MARKER_UNREADABLE", Ignored),
         ("CloudRecoveryAttention", Ignored),
         ("WorkbenchModelRowSkipped", Ignored),
         ("SAVED_TOOL_DESCRIPTION_TARGET_REMOVED", Ignored),

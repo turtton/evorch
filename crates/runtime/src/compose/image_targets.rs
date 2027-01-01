@@ -117,12 +117,15 @@ impl RoutedModel {
         if self.image_target_state(role, category, catalog.as_deref()) == TargetState::Shown {
             return None;
         }
-        let target = category.map_or_else(
-            || role_key(role).to_owned(),
-            |category| format!("{} with category {category}", role_key(role)),
-        );
-        Some(format!(
-            "{target} is unavailable: no configured model of its route accepts image input"
-        ))
+        Some(image_target_unavailable(role, category))
     }
+}
+
+/// Why a delegation to an image target is refused.
+pub(crate) fn image_target_unavailable(role: Role, category: Option<&str>) -> String {
+    let target = category.map_or_else(
+        || role_key(role).to_owned(),
+        |category| format!("{} with category {category}", role_key(role)),
+    );
+    format!("{target} is unavailable: no configured model of its route accepts image input")
 }
