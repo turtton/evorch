@@ -681,7 +681,16 @@ impl Fixture {
             .report;
         self.runtime.record_lane_report_progress(&report).unwrap()
     }
+    /// On a private connection, which does not enforce foreign keys: for tests that remove
+    /// referenced rows, set pragmas or open their own transaction.
     fn sql(&self, sql: &str) {
+        rusqlite::Connection::open(&self.config.db_path)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap()
+    }
+    /// In one transaction on the writer connection, for tests that open no second one.
+    fn writer_sql(&self, sql: &str) {
         self.storage.handle().execute_batch_for_test(sql).unwrap()
     }
     fn receipts(&self) -> usize {

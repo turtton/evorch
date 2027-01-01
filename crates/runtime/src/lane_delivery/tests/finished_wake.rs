@@ -544,7 +544,7 @@ pub(super) fn change_policy(f: &Fixture, lane: &crate::lanes::LaneOpened) {
 
 /// The lane's revision moves on while what is queued stays queued, as an earlier build left it.
 fn leave_behind(f: &Fixture, lane: &crate::lanes::LaneOpened) {
-    f.sql(&format!(
+    f.writer_sql(&format!(
         "UPDATE lanes SET management_revision=management_revision+1 WHERE lane_id='{}'",
         lane.lane_id
     ));
@@ -554,7 +554,7 @@ fn leave_behind(f: &Fixture, lane: &crate::lanes::LaneOpened) {
 fn leave_restamped(f: &Fixture, lane: &crate::lanes::LaneOpened, notice: &LaneNotification) {
     leave_behind(f, lane);
     let revision = record(f, lane).management_revision;
-    f.sql(&format!(
+    f.writer_sql(&format!(
         "UPDATE lane_notifications SET management_revision={revision},payload=json_set(payload,'$.management_revision',{revision}) WHERE notification_id='{}'",
         notice.notification_id
     ));
@@ -808,7 +808,7 @@ async fn a_stale_queued_instruction_outside_the_claim_refuses_a_current_input() 
     assert_eq!(verdict(&f, &lane, &[&answer]), STALE);
 
     // Withdrawn: it does not stand in the way any more.
-    f.sql(&format!(
+    f.writer_sql(&format!(
         "UPDATE lane_notifications SET state='obsolete' WHERE notification_id='{}'",
         old.notification_id
     ));
@@ -885,7 +885,7 @@ async fn a_withdrawn_oldest_instruction_no_longer_refuses_the_next_input() {
     let first = supplement(&f, lead, &damaged, "first");
     leave_behind(&f, &damaged);
     let second = supplement(&f, lead, &damaged, "second");
-    f.sql(&format!(
+    f.writer_sql(&format!(
         "UPDATE lane_notifications SET payload='not json' WHERE notification_id='{}'",
         first.notification_id
     ));
@@ -909,7 +909,7 @@ async fn a_withdrawn_oldest_instruction_no_longer_refuses_the_next_input() {
 
 /// Points the notice at a deleted thread, so the tombstone fence forbids updating its row.
 fn fence(f: &Fixture, notice: &LaneNotification, thread: &str) {
-    f.sql(&format!(
+    f.writer_sql(&format!(
         "UPDATE lane_notifications SET destination_thread_id='{thread}' WHERE notification_id='{}';
          INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('{thread}','{thread}',50);",
         notice.notification_id
@@ -994,7 +994,7 @@ async fn a_closed_or_detached_lane_refuses_a_lead_input_and_only_a_lead_input() 
     detach(&f, &detached);
     // Still queued and restamped, as a detach of an earlier build left it.
     let revision = record(&f, &detached).management_revision;
-    f.sql(&format!(
+    f.writer_sql(&format!(
         "UPDATE lane_notifications SET state='pending',management_revision={revision},payload=json_set(payload,'$.management_revision',{revision}) WHERE notification_id='{}'",
         instruction.notification_id
     ));

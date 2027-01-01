@@ -58,7 +58,7 @@ fn row(f: &Fixture, id: &str) -> String {
 }
 
 fn damage(f: &Fixture, id: &str, assignment: &str) {
-    f.sql(&format!(
+    f.writer_sql(&format!(
         "UPDATE lane_notifications SET {assignment} WHERE notification_id='{id}'"
     ));
 }
@@ -143,7 +143,7 @@ async fn a_finished_lane_root_is_woken_once_by_the_instruction_behind_an_unreada
                     "unknown" => damage(&f, &first, "event_kind='future_kind'"),
                     "column" => damage(&f, &first, "management_revision=7"),
                     // As a change of an earlier build left it: the revision moved on alone.
-                    "stale" => f.sql(&format!(
+                    "stale" => f.writer_sql(&format!(
                         "UPDATE lanes SET management_revision=2 WHERE lane_id='{}'",
                         lane.lane_id
                     )),
