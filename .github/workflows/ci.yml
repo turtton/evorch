@@ -1596,9 +1596,9 @@ jobs:
 
   # ADR 0054 (planned restart, clean stop and Update of the core on macOS): the core-lifecycle
   # primitives on the hosted macOS runner, in parallel with the Linux tests and macos-seatbelt.
-  # Step 2 runs step 1's macOS tests: the exec boundary, build identity, signals and deadline of
-  # core-instance, the learning-job origins of runtime and the darwin product-exec fixture of
-  # test-support. Later steps add their suites here. Pull requests run it when they touch the
+  # Step 2 runs step 1's macOS tests: build identity and signals of core-instance, the
+  # learning-job origins of runtime and the darwin product-exec fixture of test-support.
+  # Later steps add their suites here. Pull requests run it when they touch the
   # paths of the ADR's filter; pushes to main always run it. Like macos-seatbelt (ADR 0053 owner
   # decision 5, as amended for B2), the job must finish within the Linux critical path of the same
   # run, counted from the end of the cheap Linux gates it waits for.
@@ -1642,7 +1642,7 @@ jobs:
         with:
           tool: cargo-nextest
       # Each suite in its own step, so a missing or empty one fails on its own.
-      - name: Exec boundary, build identity, signals and deadline on macOS
+      - name: Build identity, signals and the restart receipt on macOS
         run: >-
           cargo nextest run --locked $LIFECYCLE_SELECTION --test darwin_primitives
           -E 'package(=core-instance) & binary(=darwin_primitives)'
@@ -1744,14 +1744,12 @@ jobs:
           cargo nextest run --locked $LIFECYCLE_SELECTION --test darwin_launch_fd
           -E 'package(=evorch-core) & binary(=darwin_launch_fd)'
           --success-output immediate --no-tests fail
-      # ADR 0054 step 5 (D1): the planned-restart exec boundary of core-instance (prepare, the
-      # SETEXEC exec, entry inspection and adoption, the successor's refusals, the receipt) and the
-      # self-description entry of core-launcher.
-      - name: Planned-restart exec boundary on macOS
+      # ADR 0054 step 5 (D1): the self-description entry and the restart targets of core-launcher;
+      # todo 43 BI-3 removed the core-instance exec boundary; handoff_targets.rs stays until BI-6.
+      - name: Handoff targets on macOS
         run: >-
-          cargo nextest run --locked $LIFECYCLE_SELECTION --lib --test darwin_handoff
-          -E '(package(=core-instance) & binary(=darwin_handoff))
-          | (package(=core-launcher) & kind(lib) & test(/^handoff::targets::tests::/))'
+          cargo nextest run --locked $LIFECYCLE_SELECTION --lib
+          -E 'package(=core-launcher) & kind(lib) & test(/^handoff::targets::tests::/)'
           --success-output immediate --no-tests fail
       # ADR 0054 step 6 (D3): the window's Update (the panel, the flow from the clean stop to the
       # new window, the record and the reopened-old-build notice) against fake cores. Its own
