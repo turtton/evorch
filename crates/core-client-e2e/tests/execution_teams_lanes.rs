@@ -3759,3 +3759,137 @@ async fn the_web_client_and_a_native_connection_read_the_same_attention_through_
         "an answered question is no longer attention: {page:?}"
     );
 }
+
+// E-1. Given: a lead whose notice delivery is stopped, and three Ready notices of its lane,
+//             each then damaged in its stored row
+// When: the person opens the Lanes tab and the fold of lane notices to check, and the Web and
+//       a native client read the listing
+// Then: the three records are listed with what was observed of each, and both clients are
+//       answered the same page
+#[tokio::test(flavor = "multi_thread")]
+async fn damaged_lane_notices_are_listed_on_the_lanes_tab_and_read_alike_by_web_and_native() {
+    use storage::lane_delivery::{LaneDeliveryOwner, LaneDestinationAction};
+
+    let world = start().await;
+    let lane = world
+        .boot
+        .runtime
+        .open_lane(world.lead, "e2e-record-issues", brief())
+        .unwrap();
+    waiting(&world.boot.runtime, lane.root_run_id).await;
+    // Stopped before the reports: nothing claims or acknowledges the lead's notices.
+    let side = world.boot.storage_writer().clone();
+    let destination = side.lane_delivery_destination(LEAD.into()).unwrap();
+    side.bind_lane_delivery_destination(
+        LEAD.into(),
+        destination.as_ref().map_or(0, |bound| bound.epoch),
+        destination
+            .and_then(|bound| bound.owner)
+            .unwrap_or_else(|| LaneDeliveryOwner {
+                root_run_id: world.lead.to_string(),
+                generation: 1,
+            }),
+        LaneDestinationAction::Stop,
+    )
+    .unwrap();
+    let seen = world
+        .web_close_preview("web-record-issues-seen", &lane.lane_id)
+        .await;
+    for commit in ["a", "b", "c"] {
+        side.clone()
+            .append_lane_report_with_delivery(
+                lane.lane_id.clone(),
+                seen.management_revision.0,
+                event_bus::LaneReportInput {
+                    status: event_bus::LaneStatus::Ready,
+                    summary: format!("artifact {commit}"),
+                    artifact_revision: Some(event_bus::lane::ArtifactRevision::CommitSha(
+                        commit.repeat(40),
+                    )),
+                    failure_episode: None,
+                    artifact_refs: vec![],
+                    needs_human: false,
+                    question_refs: vec![],
+                    reason_code: None,
+                    producer: event_bus::lane::LaneReportProducer::LaneAgent,
+                },
+                100,
+            )
+            .unwrap();
+    }
+    {
+        let root = world._dir.path().canonicalize().unwrap();
+        let db = rusqlite::Connection::open(root.join("evorch-events.db")).unwrap();
+        let notices: Vec<String> = db
+            .prepare(
+                "SELECT notification_id FROM lane_notifications WHERE lane_id=?1 \
+                 AND destination_thread_id=?2 AND event_kind='ready' AND state='pending' \
+                 ORDER BY rowid",
+            )
+            .unwrap()
+            .query_map([lane.lane_id.as_str(), LEAD], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        for (notice, damage) in notices.iter().zip([
+            "payload=X'00FF'",
+            "payload=CAST(X'FF' AS TEXT)",
+            "event_kind='future_kind'",
+        ]) {
+            let changed = db
+                .execute(
+                    &format!("UPDATE lane_notifications SET {damage} WHERE notification_id=?1"),
+                    [notice],
+                )
+                .unwrap();
+            assert_eq!(changed, 1, "{damage}");
+        }
+    }
+
+    let mut desktop = Desktop::page(
+        world.shared.clone(),
+        world.actions.clone(),
+        world.project.clone(),
+        LEAD,
+    );
+    desktop.harness.set_size(egui::vec2(1440.0, 1600.0));
+    desktop.drawn(|d| d.shows("Lanes board tab")).await;
+    desktop.click("Lanes board tab").await;
+    const FOLD: &str = "Lane notices to check · 3 shown";
+    desktop.until(|d| d.shows(FOLD)).await;
+    desktop.click_button(FOLD).await;
+    let unreadable = format!(
+        "{}: ready — cannot be read by this version; waiting; no receipt marker",
+        lane.lane_id
+    );
+    let unknown = format!(
+        "{}: future_kind — of a kind this version does not know; waiting; no receipt marker",
+        lane.lane_id
+    );
+    desktop
+        .until(|d| d.count(&unreadable) == 2 && d.count(&unknown) == 1)
+        .await;
+
+    let query = Query::Lanes(LanesQuery::ListLaneRecordIssues(
+        workbench_protocol::namespaces::lanes::ListLaneRecordIssues {
+            thread: ThreadId::new(LEAD).unwrap(),
+            page: Default::default(),
+        },
+    ));
+    let web = world.web("web-record-issues", query.clone()).await;
+    let native = WorkbenchClient::connect(
+        UnixTransport::connect(&world.socket).await.unwrap(),
+        gui::core_client::client_config(),
+    )
+    .await
+    .unwrap()
+    .query(query)
+    .await
+    .unwrap();
+    assert_eq!(web, native);
+    let QueryReply::Lanes(LanesReply::LaneRecordIssues(page)) = web else {
+        panic!("the records were expected: {web:?}");
+    };
+    assert_eq!((page.items.len(), page.next_cursor), (3, None));
+}

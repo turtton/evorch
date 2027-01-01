@@ -23,6 +23,7 @@ use storage::lane_control::{
     LANE_ATTENTION_GROUP_ITEMS, LEAD_ATTENTION_PAGE_ITEM_TARGET, LEAD_ATTENTION_PAGE_LANES,
     LaneAttentionGroup as StoredGroup, LaneAttentionSource as StoredSource,
 };
+use storage::lane_delivery as stored;
 use storage::lanes::LaneRecord;
 use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
 use workbench_protocol::events::UiEvent;
@@ -40,14 +41,17 @@ use workbench_protocol::lane_management::{
 use workbench_protocol::namespaces::lanes::{
     LaneArtifactRevisionKind, LaneArtifactRevisionView, LaneAttentionBrief, LaneAttentionTag,
     LaneClosePreview, LaneClosePreviewReady, LaneCurrentClose, LaneDeliveriesResumed,
-    LaneDeliveryView, LaneDetail, LanePage, LaneReadyView, LaneReportRefView, LaneReportStatus,
-    LaneReportView, LaneStartState, LaneSummary, ListLanes, ListLeadAttention,
-    MAX_CLOSE_PREVIEW_ARTIFACT_REFS, MAX_CLOSE_PREVIEW_CRITERIA, MAX_CLOSE_PREVIEW_ITEM_BYTES,
-    MAX_CLOSE_PREVIEW_OBJECTIVE_BYTES, MAX_LANE_EVENT_THREADS, MAX_LANE_REPORT_REF_BYTES,
-    MAX_LATEST_REPORT_PREVIEW_BYTES, MAX_UNREADABLE_LANES, ResumeLaneDeliveries, UnreadableLanes,
+    LaneDeliveryView, LaneDetail, LaneNoticeIssue, LaneNoticeProblem, LaneNoticeReceipt,
+    LaneNoticeState, LanePage, LaneReadyView, LaneRecordIssue, LaneRecordIssueKind,
+    LaneReportRefView, LaneReportStatus, LaneReportView, LaneStartState, LaneSummary,
+    ListLaneRecordIssues, ListLanes, ListLeadAttention, MAX_CLOSE_PREVIEW_ARTIFACT_REFS,
+    MAX_CLOSE_PREVIEW_CRITERIA, MAX_CLOSE_PREVIEW_ITEM_BYTES, MAX_CLOSE_PREVIEW_OBJECTIVE_BYTES,
+    MAX_LANE_EVENT_THREADS, MAX_LANE_REPORT_REF_BYTES, MAX_LATEST_REPORT_PREVIEW_BYTES,
+    MAX_UNREADABLE_LANES, ResumeLaneDeliveries, UnreadableLanes,
 };
 use workbench_protocol::namespaces::{LanesEvent, LanesQuery, LanesReply};
 use workbench_protocol::queries::{Query, QueryReply};
+use workbench_protocol::views::Page;
 use workbench_protocol::wire::{Revision, Sequence, UnixMillis};
 
 use super::{AreaHandles, ProjectionSource};
@@ -145,6 +149,9 @@ impl LanesArea {
             LanesQuery::ListLeadAttention(q) => {
                 LanesReply::LeadAttention(Box::new(lead_attention(runtime, q)?))
             }
+            LanesQuery::ListLaneRecordIssues(list) => {
+                LanesReply::LaneRecordIssues(self.record_issues(runtime, query, list)?)
+            }
         };
         Ok(QueryReply::Lanes(reply))
     }
@@ -227,6 +234,74 @@ impl LanesArea {
         }
         page.unreadable_lanes = unreadable;
         Ok(page)
+    }
+
+    /// The records of one thread that have a problem, read from one snapshot. The revision is
+    /// that of the whole listing, so a cursor goes stale when any item changes.
+    fn record_issues(
+        &self,
+        runtime: &AgentRuntime,
+        query: &Query,
+        list: &ListLaneRecordIssues,
+    ) -> Result<Page<LaneRecordIssue>, WorkbenchError> {
+        let thread = list.thread.as_str();
+        let rows = runtime
+            .with_storage_reader(|db| db.read_snapshot(|db| db.lane_record_issues(thread)))
+            .map_err(storage_error)?
+            .ok_or_else(|| error(ErrorCode::StorageUnavailable, "storage is unavailable"))?;
+        let mut reasons = BTreeMap::new();
+        for row in &rows {
+            *reasons
+                .entry(format!("{:?}", row.problem))
+                .or_insert(0_usize) += 1;
+        }
+        // Counts only: a damaged record's values never reach a log.
+        tracing::debug!(issues = rows.len(), ?reasons, "lane records listed");
+        let items: Vec<_> = rows.into_iter().map(record_issue).collect();
+        let mut key = query.clone();
+        if let Query::Lanes(LanesQuery::ListLaneRecordIssues(list)) = &mut key {
+            list.page.cursor = None;
+        }
+        let revision = revision(&items);
+        self.pager.page(
+            &serde_json::to_string(&key).expect("serializable query"),
+            &items,
+            &list.page,
+            revision,
+        )
+    }
+}
+
+/// One stored notice with a problem as the protocol carries it. A lane id that is not a valid
+/// wire id is left out.
+fn record_issue(row: stored::LaneRecordIssueRow) -> LaneRecordIssue {
+    LaneRecordIssue {
+        lane_id: row.lane_id.and_then(|id| LaneId::new(id).ok()),
+        issue: LaneRecordIssueKind::Notice(LaneNoticeIssue {
+            kind: row.kind,
+            instruction_seq: row.instruction_seq.map(Sequence),
+            reason: match row.problem {
+                stored::LaneNoticeProblem::Unreadable => LaneNoticeProblem::Unreadable,
+                stored::LaneNoticeProblem::UnknownKind => LaneNoticeProblem::UnknownKind,
+                stored::LaneNoticeProblem::Mismatch => LaneNoticeProblem::Mismatch,
+                stored::LaneNoticeProblem::StaleRevision => LaneNoticeProblem::StaleRevision,
+                stored::LaneNoticeProblem::ReceiptConflict => LaneNoticeProblem::ReceiptConflict,
+                stored::LaneNoticeProblem::ReceiptUnproven => LaneNoticeProblem::ReceiptUnproven,
+            },
+            state: match row.state {
+                stored::LaneNoticeState::Pending => LaneNoticeState::Pending,
+                stored::LaneNoticeState::Acknowledged => LaneNoticeState::Acknowledged,
+                stored::LaneNoticeState::Retired => LaneNoticeState::Retired,
+                stored::LaneNoticeState::Withdrawn => LaneNoticeState::Withdrawn,
+                stored::LaneNoticeState::Unknown => LaneNoticeState::Unknown,
+            },
+            receipt: match row.receipt {
+                stored::LaneNoticeReceipt::NotReceived => LaneNoticeReceipt::NotReceived,
+                stored::LaneNoticeReceipt::Received => LaneNoticeReceipt::Received,
+                stored::LaneNoticeReceipt::ReceivedUnproven => LaneNoticeReceipt::ReceivedUnproven,
+            },
+            holds_back_instructions: row.holds_back_instructions,
+        }),
     }
 }
 

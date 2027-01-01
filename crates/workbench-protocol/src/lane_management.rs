@@ -141,6 +141,9 @@ pub struct LaneManagementResult {
     pub changed: bool,
     pub replayed: bool,
     pub projection_pending: bool,
+    /// Undelivered instructions this operation withdrew; absent when it counted none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn_instructions: Option<u32>,
 }
 /// How a person ends a lane's ledger entry (ADR 0044 §9). Neither stops a run, deletes a
 /// thread or worktree, nor detaches the lane: those are separate operations.
@@ -256,6 +259,7 @@ mod tests {
             changed: true,
             replayed: false,
             projection_pending: true,
+            withdrawn_instructions: None,
         };
         let value = serde_json::to_value(&result).unwrap();
         for key in [

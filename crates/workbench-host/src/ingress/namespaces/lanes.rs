@@ -60,6 +60,7 @@ impl CommandHost {
             )),
             LanesQuery::ListLanes(_)
             | LanesQuery::ListLeadAttention(_)
+            | LanesQuery::ListLaneRecordIssues(_)
             | LanesQuery::GetLane { .. }
             | LanesQuery::GetLaneClosePreview { .. } => self
                 .areas

@@ -79,6 +79,9 @@ pub(super) fn answer_lanes(query: &Query, detail: &serde_json::Value) -> QueryRe
         Query::Lanes(LanesQuery::ListLeadAttention(_)) => {
             lanes_reply(json!({"type": "lead_attention", "payload": {"groups": []}}))
         }
+        Query::Lanes(LanesQuery::ListLaneRecordIssues(_)) => lanes_reply(json!({
+            "type": "lane_record_issues",
+            "payload": {"items": [], "snapshot_revision": "1"}})),
         Query::Execution(ExecutionQuery::GetConversationPlan(q)) => view(json!({
             "type": "execution", "payload": {"type": "conversation_plan", "payload": {
             "thread": q.thread, "plan_id": "plan-1", "revision": "1",
