@@ -49,6 +49,8 @@
 - Each lane has one environment. It is forked from a per-project template checkpoint (about 3–5 s, PoC). The template holds the toolchain, the clone and a built `target/`.
 - The workspace is on a durable disk for the life of the lane. The environment sleeps when idle and wakes on the next tool call (about 4–5 s from cold, PoC §13.6). A lease is held only while a call or a shell job is running.
 - The environment is destroyed unconditionally when the lane closes, or after 7 idle days. Work that exists only in the environment is lost at that point. Fetch it into the local repository first (section 3).
+  - The 7 idle days count from the last recorded use of the environment incarnation. The host keeps that time in its ledger and continues counting across core restarts.
+  - Wall-clock changes of any kind are accepted and out of scope by user decision: forward or backward, at runtime or while the core is not running. The host adds no mechanism to detect or correct them; keeping the system clock correct is the user's responsibility. After a forward jump, an environment can be destroyed early if no later use was recorded, including when a lease was used across the jump and the core crashed or lost power before the next save. After a backward jump, it can be destroyed late.
 - evorch keeps a ledger of environments: provider, environment ID, lane, state and limits. The ledger is the source for reconnection after a core restart.
 - An environment that is not in the ledger is an orphan. Orphans are listed in the GUI and destroyed only after user confirmation.
 - The number of simultaneously running environments is capped (default 4). At the cap, a wake either waits in a queue (default) or is refused. The user selects the behaviour in settings.
