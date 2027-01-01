@@ -458,6 +458,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         "where a lane stopped owning an environment, which outlives the lane",
     ),
     (
+        "cloud_env_uses",
+        Keep,
+        "last use and saved hold of each environment, which an idle destroy is decided from",
+    ),
+    (
         "cloud_dispatches",
         Keep,
         "remote tool calls recorded before they were sent; the record outlives its run and is never proven unsent by its absence (ADR 0056 §10)",

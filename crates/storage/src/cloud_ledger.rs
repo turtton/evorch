@@ -1,11 +1,11 @@
 //! The durable records of cloud lanes (ADR 0056), beside the binding ledger: the
 //! environment generations of a lane, every start and destroy recorded before it is sent,
 //! what became of it, the end of a lane's ownership of an environment, the waivers a human
-//! gave, and the restores that opened the ledger.
+//! gave, the restores that opened the ledger, and the last use of each environment.
 //!
-//! Every row is written once and never changed, so the state of a start is derived from the
-//! rows ([`start_state`]), and so is the state of an incarnation
-//! ([`CloudIncarnationState`]). Writes go through the
+//! Every row except a use record ([`EnvUse`]) is written once and never changed, so the
+//! state of a start is derived from the rows ([`start_state`]), and so is the state of an
+//! incarnation ([`CloudIncarnationState`]). Writes go through the
 //! [`StorageHandle`](crate::StorageHandle) of the single writer. No product path writes these
 //! records yet.
 //!
@@ -304,6 +304,10 @@ pub enum DestroyTarget {
 pub enum DestroyOrigin {
     /// The host, after the close of the lane requested the destroy.
     LaneClose,
+    /// The host, because the lane was not used for the idle period. It needs the binding of
+    /// the lane, not its close. The host's own destroy of an environment is recorded once,
+    /// whichever of `LaneClose` and `Idle` comes first.
+    Idle,
     Human(WaiverProvenance),
 }
 
@@ -432,6 +436,8 @@ pub enum DestroyRefusal {
     InvalidName,
     /// An orphan destroy of a name that a lane has.
     NameInLedger,
+    /// An origin that only applies to the environment of a lane, used for an orphan.
+    InvalidOrigin,
     AlreadyRecorded(DestroyRecord),
     /// The host's own destroy of this environment is recorded and cannot be read.
     Unreadable,
@@ -452,6 +458,86 @@ pub enum EnvEndRefusal {
     NoIncarnation,
     IncarnationUnreadable,
     /// An end record of this lane or environment cannot be read, or names only one of them.
+    Unreadable,
+}
+
+/// What the time of a use record stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UseBasis {
+    /// A use of the environment.
+    Use,
+    /// No use is known: the time a restore first saw the environment.
+    Restore,
+}
+
+/// Why a saved hold keeps an environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldKind {
+    /// A call that has not ended uses the environment.
+    Unfinished,
+    Unsettled,
+    Unstated,
+    GateUnreadable,
+    GateMissing,
+    Contradictory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedHold {
+    pub kind: HoldKind,
+    /// 1 to 256 characters, and present for [`HoldKind::Unfinished`].
+    pub call_id: Option<String>,
+    pub since_ns: i64,
+}
+
+/// A use and the current hold of an incarnation, to be saved. The environment is copied from
+/// its incarnation record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEnvUse {
+    pub thread_id: String,
+    pub incarnation: u32,
+    pub last_used_at_ns: i64,
+    pub basis: UseBasis,
+    /// Replaces the stored hold; `None` removes it.
+    pub hold: Option<SavedHold>,
+    pub epoch: Epoch,
+}
+
+/// The one use record of an incarnation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvUse {
+    pub thread_id: String,
+    pub incarnation: u32,
+    pub provider: ProviderTag,
+    pub env_name: String,
+    /// The latest time ever saved for this incarnation.
+    pub last_used_at_ns: i64,
+    /// [`UseBasis::Use`] once a use was saved.
+    pub basis: UseBasis,
+    pub hold: Option<SavedHold>,
+    pub epoch: Epoch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvUseRead {
+    Readable(EnvUse),
+    /// Each field is present only when that column alone decodes safely.
+    Unreadable {
+        thread_id: Option<String>,
+        incarnation: Option<u32>,
+        provider: Option<ProviderTag>,
+        env_name: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvUseRefusal {
+    NoRestore,
+    StaleEpoch,
+    NoIncarnation,
+    IncarnationUnreadable,
+    /// The stored use record of the incarnation cannot be read, or names another
+    /// environment. It is left as it is.
     Unreadable,
 }
 
