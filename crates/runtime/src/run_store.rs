@@ -1055,6 +1055,7 @@ mod learning_window_tests {
 pub(crate) enum NoticeKind {
     Discord,
     Github,
+    GithubCandidate,
 }
 
 impl RunStore {
@@ -1062,10 +1063,14 @@ impl RunStore {
     /// GitHub notices, and which. The provenance must belong to exactly these bytes: a saved history whose
     /// sidecar is missing, unverified or from another revision is refused rather than shown
     /// without it.
+    ///
+    /// `github` is the runtime when it has a GitHub delivery sink; without one no GitHub receipt
+    /// is looked up.
     pub(crate) fn notice_messages(
         &self,
         run_id: &str,
         messages_json: &str,
+        github: Option<&crate::AgentRuntime>,
     ) -> Result<std::collections::BTreeMap<usize, NoticeKind>, String> {
         use storage::thread_index::BlockOrigin;
         fn notice_kind(origin: &BlockOrigin) -> Option<NoticeKind> {
@@ -1074,6 +1079,7 @@ impl RunStore {
                 | BlockOrigin::DiscordCandidate { .. }
                 | BlockOrigin::DiscordOutcome { .. } => Some(NoticeKind::Discord),
                 BlockOrigin::GithubNotice { .. } => Some(NoticeKind::Github),
+                BlockOrigin::GithubCandidate { .. } => Some(NoticeKind::GithubCandidate),
                 BlockOrigin::ForkCopy {
                     original_origin, ..
                 } => notice_kind(original_origin),
@@ -1106,6 +1112,24 @@ impl RunStore {
                 .handle
                 .discord_candidate_received_by(run_id.to_owned())
                 .unwrap_or(false);
+        let intake = match github {
+            None => intake,
+            Some(runtime) => {
+                // Unlike a missing answer, a failed lookup is never "not received".
+                let found = self
+                    .handle
+                    .github_candidate_received_by(run_id.to_owned())
+                    .map_err(|_| "receipts unavailable".to_owned())?;
+                if found.unreadable > 0 {
+                    runtime.lane_delivery_diagnostic(
+                        run_id.parse().ok(),
+                        "github_candidate_receipt_unreadable",
+                        &found.unreadable.to_string(),
+                    );
+                }
+                intake || found.received
+            }
+        };
         let Some(sidecar) = bundle.provenance else {
             return if intake {
                 Err("provenance missing".into())

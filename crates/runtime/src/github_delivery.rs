@@ -40,10 +40,15 @@ pub struct GithubDeliveryView {
     pub wakes_per_hour: u32,
     /// The login `@me` stands for, its epoch and the host's current epoch, read together.
     pub viewer: Option<(String, u64, Arc<AtomicU64>)>,
+    pub intake_thread: String,
+    /// The conversation the binding's candidates go to.
+    pub lead_thread: Option<String>,
+    /// The project root of the binding, in the form a candidate stores it.
+    pub project_key: String,
 }
 
 impl GithubDeliveryView {
-    fn names_me(&self) -> bool {
+    pub(crate) fn names_me(&self) -> bool {
         self.ignore
             .iter()
             .chain(&self.blocked)
@@ -57,6 +62,12 @@ pub trait GithubDeliverySink: Send + Sync {
     /// enabled, usable, observed and present. Blocks, and is never called under a runtime
     /// lock.
     fn view(&self, thread: &str) -> Option<GithubDeliveryView>;
+
+    /// The same view by the binding's name, for the lead's side. `None` also when the binding
+    /// has no current authority over its project and intake thread.
+    fn binding_view(&self, _binding_key: &str) -> Option<GithubDeliveryView> {
+        None
+    }
 }
 
 /// Why a claim was not adopted.

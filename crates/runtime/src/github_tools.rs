@@ -73,10 +73,58 @@ pub enum GithubToolAnswer {
     RateLimited,
 }
 
+/// What a `github_propose_work` call asks for, after the arguments were checked and the
+/// summary was redacted, escaped and cut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubProposeRequest {
+    /// The two halves of `owner/name`, lower-cased.
+    pub owner: String,
+    pub name: String,
+    pub kind: GithubItemKind,
+    pub number: u32,
+    pub summary: String,
+}
+
+/// What the host made of a proposal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GithubProposeAnswer {
+    /// `new` is false when the item already had a candidate.
+    Queued {
+        candidate_id: String,
+        new: bool,
+        lead_thread: String,
+    },
+    Paused,
+    /// This run has not read the item in this process.
+    ReadFirst,
+    Unavailable,
+}
+
+/// What the runtime stamped on a lead's `intake_read` of a candidate it took.
+#[derive(Debug, Clone)]
+pub struct GithubLeadCaller {
+    pub run: RunId,
+    pub thread: String,
+    pub binding_key: String,
+    pub intake_thread: String,
+    pub generation: u64,
+    /// Asked by the host right before it hands out content.
+    pub live: CallerLive,
+}
+
 /// Implemented by the host. Each call judges the caller's binding again.
 #[async_trait::async_trait]
 pub trait GithubToolSink: Send + Sync {
     async fn read(&self, caller: &GithubCaller, request: GithubReadRequest) -> GithubToolAnswer;
+
+    async fn propose(&self, _: &GithubCaller, _: GithubProposeRequest) -> GithubProposeAnswer {
+        GithubProposeAnswer::Unavailable
+    }
+
+    /// [`Self::read`] of a delivered candidate's item, for the lead that took it.
+    async fn lead_read(&self, _: &GithubLeadCaller, _: GithubReadRequest) -> GithubToolAnswer {
+        GithubToolAnswer::Unavailable
+    }
 }
 
 /// The `github_read` tool. The executor is built before the runtime, so the tool is
@@ -103,6 +151,31 @@ impl GithubReadTool {
     }
 }
 
+/// `owner/name` as the tools accept it, lower-cased.
+pub(crate) fn repository(repo: &str) -> Option<(String, String)> {
+    let (owner, name) = repo.split_once('/')?;
+    let owner_ok = (1..=OWNER_MAX).contains(&owner.len())
+        && !owner.starts_with('-')
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    // A second `/` fails the character check of the name.
+    let name_ok = (1..=NAME_MAX).contains(&name.len())
+        && !matches!(name, "." | "..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    (owner_ok && name_ok).then(|| (owner.to_ascii_lowercase(), name.to_ascii_lowercase()))
+}
+
+/// Whether `cursor` has the shape of a comments page.
+pub(crate) fn comments_cursor(cursor: &str) -> bool {
+    (1..=CURSOR_MAX).contains(&cursor.len())
+        && cursor
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadArgs {
@@ -114,39 +187,21 @@ struct ReadArgs {
 
 impl ReadArgs {
     fn request(self) -> Option<GithubReadRequest> {
-        let (owner, name) = self.repo.split_once('/')?;
-        let owner_ok = (1..=OWNER_MAX).contains(&owner.len())
-            && !owner.starts_with('-')
-            && owner
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
-        // A second `/` fails the character check of the name.
-        let name_ok = (1..=NAME_MAX).contains(&name.len())
-            && !matches!(name, "." | "..")
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-        let cursor_ok = self.comments_page.as_deref().is_none_or(|cursor| {
-            (1..=CURSOR_MAX).contains(&cursor.len())
-                && cursor
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
-        });
-        (owner_ok && name_ok && cursor_ok && (1..=NUMBER_MAX).contains(&self.number)).then(|| {
-            GithubReadRequest {
-                owner: owner.to_ascii_lowercase(),
-                name: name.to_ascii_lowercase(),
-                kind: self.kind,
-                number: self.number,
-                comments_page: self.comments_page,
-            }
+        let (owner, name) = repository(&self.repo)?;
+        let cursor_ok = self.comments_page.as_deref().is_none_or(comments_cursor);
+        (cursor_ok && (1..=NUMBER_MAX).contains(&self.number)).then_some(GithubReadRequest {
+            owner,
+            name,
+            kind: self.kind,
+            number: self.number,
+            comments_page: self.comments_page,
         })
     }
 }
 
 /// The caller of a call, if it comes from the live intake root of a current intake on its
 /// own thread. Only the execution context says who calls. Reads files, so it blocks.
-fn caller(weak: WeakAgentRuntime, ctx: &ToolExecutionContext) -> Option<GithubCaller> {
+pub(crate) fn caller(weak: WeakAgentRuntime, ctx: &ToolExecutionContext) -> Option<GithubCaller> {
     let runtime = weak.upgrade()?;
     let run: RunId = ctx.run_id.parse().ok()?;
     runtime.validate_run_mutation(run).ok()?;
@@ -171,7 +226,7 @@ fn caller(weak: WeakAgentRuntime, ctx: &ToolExecutionContext) -> Option<GithubCa
 
 /// The tool result of an answer. A line over the cap is withheld here too, so that the cap
 /// holds whatever a sink does.
-fn result_of(answer: GithubToolAnswer) -> ToolResult {
+pub(crate) fn result_of(answer: GithubToolAnswer) -> ToolResult {
     let status = |status: &str| json!({"status": status}).to_string();
     let line = match answer {
         GithubToolAnswer::Json(line) if line.len() <= READ_MAX_BYTES => line,

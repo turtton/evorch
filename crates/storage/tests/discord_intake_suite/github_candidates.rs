@@ -150,6 +150,8 @@ impl Fixture {
         GithubCandidateClaim {
             binding_key: key.into(),
             lead_thread: LEAD.into(),
+            project_key: "project".into(),
+            intake_thread: thread(key),
             core_epoch: CORE.into(),
             expect: self.expect(key),
             viewer_fence: None,
@@ -899,6 +901,46 @@ fn reserve_retires_ignored_blocked_or_unlisted() {
         reserved.result,
         GithubCandidateReserve::Reserved(c) if c.candidate_id == eligible
     ));
+}
+
+// Given: queued rows of the binding's current generation, two of which name another project or
+//        intake thread than the binding has
+// When: a reservation is made
+// Then: they are set aside and reported, take no room, and the row that matches is reserved
+#[test]
+fn reserve_sets_aside_a_row_of_another_project_or_intake_thread() {
+    let f = Fixture::new();
+    let mut elsewhere = f.proposal("a", 1);
+    elsewhere.project_key = "another-project".into();
+    f.propose_as(elsewhere);
+    f.queued("a", 2);
+    f.sql()
+        .execute(
+            "UPDATE github_candidates SET intake_thread = 'another-thread' WHERE number = 2",
+            [],
+        )
+        .unwrap();
+    let eligible = f.queued("a", 3);
+
+    let reserved = f.reserve_as(f.claim("a"));
+
+    assert!(matches!(
+        reserved.result,
+        GithubCandidateReserve::Reserved(c) if c.candidate_id == eligible
+    ));
+    assert_eq!(
+        reserved
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>(),
+        [GithubRowDiagnostic::CANDIDATE_SET_ASIDE]
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM github_candidates WHERE state = 'retired'"),
+        2
+    );
+    assert_eq!(f.budget("a"), (1, 1));
 }
 
 // Given: lists naming `@me`

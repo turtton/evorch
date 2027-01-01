@@ -203,9 +203,9 @@ impl CandidateDelivery {
     }
 }
 
-struct Flight<'a> {
-    flying: &'a Mutex<HashSet<String>>,
-    thread: &'a str,
+pub(crate) struct Flight<'a> {
+    pub(crate) flying: &'a Mutex<HashSet<String>>,
+    pub(crate) thread: &'a str,
 }
 
 impl Drop for Flight<'_> {
@@ -285,7 +285,7 @@ impl AgentRuntime {
 }
 
 /// What the stored state says of the lead of a candidate.
-enum Lead {
+pub(crate) enum Lead {
     /// Running or waiting: handed the notice at its next safe boundary (or woken from `wait`).
     Live(RunId),
     /// Finished or failed after the owner used it in this core: woken once on the automatic path.
@@ -294,7 +294,7 @@ enum Lead {
     Hold(CandidateHold),
 }
 
-fn same_project(lead: &str, candidate: &str) -> bool {
+pub(crate) fn same_project(lead: &str, candidate: &str) -> bool {
     lead == candidate
         || matches!(
             (std::fs::canonicalize(lead), std::fs::canonicalize(candidate)),
@@ -393,6 +393,7 @@ impl AgentRuntime {
             .candidates
             .touched()
             .insert(thread.to_owned(), run);
+        self.github_candidate_owner_acted(thread, run);
         let Ok(store) = self.delivery_store() else {
             return;
         };
@@ -457,7 +458,7 @@ impl AgentRuntime {
 
     /// Whether the host's own record (the sidebar, not the runtime's memory of a root) shows the
     /// thread present, not archived and led by `root`. What the host cannot say is not "no".
-    fn lead_archive_hold(
+    pub(crate) fn lead_archive_hold(
         &self,
         host: &dyn LaneDeliveryHost,
         thread: &str,
@@ -475,7 +476,7 @@ impl AgentRuntime {
     /// host's own record and the lead's stored history only: no Discord and no flight. The owner
     /// has to have used the lead in this core (typed into it, or resumed it explicitly) whether
     /// it is live or not: what another source woke after a restart is not the owner's.
-    fn classify_lead(
+    pub(crate) fn classify_lead(
         &self,
         host: &dyn LaneDeliveryHost,
         thread: &str,
@@ -770,7 +771,7 @@ impl AgentRuntime {
 
     /// The host's answer for a finished lead, judged once more against the registry: the same root
     /// the owner used, restorable, not stopped.
-    fn revivable_target(
+    pub(crate) fn revivable_target(
         &self,
         host: &dyn LaneDeliveryHost,
         thread: &str,

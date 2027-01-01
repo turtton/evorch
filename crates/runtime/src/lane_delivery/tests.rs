@@ -20,6 +20,7 @@ mod cancelled_questions;
 mod cloud_recovery;
 mod discord_candidates;
 mod finished_wake;
+mod github_candidates;
 mod harness;
 pub(super) mod integration;
 mod lease;
