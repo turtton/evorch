@@ -62,13 +62,36 @@ impl<'a> ThreadRow<'a> {
     /// The `(thread, root)` whose learning this row needs read: an Idle or Done row of a known
     /// root.
     pub fn learning_source(&self) -> Option<(&'a ThreadId, &'a RunId)> {
-        let root = self.root.filter(|_| {
-            matches!(
-                self.status,
-                RowStatus::Idle | RowStatus::Done | RowStatus::DoneLearningFailed
-            )
-        })?;
-        Some((&self.summary.id, root))
+        Some((&self.summary.id, learning_root(self.status, self.root)?))
+    }
+}
+
+/// The root whose learning a row of `status` needs read.
+fn learning_root(status: RowStatus, root: Option<&RunId>) -> Option<&RunId> {
+    root.filter(|_| {
+        matches!(
+            status,
+            RowStatus::Idle | RowStatus::Done | RowStatus::DoneLearningFailed
+        )
+    })
+}
+
+/// How a thread stands, as its row in the sidebar and in the narrow Web's list says it.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::core_client) struct RowState<'a> {
+    /// The run whose phase decides (see [`RunIndex::root_run`]), when it is known.
+    pub(super) root: Option<&'a RunSummary>,
+    pub status: RowStatus,
+    /// The stage of the learning from the root run while it is in progress, when the row is
+    /// Idle or Done.
+    pub learning: Option<LearningStage>,
+    running: bool,
+}
+
+impl<'a> RowState<'a> {
+    /// The root whose learning the row needs read.
+    pub fn learning_root(&self) -> Option<&'a RunId> {
+        learning_root(self.status, self.root.map(|run| &run.id))
     }
 }
 
@@ -143,22 +166,6 @@ fn recorded_root<'a>(cache: &'a Cache, thread: &str) -> Option<Option<&'a RunSum
     )
 }
 
-/// Whether the root of `thread` failed again after an automatic wake restarted it (and no Stop
-/// has completed since): the one state the narrow Web list marks apart from a plain failure.
-/// The root is the one [`RunIndex::root_run`] finds; a list that asks for every row has no use
-/// for the index, since a thread with a sidebar record never scans the runs.
-pub(crate) fn restarted_automatically(cache: &Cache, thread: &str) -> bool {
-    let root = recorded_root(cache, thread).unwrap_or_else(|| {
-        let mut roots = cache
-            .runs
-            .values()
-            .filter(|run| run.thread.as_str() == thread && run.parent_run.is_none());
-        roots.next().filter(|_| roots.next().is_none())
-    });
-    root.and_then(crate::core_client::conversation::auto_restart_failure)
-        .is_some()
-}
-
 /// What a row shows of a thread nothing of which works, from its root run: how it ended or
 /// why it waits. A wait the core gave no reason for, and a thread that never ran, show nothing.
 fn settled_status(root: Option<&RunSummary>) -> RowStatus {
@@ -213,7 +220,7 @@ fn settle(
 /// What one pass needs of the runs to derive the state of every thread: the runs are scanned
 /// once, not once per thread. It answers as [`run_state_of`] does with the root of
 /// [`RunIndex::root_run`].
-pub(super) struct RunIndex<'a> {
+pub(in crate::core_client) struct RunIndex<'a> {
     cache: &'a Cache,
     /// Threads with a run of their own that works: every run counts, a child's or a
     /// superseded root's too.
@@ -224,7 +231,7 @@ pub(super) struct RunIndex<'a> {
 }
 
 impl<'a> RunIndex<'a> {
-    pub(super) fn new(cache: &'a Cache) -> Self {
+    pub(in crate::core_client) fn new(cache: &'a Cache) -> Self {
         let working = cache
             .runs
             .values()
@@ -276,6 +283,45 @@ impl<'a> RunIndex<'a> {
     /// one.
     pub(super) fn run_state_of(&self, thread: &str, root: Option<&RunSummary>) -> RunState {
         settle(self.cache, root, || self.working.contains(thread))
+    }
+
+    /// What the row of the thread `summary` says of it.
+    pub(super) fn row_state(&self, summary: &ThreadSummary, learning: &Learning) -> RowState<'a> {
+        let id = summary.id.as_str();
+        let root = self.root_run(id);
+        let state = self.run_state_of(id, root);
+        let running = state == RunState::Running;
+        let status = if state == RunState::Failed || summary.state == ThreadState::Failed {
+            if root
+                .and_then(crate::core_client::conversation::auto_restart_failure)
+                .is_some()
+            {
+                RowStatus::FailedAutoRestart
+            } else {
+                RowStatus::Failed
+            }
+        } else if running {
+            RowStatus::Running
+        } else {
+            match settled_status(root) {
+                // Only a row that shows Done changes, and only for the learning from its own root.
+                RowStatus::Done
+                    if root.is_some_and(|run| learning.failed(&summary.id, &run.id)) =>
+                {
+                    RowStatus::DoneLearningFailed
+                }
+                settled => settled,
+            }
+        };
+        let learning = root
+            .filter(|_| matches!(status, RowStatus::Idle | RowStatus::Done))
+            .and_then(|run| learning.in_progress(&summary.id, &run.id));
+        RowState {
+            root,
+            status,
+            learning,
+            running,
+        }
     }
 }
 
@@ -412,34 +458,12 @@ pub(super) fn listed_tree<'a>(
         let summary = threads[id];
         let tree = tree(id);
         let parent = display_parent(id);
-        let root = index.root_run(id);
-        let state = index.run_state_of(id, root);
-        let running = state == RunState::Running;
-        let status = if state == RunState::Failed || summary.state == ThreadState::Failed {
-            if root
-                .and_then(crate::core_client::conversation::auto_restart_failure)
-                .is_some()
-            {
-                RowStatus::FailedAutoRestart
-            } else {
-                RowStatus::Failed
-            }
-        } else if running {
-            RowStatus::Running
-        } else {
-            match settled_status(root) {
-                // Only a row that shows Done changes, and only for the learning from its own root.
-                RowStatus::Done
-                    if root.is_some_and(|run| learning.failed(&summary.id, &run.id)) =>
-                {
-                    RowStatus::DoneLearningFailed
-                }
-                settled => settled,
-            }
-        };
-        let learning_stage = root
-            .filter(|_| matches!(status, RowStatus::Idle | RowStatus::Done))
-            .and_then(|run| learning.in_progress(&summary.id, &run.id));
+        let RowState {
+            root,
+            status,
+            learning,
+            running,
+        } = index.row_state(summary, learning);
         let family_running = match tree.and_then(|d| d.family.as_ref()) {
             Some(family) => running_families.contains(family.as_str()),
             None => running_threads.contains(id),
@@ -451,7 +475,7 @@ pub(super) fn listed_tree<'a>(
             own_controls: parent.is_none() || without_lead(id),
             kind: kind(id).filter(|_| parent.is_some()),
             status,
-            learning: learning_stage,
+            learning,
             root: root.map(|run| &run.id),
             running,
             own: Attention {

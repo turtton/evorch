@@ -3668,12 +3668,11 @@ fn the_top_bars_stop_run_is_bound_to_the_execution_it_was_drawn_for() {
 
 // Given: the threads of a project on a phone; one root failed after an automatic restart, another
 //        failed plainly
-// Then: only the first row says "Failed · restarted automatically"; the plain failure is drawn as before.
-//       So does the row of a thread whose subagents still work (its summary says Running), as the
-//       sidebar does.
+// Then: the first row says "Failed · restarted automatically" and the other "Failed", as the sidebar
+//       marks them. So does the row of a thread whose subagents still work (its summary says
+//       Running).
 #[test]
-fn the_narrow_list_marks_only_a_failure_after_an_automatic_restart() {
-    use egui_kittest::kittest::NodeT;
+fn the_narrow_list_tells_a_failure_after_an_automatic_restart_from_a_plain_one() {
     use workbench_protocol::views::ThreadState;
     for state in [ThreadState::Idle, ThreadState::Running] {
         let mut screen = web_screen_from(
@@ -3702,20 +3701,9 @@ fn the_narrow_list_marks_only_a_failure_after_an_automatic_restart() {
                 > 0,
             "{state:?}"
         );
-        let plain = screen
+        screen
             .harness
-            .query_all_by_label_contains("Migrate the lane table")
-            .next()
-            .expect("the row of the plain failure");
-        assert!(
-            !plain
-                .accesskit_node()
-                .label()
-                .unwrap_or_default()
-                .contains("restarted"),
-            "{state:?}: {:?}",
-            plain.accesskit_node().label()
-        );
+            .get_by_label("Migrate the lane table, Failed");
     }
 }
 

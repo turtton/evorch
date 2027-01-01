@@ -789,9 +789,9 @@ fn stages(stages: [LearningStage; 4]) -> impl Fn(&str) -> ExecutionReply {
 fn row_marks(screen: &Screen, title: &str) -> Vec<String> {
     let row = screen.harness.get_by_label(title).rect();
     let mut marks: Vec<(f32, String)> = [
-        "Learning in progress: waiting",
-        "Learning in progress: extracting",
-        "Learning in progress: reviewing",
+        "Idle · Learning in progress: waiting",
+        "Done · Learning in progress: extracting",
+        "Done · Learning in progress: reviewing",
         FAILED_MARK,
         IDLE_MARK,
         "Thread status: Done",
@@ -814,7 +814,7 @@ fn row_marks(screen: &Screen, title: &str) -> Vec<String> {
 //        progress and of one finished
 // When: the reads are answered with no click on any row, the pointer rests on a bulb, and the
 //       core then says the jobs ended, one of them failed
-// Then: each row in progress shows the bulb with its stage left of its state mark, selected or
+// Then: each row in progress shows the bulb with its state and stage for its state mark, selected or
 //       not; the bulbs go when the jobs end, a failed one leaving what it left before
 #[test]
 fn a_learning_in_progress_shows_a_bulb_until_its_job_ends() {
@@ -828,21 +828,21 @@ fn a_learning_in_progress_shows_a_bulb_until_its_job_ends() {
     let done = "Thread status: Done";
     assert_eq!(
         row_marks(&screen, "Bulk 00"),
-        ["Learning in progress: extracting", done],
+        ["Done · Learning in progress: extracting"],
         "selected"
     );
     assert_eq!(
         row_marks(&screen, "Bulk 01"),
-        ["Learning in progress: reviewing", done]
+        ["Done · Learning in progress: reviewing"]
     );
     assert_eq!(
         row_marks(&screen, "Bulk 02"),
-        ["Learning in progress: waiting", IDLE_MARK]
+        ["Idle · Learning in progress: waiting"]
     );
     assert_eq!(row_marks(&screen, "Bulk 03"), [IDLE_MARK]);
 
     screen.capture("learning-bulb");
-    let label = "Learning in progress: reviewing";
+    let label = "Done · Learning in progress: reviewing";
     let bulb = screen.mark_of_row("Bulk 01", label);
     screen
         .harness
@@ -854,6 +854,8 @@ fn a_learning_in_progress_shows_a_bulb_until_its_job_ends() {
         "the bulb and its hover text"
     );
     screen.capture("learning-bulb-hover");
+    // Off the row: the failure's mark, which takes the bulb's place, has a hover text too.
+    screen.harness.event(egui::Event::PointerGone);
 
     {
         let mut shared = screen.shared.lock().unwrap();
@@ -978,4 +980,357 @@ fn the_mark_follows_the_root_and_comes_back_after_a_new_session() {
     );
     screen.settle_capture(&mut seen);
     assert_eq!(marks_of(&screen, "Bulk 00"), [FAILED_MARK]);
+}
+
+/// A row of the narrow Web's list: its title, the phase and waiting kind of its root run (none
+/// for a thread that never ran), and the state the core's summary of the thread says.
+type NarrowRow = (
+    &'static str,
+    Option<(&'static str, Option<&'static str>)>,
+    &'static str,
+);
+
+/// Replaces the fixture's threads with `rows`, newest first, as the threads "thr-bulk-NN".
+fn only_rows(shared: &mut Shared, rows: &[NarrowRow]) {
+    shared.cache.questions.clear();
+    shared.cache.approvals.clear();
+    shared.cache.threads.clear();
+    shared.cache.runs.clear();
+    for (n, (title, root, state)) in rows.iter().enumerate() {
+        let id = done_thread(n);
+        let thread: ThreadSummary = view(json!({
+            "id": id, "project": "proj-1", "title": title, "state": state,
+            "revision": "3", "updated_at": (1_793_900_000_000 - n as u64).to_string(),
+            "tree": {"family": id, "root_run": root.map(|_| root_of(&id))},
+        }));
+        shared.cache.threads.insert(id.clone(), thread);
+        if let Some((phase, waiting)) = root {
+            let run: RunSummary = view(json!({
+                "id": root_of(&id), "thread": id, "role": "orchestrator",
+                "phase": phase, "waiting_kind": waiting, "revision": "4",
+            }));
+            shared.cache.runs.insert(root_of(&id), run);
+        }
+    }
+}
+
+/// The narrow Web's list of proj-1's threads, which are `rows`, in a window `width` wide.
+fn narrow_rows_screen(width: f32, rows: &[NarrowRow]) -> Screen {
+    ROOTS.with_borrow_mut(BTreeMap::clear);
+    let route = crate::core_client::web_shell::Route::Threads(ProjectId::new("proj-1").unwrap());
+    super::web_shell::web_screen_from(
+        egui::vec2(width, 844.0),
+        crate::core_client::web_shell::WebShell::default().with_route(route),
+        |shared| only_rows(shared, rows),
+    )
+}
+
+/// A root that finished its turn: the core's summary of its thread still says running.
+const BETWEEN_TURNS: Option<(&str, Option<&str>)> =
+    Some(("waiting_for_user", Some("turn_completed")));
+const FINISHED: Option<(&str, Option<&str>)> = Some(("done", None));
+
+// Given: the narrow list with two Done threads and two between turns, the learning of three in
+//        progress and of one finished
+// When: the reads are answered with no press on any row, and the core then says the jobs
+//       ended, one of them failed
+// Then: each row in progress says its stage in the state's place, and names the state and stage
+//       to a screen reader; the state comes back when the job ends, and a failure says so
+#[test]
+fn the_narrow_list_says_the_stage_of_a_learning_until_its_job_ends() {
+    use LearningStage::{Done, Extracting, Failed, Reviewing, Waiting};
+    let rows = [
+        ("Bulk 00", FINISHED, "idle"),
+        ("Bulk 01", FINISHED, "idle"),
+        ("Bulk 02", BETWEEN_TURNS, "running"),
+        ("Bulk 03", BETWEEN_TURNS, "running"),
+    ];
+    let mut screen = narrow_rows_screen(390.0, &rows);
+    let mut seen = Seen::default();
+    screen.settle_executions(&mut seen, stages([Extracting, Reviewing, Waiting, Done]));
+    screen.harness.run_steps(4);
+    for (row, text) in [
+        (
+            "Bulk 00, Done · Learning in progress: extracting",
+            "extracting",
+        ),
+        (
+            "Bulk 01, Done · Learning in progress: reviewing",
+            "reviewing",
+        ),
+        (
+            "Bulk 02, Idle · Learning in progress: waiting",
+            "Learning: waiting",
+        ),
+        ("Bulk 03, Idle", "Idle"),
+    ] {
+        screen.mark_of_row(row, text);
+    }
+
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        for n in 0..3 {
+            shared.features.event(&changed(&done_thread(n)));
+        }
+    }
+    screen.settle_executions(&mut seen, stages([Done, Failed, Done, Done]));
+    screen.harness.run_steps(4);
+    for (row, text) in [
+        ("Bulk 00, Done", "Done"),
+        ("Bulk 01, Done · Learning failed", "Learning failed"),
+        ("Bulk 02, Idle", "Idle"),
+        ("Bulk 03, Idle", "Idle"),
+    ] {
+        screen.mark_of_row(row, text);
+    }
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Learning in progress")
+            .is_none()
+    );
+}
+
+// Given: the narrow list of more Done threads than the screen shows
+// When: it is drawn, and every read answered; then drawn again
+// Then: only rows in sight asked for their learning, each once, and drawing again asks nothing
+#[test]
+fn the_narrow_list_reads_the_learning_of_the_rows_in_sight_once() {
+    let titles: Vec<&'static str> = (0..DONE).map(|n| &*done_title(n).leak()).collect();
+    let rows: Vec<NarrowRow> = titles
+        .iter()
+        .map(|title| (*title, FINISHED, "idle"))
+        .collect();
+    let mut screen = narrow_rows_screen(390.0, &rows);
+    let mut seen = Seen::default();
+    screen.settle_executions(&mut seen, learning_of);
+    let asked = seen.asked_set();
+    assert_eq!(asked.len(), seen.learning.len(), "no thread asked twice");
+    assert!(asked.contains(&done_thread(0)));
+    for (n, title) in titles.iter().enumerate() {
+        let shown = screen
+            .harness
+            .query_by_label_contains(&format!("{title}, "))
+            .is_some_and(|row| row.rect().top() < 844.0);
+        assert!(shown || !asked.contains(&done_thread(n)), "{title} asked");
+    }
+    for _ in 0..5 {
+        screen.harness.run_steps(2);
+        screen.settle_executions(&mut seen, learning_of);
+    }
+    assert_eq!(seen.learning.len(), asked.len());
+}
+
+// Given: threads whose root run stands in each way, all of which the core's summary calls
+//        running while a live root is there
+// When: the same threads are drawn by the sidebar and by the narrow list
+// Then: the narrow row says in words what the sidebar's row marks; a thread between turns is
+//       Idle and not Running
+#[test]
+fn the_narrow_list_says_the_state_the_sidebar_marks() {
+    let cases: [(NarrowRow, &str, &str); 6] = [
+        (
+            ("Working", Some(("running", None)), "running"),
+            "Thread status: Running",
+            "Running",
+        ),
+        (
+            ("Between turns", BETWEEN_TURNS, "running"),
+            IDLE_MARK,
+            "Idle",
+        ),
+        (
+            ("Finished", FINISHED, "idle"),
+            "Thread status: Done",
+            "Done",
+        ),
+        (
+            ("Broken", Some(("failed", None)), "idle"),
+            "Thread status: Failed",
+            "Failed",
+        ),
+        (
+            ("Halted", Some(("cancelled", None)), "idle"),
+            "Thread status: Stopped — send a message or use the Continue button with an empty composer to resume",
+            "Stopped",
+        ),
+        (
+            (
+                "Blocked",
+                Some(("waiting_for_user", Some("blocking_questions"))),
+                "running",
+            ),
+            "Thread status: Needs you — a question is waiting for an answer",
+            "Needs you",
+        ),
+    ];
+    let rows = cases.map(|(row, ..)| row);
+    let mut wide = screen_from(
+        egui::vec2(1440.0, 900.0),
+        super::super::local::LocalPanes::new(
+            Arc::new(crate::diff::FixtureDiffSource::empty()),
+            None,
+        ),
+        |shared| only_rows(shared, &rows),
+    );
+    wide.harness.state_mut().selected = None;
+    wide.show_every_family();
+    wide.settle_executions(&mut Seen::default(), |thread| execution_of(thread, vec![]));
+    let mut narrow = narrow_rows_screen(390.0, &rows);
+    narrow.settle_executions(&mut Seen::default(), |thread| execution_of(thread, vec![]));
+    for ((title, ..), mark, words) in cases {
+        wide.mark_of_row(title, mark);
+        narrow.mark_of_row(&format!("{title}, {words}"), words);
+    }
+}
+
+// Given: Done threads with their learning in progress, one of which asks the person a question
+//        and one waits for an approval, and one whose root works again
+// When: the narrow list is drawn
+// Then: those rows keep their state, and only the remaining one says its learning
+#[test]
+fn a_narrow_row_that_works_or_needs_the_person_keeps_its_state() {
+    let rows = [
+        ("Bulk 00", FINISHED, "waiting_for_user"),
+        ("Bulk 01", FINISHED, "waiting_for_approval"),
+        ("Bulk 02", Some(("running", None)), "running"),
+        ("Bulk 03", FINISHED, "idle"),
+    ];
+    let mut screen = narrow_rows_screen(390.0, &rows);
+    screen.settle_executions(&mut Seen::default(), stages([LearningStage::Extracting; 4]));
+    screen.harness.run_steps(4);
+    for row in [
+        "Bulk 00, Needs you",
+        "Bulk 01, Needs you",
+        "Bulk 02, Running",
+        "Bulk 03, Done · Learning in progress: extracting",
+    ] {
+        screen.harness.get_by_label(row);
+    }
+}
+
+const LONG_TITLE: &str =
+    "Investigate why the nightly storage migration test times out on slow disks";
+
+// Given: narrow lists of two widths whose rows have a title too long for them, in each state a
+//        mark of its own stands for
+// When: they are drawn
+// Then: between the cut title and the words at the row's end there is room for the mark
+#[test]
+fn a_long_title_leaves_room_for_the_mark_of_a_narrow_row() {
+    use LearningStage::{Done, Extracting, Failed};
+    let rows = [
+        (LONG_TITLE, FINISHED, "idle"),
+        (LONG_TITLE, FINISHED, "idle"),
+        (LONG_TITLE, BETWEEN_TURNS, "running"),
+        (LONG_TITLE, Some(("running", None)), "running"),
+    ];
+    for width in [390.0, 320.0] {
+        let mut screen = narrow_rows_screen(width, &rows);
+        screen.settle_executions(
+            &mut Seen::default(),
+            stages([Extracting, Failed, Done, Done]),
+        );
+        screen.harness.run_steps(4);
+        let spacing = screen.harness.ctx.global_style().spacing.item_spacing.x;
+        let titles: Vec<egui::Rect> = screen
+            .harness
+            .query_all_by_label(LONG_TITLE)
+            .map(|title| title.rect())
+            .collect();
+        assert_eq!(titles.len(), rows.len());
+        for (text, mark) in [
+            ("extracting", crate::panes::phase_glyph::GLYPH_SIZE),
+            ("Learning failed", crate::panes::phase_glyph::GLYPH_SIZE),
+            ("Idle", crate::theme::tokens::DOT_SIZE),
+            ("Running", crate::theme::tokens::DOT_SIZE),
+        ] {
+            let words = screen.harness.get_by_label(text).rect();
+            let title = titles
+                .iter()
+                .find(|title| title.y_range().contains(words.center().y))
+                .expect("the title of the row");
+            assert!(
+                title.right() + spacing + mark <= words.left(),
+                "{width} {text}: {title:?} {words:?}"
+            );
+        }
+    }
+}
+
+// Given: the rows of the issue's design, on a phone and on a small one, and in the sidebar
+// Then: the frames are saved to EVORCH_CORE_CLIENT_CAPTURE for the pull request
+#[test]
+fn capture_the_learning_of_the_rows() {
+    use LearningStage::{Done, Extracting, Failed, Reviewing, Waiting};
+    let stages = [
+        Done, Waiting, Extracting, Reviewing, Reviewing, Done, Done, Failed, Done,
+    ];
+    let rows: [NarrowRow; 9] = [
+        ("Fix login redirect", Some(("running", None)), "running"),
+        ("Plan the settings page", BETWEEN_TURNS, "running"),
+        ("Release checklist", BETWEEN_TURNS, "running"),
+        ("Auth regression tests", FINISHED, "idle"),
+        (LONG_TITLE, FINISHED, "idle"),
+        ("Update the dependency notes", BETWEEN_TURNS, "running"),
+        ("Rename the cache module", FINISHED, "idle"),
+        ("Tidy the test fixtures", FINISHED, "idle"),
+        (
+            "Refactor storage writer",
+            Some(("waiting_for_user", Some("blocking_questions"))),
+            "waiting_for_user",
+        ),
+    ];
+    let answer = |thread: &str| {
+        let Some(n) = thread.strip_prefix("thr-bulk-") else {
+            return execution_of(thread, Vec::new());
+        };
+        let stage = stages[n.parse::<usize>().unwrap()];
+        execution_of(
+            thread,
+            vec![LearningStageView {
+                source_run: RunId::new(root_of(thread)).unwrap(),
+                stage,
+            }],
+        )
+    };
+    for width in [390.0, 320.0] {
+        let mut screen = narrow_rows_screen(width, &rows);
+        screen.settle_executions(&mut Seen::default(), answer);
+        screen.harness.run_steps(4);
+        screen.capture(&format!("learning-narrow-{width}"));
+    }
+    let mut screen = screen_from(
+        egui::vec2(1440.0, 900.0),
+        super::super::local::LocalPanes::new(
+            Arc::new(crate::diff::FixtureDiffSource::empty()),
+            None,
+        ),
+        |shared| {
+            only_rows(shared, &rows);
+            // Works until the first frames are drawn, so that its end is an unread report.
+            let run = shared.cache.runs.get_mut(&root_of(&done_thread(3)));
+            run.unwrap().phase = workbench_protocol::views::RunPhase::Running;
+        },
+    );
+    screen.harness.state_mut().selected = Some(ThreadId::new("thr-bulk-00").unwrap());
+    screen.show_every_family();
+    screen.harness.run_steps(4);
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .get_mut(&root_of(&done_thread(3)))
+        .unwrap()
+        .phase = workbench_protocol::views::RunPhase::Done;
+    screen.settle_executions(&mut Seen::default(), answer);
+    let bulb = screen.mark_of_row(LONG_TITLE, "Done · Learning in progress: reviewing");
+    screen.capture("learning-wide");
+    screen
+        .harness
+        .event(egui::Event::PointerMoved(bulb.center()));
+    screen.harness.run_steps(30);
+    screen.capture("learning-wide-hover");
 }

@@ -4,15 +4,16 @@
 use egui::collapsing_header::CollapsingState;
 use egui::{Align, Layout, Ui};
 use std::collections::{BTreeMap, BTreeSet};
-use workbench_protocol::ids::{ProjectId, ThreadId};
+use workbench_protocol::ids::{ProjectId, RunId, ThreadId};
 use workbench_protocol::views::{ProjectSummary, ThreadSummary};
 
 use super::categories::draw::{CatUi, Entry};
 use super::discord::{self, row_mark};
 use super::lane_drag::{self, Candidate, LaneDrag, LaneDropSlot};
+use super::learning::Learning;
 use super::plan_bar;
 use super::presses::Control;
-use super::tree::{self, LaneGroup, ThreadRow};
+use super::tree::{self, LaneGroup, RowState, RunIndex, ThreadRow};
 use super::{
     Dialog, Intent, Requests, SidebarModel, THREAD_RENAME_FIELD, ThreadRename, WorkspaceFeature,
 };
@@ -85,7 +86,27 @@ pub(in crate::core_client) struct NarrowSection {
     pub threads: usize,
 }
 
+/// What the narrow Web's row of `thread` says of it, as the sidebar's row does; without the
+/// `workspace` feature nothing is known of its learning.
+pub(in crate::core_client) fn narrow_row_state<'a>(
+    workspace: Option<&WorkspaceFeature>,
+    runs: &RunIndex<'a>,
+    thread: &ThreadSummary,
+) -> RowState<'a> {
+    let unknown = Learning::default();
+    runs.row_state(
+        thread,
+        workspace.map_or(&unknown, |workspace| &workspace.learning),
+    )
+}
+
 impl WorkspaceFeature {
+    /// A row of the narrow Web's list in sight needs the learning from `root` read. The
+    /// selector's pass, which follows the list in the same frame, sends it.
+    pub(in crate::core_client) fn want_learning(&mut self, thread: &ThreadId, root: &RunId) {
+        self.learning.want(thread, root);
+    }
+
     /// The narrow Web's list of `project`'s threads with the lanes under their lead, grouped,
     /// ordered and limited as the sidebar does: the live section, then the archived one.
     pub(in crate::core_client) fn narrow_threads(

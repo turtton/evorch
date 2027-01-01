@@ -29,11 +29,11 @@ pub use self::body_search::{
     BodyHit, Scope as SearchScope, SearchView, State as SearchState, Stop as SearchStop,
 };
 pub(in crate::core_client) use self::presses::PressView;
-pub(in crate::core_client) use self::sidebar::{NarrowLine, NarrowSection};
+pub(in crate::core_client) use self::sidebar::{NarrowLine, NarrowSection, narrow_row_state};
 pub use self::skills::ProjectSkills;
-pub(in crate::core_client) use self::tree::LaneGroup;
+pub(in crate::core_client) use self::tree::{LaneGroup, RunIndex};
 
-pub(crate) use self::tree::{RunState, restarted_automatically, run_state_of};
+pub(crate) use self::tree::{RunState, run_state_of};
 use super::{
     Availability, Feature, FeatureContext, FeatureError, FeatureId, FeatureReply, Navigation,
     Selection, Visibility,
