@@ -813,3 +813,31 @@ fn an_inherited_ignored_disposition_is_reset_at_entry() {
     }
     assert_role(command);
 }
+
+// ---------------------------------------------------------------- restart receipt
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn a_restart_receipt_is_written_through_the_verified_directory_and_read_back() {
+    use core_instance::{
+        ConfigIdentity,
+        handoff::{boot::BootFailure, receipt::RestartBootReceipt},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigIdentity::new(&dir.path().join("config")).unwrap();
+    assert_eq!(config.read_restart_receipt().unwrap(), None);
+    let mut receipt = RestartBootReceipt::restarting(&config, "restart".into(), 1, 2).unwrap();
+    config.write_restart_receipt(&receipt).unwrap();
+    assert_eq!(
+        config.read_restart_receipt().unwrap().as_ref(),
+        Some(&receipt)
+    );
+    receipt.failed(BootFailure::Terminate, None).unwrap();
+    config.write_restart_receipt(&receipt).unwrap();
+    assert_eq!(config.read_restart_receipt().unwrap(), Some(receipt));
+    let mode = std::fs::metadata(config.restart_receipt_path()).unwrap();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&mode.permissions()) & 0o7777,
+        0o600
+    );
+}
