@@ -38,7 +38,7 @@ fn ops(db: &PathBuf, table: &str) -> BTreeSet<i64> {
         .unwrap()
 }
 
-struct Probe {
+pub(super) struct Probe {
     inner: Arc<FaultProvider>,
     db: PathBuf,
     /// The starts recorded before the probe existed; no call of it may be made under one.
@@ -53,7 +53,7 @@ struct Probe {
 }
 
 impl Probe {
-    fn new(fixture: &Fixture) -> Arc<Self> {
+    pub(super) fn new(fixture: &Fixture) -> Arc<Self> {
         let db = fixture.db_path();
         Arc::new(Self {
             inner: fixture.provider.clone(),
@@ -70,6 +70,11 @@ impl Probe {
 
     fn violations(&self) -> Vec<&'static str> {
         self.violations.lock().unwrap().clone()
+    }
+
+    /// How many calls were checked, and what was wrong with them.
+    pub(super) fn checked(&self) -> (usize, Vec<&'static str>) {
+        (self.checks.load(Ordering::SeqCst), self.violations())
     }
 
     fn violated(&self, what: &'static str) {

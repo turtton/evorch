@@ -22,7 +22,7 @@ use super::idle::{PassView, Power, Tracked};
 use super::uses::Saved;
 use super::{Actor, HaltCause};
 use crate::control::actor::testing::Noted;
-use crate::control::lease::{Key, KeyState, ProbeKind, after};
+use crate::control::lease::{Key, KeyState, ProbeKind};
 use crate::control::ownership::Ownership;
 use crate::control::{Condition, Withheld};
 
@@ -72,16 +72,24 @@ impl Actor {
             return None;
         }
         self.expires_at(tracked, state)
-            .map(|at| at.max(tracked.destroy_not_before))
+            .zip(tracked.destroy_not_before)
+            .map(|(at, not_before)| at.max(not_before))
     }
 
     /// A destroy that was looked at did not come about: neither it nor a sleep is tried again
     /// at once.
     pub(super) fn hold_back_destroy(&mut self, key: &Key) {
         self.defer(key);
-        let again = after(self.leases.clock().instant(), DESTROY_AGAIN_AFTER);
+        let again = self
+            .leases
+            .clock()
+            .instant()
+            .checked_add(DESTROY_AGAIN_AFTER);
         if let Some(tracked) = self.idle.get_mut(key) {
-            tracked.destroy_not_before = tracked.destroy_not_before.max(again);
+            tracked.destroy_not_before = tracked
+                .destroy_not_before
+                .zip(again)
+                .map(|(held, again)| held.max(again));
         }
     }
 
@@ -184,5 +192,62 @@ impl Actor {
         if put_off && let Some(tracked) = self.idle.get_mut(key) {
             tracked.destroy_retry = false;
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::cap::ThreadKey;
+    use crate::control::tests::support::{Fixture, thread};
+
+    /// An actor that applied its first list and looked at no deadline yet, with one asleep
+    /// environment whose destroy is due and that nothing keeps.
+    async fn due() -> (Fixture, Actor, Key) {
+        let fixture = Fixture::new();
+        fixture.own_asleep(1).await;
+        fixture.expired(1);
+        let (_stop, stopping) = watch::channel(false);
+        let mut actor = Actor::new(fixture.deps(fixture.provider.clone(), 1), stopping);
+        actor.restore().await;
+        let listed = actor.tasks.join_next_with_id().await;
+        actor.joined(listed.expect("the first list")).await;
+        (fixture, actor, (ThreadKey(thread(1)), 1))
+    }
+
+    fn due_in(actor: &Actor, view: &PassView, key: &Key) -> Option<Duration> {
+        actor.destroy_due(view, key, &actor.idle[key], false)
+    }
+
+    // T33
+    // Given: an environment whose destroy is due
+    // When: nothing changes but that it is leased
+    // Then: no destroy is due
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lease_alone_keeps_an_expired_environment() {
+        let (_fixture, actor, key) = due().await;
+        let mut view = actor.view();
+        assert!(due_in(&actor, &view, &key).is_some_and(|at| at <= view.now));
+
+        view.book.get_mut(&key).expect("a tracked key").live = 1;
+
+        assert_eq!(due_in(&actor, &view, &key), None);
+    }
+
+    // T33
+    // Given: an environment whose destroy is due
+    // When: nothing changes but that a call or a write of it goes on
+    // Then: no destroy is due
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_environment_is_not_destroyed_however_long_unused() {
+        let (_fixture, actor, key) = due().await;
+        let mut view = actor.view();
+        assert!(due_in(&actor, &view, &key).is_some_and(|at| at <= view.now));
+
+        view.busy.insert(actor.idle[&key].env.clone());
+
+        assert_eq!(due_in(&actor, &view, &key), None);
     }
 }

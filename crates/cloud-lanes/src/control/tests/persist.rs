@@ -557,7 +557,8 @@ async fn a_wake_is_saved_at_once() {
 // T44(h2), N2
 // Given: a wake that took effect, its write held
 // When: the actor is stopped
-// Then: the wake is answered, the stop waits for the write and the record has its time
+// Then: the wake is answered, the stop waits for the write, which was made in the step that
+// took the wake, and the record has its time
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_does_not_overtake_the_write_of_a_wake() {
     let mut fixture = Fixture::new();
@@ -575,6 +576,9 @@ async fn a_stop_does_not_overtake_the_write_of_a_wake() {
     release.send(()).unwrap();
     stopping.await;
 
+    let events = control.events();
+    assert!(events.adopted_at_step.is_some());
+    assert_eq!(events.saved_at_step, events.adopted_at_step);
     assert_eq!(used_at(&fixture, 1), wall(secs(1000)));
     fixture.new_process();
     let control = fixture.open().await;

@@ -56,8 +56,9 @@ pub(super) struct Tracked {
     pub(super) persist: Persist,
     /// The record of its destroy failed: only a reconcile tries again.
     pub(super) destroy_retry: bool,
-    /// No destroy is looked at before this.
-    pub(super) destroy_not_before: Duration,
+    /// No destroy is looked at before this; `None` when it is too far ahead to be
+    /// represented.
+    pub(super) destroy_not_before: Option<Duration>,
 }
 
 impl Tracked {
@@ -70,7 +71,7 @@ impl Tracked {
             off: None,
             persist: Persist::new(),
             destroy_retry: false,
-            destroy_not_before: Duration::ZERO,
+            destroy_not_before: Some(Duration::ZERO),
         }
     }
 }
@@ -225,6 +226,7 @@ impl Actor {
         // Also when it was left asleep: the days it is unused count from here.
         self.leases.touch(key);
         self.marked.insert(key.clone());
+        self.noted(Noted::Adopted);
     }
 
     /// `None` when nothing is known.

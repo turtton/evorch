@@ -5,6 +5,7 @@
 //! or of a double.
 
 use std::pin::pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cloud::{CloudError, CloudProvider as _, EnvState, Op};
@@ -13,6 +14,7 @@ use storage::cloud_ledger::{
     UseBasis,
 };
 
+use super::probe::Probe;
 use super::support::*;
 use crate::cap::ThreadKey;
 use crate::control::actor::{CloudControl, ControlRefusal, Gate, HaltCause};
@@ -52,6 +54,15 @@ async fn due_at(fixture: &Fixture, lane: u32, at: Duration) {
     fixture.save_use(lane, before_start(THRESHOLD - at), None);
 }
 
+/// As `Fixture::open`, with every destroy the actor sends matched with the record committed
+/// for that very call, read from another connection before the provider is reached.
+async fn open_checked(fixture: &Fixture) -> (Arc<Probe>, CloudControl) {
+    let probe = Probe::new(fixture);
+    let control = fixture.spawn_with(probe.clone(), 8);
+    control.reconcile().await.unwrap();
+    (probe, control)
+}
+
 /// Nothing is recorded or sent for the lane, however long it takes.
 async fn never_destroyed(fixture: &Fixture, control: &CloudControl, lane: u32) {
     fixture.clock.advance(2 * THRESHOLD);
@@ -65,12 +76,12 @@ async fn never_destroyed(fixture: &Fixture, control: &CloudControl, lane: u32) {
 // Given: an asleep environment
 // When: 7 days, an hour and 10 minutes pass since its record
 // Then: not a nanosecond before, and then the destroy is recorded, its sessions are closed
-// and only then it is sent, once, and the lane is ended
+// and only then it is sent, once, under that committed record, and the lane is ended
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unused_environment_is_destroyed_once_at_its_deadline() {
     let fixture = Fixture::new();
     fixture.own_asleep(1).await;
-    let control = fixture.open().await;
+    let (probe, control) = open_checked(&fixture).await;
     fixture.clock.advance_to(THRESHOLD - NANO);
     answered(&control).await;
     assert_eq!(fixture.destroys_of(1), 0);
@@ -90,6 +101,7 @@ async fn an_unused_environment_is_destroyed_once_at_its_deadline() {
     destroy.release.send(()).unwrap();
     control.destroys_settled(1).await;
 
+    assert_eq!(probe.checked(), (1, vec![]));
     assert_eq!(fixture.destroy_outcomes(1), ["confirmed"]);
     assert_eq!(fixture.environment_state(1).await, None);
     let snapshot = control.snapshot().await.unwrap();
@@ -627,7 +639,8 @@ async fn a_hold_noted_during_the_record_withholds_the_destroy() {
     let fixture = Fixture::new();
     expired(&fixture, 1, true).await;
     let (recorded, release) = fixture.sync.pause_host_destroy_record();
-    let control = fixture.open().await;
+    // Not `open`: the actor is held at the record, maybe before it takes up any request.
+    let control = fixture.spawn(8);
     recorded.await.unwrap();
     fixture.leases.note_gate(&thread(1), 1, running());
     release.send(()).unwrap();
@@ -660,7 +673,8 @@ async fn a_stop_during_the_record_sends_nothing_ever() {
     let mut fixture = Fixture::new();
     expired(&fixture, 1, true).await;
     let (recorded, release) = fixture.sync.pause_host_destroy_record();
-    let control = fixture.open().await;
+    // Not `open`, as above.
+    let control = fixture.spawn(8);
     recorded.await.unwrap();
     let mut stopping = pin!(control.stop());
     sent(stopping.as_mut()).await;
@@ -735,14 +749,15 @@ async fn a_void_answer_before_a_destroy_uses_up_the_retry_of_its_gate() {
 // T39, L-6
 // Given: a destroy that was sent and whose record is then lost
 // When: a new process sees an old listing of the environment
-// Then: a second destroy is recorded under its own ID and finds nothing, and neither is sent
-// again after a restart with its record
+// Then: a second destroy is recorded under its own ID and finds nothing, each is committed
+// before it is sent, and neither is sent again after a restart with its record
 #[tokio::test(flavor = "multi_thread")]
 async fn a_destroy_sent_again_after_a_lost_record_finds_nothing() {
     let mut fixture = Fixture::new();
     expired(&fixture, 1, true).await;
-    let control = fixture.open().await;
+    let (probe, control) = open_checked(&fixture).await;
     control.destroys_settled(1).await;
+    assert_eq!(probe.checked(), (1, vec![]));
     let first = fixture.destroy_op(1);
     control.stop().await;
 
@@ -755,8 +770,9 @@ async fn a_destroy_sent_again_after_a_lost_record_finds_nothing() {
 
     fixture.new_process();
     fixture.provider.ghost_next_list(1, EnvState::Asleep);
-    let control = fixture.open().await;
+    let (probe, control) = open_checked(&fixture).await;
     control.destroys_settled(1).await;
+    assert_eq!(probe.checked(), (1, vec![]));
     assert_eq!(fixture.destroy_outcomes(1), ["not_found"]);
     assert_ne!(fixture.destroy_op(1), first);
     assert_eq!(fixture.provider.count(Op::Destroy), 2);
@@ -785,7 +801,8 @@ async fn a_destroy_that_cannot_be_recorded_waits_for_a_reconcile() {
         let fixture = Fixture::new();
         expired(&fixture, 1, asleep).await;
         let failing = fixture.fail_inserts("cloud_destroy_ops");
-        let control = fixture.open().await;
+        // Not `open`: a reconcile taken up after the failed record would try it again.
+        let control = fixture.spawn(8);
         control
             .events_when(|events| events.idle_destroys == 1)
             .await;
@@ -837,7 +854,8 @@ async fn a_use_ends_the_wait_for_a_destroy() {
     let fixture = Fixture::new();
     expired(&fixture, 1, false).await;
     let failing = fixture.fail_inserts("cloud_destroy_ops");
-    let control = fixture.open().await;
+    // Not `open`, as above.
+    let control = fixture.spawn(8);
     control
         .events_when(|events| events.idle_destroys == 1)
         .await;

@@ -937,7 +937,11 @@ impl Fixture {
     }
 
     pub fn spawn_with(&self, provider: Arc<dyn CloudProvider>, mailbox: usize) -> CloudControl {
-        CloudControl::spawn(ControlDeps {
+        CloudControl::spawn(self.deps(provider, mailbox))
+    }
+
+    pub fn deps(&self, provider: Arc<dyn CloudProvider>, mailbox: usize) -> ControlDeps {
+        ControlDeps {
             store: self.store.clone(),
             provider,
             limits: Box::new(self.limits.clone()),
@@ -947,7 +951,7 @@ impl Fixture {
             leases: self.leases.clone(),
             gate: self.gate.clone(),
             sync: self.sync.clone(),
-        })
+        }
     }
 
     /// An actor whose first list is applied.

@@ -24,6 +24,8 @@ pub(super) enum Noted {
     Slept,
     /// A write of a use record was made, whatever became of it.
     Saved,
+    /// A create or wake of an environment was taken as made.
+    Adopted,
     /// The record of a destroy of an unused environment was made or refused.
     IdleDestroy,
     /// A list was applied.
@@ -43,6 +45,10 @@ pub(crate) struct IdleEvents {
     pub(crate) idle_destroys: u64,
     /// The writes of use records made before the first list was applied.
     pub(crate) saves_at_first_list: Option<u64>,
+    /// The step that last took a create or wake of an environment as made.
+    pub(crate) adopted_at_step: Option<u64>,
+    /// The step of the latest write of a use record.
+    pub(crate) saved_at_step: Option<u64>,
 }
 
 #[cfg(test)]
@@ -54,7 +60,14 @@ impl IdleEvents {
             Noted::Answer => &mut self.answers,
             Noted::AutoSleep => &mut self.auto_sleeps,
             Noted::Slept => &mut self.slept,
-            Noted::Saved => &mut self.saves,
+            Noted::Saved => {
+                self.saved_at_step = Some(self.steps);
+                &mut self.saves
+            }
+            Noted::Adopted => {
+                self.adopted_at_step = Some(self.steps);
+                return;
+            }
             Noted::IdleDestroy => &mut self.idle_destroys,
             Noted::Listed => {
                 self.saves_at_first_list.get_or_insert(self.saves);

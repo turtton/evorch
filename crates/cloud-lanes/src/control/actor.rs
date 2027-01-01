@@ -275,62 +275,9 @@ impl CloudControl {
         let (mailbox, requests) = mpsc::channel(deps.mailbox.max(1));
         let (stop, stopping) = watch::channel(false);
         let (finished, done) = watch::channel(false);
+        let actor = Actor::new(deps, stopping.clone());
         #[cfg(test)]
-        let (destroyed, destroys_done) = watch::channel(0);
-        #[cfg(test)]
-        let (noted, events) = watch::channel(IdleEvents::default());
-        let kind = deps.provider.kind();
-        let mut nonce = [0; 16];
-        // The standard library panics on the same failure when it seeds a hash map.
-        getrandom::fill(&mut nonce).expect("random source unavailable");
-        let actor = Actor {
-            store: deps.store,
-            provider: deps.provider,
-            kind,
-            limits: deps.limits,
-            retire: deps.retire,
-            stop: stopping.clone(),
-            book: CapBook::new(),
-            epoch: Epoch(0),
-            gate: Gate::AwaitingList,
-            owned: OwnershipTable::default(),
-            names: LedgerNames::default(),
-            name_source: deps.names,
-            issues: Vec::new(),
-            conditions: Vec::new(),
-            unattributed: Vec::new(),
-            retired: BTreeSet::new(),
-            pending: VecDeque::new(),
-            seq: 0,
-            changed: BTreeMap::new(),
-            outbox: VecDeque::new(),
-            waiting: BTreeMap::new(),
-            tasks: JoinSet::new(),
-            sleeps: BTreeMap::new(),
-            starts: BTreeMap::new(),
-            list: None,
-            closes: BTreeMap::new(),
-            auto: BTreeMap::new(),
-            destroys: BTreeMap::new(),
-            held_destroys: VecDeque::new(),
-            disposed: BTreeSet::new(),
-            ambiguous: false,
-            nonce: u128::from_le_bytes(nonce),
-            observation: None,
-            leases: deps.leases,
-            prober: deps.gate,
-            idle: BTreeMap::new(),
-            probes: BTreeMap::new(),
-            restored: Duration::ZERO,
-            marked: BTreeSet::new(),
-            power_changes: 0,
-            #[cfg(test)]
-            sync: deps.sync,
-            #[cfg(test)]
-            events: noted,
-            #[cfg(test)]
-            destroys_done: destroyed,
-        };
+        let (destroys_done, events) = (actor.destroys_done.subscribe(), actor.events.subscribe());
         tokio::spawn(actor.run(requests, stopping, finished));
         Self {
             mailbox,
@@ -623,6 +570,62 @@ struct Actor {
 }
 
 impl Actor {
+    /// An actor that has not restored its ledger yet.
+    fn new(deps: ControlDeps, stop: watch::Receiver<bool>) -> Self {
+        let kind = deps.provider.kind();
+        let mut nonce = [0; 16];
+        // The standard library panics on the same failure when it seeds a hash map.
+        getrandom::fill(&mut nonce).expect("random source unavailable");
+        Self {
+            store: deps.store,
+            provider: deps.provider,
+            kind,
+            limits: deps.limits,
+            retire: deps.retire,
+            stop,
+            book: CapBook::new(),
+            epoch: Epoch(0),
+            gate: Gate::AwaitingList,
+            owned: OwnershipTable::default(),
+            names: LedgerNames::default(),
+            name_source: deps.names,
+            issues: Vec::new(),
+            conditions: Vec::new(),
+            unattributed: Vec::new(),
+            retired: BTreeSet::new(),
+            pending: VecDeque::new(),
+            seq: 0,
+            changed: BTreeMap::new(),
+            outbox: VecDeque::new(),
+            waiting: BTreeMap::new(),
+            tasks: JoinSet::new(),
+            sleeps: BTreeMap::new(),
+            starts: BTreeMap::new(),
+            list: None,
+            closes: BTreeMap::new(),
+            auto: BTreeMap::new(),
+            destroys: BTreeMap::new(),
+            held_destroys: VecDeque::new(),
+            disposed: BTreeSet::new(),
+            ambiguous: false,
+            nonce: u128::from_le_bytes(nonce),
+            observation: None,
+            leases: deps.leases,
+            prober: deps.gate,
+            idle: BTreeMap::new(),
+            probes: BTreeMap::new(),
+            restored: Duration::ZERO,
+            marked: BTreeSet::new(),
+            power_changes: 0,
+            #[cfg(test)]
+            sync: deps.sync,
+            #[cfg(test)]
+            events: watch::Sender::new(IdleEvents::default()),
+            #[cfg(test)]
+            destroys_done: watch::Sender::new(0),
+        }
+    }
+
     async fn run(
         mut self,
         mut requests: mpsc::Receiver<Message>,
