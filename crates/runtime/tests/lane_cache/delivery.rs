@@ -77,7 +77,6 @@ impl Fixture {
 
     /// A fixture with manual delivery and no delivery host, so that a test makes the first
     /// bind of `host` itself.
-    #[expect(dead_code)]
     async fn new_manual_unbound() -> Self {
         Self::build(Wire::ChatCompletions, Arc::new(BulkRead), false).await
     }
@@ -263,7 +262,6 @@ impl Fixture {
     }
     /// [`Self::verify`] over the requests of `run`, which called `tool` and whose requests
     /// hold `marker`.
-    #[expect(dead_code)]
     fn verify_root(&mut self, run: RunId, tool: &'static str, marker: Option<&str>) {
         let lead = std::mem::replace(&mut self.lead, run);
         let request_tool = std::mem::replace(&mut self.request_tool, tool);

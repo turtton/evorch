@@ -1,6 +1,11 @@
 //! A close withdraws the lane's queued instructions: the lead is told how many, the lane never
 //! receives them, and both conversations only grow.
 use super::*;
+use event_bus::lane::{LaneNotification, LaneNotificationKind, WithdrawalCause};
+use runtime::lane_management::{
+    LaneHumanContext, LaneManagementAction, LaneManagementContext, LaneManagementRequest,
+    ManagedLanePolicy,
+};
 use storage::lane_instructions::LaneInstructionDelivery;
 
 const WITHDRAWN_TEXT: &str = "WITHDRAWN-SUPPLEMENT keep the old approach";
@@ -61,7 +66,6 @@ impl StoppedLane {
 
     /// [`Self::new`] over [`Fixture::new_manual_unbound`]: no host is bound yet, neither
     /// `f.host` nor the one of both threads in `host`.
-    #[expect(dead_code)]
     async fn new_manual_unbound() -> Self {
         Self::stop_first_lane(Fixture::new_manual_unbound().await).await
     }
@@ -354,4 +358,181 @@ async fn a_withdrawn_supplement_stays_withdrawn_after_a_cold_restart() {
     s.f.h.runtime.bind_lane_delivery_host(s.host.clone());
     assert!(s.f.h.runtime.inspect_agent(s.lane).is_err());
     s.resumed_lane_receives_nothing().await;
+}
+
+/// The withdrawal notices in the latest request of the lead, each as its reference line.
+fn withdrawal_lines(requests: &[Value]) -> Vec<LaneNotification> {
+    requests.last().unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .flat_map(str::lines)
+        .filter_map(|line| serde_json::from_str::<LaneNotification>(line).ok())
+        .filter(|notice| {
+            matches!(
+                notice.kind,
+                LaneNotificationKind::InstructionsWithdrawn { .. }
+            )
+        })
+        .collect()
+}
+
+// Given: a stopped lane with a queued supplement, and its lead running
+// When: a person changes the lane's policy
+// Then: the lead's next request holds one line telling of one withdrawal, the lane never
+//       receives the supplement, and both conversations only grow
+#[tokio::test]
+async fn a_persons_policy_change_withdraws_a_queued_supplement_and_tells_the_lead() {
+    let mut s = StoppedLane::new().await;
+    let send = s.supplement("w-send", "w1");
+    s.lead_says("send a supplement", vec![send, text_response("queued")])
+        .await;
+    assert_eq!(result(&s.f.h, "w-send")["results"][0]["delivery"], "queued");
+    s.f.h
+        .mock
+        .enqueue(vec![text_response("the lead saw the withdrawal")]);
+    let outcome =
+        s.f.h
+            .runtime
+            .set_lane_policy(
+                LaneManagementContext::User(LaneHumanContext),
+                LaneManagementRequest {
+                    operation_id: "w-policy".into(),
+                    lane_id: s.lane_id.clone(),
+                    expected_management_revision: 1,
+                    action: LaneManagementAction::SetPolicy {
+                        policy: ManagedLanePolicy::Summary,
+                    },
+                },
+            )
+            .unwrap();
+    assert_eq!(outcome.operation.withdrawn_instructions, Some(1));
+    s.f.delivered_request().await;
+    let requests = s.f.requests();
+    let told = withdrawal_lines(&requests);
+    assert_eq!(told.len(), 1, "{}", requests.last().unwrap());
+    assert_eq!(
+        told[0].kind,
+        LaneNotificationKind::InstructionsWithdrawn {
+            withdrawn_instructions: 1,
+            cause: WithdrawalCause::ManagementChange,
+            change_revision: 2,
+        }
+    );
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+    }
+    s.resumed_lane_receives_nothing().await;
+    s.end().await;
+}
+
+// Given: a supplement an earlier build left queued across a management change, collected by the
+//        update, and its lead finished before any delivery host was bound
+// When: the host is first bound, the lead is resumed and driven, and later the lane is resumed
+// Then: the bind queues the notice without restoring the lead, the resumed lead receives it
+//       once, the lane receives nothing, and both roots reuse their prefix
+#[tokio::test]
+async fn a_collected_leftover_reaches_a_resumed_lead_once_and_keeps_the_prefix() {
+    let mut s = StoppedLane::new_manual_unbound().await;
+    let send = s.supplement("w-send", "w1");
+    s.lead_says("send a supplement", vec![send, text_response("queued")])
+        .await;
+    assert_eq!(result(&s.f.h, "w-send")["results"][0]["delivery"], "queued");
+    let handle = s.f.store.handle();
+    let lane = &s.lane_id;
+    handle
+        .execute_batch_for_test(&format!(
+            "UPDATE lanes SET management_revision=management_revision+1 WHERE lane_id='{lane}';
+             UPDATE lane_notifications SET state='pending',
+               management_revision=(SELECT management_revision FROM lanes WHERE lane_id='{lane}'),
+               payload=json_set(payload,'$.management_revision',(SELECT management_revision FROM lanes WHERE lane_id='{lane}'))
+             WHERE notification_id IN (SELECT notification_id FROM lane_instructions WHERE lane_id='{lane}');"
+        ))
+        .unwrap();
+    handle
+        .execute_batch_for_test(storage::WITHDRAWAL_COLLECT_SQL)
+        .unwrap();
+    let record = |column: &str| -> String {
+        handle
+            .query_row_for_test(&format!(
+                "SELECT group_concat({column}) FROM lane_instruction_withdrawals WHERE lane_id='{lane}'"
+            ))
+            .unwrap()
+    };
+    assert_eq!(record("notice"), "not_yet");
+    s.f.finish().await;
+
+    let lead_requests = s.f.requests().len();
+    s.f.h.runtime.bind_lane_delivery_host(s.f.host.clone());
+    assert_eq!(record("notice"), "sent");
+    let queued: u64 = handle
+        .query_row_for_test(
+            "SELECT count(*) FROM lane_notifications WHERE event_kind='instructions_withdrawn' AND state='pending'",
+        )
+        .unwrap();
+    assert_eq!(queued, 1);
+    let drive = |s: &StoppedLane| {
+        let runtime = s.f.h.runtime.clone();
+        let thread = s.f.host.thread.clone();
+        async move { runtime.drive_lane_deliveries(&thread).await.unwrap() }
+    };
+    assert_eq!(drive(&s).await, LaneDeliveryOutcome::Empty);
+    assert_eq!(s.f.host.restores.load(Ordering::SeqCst), 0);
+    assert_eq!(s.f.requests().len(), lead_requests);
+    assert_eq!(
+        s.f.h.runtime.inspect_agent(s.f.lead).unwrap().phase,
+        AgentRunPhase::Done
+    );
+
+    s.f.h
+        .runtime
+        .resume_chat(s.f.lead, chat_authority())
+        .unwrap();
+    s.f.events
+        .extend(through_phase(&mut s.f.h.receiver, s.f.lead, AgentRunPhase::Waiting).await);
+    s.f.h
+        .mock
+        .enqueue(vec![text_response("the lead saw the leftover")]);
+    // `Busy` would mean that an automatic drive was left behind.
+    assert_eq!(
+        drive(&s).await,
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    s.f.delivered_request().await;
+    let receipts: u64 = handle
+        .query_row_for_test(
+            "SELECT count(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='lane_notification'",
+        )
+        .unwrap();
+    assert_eq!(receipts, 1);
+    s.f.followup("ordinary turn after the leftover").await;
+    s.f.followup("another ordinary turn").await;
+    let requests = s.f.requests();
+    let told = withdrawal_lines(&requests);
+    assert_eq!(told.len(), 1, "{}", requests.last().unwrap());
+    assert_eq!(
+        told[0].kind,
+        LaneNotificationKind::InstructionsWithdrawn {
+            withdrawn_instructions: 1,
+            cause: WithdrawalCause::UpdateEarlierManagement,
+            change_revision: 2,
+        }
+    );
+
+    s.f.h.runtime.bind_lane_delivery_host(s.host.clone());
+    s.resumed_lane_receives_nothing().await;
+    input(
+        &mut s.f.h,
+        s.lane,
+        "one more ordinary turn",
+        vec![text_response("lane still carries on")],
+        &mut s.f.events,
+    )
+    .await;
+    assert!(s.lane_requests().len() >= 3);
+    assert!(s.f.requests().len() >= 3);
+    let (lead, lane_run) = (s.f.lead, s.lane);
+    s.f.verify_root(lead, "lane_open", None);
+    s.f.verify_root(lane_run, "lane_report", Some("delivery first lane"));
 }
