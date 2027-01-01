@@ -33,9 +33,9 @@ fn saturated(ns: i128) -> i64 {
     i64::try_from(ns).unwrap_or(if ns < 0 { i64::MIN } else { i64::MAX })
 }
 
-/// `at` plus `wait`; a time too far to be represented is never reached.
-pub(super) fn after(at: Duration, wait: Duration) -> Duration {
-    at.checked_add(wait).unwrap_or(Duration::MAX)
+/// `at` plus `wait`, or no deadline when it is too far to be represented.
+pub(super) fn after(at: Duration, wait: Duration) -> Option<Duration> {
+    at.checked_add(wait)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -209,7 +209,7 @@ impl LeaseBook {
             carried: age.saturating_sub(restored - since),
         });
         state.gate.hold_generation += 1;
-        state.gate.reprobe_at = Some(after(restored, REPROBE_AFTER));
+        state.gate.reprobe_at = after(restored, REPROBE_AFTER);
     }
 
     /// Notes what a user of an environment saw of its gate. A hold is kept until a read of
@@ -236,10 +236,9 @@ impl LeaseBook {
                 };
                 state.gate.hold(cause, at);
                 // Never put off and never brought forward by a note.
-                state
-                    .gate
-                    .reprobe_at
-                    .get_or_insert(after(at, REPROBE_AFTER));
+                if let Some(reprobe_at) = after(at, REPROBE_AFTER) {
+                    state.gate.reprobe_at.get_or_insert(reprobe_at);
+                }
                 Applied::Held
             }
             GateInput::Probe {
@@ -248,7 +247,7 @@ impl LeaseBook {
             } => {
                 state.gate.hold(cause, at);
                 state.gate.retry_since = None;
-                state.gate.reprobe_at = Some(after(at, REPROBE_AFTER));
+                state.gate.reprobe_at = after(at, REPROBE_AFTER);
                 Applied::Held
             }
             GateInput::Probe {
@@ -256,7 +255,7 @@ impl LeaseBook {
                 ..
             } => {
                 state.gate.retry_since.get_or_insert(at);
-                state.gate.reprobe_at = Some(after(at, REPROBE_AFTER));
+                state.gate.reprobe_at = after(at, REPROBE_AFTER);
                 Applied::Retrying
             }
             GateInput::Probe {
@@ -396,7 +395,7 @@ impl GateState {
             && (self.hold.is_some() || self.retry_since.is_some())
             && self.reprobe_at.is_some_and(|due| due <= at)
         {
-            self.reprobe_at = Some(after(at, REPROBE_AFTER));
+            self.reprobe_at = after(at, REPROBE_AFTER);
         }
     }
 }
