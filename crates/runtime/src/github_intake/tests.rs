@@ -61,10 +61,19 @@ impl tools::Tool for Stub {
 
 /// The registry a build that offers the GitHub tools would have; no build registers them yet.
 pub(crate) fn stub_executor(bus: Arc<EventBus>) -> tools::ToolExecutor {
+    stub_executor_with(bus, Arc::new(Stub(GITHUB_READ)))
+}
+
+/// [`stub_executor`] with `read` as its `github_read`.
+pub(crate) fn stub_executor_with(
+    bus: Arc<EventBus>,
+    read: Arc<dyn tools::Tool>,
+) -> tools::ToolExecutor {
     let mut executor = tools::ToolExecutor::new(bus);
-    for name in GITHUB_INTAKE_TOOLS {
+    for name in [GITHUB_COMMENT, GITHUB_PROPOSE_WORK] {
         executor.register(Arc::new(Stub(name))).unwrap();
     }
+    executor.register(read).unwrap();
     executor
 }
 
