@@ -46,6 +46,7 @@ impl Fixture {
                 rows,
                 quarantined,
                 changed,
+                diagnostics: _,
             } => Committed {
                 rows,
                 quarantined,
@@ -106,6 +107,7 @@ fn bound(key: &str, thread: &str, config_fp: &str) -> ObservedBinding {
         }),
         config_fp: config_fp.into(),
         repos: None,
+        lead: None,
     }
 }
 
@@ -115,6 +117,7 @@ fn closed(key: &str) -> ObservedBinding {
         identity: None,
         config_fp: "closed".into(),
         repos: None,
+        lead: None,
     }
 }
 

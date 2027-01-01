@@ -194,6 +194,7 @@ impl Core {
                         intake_thread: Some(THREAD.into()),
                     }),
                     repos: Some(vec![REPO.into()]),
+                    lead: None,
                     config_fp: "fp".into(),
                 }],
             })

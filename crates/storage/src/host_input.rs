@@ -196,6 +196,10 @@ impl HostInputReceipt {
             notification_id,
             destination_thread_id,
         }
+        | HostInputProvenance::GithubCandidate {
+            candidate_id: notification_id,
+            destination_thread_id,
+        }
         | HostInputProvenance::DiscordCandidate {
             candidate_id: notification_id,
             destination_thread_id,
@@ -319,6 +323,12 @@ pub enum HostInputProvenance {
     /// A bodiless GitHub new-item notice. External activity, never the owner's input.
     GithubNotice {
         notification_id: String,
+        destination_thread_id: String,
+    },
+    /// A GitHub candidate the intake proposed, shown to the lead: outside activity the owner did
+    /// not ask for. Never the owner's input, a request, an approval or an answer.
+    GithubCandidate {
+        candidate_id: String,
         destination_thread_id: String,
     },
     /// A bodiless Discord candidate: outside activity the owner did not ask for, shown to the lead

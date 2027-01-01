@@ -232,6 +232,7 @@ fn bound(key: &str, repos: &[&str]) -> ObservedBinding {
             intake_thread: Some(thread(key)),
         }),
         repos: Some(repos.iter().map(|repo| (*repo).to_owned()).collect()),
+        lead: None,
         config_fp: format!("fp {repos:?}"),
     }
 }

@@ -25,7 +25,7 @@ fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
 }
 
 /// Adds one repaired or removed row to the diagnostics of its code and binding.
-fn note(list: &mut Vec<GithubRowDiagnostic>, code: &'static str, binding: Option<&str>) {
+pub(crate) fn note(list: &mut Vec<GithubRowDiagnostic>, code: &'static str, binding: Option<&str>) {
     let found = list
         .iter_mut()
         .find(|d| d.code == code && d.binding.as_deref() == binding);
@@ -70,7 +70,11 @@ fn valid_time(text: &str) -> bool {
 
 /// The state a transaction may write under: the binding row decodes, is not removed, is still
 /// at the expected generation and revision and names this thread, which is not deleted.
-fn fenced(conn: &Connection, expect: &GithubExpect, thread: &str) -> Result<bool, StorageError> {
+pub(crate) fn fenced(
+    conn: &Connection,
+    expect: &GithubExpect,
+    thread: &str,
+) -> Result<bool, StorageError> {
     if !github_binding::expect_current(conn, expect)? {
         return Ok(false);
     }

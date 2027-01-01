@@ -179,6 +179,12 @@ impl GithubRowDiagnostic {
     pub const QUARANTINED: &'static str = "github_row_quarantined";
     /// A scan position was lost: items created in the gap are not noticed.
     pub const SYNC_INCOMPLETE: &'static str = "github_sync_incomplete";
+    /// A candidate row that cannot be read was retired.
+    pub const CANDIDATE_SET_ASIDE: &'static str = "github_candidate_set_aside";
+    /// A route row that cannot be read was replaced under a new revision.
+    pub const ROUTE_REPLACED: &'static str = "github_route_row_replaced";
+    /// A candidate budget that cannot be read: nothing is reserved until an intervention.
+    pub const CANDIDATE_BUDGET_UNREADABLE: &'static str = "github_candidate_budget_unreadable";
 
     /// The binding and the row count, as text for a diagnostic event.
     pub fn detail(&self) -> String {
