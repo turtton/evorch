@@ -2787,6 +2787,7 @@ async fn open_a_leads_board(
         .until("the board reads the lead's lanes and plan", |backend| {
             // The managed and the detached list.
             backend.count("query:list_lanes") >= 2
+                && backend.count("query:list_lane_record_issues") >= 1
                 && backend.count("query:list_run_details") >= 1
                 && backend.count("query:list_lead_attention") >= 1
                 && backend.count("query:get_conversation_plan") >= 1
@@ -2796,6 +2797,8 @@ async fn open_a_leads_board(
         &page,
         &[
             ("lanes", 2),
+            // Until it is drawn, a line above the rows moves the points tapped.
+            ("lane_record_issues", 1),
             ("run_details", 1),
             ("lead_attention", 1),
             ("conversation_plan", 1),
