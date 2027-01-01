@@ -95,7 +95,10 @@ pub(crate) struct RestoredState {
     /// Who woke this restore, and the safe point its consumed restart intent proves for it, when
     /// both let a completed tool batch be summarized ([`crate::sdk_entry`]). Never saved.
     pub(crate) sdk_wake: crate::sdk_entry::Wake,
-    pub(crate) sdk_safe_stop: Option<crate::checkpoint::CheckpointBoundary>,
+    pub(crate) sdk_safe_stop: Option<providers::sdk_boundary::StopPoint>,
+    /// The saved mark of a batch summarized without proof
+    /// ([`RunRestoreDescriptor::sdk_batch_return_unknown`]).
+    pub(crate) sdk_batch_return_unknown: Option<Vec<String>>,
     /// The saved non-human recovery allowance, used up (see
     /// [`RunRestoreDescriptor::sdk_unattended_boundary`]).
     pub(crate) sdk_unattended_boundary: bool,
@@ -240,6 +243,7 @@ impl RestoredState {
             cloud_interruptions: descriptor.cloud_interruptions,
             sdk_wake: Default::default(),
             sdk_safe_stop: None,
+            sdk_batch_return_unknown: descriptor.sdk_batch_return_unknown,
             sdk_unattended_boundary: descriptor.sdk_unattended_boundary,
             sdk_user_origin: false,
             previous_end_cause: descriptor
@@ -419,6 +423,11 @@ pub struct RunRestoreDescriptor {
     /// record without it holds none used, which does not prove that none was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sdk_unattended_boundary: bool,
+    /// The calls of a tool batch a host summary continued without proof that its results never
+    /// reached the old SDK session (ADR 0048, case (2)). Held while that batch is still the last
+    /// step of the saved history, so that a restart activation never summarizes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_batch_return_unknown: Option<Vec<String>>,
     /// Role chain pins at the last snapshot; restore seeds them back (ADR 0030).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route_pins: Vec<crate::RoutePinRecord>,
@@ -859,6 +868,16 @@ fn finished_since_summary(context: &crate::AgentContext, terminal_phase: &str) -
     })
 }
 
+/// The mark of a batch continued without proof, as a snapshot of `saved` holds it: only while
+/// that batch is still the last step of it.
+fn kept_unproven_batch(
+    mark: Option<&[String]>,
+    saved: &[providers::Message],
+) -> Option<Vec<String>> {
+    mark.filter(|calls| crate::sdk_boundary::last_batch_calls(saved).as_deref() == Some(*calls))
+        .map(<[String]>::to_vec)
+}
+
 /// [`write_snapshot_with_context`] whose writer asks `gate` right before the last durable
 /// step. A refusal leaves the stored snapshot untouched.
 fn write_snapshot_gated(
@@ -1027,6 +1046,10 @@ fn write_snapshot_gated(
         // A `finish` records no completed turn, so its own proof restores the allowance here.
         sdk_unattended_boundary: state.sdk_unattended_boundary
             && !(end == context.messages.len() && finished_since_summary(context, terminal_phase)),
+        sdk_batch_return_unknown: kept_unproven_batch(
+            state.sdk_batch_return_unknown.as_deref(),
+            &context.messages[..end],
+        ),
         route_pins: {
             // Whatever model is current now, it saves what the run itself knows.
             state.sync_first_sdk_ends();
@@ -1451,6 +1474,31 @@ mod tests {
         assert!(used.contains(r#""sdk_unattended_boundary":true"#), "{used}");
         let read: super::RunRestoreDescriptor = serde_json::from_str(&used).unwrap();
         assert!(read.sdk_unattended_boundary);
+    }
+
+    // Given: a record saved before the mark of an unproven batch existed
+    // When: it is read, written again, and read after a mark was set
+    // Then: it holds none and is written byte for byte, and a mark is written and read
+    #[test]
+    fn a_record_without_an_unproven_batch_mark_is_read_and_written_byte_for_byte() {
+        let mut descriptor: super::RunRestoreDescriptor =
+            serde_json::from_str(DESCRIPTOR_WITHOUT_LEDGER).unwrap();
+        assert_eq!(descriptor.sdk_batch_return_unknown, None);
+        assert_eq!(
+            serde_json::to_string(&descriptor).unwrap(),
+            DESCRIPTOR_WITHOUT_LEDGER
+        );
+        descriptor.sdk_batch_return_unknown = Some(vec!["call-1".into(), "call-2".into()]);
+        let marked = serde_json::to_string(&descriptor).unwrap();
+        assert!(
+            marked.contains(r#""sdk_batch_return_unknown":["call-1","call-2"]"#),
+            "{marked}"
+        );
+        let read: super::RunRestoreDescriptor = serde_json::from_str(&marked).unwrap();
+        assert_eq!(
+            read.sdk_batch_return_unknown,
+            descriptor.sdk_batch_return_unknown
+        );
     }
 
     #[test]

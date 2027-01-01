@@ -189,6 +189,9 @@ pub(crate) struct CompactionLoopState {
     /// the run's own compactions: the rules that hold compactions back (the setting, the
     /// cooldown, the same-boundary and per-run limits) and the per-run count do not apply to it.
     pub restart_summary: bool,
+    /// The restart summary in flight is of a batch whose results the host cannot prove never
+    /// reached the old SDK session: its checkpoint says so to the new one.
+    pub batch_return_unknown: bool,
     /// A restart summary has been committed and the request that starts from its checkpoint (B)
     /// has not been answered yet: no other compaction may replace the history before it.
     pub restart_b_pending: bool,
@@ -350,6 +353,7 @@ mod tests {
             retry_after_turn: 0,
             sdk_projection: false,
             restart_summary: false,
+            batch_return_unknown: false,
             restart_b_pending: false,
             sdk_own_summary: false,
             sdk_open_batch: None,

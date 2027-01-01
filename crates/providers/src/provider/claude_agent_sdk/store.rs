@@ -4588,6 +4588,25 @@ mod tests {
             cause(judge_plain(&positioned, &history())),
             Cause::BatchMismatch(BatchFault::SdkPositionWithPending)
         );
+        // The host committed a summary of the batch and the session never took it over: what the
+        // host now sends starts from its checkpoint, so the record's batch is not asked about.
+        let calls = open().pending;
+        let mut rewritten = history();
+        rewritten[0] = text(Role::User, "[COMPACTION CHECKPOINT]");
+        for (conversation, expected) in [
+            (
+                vec![text(Role::User, "[COMPACTION CHECKPOINT]")],
+                Cause::Composite(vec![Cause::OutcomeUnknown, Cause::HostBehindRecord]),
+            ),
+            (
+                rewritten,
+                Cause::Composite(vec![Cause::OutcomeUnknown, Cause::HostHistoryChanged]),
+            ),
+        ] {
+            let refusal = judge_plain(&open(), &conversation).expect_err("refused");
+            assert_eq!(refusal.cause, expected);
+            assert_eq!(refusal.completed_batch_finding(&calls, &calls, true), None);
+        }
     }
 
     // Given: a completed batch, and each one change that makes the host's record not the answer to

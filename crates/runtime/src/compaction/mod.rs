@@ -455,14 +455,26 @@ async fn compact_restart_with(
         ));
     }
     state.restart_place = wait_for_restart_place(state).await?;
+    // This attempt's facts alone decide the notice of its checkpoint.
+    let unproven = restart.iter().any(|fact| {
+        matches!(
+            fact,
+            providers::sdk_boundary::BoundaryFact::CompletedBatch {
+                stopped_at: providers::sdk_boundary::StopPoint::Unknown,
+                ..
+            }
+        )
+    });
     let before = (
         state.compaction.sdk_projection,
         state.compaction.restart_summary,
         state.compaction.finished,
+        state.compaction.batch_return_unknown,
     );
     state.compaction.sdk_projection = true;
     state.compaction.restart_summary = true;
     state.compaction.finished = finished;
+    state.compaction.batch_return_unknown = unproven;
     let result = compact_now_inner(state, CompactionReason::Manual, None, true, &restart).await;
     // A place the staging did not use (the compaction ended first) goes back here.
     state.restart_place = None;
@@ -470,8 +482,14 @@ async fn compact_restart_with(
         state.compaction.sdk_projection,
         state.compaction.restart_summary,
         state.compaction.finished,
+        state.compaction.batch_return_unknown,
     ) = before;
     let outcome = result?;
+    if unproven {
+        // The new session has the run now: the provider's record keeps a second summary out.
+        // Only the memory is cleared; the next snapshot that is saved leaves the mark out.
+        state.sdk_batch_return_unknown = None;
+    }
     state.compaction.restart_b_pending = true;
     Ok(outcome)
 }
@@ -2623,7 +2641,16 @@ fn sdk_parts(
             // latest instruction, which the new session would read as one still to be done.
             sdk_projection::answered_inputs(&context.messages, range, &context.provenance)?
         } else {
-            sdk_projection::carried_blocks(&context.messages, range)
+            let notice = state
+                .compaction
+                .batch_return_unknown
+                .then(|| ContentBlock::Text {
+                    text: sdk_projection::BATCH_RETURN_NOTICE.to_owned(),
+                });
+            notice
+                .into_iter()
+                .chain(sdk_projection::carried_blocks(&context.messages, range))
+                .collect()
         },
         attachment,
     })

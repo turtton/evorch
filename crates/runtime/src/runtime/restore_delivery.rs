@@ -4,6 +4,7 @@ use crate::restore::{RestoredState, RunRestoreDescriptor};
 use crate::sdk_entry::{Settlement, Wake};
 use crate::{CorruptContextError, RunRestoreFailure, RunStore};
 use child_renewal::{ChildContinuation, ChildEntry, followup_cancelled};
+use providers::sdk_boundary::StopPoint;
 
 mod registration;
 #[cfg(test)]
@@ -232,15 +233,27 @@ impl AgentRuntime {
             let stop_gate = self.child_stop_gate(recipient, judged);
             let mut stop_guard = lock_child_gate(stop_gate.as_deref());
             // The incarnation of the intent that proves the batch unreturned: the admission
-            // replaces that one and no other.
+            // replaces that one and no other. With nothing proven there is none to replace.
             let mut evidence = None;
             if stop_guard.is_some() {
                 restored.sdk_wake = Wake::ParentSend;
                 let (settlement, incarnation) =
                     self.child_stop_evidence(store, recipient, &bundle.record);
+                // With nothing proven, only a history that ends in a batch has one to summarize.
                 restored.sdk_safe_stop =
-                    crate::sdk_entry::check_entry(Wake::ParentSend, settlement).ok();
-                evidence = restored.sdk_safe_stop.and(incarnation);
+                    match crate::sdk_entry::check_entry(Wake::ParentSend, settlement) {
+                        Ok(StopPoint::ToolsApplied) => Some(StopPoint::ToolsApplied),
+                        Ok(unproven)
+                            if crate::sdk_boundary::last_batch_calls(&restored.messages)
+                                .is_some() =>
+                        {
+                            Some(unproven)
+                        }
+                        _ => None,
+                    };
+                if restored.sdk_safe_stop == Some(StopPoint::ToolsApplied) {
+                    evidence = incarnation;
+                }
             } else if held_retry {
                 restored.sdk_wake = Wake::ParentSend;
             }
@@ -369,9 +382,11 @@ impl AgentRuntime {
                     &runs,
                 )?;
             }
+            // The parent's send starts a summary of the batch, with or without evidence.
+            let summarizes = restored.sdk_safe_stop.is_some();
             Self::recheck_parent_send_wake(
                 &mut restored,
-                evidence.is_some(),
+                summarizes,
                 (sender, proof),
                 &intents,
                 &admissions,
@@ -497,11 +512,11 @@ impl AgentRuntime {
     }
 
     /// Judged again under the locks of the admission: the parent's send gave the restored run its
-    /// wake, and a parent that is not that execution any more admits no summary by it. With
-    /// evidence to use up (`with_evidence`) the send is refused; otherwise the wake is dropped.
+    /// wake, and a parent that is not that execution any more admits no summary by it. When the
+    /// send would start one (`summarizes`) it is refused; otherwise the wake is dropped.
     fn recheck_parent_send_wake(
         restored: &mut RestoredState,
-        with_evidence: bool,
+        summarizes: bool,
         (parent, proof): (RunId, Option<&cancellation::PublicationToken>),
         intents: &HashMap<RunId, cancellation::SpawnIntent>,
         admissions: &HashMap<RunId, admission::Admission>,
@@ -511,7 +526,7 @@ impl AgentRuntime {
             && let Some(token) = proof
             && !Self::parent_execution_current(parent, token, intents, admissions, runs)
         {
-            if with_evidence {
+            if summarizes {
                 return Err(RuntimeError::RunTerminated {
                     run_id: parent.to_string(),
                 });

@@ -1,16 +1,18 @@
 //! ADR 0048 case (2), widened to a child: an SDK child saved mid-run and brought up by a core that
 //! activates nothing, continued by its parent's own `send`. The session is resumed as it stands
-//! where that is possible; where the restart intent proves a tool batch was applied and never
-//! returned to the session, one host summary continues it on a new session; otherwise the child is
-//! refused and its parent is told why.
+//! where that is possible; where the history ends in a tool batch with its results, one host
+//! summary continues it on a new session, marked as a possible duplicate when the restart intent
+//! does not prove the batch was applied and never returned; otherwise the child is refused and its
+//! parent is told why.
 use super::completed_batch::approve;
+use super::resident_summary::until_queued_for_place_on;
 use super::unactivated_batch::{
     error_reason_of, new_core, stop_cleanly, stop_cleanly_as, stored_intent,
 };
 use super::*;
-use claude_agent_sdk_support::no_boundary::{allowance_used, stored};
+use claude_agent_sdk_support::no_boundary::{allowance_used, stored, strings_of};
 use event_bus::{AgentMessageKind, CompactionEvent, EventKind, LifecycleEvent};
-use providers::provider::claude_agent_sdk::{STOP_UNCONFIRMED_TAG, current_refusal};
+use providers::provider::claude_agent_sdk::{STOP_UNCONFIRMED_TAG, current_refusal, run_copy_dir};
 use stop_continue::drop_the_launch_record;
 
 /// What tells the parent's requests apart from its child's at the mock.
@@ -18,6 +20,57 @@ const PARENT: &str = "PPPP-9001";
 const CHILD: &str = "CCCC-9001";
 const GOAL: &str = r#"CCCC-9001 go [call-tool:read:{"path":"a.txt"}]"#;
 const MESSAGE: &str = "go on";
+/// The boundary's reasons for a parent's send, which no restart activated.
+const SENT: &[&str] = &["unactivated", "completed_batch", "compaction"];
+const APPLIED: &str = "completed_batch:tools_applied";
+const UNPROVEN: &str = "completed_batch:unknown";
+/// What the checkpoint says when nothing proves the batch's results never reached the old
+/// session.
+const BATCH_RETURN_NOTICE: &str = "## 直前の tool 結果（返却は未確認・重複の可能性）\nこの checkpoint にある直前の tool 呼出しの結果が、以前の session に既に返されたかどうかを host は証明できない。以前の session がそれを受け取り、応答や操作を始めていた可能性がある。外部に影響する操作を繰り返す前に現在の状態を確認する。host は記録された呼出しを再実行しない。";
+
+/// How the stop's intent is left, so that nothing proves the child's batch unreturned.
+#[derive(Debug, Clone, Copy)]
+enum Unproven {
+    NoCheckpoint,
+    BeforeModelRequest,
+}
+
+/// Edits the intent of the stopped child (the stopped core has closed the storage writer).
+fn unprove(rig: &Rig, child: RunId, how: Unproven) {
+    let mut intent = stored_intent(rig, child);
+    match how {
+        Unproven::NoCheckpoint => intent["checkpoint"] = Value::Null,
+        Unproven::BeforeModelRequest => {
+            intent["checkpoint"]["boundary"] = json!("before_model_request");
+        }
+    }
+    let conn = rusqlite::Connection::open(rig.dir.path().join("sdk-e2e.db")).unwrap();
+    let edited = conn
+        .execute(
+            "UPDATE resume_intents SET payload=?1 WHERE run_id=?2",
+            [intent.to_string(), child.to_string()],
+        )
+        .unwrap();
+    assert_eq!(edited, 1);
+}
+
+/// How often the batch notice stands in the strings of `value`.
+fn notices(value: &Value) -> usize {
+    let mut strings = Vec::new();
+    strings_of(value, &mut strings);
+    strings
+        .iter()
+        .map(|text| text.matches(BATCH_RETURN_NOTICE).count())
+        .sum()
+}
+
+/// The mark of an unproven batch in the saved record of `run`, as it is written.
+fn saved_mark(rig: &Rig, run: RunId) -> Option<Value> {
+    serde_json::from_str::<Value>(&stored(rig, run).config_json)
+        .unwrap()
+        .get("sdk_batch_return_unknown")
+        .cloned()
+}
 
 /// A child that ends by itself after its turn.
 fn finishing_config() -> RunConfig {
@@ -54,7 +107,7 @@ struct Held {
     registry: Arc<sandbox::approval::ApprovalRegistry>,
 }
 
-async fn held_child() -> Held {
+async fn held_child(config: RunConfig) -> Held {
     let mut registry = None;
     let rig = Rig::start_observing_mcp_with(gate_on_read(&mut registry))
         .await
@@ -70,7 +123,7 @@ async fn held_child() -> Held {
     let mut asked = rig.bus.subscribe();
     let child = rig
         .runtime
-        .delegate_background_as_child(parent, Role::Worker, GOAL, finishing_config())
+        .delegate_background_as_child(parent, Role::Worker, GOAL, config)
         .unwrap();
     until_approval(&mut asked).await;
     let old_copy = rig.copy_of(child).expect("the child has a copy");
@@ -90,7 +143,21 @@ async fn held_child() -> Held {
 /// applying the batch; `edit` changes what the stop left, and the new core ships another `read`
 /// schema when `changed_read`.
 async fn stopped_child(changed_read: bool, edit: impl FnOnce(&Held)) -> Stopped {
-    let held = held_child().await;
+    stopped_child_as(finishing_config(), changed_read, edit).await
+}
+
+/// [`stopped_child`] whose stop intent proves nothing about the batch.
+async fn unproven_child(how: Unproven) -> Stopped {
+    stopped_child(false, |held| unprove(&held.rig, held.child, how)).await
+}
+
+/// [`stopped_child`] whose child runs with `config`.
+async fn stopped_child_as(
+    config: RunConfig,
+    changed_read: bool,
+    edit: impl FnOnce(&Held),
+) -> Stopped {
+    let held = held_child(config).await;
     let approvals = held.rig.bus.subscribe();
     stop_cleanly(
         &held.rig,
@@ -249,8 +316,9 @@ fn delivered(stopped: &Stopped, text: &str) -> String {
 }
 
 /// What the host's input of the boundary's first request holds: the goal, then the checkpoint over
-/// the one stored call at its stored place with `input`, the message that woke the child.
-fn projected(stopped: &Stopped, input: String) -> Vec<providers::Message> {
+/// the one stored call at its stored place, with `notice` if any and `input`, the message that
+/// woke the child.
+fn projected(stopped: &Stopped, input: String, notice: Option<&str>) -> Vec<providers::Message> {
     let (call, child) = (&stopped.call, stopped.child);
     let position = stored_messages(stopped.rig.dir.path(), child)
         .iter()
@@ -275,7 +343,11 @@ fn projected(stopped: &Stopped, input: String) -> Vec<providers::Message> {
          ### 1/1 呼出し=\"{call}\" 名前=\"read\" 結果=completed 対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={position})\n\
          > contents of a.txt\n"
     );
-    vec![user(vec![GOAL.to_owned()]), user(vec![checkpoint, input])]
+    let carried = std::iter::once(checkpoint)
+        .chain(notice.map(str::to_owned))
+        .chain([input])
+        .collect();
+    vec![user(vec![GOAL.to_owned()]), user(carried)]
 }
 
 fn conversation(input: &runtime::quiesce::ProviderInput) -> Vec<providers::Message> {
@@ -306,7 +378,7 @@ fn instructions(input: &runtime::quiesce::ProviderInput) -> Vec<String> {
 }
 
 /// The new session of the child's boundary, checked against the record of the old one.
-fn assert_new_session(stopped: &Stopped) -> String {
+fn assert_new_session(stopped: &Stopped, reasons: &[&str], finding: &str) -> String {
     let copy = stopped
         .rig
         .copy_of(stopped.child)
@@ -321,11 +393,8 @@ fn assert_new_session(stopped: &Stopped) -> String {
         transition["checkpoint"],
         format!("ckpt-{}-0", stopped.child)
     );
-    assert_eq!(
-        transition["reasons"],
-        json!(["unactivated", "completed_batch", "compaction"])
-    );
-    assert_eq!(transition["finding"], "completed_batch:tools_applied");
+    assert_eq!(transition["reasons"], json!(reasons));
+    assert_eq!(transition["finding"], finding);
     session
 }
 
@@ -336,13 +405,15 @@ fn assert_boundary(
     stopped: &Stopped,
     host_b: &runtime::quiesce::ProviderInput,
     n: &Recorded,
+    reasons: &[&str],
+    finding: &str,
 ) -> String {
     assert_eq!(
         host_b.affinity_key,
         stopped.child.to_string(),
         "the child's affinity"
     );
-    let session = assert_new_session(stopped);
+    let session = assert_new_session(stopped, reasons, finding);
     let copy = stopped.rig.copy_of(stopped.child).unwrap();
     let listed = mcp_lists(&copy.join("stage").join(&session));
     assert!(!listed.is_empty(), "the new session's CLI listed the tools");
@@ -364,8 +435,9 @@ async fn finish_parent(stopped: Stopped) {
 }
 
 /// The whole of the one boundary of a parent's send: the new session's first request (B), the
-/// step after B's own call (N), the child's natural end and a later send to it.
-async fn assert_summarized(mut stopped: Stopped) {
+/// step after B's own call (N), the child's natural end and a later send to it. `finding` is what
+/// the boundary records and `notice` what its checkpoint says before the input, if anything.
+async fn assert_summarized(mut stopped: Stopped, finding: &str, notice: Option<&str>) {
     let child = stopped.child;
     resume_parent(&mut stopped).await;
     let sent_before = child_requests(&stopped.rig).len();
@@ -382,7 +454,12 @@ async fn assert_summarized(mut stopped: Stopped) {
         stored_intent(&stopped.rig, child)["checkpoint"],
         Value::Null
     );
-    assert_eq!(stored_checkpoints(stopped.rig.dir.path(), child).len(), 1);
+    let checkpoints = stored_checkpoints(stopped.rig.dir.path(), child);
+    assert_eq!(checkpoints.len(), 1);
+    let noticed = usize::from(notice.is_some());
+    assert_eq!(notices(&json!(checkpoints)), noticed, "{checkpoints:?}");
+    // The summary succeeded and the run saved again before B: the mark is gone from the record.
+    assert_eq!(saved_mark(&stopped.rig, child), None);
     let host_b = host_input(&stopped.process, child);
     hold.release();
     until_phase(&mut child_events, child, AgentRunPhase::Done).await;
@@ -393,8 +470,10 @@ async fn assert_summarized(mut stopped: Stopped) {
     let (b, n) = (&requests[sent_before], &requests[sent_before + 1]);
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
     let input = delivered(&stopped, MESSAGE);
-    assert_eq!(conversation(&host_b), projected(&stopped, input));
-    let session = assert_boundary(&stopped, &host_b, n);
+    assert_eq!(conversation(&host_b), projected(&stopped, input, notice));
+    assert_eq!(notices(&b.body["messages"]), noticed);
+    assert_eq!(notices(&n.body["messages"]), noticed);
+    let session = assert_boundary(&stopped, &host_b, n, SENT, finding);
     let instructions = instructions(&host_b);
     assert_eq!(host_continuity_broken_with(b, n, &instructions), None);
     assert!(
@@ -429,6 +508,11 @@ async fn assert_summarized(mut stopped: Stopped) {
         "the next turn reused {} of {} bytes",
         next.cached_bytes,
         n.prompt_bytes
+    );
+    assert_eq!(
+        notices(&next.body["messages"]),
+        noticed,
+        "the resumed session gets no new notice"
     );
     assert_eq!(
         binding_of(&stopped.rig.copy_of(child).unwrap())["session_id"],
@@ -473,7 +557,7 @@ async fn assert_refused(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parents_send_summarizes_the_applied_batch_of_its_stopped_child() {
     let stopped = stopped_child(false, |_| {}).await;
-    assert_summarized(stopped).await;
+    assert_summarized(stopped, APPLIED, None).await;
 }
 
 // Given: the same stop, whose saved child holds no record of its first SDK answer, as a record
@@ -502,7 +586,7 @@ async fn a_child_without_the_first_answer_record_is_summarized_by_its_session_re
         assert_eq!(edited, 1);
     })
     .await;
-    assert_summarized(stopped).await;
+    assert_summarized(stopped, APPLIED, None).await;
 }
 
 /// A child idle between its turns, and its parent, stopped cleanly and brought up by a new core;
@@ -583,40 +667,24 @@ async fn a_parents_send_resumes_the_session_of_a_child_stopped_between_turns() {
     finish_parent(stopped).await;
 }
 
-// Given: the stop after the batch, whose intent names the safe point before a model request
-//        instead: nothing shows the batch was never returned
-// When: the parent sends the child a message
-// Then: the child is refused and its parent is told, with nothing summarized, sent or run again
-//
-// Temporary until PR-1b-iv of #2085 delivers the recovery of a child with no such evidence
-// (user decision OD-3 (2)); that change replaces the expectation here.
+// Given: the stop after the batch, whose intent holds no restart checkpoint: nothing shows the
+//        batch was never returned
+// When: its parent sends it a message, and sends another once it finished
+// Then: one host summary continues the child on a new session, saying that the results may
+//       already have reached the old one; the next send gets no second notice
 #[tokio::test(flavor = "multi_thread")]
-async fn a_child_with_no_evidence_of_the_applied_batch_is_refused_for_now() {
-    let mut stopped = stopped_child(false, |held| {
-        let mut intent = stored_intent(&held.rig, held.child);
-        intent["checkpoint"]["boundary"] = json!("before_model_request");
-        let conn = rusqlite::Connection::open(held.rig.dir.path().join("sdk-e2e.db")).unwrap();
-        conn.execute(
-            "UPDATE resume_intents SET payload=?1 WHERE run_id=?2",
-            [intent.to_string(), held.child.to_string()],
-        )
-        .unwrap();
-    })
-    .await;
-    resume_parent(&mut stopped).await;
-    let sent_before = child_requests(&stopped.rig).len();
-    let mut child_events = stopped.process.bus.subscribe();
-    send(&mut stopped, MESSAGE).await;
-    assert_refused(
-        &mut stopped,
-        &mut child_events,
-        sent_before,
-        "its SDK session cannot be resumed with them",
-    )
-    .await;
-    assert_eq!(child_compactions(&mut stopped.audit, stopped.child), 0);
-    assert_eq!(current_refusal(&stopped.child.to_string()), None, "no hold");
-    finish_parent(stopped).await;
+async fn a_parents_send_summarizes_a_childs_batch_with_no_restart_checkpoint() {
+    let stopped = unproven_child(Unproven::NoCheckpoint).await;
+    assert_summarized(stopped, UNPROVEN, Some(BATCH_RETURN_NOTICE)).await;
+}
+
+// Given: the stop after the batch, whose intent names the safe point before a model request
+// When: its parent sends it a message, and sends another once it finished
+// Then: the same one summary with the same notice
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parents_send_summarizes_a_childs_batch_saved_before_a_model_request() {
+    let stopped = unproven_child(Unproven::BeforeModelRequest).await;
+    assert_summarized(stopped, UNPROVEN, Some(BATCH_RETURN_NOTICE)).await;
 }
 
 // Given: a child continued by one summary whose new turn has made a call but not completed, then
@@ -626,6 +694,18 @@ async fn a_child_with_no_evidence_of_the_applied_batch_is_refused_for_now() {
 //       told, the one checkpoint stays
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_summary_of_a_child_before_a_completed_turn_is_refused() {
+    a_second_summary_is_refused(None).await;
+}
+
+// Given: the same second stop, whose intent proves nothing about the new batch
+// When: its parent sends it another message
+// Then: the allowance refuses it the same way, not the lack of evidence
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_summary_of_a_childs_unproven_batch_is_refused_by_the_allowance() {
+    a_second_summary_is_refused(Some(Unproven::NoCheckpoint)).await;
+}
+
+async fn a_second_summary_is_refused(unproven: Option<Unproven>) {
     let mut stopped = stopped_child(false, |_| {}).await;
     let child = stopped.child;
     resume_parent(&mut stopped).await;
@@ -653,6 +733,9 @@ async fn a_second_summary_of_a_child_before_a_completed_turn_is_refused() {
         stored_intent(&stopped.rig, child)["checkpoint"]["boundary"],
         "tools_applied"
     );
+    if let Some(how) = unproven {
+        unprove(&stopped.rig, child, how);
+    }
     let process = new_core(&mut stopped.rig, false);
     stopped.events = process.bus.subscribe();
     stopped.audit = process.bus.subscribe();
@@ -718,8 +801,32 @@ async fn a_child_saved_mid_run_without_its_session_record_is_refused_by_the_send
 //       once on a new session, carrying only the latest message, while the history keeps both
 #[tokio::test(flavor = "multi_thread")]
 async fn a_childs_summary_refused_for_the_stop_is_retried_by_the_parents_next_send() {
+    a_summary_refused_for_the_stop_is_retried(None, APPLIED, None).await;
+}
+
+// Given: the same, with nothing proving the batch unreturned
+// When: its parent sends it a message, and sends another once the record is back
+// Then: the retry takes up the same unproven summary, with its notice
+#[tokio::test(flavor = "multi_thread")]
+async fn a_childs_unproven_summary_refused_for_the_stop_is_retried_by_the_parents_next_send() {
+    a_summary_refused_for_the_stop_is_retried(
+        Some(Unproven::NoCheckpoint),
+        UNPROVEN,
+        Some(BATCH_RETURN_NOTICE),
+    )
+    .await;
+}
+
+async fn a_summary_refused_for_the_stop_is_retried(
+    unproven: Option<Unproven>,
+    finding: &str,
+    notice: Option<&str>,
+) {
     let mut launch = None;
     let mut stopped = stopped_child(false, |held| {
+        if let Some(how) = unproven {
+            unprove(&held.rig, held.child, how);
+        }
         launch = std::fs::read(held.old_copy.join("launch.json")).ok();
         drop_the_launch_record(&held.old_copy);
     })
@@ -758,7 +865,7 @@ async fn a_childs_summary_refused_for_the_stop_is_retried_by_the_parents_next_se
     assert_eq!(requests.len(), sent_before + 2, "one B, then N");
     let (b, n) = (&requests[sent_before], &requests[sent_before + 1]);
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
-    assert_boundary(&stopped, &host_b, n);
+    let session = assert_boundary(&stopped, &host_b, n, SENT, finding);
     let (first, second) = (
         delivered(&stopped, "first ask"),
         delivered(&stopped, "second ask"),
@@ -770,14 +877,27 @@ async fn a_childs_summary_refused_for_the_stop_is_retried_by_the_parents_next_se
         .filter(|text| *text == first || *text == second)
         .collect();
     assert_eq!(history, [first, second.clone()]);
-    assert_eq!(conversation(&host_b), projected(&stopped, second));
-    assert_eq!(
-        host_continuity_broken_with(b, n, &instructions(&host_b)),
-        None
-    );
+    assert_eq!(conversation(&host_b), projected(&stopped, second, notice));
+    let instructions = instructions(&host_b);
+    assert_eq!(host_continuity_broken_with(b, n, &instructions), None);
     assert!(reuses_previous_input(b, n));
-    assert_eq!(stopped.rig.executed.count(), 2, "the stored call ran once");
     assert!(!allowance_used(&stopped.rig, child), "the turn completed");
+
+    let mut child_events = stopped.process.bus.subscribe();
+    let output = send(&mut stopped, "once more").await;
+    assert!(output.starts_with("msg-"), "{output}");
+    until_phase(&mut child_events, child, AgentRunPhase::Done).await;
+    sdk::wait_retired().await;
+    let requests = child_requests(&stopped.rig);
+    assert_eq!(requests.len(), sent_before + 3);
+    let (n, next) = (&requests[sent_before + 1], &requests[sent_before + 2]);
+    assert_eq!(host_continuity_broken_with(n, next, &instructions), None);
+    assert!(reuses_previous_input(n, next));
+    assert_eq!(
+        binding_of(&stopped.rig.copy_of(child).unwrap())["session_id"],
+        session
+    );
+    assert_eq!(stopped.rig.executed.count(), 2, "the stored call ran once");
     assert_eq!(child_compactions(&mut stopped.audit, child), 1);
     finish_parent(stopped).await;
 }
@@ -788,7 +908,24 @@ async fn a_childs_summary_refused_for_the_stop_is_retried_by_the_parents_next_se
 //       the parent is told
 #[tokio::test(flavor = "multi_thread")]
 async fn a_catalog_difference_beside_a_childs_batch_is_refused_without_a_hold() {
-    let mut stopped = stopped_child(true, |_| {}).await;
+    a_catalog_difference_is_refused(None).await;
+}
+
+// Given: the same, with nothing proving the batch unreturned
+// When: the parent sends the child a message
+// Then: it is refused the same way
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catalog_difference_beside_a_childs_unproven_batch_is_refused_without_a_hold() {
+    a_catalog_difference_is_refused(Some(Unproven::NoCheckpoint)).await;
+}
+
+async fn a_catalog_difference_is_refused(unproven: Option<Unproven>) {
+    let mut stopped = stopped_child(true, |held| {
+        if let Some(how) = unproven {
+            unprove(&held.rig, held.child, how);
+        }
+    })
+    .await;
     let child = stopped.child;
     resume_parent(&mut stopped).await;
     let sent_before = child_requests(&stopped.rig).len();
@@ -938,4 +1075,291 @@ async fn another_delivery_to_a_stopped_child_takes_no_batch_summary() {
         assert!(binding["transition"].is_null(), "{binding}");
     }
     finish_parent(stopped).await;
+}
+
+/// Waits for `run` to be shown running.
+async fn until_running(events: &mut event_bus::EventReceiver, run: RunId) {
+    loop {
+        let event = events.recv().await.expect("the bus stays open");
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
+            &event.kind
+            && *run_id == run.to_string()
+            && *to == AgentRunPhase::Running
+        {
+            return;
+        }
+    }
+}
+
+/// A child that stays alive between its turns, continued by its parent's send while the one
+/// resident place is its parent's, then stopped cleanly while it waits for that place and brought
+/// up by a restart that activates it. `unproven` leaves nothing proving its batch unreturned.
+async fn summary_left_waiting_then_activated(unproven: Option<Unproven>) {
+    let mut stopped = stopped_child_as(run_config(), false, |held| {
+        if let Some(how) = unproven {
+            unprove(&held.rig, held.child, how);
+        }
+    })
+    .await;
+    resume_parent(&mut stopped).await;
+    let child = stopped.child;
+    sdk::set_max_resident_sessions(1);
+    let sent_before = child_requests(&stopped.rig).len();
+    let mut queued = stopped.process.bus.subscribe();
+    let output = send(&mut stopped, MESSAGE).await;
+    assert!(output.starts_with("msg-"), "{output}");
+    until_queued_for_place_on(&stopped.process.runtime, &mut queued, child).await;
+    assert_eq!(child_requests(&stopped.rig).len(), sent_before);
+
+    let original = stopped
+        .rig
+        .mock
+        .requests()
+        .into_iter()
+        .rfind(|request| request.body["messages"].to_string().contains(PARENT))
+        .expect("the parent's last request");
+    let db = stopped.rig.dir.path().join("sdk-e2e.db");
+    let marked = unproven.map(|_| json!([stopped.call]));
+    // What the child saved when it left the line and acknowledged the quiesce.
+    let acknowledged = |_: &runtime::AgentRuntime| {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let intent: String = conn
+            .query_row(
+                "SELECT payload FROM resume_intents WHERE run_id=?1",
+                [child.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let intent: Value = serde_json::from_str(&intent).unwrap();
+        assert_eq!(intent["checkpoint"]["boundary"], "before_model_request");
+        let record = storage::Database::open(&storage::StorageConfig {
+            db_path: db.clone(),
+            ..Default::default()
+        })
+        .unwrap()
+        .run_context(&child.to_string())
+        .unwrap()
+        .unwrap();
+        let config: Value = serde_json::from_str(&record.config_json).unwrap();
+        assert_eq!(config.get("sdk_batch_return_unknown").cloned(), marked);
+    };
+    let raise = |_: &std::path::Path| sdk::set_max_resident_sessions(2);
+    let old_build = core_instance::handoff::running_elf_identity().unwrap();
+    let Stopped {
+        rig,
+        parent,
+        call,
+        old_session,
+        old_copy,
+        process: old,
+        ..
+    } = stopped;
+    let cold = Cold {
+        children: &[child],
+        record: Some(StopRecord {
+            id: "sdk-cold-boot-again",
+            epoch: 2,
+            old_build: &old_build,
+            excluded: &[],
+        }),
+        old: Some(&old.runtime),
+        after_quiesced: Some(&acknowledged),
+        edit_copy: Some(&raise),
+        ..Cold::default()
+    };
+    let hold = rig.executed.hold_at(2);
+    let Restarted {
+        rig,
+        process,
+        mut events,
+        audit,
+        _keep,
+        ..
+    } = cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await;
+    let mut again = Stopped {
+        rig,
+        parent,
+        child,
+        call,
+        old_session,
+        old_copy,
+        process,
+        events: event_bus::EventBus::new(1).subscribe(),
+        audit,
+    };
+    // Both fixtures reach the activation: it brings the child up.
+    until_running(&mut events, child).await;
+
+    if unproven.is_some() {
+        let reason = error_reason_of(&mut events, child).await;
+        assert!(reason.contains("cannot be resumed"), "{reason}");
+        again.events = events;
+        let told = until_parent_told(&mut again).await;
+        assert!(told.starts_with("failed: "), "{told}");
+        sdk::wait_retired().await;
+        assert_eq!(
+            child_requests(&again.rig).len(),
+            sent_before,
+            "nothing sent"
+        );
+        assert_eq!(child_compactions(&mut again.audit, child), 0);
+        assert!(stored_checkpoints(again.rig.dir.path(), child).is_empty());
+        assert_eq!(again.rig.executed.count(), 1, "{} ran once", again.call);
+        if let Some(copy) = again.rig.copy_of(child) {
+            let binding = binding_of(&copy);
+            assert_eq!(binding["session_id"], again.old_session);
+            assert!(binding["transition"].is_null(), "{binding}");
+        }
+    } else {
+        hold.reached().await;
+        let host_b = host_input(&again.process, child);
+        hold.release();
+        until_phase(&mut events, child, AgentRunPhase::Waiting).await;
+        let requests = child_requests(&again.rig);
+        assert_eq!(requests.len(), sent_before + 2, "one B, then N");
+        let (b, n) = (&requests[sent_before], &requests[sent_before + 1]);
+        assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+        let input = delivered(&again, MESSAGE);
+        assert_eq!(conversation(&host_b), projected(&again, input, None));
+        assert_boundary(
+            &again,
+            &host_b,
+            n,
+            &["cold", "completed_batch", "compaction"],
+            "completed_batch:before_model_request",
+        );
+        assert_eq!(
+            host_continuity_broken_with(b, n, &instructions(&host_b)),
+            None
+        );
+        assert!(
+            reuses_previous_input(b, n),
+            "N reused {} of {} bytes",
+            n.cached_bytes,
+            b.prompt_bytes
+        );
+        assert_eq!(notices(&b.body["messages"]), 0);
+        assert_eq!(child_compactions(&mut again.audit, child), 1);
+        let checkpoints = stored_checkpoints(again.rig.dir.path(), child);
+        assert_eq!(notices(&json!(checkpoints)), 0, "{checkpoints:?}");
+        assert_eq!(again.rig.executed.count(), 2, "the stored call ran once");
+        again.process.runtime.cancel(child).unwrap();
+        again.process.runtime.wait(child).await.unwrap();
+    }
+    finish_parent(again).await;
+}
+
+// Given: a child whose parent's send started its summary with nothing proven, stopped while it
+//        waited for a resident place: nothing was prepared
+// When: a restart activates it
+// Then: the mark keeps the activation from summarizing the batch: the child is refused and its
+//       parent is told, with nothing summarized, sent or run again
+#[tokio::test(flavor = "multi_thread")]
+async fn an_activation_never_summarizes_a_childs_unproven_batch() {
+    summary_left_waiting_then_activated(Some(Unproven::NoCheckpoint)).await;
+}
+
+// Given: the same stop of a child whose batch was proven unreturned
+// When: a restart activates it
+// Then: the activation summarizes the batch once, without the notice
+#[tokio::test(flavor = "multi_thread")]
+async fn an_activation_summarizes_a_childs_proven_batch() {
+    summary_left_waiting_then_activated(None).await;
+}
+
+/// Where a fault stops the summary of a child's unproven batch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fault {
+    /// The checkpoint of the prepared summary is not saved.
+    Commit,
+    /// The new session cannot take the run over.
+    Takeover,
+}
+
+// Given: an unproven child, with a fault that stops its summary after the session was prepared,
+//        before or after the commit
+// When: its parent sends to it, and sends again once it ended
+// Then: the child is refused and its parent is told; before the commit nothing is used and the
+//       next send is judged as any finished child's; after it the allowance stays used and the
+//       next send is refused. Nothing is sent and no call runs again either way
+async fn a_fault_stops_the_unproven_summary(fault: Fault) {
+    let mut stopped = unproven_child(Unproven::NoCheckpoint).await;
+    resume_parent(&mut stopped).await;
+    let child = stopped.child;
+    let trees = sdk::resident_trees();
+    match fault {
+        Fault::Commit => rusqlite::Connection::open(stopped.rig.dir.path().join("sdk-e2e.db"))
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER reject_checkpoint BEFORE UPDATE ON run_contexts \
+                 WHEN NEW.run_id = '{child}' AND NEW.checkpoints_json <> '[]' \
+                 BEGIN SELECT RAISE(ABORT, 'checkpoint rejected'); END;"
+            ))
+            .unwrap(),
+        Fault::Takeover => {
+            std::fs::create_dir(stopped.old_copy.join("binding.json.tmp")).unwrap();
+        }
+    }
+    let sent_before = child_requests(&stopped.rig).len();
+    let mut child_events = stopped.process.bus.subscribe();
+    send(&mut stopped, MESSAGE).await;
+    let needle = match fault {
+        Fault::Commit => "the summary that replaces its completed tool batch was refused",
+        Fault::Takeover => "is committed but",
+    };
+    let reason = assert_refused(&mut stopped, &mut child_events, sent_before, needle).await;
+
+    let committed = usize::from(fault == Fault::Takeover);
+    assert_eq!(
+        stored_checkpoints(stopped.rig.dir.path(), child).len(),
+        committed
+    );
+    assert_eq!(
+        allowance_used(&stopped.rig, child),
+        fault == Fault::Takeover
+    );
+    if fault == Fault::Takeover {
+        assert!(reason.contains(&format!("ckpt-{child}-0")), "{reason}");
+    }
+    // The end of the run removed what the fault left, and the prepared session was let go.
+    let copy = run_copy_dir(&child.to_string()).expect("the host installed its services");
+    for file in ["binding.json", "intent.json", "binding.json.tmp"] {
+        assert!(!copy.join(file).exists(), "{file} is left in {copy:?}");
+    }
+    assert_eq!(sdk::resident_trees(), trees);
+
+    let mut child_events = stopped.process.bus.subscribe();
+    let messages = stored(&stopped.rig, child).messages_json;
+    let output = send(&mut stopped, "again").await;
+    let spent = "a host summary already continued it once";
+    match fault {
+        Fault::Commit => {
+            assert!(!output.contains(spent), "{output}");
+            if output.starts_with("msg-") {
+                settled_child(&stopped, &mut child_events).await;
+                sdk::wait_retired().await;
+            }
+        }
+        Fault::Takeover => {
+            assert!(output.contains(spent), "{output}");
+            assert_eq!(stored(&stopped.rig, child).messages_json, messages);
+            assert_eq!(child_requests(&stopped.rig).len(), sent_before);
+            assert_eq!(
+                stored_checkpoints(stopped.rig.dir.path(), child).len(),
+                committed
+            );
+        }
+    }
+    assert_eq!(stopped.rig.executed.count(), 1, "{} ran once", stopped.call);
+    finish_parent(stopped).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_childs_unproven_summary_that_is_not_committed_uses_nothing() {
+    a_fault_stops_the_unproven_summary(Fault::Commit).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_childs_unproven_summary_that_is_not_taken_over_stays_used() {
+    a_fault_stops_the_unproven_summary(Fault::Takeover).await;
 }

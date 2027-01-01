@@ -317,3 +317,64 @@ async fn only_the_runs_own_finish_after_its_summary_gives_the_allowance_back() {
         runtime.cancel(run).unwrap();
     }
 }
+
+fn saved_mark(runtime: &crate::AgentRuntime, run: RunId) -> Option<Vec<String>> {
+    let record = record(runtime, run);
+    let descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json).unwrap();
+    let restored = RestoredState::from_record(&record).unwrap();
+    assert_eq!(
+        restored.sdk_batch_return_unknown,
+        descriptor.sdk_batch_return_unknown
+    );
+    descriptor.sdk_batch_return_unknown
+}
+
+// Given: a run that holds the mark of a batch continued without proof, with that batch the last
+//        step of its history
+// When: its history is saved: as it is, with a later input, with a checkpoint of it, after a
+//       later reply, and once the mark is gone from memory
+// Then: the mark is saved only while the run holds it and that batch is still the last step
+#[tokio::test]
+async fn an_unproven_batch_mark_is_saved_while_the_batch_is_the_last_step() {
+    let (_dir, _storage, runtime, mut state) = fixture().await;
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![providers::ContentBlock::ToolUse {
+            id: "call-1".into(),
+            name: "read".into(),
+            input: json!({}),
+        }],
+    });
+    state
+        .context
+        .push_tool_result("call-1", tools::ToolResult::success("done"));
+    let run = state.caller_run_id();
+    let mark = Some(vec!["call-1".to_owned()]);
+    state.sdk_batch_return_unknown = mark.clone();
+
+    crate::restore::persist_checkpoint(&state).unwrap();
+    assert_eq!(saved_mark(&runtime, run), mark);
+
+    state.context.push_user("the parent's message");
+    crate::restore::persist_checkpoint(&state).unwrap();
+    assert_eq!(saved_mark(&runtime, run), mark);
+
+    summarize(&mut state, false).await.unwrap();
+    assert_eq!(state.context.checkpoints().len(), 1);
+    assert_eq!(saved_mark(&runtime, run), mark);
+
+    state.sdk_batch_return_unknown = None;
+    crate::restore::persist_checkpoint(&state).unwrap();
+    assert_eq!(saved_mark(&runtime, run), None);
+
+    state.sdk_batch_return_unknown = mark;
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![providers::ContentBlock::Text {
+            text: "answered".into(),
+        }],
+    });
+    crate::restore::persist_checkpoint(&state).unwrap();
+    assert_eq!(saved_mark(&runtime, run), None);
+    runtime.cancel(run).unwrap();
+}
