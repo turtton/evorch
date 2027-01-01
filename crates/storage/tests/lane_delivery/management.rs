@@ -52,7 +52,7 @@ fn managed_policies_keep_the_lead_in_charge_and_detach_falls_back_to_the_user() 
     );
     // Attached and Summary are both lead-addressed: the policy change keeps the lead in
     // charge of the pending question and does not move it.
-    let kept = f.db().user_question(&original.id).unwrap().unwrap();
+    let kept = f.reader().user_question(&original.id).unwrap().unwrap();
     assert_eq!(
         kept.responder,
         Some(QuestionResponder::Lead {
@@ -79,7 +79,7 @@ fn managed_policies_keep_the_lead_in_charge_and_detach_falls_back_to_the_user() 
             policy: ManagedLanePolicy::Attached,
         },
     );
-    let old = f.db().user_question(&original.id).unwrap().unwrap();
+    let old = f.reader().user_question(&original.id).unwrap().unwrap();
     assert_eq!(
         old.responder,
         Some(QuestionResponder::Lead {
@@ -99,11 +99,11 @@ fn managed_policies_keep_the_lead_in_charge_and_detach_falls_back_to_the_user() 
     );
     assert_eq!(new.management_revision, Some(3));
     manage(&f, 3, LaneManagementAction::Detach);
-    let detached = f.db().user_question(&new.id).unwrap().unwrap();
+    let detached = f.reader().user_question(&new.id).unwrap().unwrap();
     assert_eq!(detached.responder, Some(QuestionResponder::User));
     assert_eq!(detached.routing_revision, new.routing_revision + 1);
     assert_eq!(detached.run_id, new.run_id);
-    let old_detached = f.db().user_question(&original.id).unwrap().unwrap();
+    let old_detached = f.reader().user_question(&original.id).unwrap().unwrap();
     assert_eq!(old_detached.responder, Some(QuestionResponder::User));
     assert_eq!(old_detached.routing_revision, original.routing_revision + 1);
     f.h()
@@ -116,7 +116,7 @@ fn managed_policies_keep_the_lead_in_charge_and_detach_falls_back_to_the_user() 
         )
         .unwrap();
     assert_eq!(
-        f.db().user_question(&new.id).unwrap().unwrap().answer,
+        f.reader().user_question(&new.id).unwrap().unwrap().answer,
         Some("user decides".into())
     );
 }
@@ -206,12 +206,20 @@ fn accepted_answer_survives_detach_before_delivery_and_after_receipt_without_dup
         }
         assert_eq!(f.count("host_input_receipts"), 1);
         assert_eq!(
-            f.db().user_question(&answered.id).unwrap().unwrap().answer,
+            f.reader()
+                .user_question(&answered.id)
+                .unwrap()
+                .unwrap()
+                .answer,
             Some("accepted".into())
         );
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(
-                &f.db().run_context("run-1").unwrap().unwrap().messages_json
+                &f.reader()
+                    .run_context("run-1")
+                    .unwrap()
+                    .unwrap()
+                    .messages_json
             )
             .unwrap(),
             serde_json::from_str::<serde_json::Value>(&lane_snapshot().record.messages_json)
@@ -236,7 +244,7 @@ fn changing_one_member_releases_entire_claim_and_preserves_other_lane_receipts()
         .accept_lane_delivery(old.clone(), snapshot(), 11)
         .unwrap();
     let saved = f
-        .db()
+        .reader()
         .run_context("lead-root")
         .unwrap()
         .unwrap()
@@ -259,7 +267,7 @@ fn changing_one_member_releases_entire_claim_and_preserves_other_lane_receipts()
         "acked"
     );
     assert_eq!(
-        f.db()
+        f.reader()
             .run_context("lead-root")
             .unwrap()
             .unwrap()
@@ -279,7 +287,7 @@ fn policy_change_preserves_nudge_slot_guard_and_stop_but_invalidates_old_claim()
         .request_lane_nudge(obs.clone(), ep.episode_id, ep.revision)
         .unwrap();
     let old = lane_claim(&f, &owner, 10);
-    let guard = f.db().lane_wake_guard("lane-1").unwrap();
+    let guard = f.reader().lane_wake_guard("lane-1").unwrap();
     manage(
         &f,
         1,
@@ -298,7 +306,7 @@ fn policy_change_preserves_nudge_slot_guard_and_stop_but_invalidates_old_claim()
     assert_eq!(current.episode_id, ep.episode_id);
     assert_eq!(current.notification_id, ep.notification_id);
     assert_eq!(current.nudge_state, LaneNudgeState::Pending);
-    assert_eq!(f.db().lane_wake_guard("lane-1").unwrap(), guard);
+    assert_eq!(f.reader().lane_wake_guard("lane-1").unwrap(), guard);
     let claim = lane_claim(&f, &owner, 12);
     f.h()
         .accept_lane_delivery(claim.clone(), lane_snapshot(), 13)

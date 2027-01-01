@@ -20,7 +20,7 @@ fn host_origin() -> AnswerOrigin {
     }
 }
 
-fn lead_origin(lead: RunId) -> AnswerOrigin {
+pub(super) fn lead_origin(lead: RunId) -> AnswerOrigin {
     AnswerOrigin::LaneLead {
         run_id: lead.to_string(),
         thread_id: "delivery-lead".into(),
@@ -28,7 +28,7 @@ fn lead_origin(lead: RunId) -> AnswerOrigin {
 }
 
 /// A question of `owner` in `lane`, bound to the lane's lead as `binding` says.
-fn ask(
+pub(super) fn ask(
     f: &Fixture,
     lane: &crate::lanes::LaneOpened,
     nonce: &str,
@@ -62,7 +62,12 @@ fn ask(
     id
 }
 
-fn decide(f: &Fixture, lane: &crate::lanes::LaneOpened, nonce: &str, action: LaneGroupAction) {
+pub(super) fn decide(
+    f: &Fixture,
+    lane: &crate::lanes::LaneOpened,
+    nonce: &str,
+    action: LaneGroupAction,
+) {
     f.storage
         .handle()
         .mutate_lane_question_group(LaneGroupMutation {
@@ -520,7 +525,7 @@ fn record(f: &Fixture, lane: &crate::lanes::LaneOpened) -> storage::lanes::LaneR
 }
 
 /// A person changes the lane's policy, which raises its management revision.
-fn change_policy(f: &Fixture, lane: &crate::lanes::LaneOpened) {
+pub(super) fn change_policy(f: &Fixture, lane: &crate::lanes::LaneOpened) {
     let revision = record(f, lane).management_revision;
     f.runtime
         .set_lane_policy(
@@ -790,6 +795,118 @@ async fn a_stale_queued_instruction_outside_the_claim_refuses_a_current_input() 
         old.notification_id
     ));
     assert_eq!(verdict(&f, &lane, &[&answer]), eligible(&answer));
+}
+
+/// The lane's thread claims what it may be delivered and gives it back; the claimed IDs.
+fn claim_and_release(f: &Fixture, lane: &crate::lanes::LaneOpened) -> Vec<String> {
+    let store = f.storage.handle();
+    let owner = LaneDeliveryTarget {
+        root_run_id: lane.root_run_id,
+        generation: 1,
+        authority: authority(),
+    }
+    .owner();
+    let epoch = store
+        .bind_lane_delivery_destination(
+            lane.thread_id.clone(),
+            store
+                .lane_delivery_destination(lane.thread_id.clone())
+                .unwrap()
+                .map_or(0, |destination| destination.epoch),
+            owner.clone(),
+            LaneDestinationAction::Bind,
+        )
+        .unwrap();
+    let LaneClaimResult::Claimed(claim) = store
+        .claim_lane_deliveries(LaneClaimRequest {
+            destination_thread_id: lane.thread_id.clone(),
+            expected_destination_epoch: epoch,
+            owner,
+            token: format!("claim-{}", lane.lane_id),
+            now_ns: 100,
+            lease_until_ns: i64::MAX,
+            allow_non_waking: false,
+        })
+        .unwrap()
+    else {
+        panic!("the queued instruction is claimed");
+    };
+    let claimed = claim
+        .notifications
+        .iter()
+        .map(|notice| notice.notification_id.clone())
+        .collect();
+    store
+        .nack_lane_delivery(claim, LaneDeliveryNack::BindingConflict, 101)
+        .unwrap();
+    claimed
+}
+
+// Given: lanes whose oldest instruction was accepted before a policy change, one of them then
+//        unreadable, with a current instruction behind it
+// When: the lane's thread claims and releases, and the later instruction is judged as a wake
+// Then: the unreadable one is withdrawn and no longer refuses it; the restamped one still does
+#[tokio::test]
+async fn a_withdrawn_oldest_instruction_no_longer_refuses_the_next_input() {
+    let mut f = Fixture::new();
+    let (lead, _) = f.lead().await;
+
+    let damaged = f.lane(lead, "withdrawn-oldest").await;
+    let first = supplement(&f, lead, &damaged, "first");
+    change_policy(&f, &damaged);
+    let second = supplement(&f, lead, &damaged, "second");
+    f.sql(&format!(
+        "UPDATE lane_notifications SET payload='not json' WHERE notification_id='{}'",
+        first.notification_id
+    ));
+    assert_eq!(verdict(&f, &damaged, &[&second]), STALE);
+    assert_eq!(
+        claim_and_release(&f, &damaged),
+        [second.notification_id.as_str()]
+    );
+    assert_eq!(verdict(&f, &damaged, &[&second]), eligible(&second));
+
+    let restamped = f.lane(lead, "restamped-oldest").await;
+    let first = supplement(&f, lead, &restamped, "first");
+    change_policy(&f, &restamped);
+    let second = supplement(&f, lead, &restamped, "second");
+    assert_eq!(
+        claim_and_release(&f, &restamped),
+        [first.notification_id.as_str()]
+    );
+    assert_eq!(verdict(&f, &restamped, &[&second]), STALE);
+}
+
+/// Points the notice at a deleted thread, so the tombstone fence forbids updating its row.
+fn fence(f: &Fixture, notice: &LaneNotification, thread: &str) {
+    f.sql(&format!(
+        "UPDATE lane_notifications SET destination_thread_id='{thread}' WHERE notification_id='{}';
+         INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('{thread}','{thread}',50);",
+        notice.notification_id
+    ));
+}
+
+// Given: lanes whose oldest instruction the tombstone fence keeps, once of an earlier revision
+//        and once of the current one, with a current instruction behind it
+// When: the later instruction is judged as a wake of the finished root
+// Then: the fenced one still counts: only the current one lets the wake through
+#[tokio::test]
+async fn a_fenced_oldest_instruction_still_refuses_the_wake_unless_it_is_current() {
+    let mut f = Fixture::new();
+    let (lead, _) = f.lead().await;
+
+    let stale = f.lane(lead, "fenced-stale").await;
+    let first = supplement(&f, lead, &stale, "first");
+    change_policy(&f, &stale);
+    let second = supplement(&f, lead, &stale, "second");
+    fence(&f, &first, "thread-x");
+    assert_eq!(verdict(&f, &stale, &[&second]), STALE);
+
+    let current = f.lane(lead, "fenced-current").await;
+    let first = supplement(&f, lead, &current, "first");
+    let second = supplement(&f, lead, &current, "second");
+    fence(&f, &first, "thread-y");
+    assert_eq!(verdict(&f, &current, &[&second]), eligible(&second));
 }
 
 // Given: a claim with and without a lead input, of a lane that is closed or detached
