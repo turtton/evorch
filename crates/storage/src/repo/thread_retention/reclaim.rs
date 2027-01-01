@@ -1298,6 +1298,7 @@ fn take_lane_rows(tx: &Transaction<'_>, thread: &str) -> Result<Work, StorageErr
         ("discord_scan_state", "destination_thread_id"),
         ("discord_intake_attention", "destination_thread_id"),
         ("github_notices", "intake_thread"),
+        ("github_candidates", "intake_thread"),
     ] {
         let present: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
@@ -2038,6 +2039,49 @@ mod lane_delivery_tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(left, ["n2"]);
+    }
+
+    // Given: a candidate, its receipt, route and budget, of an intake thread that is deleted
+    // When: the thread is reclaimed
+    // Then: only the candidate goes; another thread's candidate stays
+    #[test]
+    fn thread_reclaim_removes_candidates_keeps_receipts_routes_budget() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::migrations::apply_migrations(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO github_candidates(candidate_id,binding_key,project_key,intake_thread,
+             intake_run_id,generation,route_revision,lead_thread,repo,kind,number,state,
+             enqueued_at_ns,state_at_ns) VALUES
+             ('c1','a','p','gone','r',1,1,'l','o/r','issue',1,'delivered',1,1),
+             ('c2','b','p','kept','r',1,1,'l','o/r','issue',1,'delivered',1,1);
+             INSERT INTO github_candidate_receipts VALUES ('c1','l','run',1,1,1);
+             INSERT INTO github_candidate_routes VALUES ('a','l',1);
+             INSERT INTO github_candidate_budget VALUES ('a',1,1);
+             INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns)
+             VALUES ('gone','family',10);",
+        )
+        .unwrap();
+        loop {
+            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).unwrap();
+            let work = take_lane_rows(&tx, "gone").unwrap();
+            tx.commit().unwrap();
+            if work.rows == 0 {
+                break;
+            }
+        }
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(
+            count("SELECT count(*) FROM github_candidates WHERE intake_thread = 'kept'"),
+            1
+        );
+        assert_eq!(count("SELECT count(*) FROM github_candidates"), 1);
+        for table in ["receipts", "routes", "budget"] {
+            assert_eq!(
+                count(&format!("SELECT count(*) FROM github_candidate_{table}")),
+                1,
+                "{table}"
+            );
+        }
     }
 
     #[test]

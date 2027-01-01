@@ -781,6 +781,26 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         Keep,
         "wake budget of a binding; deleting an intake thread must not reset it",
     ),
+    (
+        "github_candidate_routes",
+        Keep,
+        "the lead of a binding and the revision it was set under; a deleted intake thread must not reset it",
+    ),
+    (
+        "github_candidates",
+        ReclaimThread,
+        "candidates of the deleted intake thread: item numbers, author logins and a waiting summary",
+    ),
+    (
+        "github_candidate_receipts",
+        Keep,
+        "which lead run took a candidate; its history stays marked however the intake ends",
+    ),
+    (
+        "github_candidate_budget",
+        Keep,
+        "the unattended room of a binding's lead; deleting an intake thread must not reset it",
+    ),
 ];
 
 #[cfg(test)]
