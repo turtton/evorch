@@ -198,6 +198,91 @@ async fn started_public_stop_loses_to_capture_and_cold_reconciles_unknown() {
     cold.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn started_public_stop_rejected_after_shutdown_began_and_cold_reconciles_unknown() {
+    let (dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let mut driver = LifecycleDriver::new(&host);
+    let core = driver.restart.clone();
+    let backend = publish(&host, &driver);
+    let goodbye = watch::channel(false).0;
+    let (client, server) = connect(&backend, &goodbye, "shutdown-race-owner").await;
+    let (other, other_server) = connect(&backend, &goodbye, "shutdown-race-other").await;
+    let request = intent(&client, "started-before-shutdown");
+    let key = request.operation_id.as_str().to_owned();
+    let mut fact = client.observe_clean_stop(&request).unwrap();
+    let unrelated = other.observe_clean_stop(&request).unwrap();
+    assert_eq!(
+        state(client.request_clean_stop(request).await.unwrap()),
+        AdminOperationState::Started
+    );
+
+    // The durable Start is complete; leave the handoff queued while another
+    // shutdown takes the exit. No sleep or worker-order assumption.
+    core.transition_to_shutdown();
+    let meta = clean_stop::metadata(&host);
+    assert!(
+        driver
+            .decide_next_public_stop_for_test(|| {
+                core.request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
+            })
+            .await
+            .is_none()
+    );
+    let received = fact
+        .wait_for(|f| f.decision.is_some())
+        .await
+        .unwrap()
+        .clone();
+    assert_eq!(
+        received.decision,
+        Some(StopFact::OwnerRejected {
+            reason: StopRejection::Busy
+        })
+    );
+    assert!(received.terminal.is_none());
+    goodbye.send_replace(true);
+    server.await.unwrap().unwrap();
+    other_server.await.unwrap().unwrap();
+    other.closed().await;
+    assert!(
+        unrelated.borrow().decision.is_none() && unrelated.borrow().terminal.is_none(),
+        "other connection must not see the rejection: {:?}",
+        *unrelated.borrow()
+    );
+
+    let db_path = host.storage_config().db_path.clone();
+    let read_audit = || {
+        storage::Database::open_read_only(&db_path)
+            .unwrap()
+            .admin_audit_record(&key)
+            .unwrap()
+            .unwrap()
+    };
+    let started = read_audit();
+    assert_eq!(started.state, AuditState::Started);
+    assert_eq!((started.restart_id, started.outcome), (None, None));
+    host.shutdown().await.unwrap();
+    drop((client, other, backend, host, driver, core));
+    let root = dir.path().canonicalize().unwrap();
+    let mut cold = BootstrappedHost::open_for_core(
+        BootstrapOptions {
+            config_dir: root.clone(),
+            project_root: root.clone(),
+            ownership_root: root.join("o"),
+        },
+        &crate::recovery_service::CoreGraphRecovery,
+    )
+    .await
+    .unwrap();
+    let reconciled = read_audit();
+    assert_eq!(reconciled.state, AuditState::Finished);
+    assert_eq!(
+        (reconciled.restart_id, reconciled.outcome),
+        (None, Some(AuditOutcome::Unknown))
+    );
+    cold.shutdown().await.unwrap();
+}
+
 #[derive(Default)]
 struct HeldProvider {
     entered: tokio::sync::Notify,
