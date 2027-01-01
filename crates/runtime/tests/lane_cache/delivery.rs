@@ -72,6 +72,17 @@ impl Fixture {
     }
 
     async fn new_with_read(wire: Wire, read: Arc<dyn Tool>) -> Self {
+        Self::build(wire, read, true).await
+    }
+
+    /// A fixture with manual delivery and no delivery host, so that a test makes the first
+    /// bind of `host` itself.
+    #[expect(dead_code)]
+    async fn new_manual_unbound() -> Self {
+        Self::build(Wire::ChatCompletions, Arc::new(BulkRead), false).await
+    }
+
+    async fn build(wire: Wire, read: Arc<dyn Tool>, bind: bool) -> Self {
         let mut h = harness_with_wire(
             wire,
             vec![text_response("delivery lead idle")],
@@ -90,6 +101,9 @@ impl Fixture {
         h.runtime = h
             .runtime
             .with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
+        if !bind {
+            h.runtime.lane_delivery_test_control(true, None);
+        }
         let lead = h
             .runtime
             .delegate_chat(
@@ -142,7 +156,7 @@ impl Fixture {
         });
         // Abort just the optional timer task before its first poll: explicit drives in
         // this fixture are the lifecycle barriers, while the real driver is unchanged.
-        if let Some(task) = h.runtime.bind_lane_delivery_host(host.clone()) {
+        if bind && let Some(task) = h.runtime.bind_lane_delivery_host(host.clone()) {
             task.abort();
         }
         Self {
@@ -246,6 +260,18 @@ impl Fixture {
             })
             .map(|r| crate::support::flat_tools_body(r.body.clone()))
             .collect()
+    }
+    /// [`Self::verify`] over the requests of `run`, which called `tool` and whose requests
+    /// hold `marker`.
+    #[expect(dead_code)]
+    fn verify_root(&mut self, run: RunId, tool: &'static str, marker: Option<&str>) {
+        let lead = std::mem::replace(&mut self.lead, run);
+        let request_tool = std::mem::replace(&mut self.request_tool, tool);
+        let request_marker = std::mem::replace(&mut self.request_marker, marker.map(str::to_owned));
+        self.verify(0);
+        self.lead = lead;
+        self.request_tool = request_tool;
+        self.request_marker = request_marker;
     }
     fn verify(&self, compactions: usize) {
         let requests = self.requests();

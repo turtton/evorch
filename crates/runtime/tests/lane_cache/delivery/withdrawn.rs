@@ -50,7 +50,23 @@ struct StoppedLane {
 }
 impl StoppedLane {
     async fn new() -> Self {
-        let mut f = Fixture::new().await;
+        let stopped = Self::stop_first_lane(Fixture::new().await).await;
+        stopped
+            .f
+            .h
+            .runtime
+            .bind_lane_delivery_host(stopped.host.clone());
+        stopped
+    }
+
+    /// [`Self::new`] over [`Fixture::new_manual_unbound`]: no host is bound yet, neither
+    /// `f.host` nor the one of both threads in `host`.
+    #[expect(dead_code)]
+    async fn new_manual_unbound() -> Self {
+        Self::stop_first_lane(Fixture::new_manual_unbound().await).await
+    }
+
+    async fn stop_first_lane(mut f: Fixture) -> Self {
         let lane_id = f.lanes[0].clone();
         let record = f.store.handle().lane(&lane_id).unwrap().unwrap();
         let lane: RunId = record.root_run_id.as_deref().unwrap().parse().unwrap();
@@ -86,7 +102,6 @@ impl StoppedLane {
             ],
             lead_denied: AtomicBool::new(false),
         });
-        f.h.runtime.bind_lane_delivery_host(host.clone());
         Self {
             f,
             lane_id,
