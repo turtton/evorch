@@ -203,6 +203,9 @@ impl Actor {
         .await;
         match recorded {
             Ok(Ok(record)) => {
+                // As a restore would read it: a row names the environment from now on.
+                let tag = provider_tag(self.kind).as_str().to_owned();
+                self.names.named.insert((tag, env.name.as_str().to_owned()));
                 self.disposed.insert(env);
                 Ok(record.op_id)
             }

@@ -81,7 +81,8 @@ pub enum EnvClass {
     Disposed,
     /// No row names it and it has the name of this install.
     Orphan {
-        /// An incarnation row cannot be read, so a lane may still have it.
+        /// An incarnation row cannot be read, so a lane may still have it. Every unreadable
+        /// incarnation row counts, whatever it is about.
         ambiguous: bool,
     },
     /// A row names it and no readable incarnation or destroy of an orphan does.
