@@ -1166,17 +1166,12 @@ fn only_a_change_of_phase_or_membership_invalidates_run_cursors() {
     assert_eq!(approving.waiting_kind, None);
 }
 
-// Given: a chat run that answers at once and then waits for the next message
-// When: the projection is read the three ways a client can (the live event, a query of the
-//       run list, a snapshot) and by the execution area's detail, and then the run is stopped
-// Then: all four carry the same reason (a finished turn) while it waits, and none once it
-//       has stopped
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_finished_turn_reaches_every_view_of_the_run_as_its_wait_reason() {
-    use crate::areas::execution::ExecutionArea;
-    use workbench_protocol::namespaces::execution::{RunDetailsQuery, RunScope};
-    use workbench_protocol::queries::ThreadQuery;
-
+async fn waiting_chat() -> (
+    tempfile::TempDir,
+    storage::Storage,
+    Arc<Projection>,
+    RunSummary,
+) {
     struct Answers;
     #[async_trait::async_trait]
     impl AgentModel for Answers {
@@ -1257,6 +1252,106 @@ async fn a_finished_turn_reaches_every_view_of_the_run_as_its_wait_reason() {
         }
     };
     assert_eq!(event.waiting_kind, Some(RunWaitingKind::TurnCompleted));
+
+    (dir, store, p, event)
+}
+
+#[test]
+fn snapshot_during_restore_refresh_uses_live_wait_instead_of_saved_checkpoint() {
+    // Only drive background actors until the run is waiting. The snapshot and
+    // refresh below run on separate threads, without any other refreshes.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (dir, _store, p, live) = rt.block_on(waiting_chat());
+    let conn = rusqlite::Connection::open(dir.path().join("wait.db")).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE run_contexts SET terminal_phase='Checkpoint' WHERE run_id=?1",
+            [live.id.as_str()]
+        )
+        .unwrap(),
+        1
+    );
+    // Recreate the boot cut: same database, before the runtime has live runs.
+    let bus = Arc::new(EventBus::new(16));
+    let empty = AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        Arc::new(NoModel),
+    );
+    let reader = p.runtime.open_storage_reader().unwrap().unwrap();
+    let projects = p.state.lock().unwrap().projects.clone();
+    let (before, _) =
+        queries::collect(&empty, Some(&reader), &projects, &BTreeMap::new(), None).unwrap();
+    assert_eq!(before.runs[live.id.as_str()].phase, RunPhase::Failed);
+    p.state.lock().unwrap().models = before;
+
+    let (entered, release) = p.hold_next_refresh();
+    let refreshing = std::thread::spawn({
+        let p = p.clone();
+        move || p.refresh_models()
+    });
+    entered.blocking_recv().unwrap();
+    // A cut that cannot include this run still does not wait.
+    p.subscribe_with_snapshot(&Subscribe {
+        scope: SubscriptionScope::Management,
+        after: None,
+    })
+    .unwrap();
+    let mut waits = p.snapshot_waits();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let subscribing = std::thread::spawn({
+        let p = p.clone();
+        move || tx.send(p.subscribe_with_snapshot(&all(None))).ok()
+    });
+    // The old implementation returns immediately instead of waiting. Accept
+    // either signal so the regression fails on the snapshot, not a timeout.
+    let sub = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::select! {
+                result = &mut rx => result,
+                _ = waits.changed() => { drop(release); rx.await }
+            }
+        })
+        .unwrap()
+        .unwrap();
+    refreshing.join().unwrap().unwrap();
+    subscribing.join().unwrap();
+    let cut = sub
+        .started
+        .initial_page
+        .unwrap()
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            SnapshotItem::Run(run) if run.id == live.id => Some(run),
+            _ => None,
+        });
+    assert_eq!(cut.as_ref(), Some(&live));
+    let run = live.id.as_str().parse().unwrap();
+    p.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    rt.block_on(p.runtime.wait(run)).unwrap();
+}
+
+// Given: a chat run that answers at once and then waits for the next message
+// When: the projection is read the three ways a client can (the live event, a query of the
+//       run list, a snapshot) and by the execution area's detail, and then the run is stopped
+// Then: all four carry the same reason (a finished turn) while it waits, and none once it
+//       has stopped
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_turn_reaches_every_view_of_the_run_as_its_wait_reason() {
+    use crate::areas::execution::ExecutionArea;
+    use workbench_protocol::namespaces::execution::{RunDetailsQuery, RunScope};
+    use workbench_protocol::queries::ThreadQuery;
+
+    let (_dir, _store, p, event) = waiting_chat().await;
+    let runtime = p.runtime.clone();
+    let id = event.id.clone();
+    let run = id.as_str().parse().unwrap();
 
     let thread = ThreadId::new("thread").unwrap();
     let listed = match p
