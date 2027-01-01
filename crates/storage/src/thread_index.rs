@@ -101,6 +101,11 @@ pub enum BlockOrigin {
     GithubCandidate {
         candidate_id: String,
     },
+    /// What a lead answered about GitHub candidates, or a host fact about their route, shown to
+    /// the intake: never native human text and never the owner's request.
+    GithubInbox {
+        item_ids: Vec<String>,
+    },
     /// A Discord candidate shown to a lead: outside activity, never native human text and never the
     /// owner's request.
     DiscordCandidate {

@@ -1056,6 +1056,7 @@ pub(crate) enum NoticeKind {
     Discord,
     Github,
     GithubCandidate,
+    GithubInbox,
 }
 
 impl RunStore {
@@ -1080,6 +1081,7 @@ impl RunStore {
                 | BlockOrigin::DiscordOutcome { .. } => Some(NoticeKind::Discord),
                 BlockOrigin::GithubNotice { .. } => Some(NoticeKind::Github),
                 BlockOrigin::GithubCandidate { .. } => Some(NoticeKind::GithubCandidate),
+                BlockOrigin::GithubInbox { .. } => Some(NoticeKind::GithubInbox),
                 BlockOrigin::ForkCopy {
                     original_origin, ..
                 } => notice_kind(original_origin),

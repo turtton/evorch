@@ -1099,7 +1099,7 @@ pub(crate) async fn compact_candidate(
                 state.caller_run_id(),
                 state.compaction.checkpoint_seq
             ),
-            state.candidate_route(),
+            state.reply_routes(),
         )?,
         None => sdk_after_batch::Reserve::default(),
     };
@@ -1422,7 +1422,7 @@ pub(crate) async fn compact_candidate(
             first,
             column_room,
             &checkpoint_id,
-            state.candidate_route(),
+            state.reply_routes(),
         )?
         .map(|column| crate::context::DrawnColumn {
             last: column.last,
@@ -2542,7 +2542,7 @@ fn sdk_parts(
         previous: context.latest_checkpoint(),
         budget: 0,
         counted,
-        candidate_route: state.candidate_route(),
+        routes: state.reply_routes(),
         finished: finished.map(|cut| sdk_projection::FinishedBuild {
             whole_calls_from: cut.carry_from,
         }),

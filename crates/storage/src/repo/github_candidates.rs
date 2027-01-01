@@ -5,7 +5,9 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 
 use crate::github_binding::{GithubBindingRow, ObservedBinding};
 use crate::github_candidate::*;
-use crate::github_notice::{GithubItemKind, GithubRowDiagnostic, github_author_withheld};
+use crate::github_notice::{
+    GITHUB_INBOX_PREFIX, GithubItemKind, GithubRowDiagnostic, github_author_withheld,
+};
 use crate::repo::{github_binding, github_notices};
 use crate::thread_index::{SnapshotReceipt, SnapshotWrite};
 use crate::{HostInputProvenance, HostInputReceipt, HostInputStatus, StorageError};
@@ -357,12 +359,14 @@ pub(crate) fn apply_routes_in(
             Ok(Some(_)) => {
                 write_route(conn, key, lead, row.config_revision)?;
                 retire_older(conn, key, row.config_revision, now_ns)?;
+                note_route_change(conn, row, row.config_revision, lead.is_some(), now_ns)?;
                 step.changed = true;
             }
             Err(()) => {
                 let revision = counters.revision()?;
                 write_route(conn, key, lead, revision)?;
                 retire_older(conn, key, revision, now_ns)?;
+                note_route_change(conn, row, revision, lead.is_some(), now_ns)?;
                 github_notices::note(
                     &mut step.diagnostics,
                     GithubRowDiagnostic::ROUTE_REPLACED,
@@ -498,11 +502,7 @@ pub(crate) fn propose(
         &[&key],
     )?;
     set_aside(&tx, &damaged, key, now_ns, &mut diagnostics)?;
-    tx.execute(
-        "DELETE FROM github_candidates WHERE binding_key = ?1 AND state = 'retired' \
-         AND state_at_ns < ?2",
-        params![key, now_ns.saturating_sub(RETIRED_KEPT_NS)],
-    )?;
+    prune(&tx, key, now_ns)?;
     let kind = proposal.kind.as_str();
     let (live, damaged) = scan(
         &tx,
@@ -1061,4 +1061,174 @@ pub(crate) fn received_by(
         found.unreadable += usize::from(!named);
     }
     Ok(found)
+}
+
+/// Removes what ended long ago: retired candidates and delivered or obsolete inbox items.
+pub(crate) fn prune(conn: &Connection, key: &str, now_ns: i64) -> Result<(), StorageError> {
+    let kept_from = now_ns.saturating_sub(RETIRED_KEPT_NS);
+    conn.execute(
+        concat!(
+            "DELETE FROM github_candidates WHERE binding_key = ?1 AND state = 'retired' \
+             AND state_at_ns < ?2 AND ",
+            live_thread!()
+        ),
+        params![key, kept_from],
+    )?;
+    conn.execute(
+        concat!(
+            "DELETE FROM github_intake_inbox WHERE binding_key = ?1 \
+             AND state IN ('delivered','obsolete') AND state_at_ns < ?2 AND ",
+            live_thread!()
+        ),
+        params![key, kept_from],
+    )?;
+    Ok(())
+}
+
+/// What an inbox item about a candidate is judged by.
+pub(crate) struct InboxSubject {
+    pub(crate) route_revision: u64,
+    pub(crate) repo: String,
+    pub(crate) author_login: Option<String>,
+}
+
+/// The candidate an inbox item is about, while it can be told to the intake: it is readable,
+/// not retired and of the current route.
+pub(crate) fn inbox_subject(
+    conn: &Connection,
+    candidate_id: &str,
+) -> Result<Option<InboxSubject>, StorageError> {
+    let Some(stored) = readable(conn, candidate_id)? else {
+        return Ok(None);
+    };
+    if stored.row.state == GithubCandidateState::Retired || !route_is_current(conn, &stored.row)? {
+        return Ok(None);
+    }
+    Ok(Some(InboxSubject {
+        route_revision: stored.row.route_revision,
+        repo: stored.row.repo,
+        author_login: stored.author_login,
+    }))
+}
+
+/// Tells a binding's intake that its lead changed, replacing an untold change. Nothing is
+/// written for a binding without an intake conversation or with a deleted one: the insert
+/// fence must not be able to fail the observation of the other bindings.
+fn note_route_change(
+    conn: &Connection,
+    row: &GithubBindingRow,
+    route_revision: u64,
+    lead_set: bool,
+    now_ns: i64,
+) -> Result<(), StorageError> {
+    let Some(thread) = row.intake_thread.as_deref().filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    if crate::repo::threads::thread_tombstoned(conn, thread)? {
+        return Ok(());
+    }
+    conn.execute(
+        concat!(
+            "DELETE FROM github_intake_inbox WHERE binding_key = ?1 AND kind = 'route_changed' \
+             AND state = 'pending' AND ",
+            live_thread!()
+        ),
+        [&row.binding_key],
+    )?;
+    conn.execute(
+        "INSERT INTO github_intake_inbox(item_id, binding_key, intake_thread, generation, kind, \
+         route_revision, lead_set, created_at_ns, state_at_ns) \
+         VALUES (?1, ?2, ?3, ?4, 'route_changed', ?5, ?6, ?7, ?7)",
+        params![
+            github_notices::random_id(GITHUB_INBOX_PREFIX)?,
+            row.binding_key,
+            thread,
+            row.generation,
+            route_revision,
+            lead_set,
+            now_ns
+        ],
+    )?;
+    Ok(())
+}
+
+/// Records what the lead run that took a candidate answers, and queues it for the intake.
+pub(crate) fn record_reply(
+    conn: &Connection,
+    record: &GithubReplyRecord,
+) -> Result<GithubReplyRecorded, StorageError> {
+    if let GithubReply::Instruction(text) = &record.reply {
+        if text.trim().is_empty() {
+            return Err(StorageError::Serialization(
+                "github candidate: an instruction has no text".into(),
+            ));
+        }
+        crate::entity::SecretGuard::from_env().check_text("github_intake_inbox", "text", text)?;
+    }
+    let tx = immediate(conn)?;
+    let Some(stored) = readable(&tx, &record.candidate_id)? else {
+        return Ok(GithubReplyRecorded::Refused);
+    };
+    let row = &stored.row;
+    if row.state != GithubCandidateState::Delivered
+        || row.lead_thread != record.lead_thread
+        || row.intake_run_id != record.intake_run_id
+        || !holds_receipt(&tx, row, &record.lead_run_id)?
+        || !route_is_current(&tx, row)?
+        || record.expect.binding_key != row.binding_key
+        || record.expect.generation != row.generation
+        || !github_binding::expect_current(&tx, &record.expect)?
+        || crate::repo::threads::thread_tombstoned(&tx, &row.intake_thread)?
+    {
+        return Ok(GithubReplyRecorded::Refused);
+    }
+    let (kind, word, text) = match &record.reply {
+        GithubReply::State(state) => {
+            match row.outcome {
+                Some(previous) if previous == *state => return Ok(GithubReplyRecorded::Recorded),
+                None | Some(GithubCandidateOutcome::Accepted) => {}
+                Some(_) => return Ok(GithubReplyRecorded::Conflict),
+            }
+            tx.execute(
+                "UPDATE github_candidates SET outcome = ?2 WHERE rowid = ?1",
+                params![stored.rowid, state.as_str()],
+            )?;
+            ("state", Some(state.as_str()), None)
+        }
+        GithubReply::Instruction(text) => {
+            let waiting: usize = tx.query_row(
+                concat!(
+                    "SELECT COUNT(*) FROM github_intake_inbox WHERE binding_key = ?1 \
+                     AND kind = 'instruction' AND state = 'pending' AND ",
+                    live_thread!()
+                ),
+                [&row.binding_key],
+                |found| found.get(0),
+            )?;
+            if waiting >= GITHUB_PENDING_INSTRUCTIONS_MAX {
+                return Ok(GithubReplyRecorded::InstructionLimit);
+            }
+            ("instruction", None, Some(text.as_str()))
+        }
+    };
+    tx.execute(
+        "INSERT INTO github_intake_inbox(item_id, binding_key, intake_thread, generation, kind, \
+         candidate_id, route_revision, word, text, lead_run_id, created_at_ns, state_at_ns) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+        params![
+            github_notices::random_id(GITHUB_INBOX_PREFIX)?,
+            row.binding_key,
+            row.intake_thread,
+            row.generation,
+            kind,
+            row.candidate_id,
+            row.route_revision,
+            word,
+            text,
+            record.lead_run_id,
+            record.now_ns
+        ],
+    )?;
+    tx.commit()?;
+    Ok(GithubReplyRecorded::Recorded)
 }

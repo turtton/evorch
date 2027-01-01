@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 
 use crate::github_binding::GithubExpect;
+use crate::github_candidate::GithubCandidateOutcome;
 
 /// The most pending notices one binding holds. A full store stops fetching.
 pub const GITHUB_PENDING_MAX: usize = 100;
@@ -20,6 +21,10 @@ pub const GITHUB_CLAIM_MAX: usize = 20;
 pub const GITHUB_WAKES_PER_HOUR_MAX: u32 = 6;
 /// The prefix of the host input receipt of an adopted notice.
 pub const GITHUB_NOTICE_RECEIPT_PREFIX: &str = "github-notice:";
+/// The prefix of an inbox item's ID.
+pub const GITHUB_INBOX_PREFIX: &str = "ginb-";
+/// The prefix of the host input receipt of a delivered inbox item.
+pub const GITHUB_INBOX_RECEIPT_PREFIX: &str = "github-inbox:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GithubItemKind {
@@ -126,6 +131,26 @@ pub struct GithubNotice {
     pub created_at: Option<String>,
 }
 
+/// One item of the intake's inbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubInboxItem {
+    pub item_id: String,
+    pub body: GithubInboxBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GithubInboxBody {
+    /// The lead's work state of a candidate.
+    State {
+        candidate_id: String,
+        state: GithubCandidateOutcome,
+    },
+    /// The lead agent's request about a candidate, redacted.
+    Instruction { candidate_id: String, text: String },
+    /// A host fact: the binding's lead changed, and `lead_set` says whether it has one now.
+    RouteChanged { lead_set: bool },
+}
+
 /// What a round is planned from.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GithubRoundPlan {
@@ -183,6 +208,8 @@ impl GithubRowDiagnostic {
     pub const CANDIDATE_SET_ASIDE: &'static str = "github_candidate_set_aside";
     /// A route row that cannot be read was replaced under a new revision.
     pub const ROUTE_REPLACED: &'static str = "github_route_row_replaced";
+    /// An inbox row that cannot be read was removed.
+    pub const INBOX_QUARANTINED: &'static str = "github_inbox_row_quarantined";
     /// A candidate budget that cannot be read: nothing is reserved until an intervention.
     pub const CANDIDATE_BUDGET_UNREADABLE: &'static str = "github_candidate_budget_unreadable";
 
@@ -237,11 +264,13 @@ pub struct ClaimRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GithubClaimOutcome {
-    /// A wake slot was used for these notices. They stay pending until adoption.
+    /// A wake slot was used for these. They stay pending until adoption.
     Claimed {
         claim_id: String,
-        round_seq: u64,
+        /// The polling round the notices use; `None` for a claim without notices.
+        round_seq: Option<u64>,
         notices: Vec<GithubNotice>,
+        inbox: Vec<GithubInboxItem>,
     },
     Empty,
     /// `@me` is listed and this process has not resolved it yet.
@@ -260,15 +289,17 @@ pub struct GithubClaimTx {
     pub diagnostics: Vec<GithubRowDiagnostic>,
 }
 
-/// The claimed notices one live intake root is about to adopt.
+/// What one live intake root is about to adopt.
 #[derive(Debug, Clone)]
 pub struct GithubNoticeClaim {
     pub expect: GithubExpect,
     pub intake_thread: String,
     pub run_id: String,
-    pub round_seq: u64,
+    /// `Some` exactly when there are notices.
+    pub round_seq: Option<u64>,
     pub viewer_fence: Option<ViewerFence>,
     pub notices: Vec<GithubNotice>,
+    pub inbox: Vec<GithubInboxItem>,
 }
 
 #[cfg(test)]

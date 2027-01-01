@@ -6,7 +6,10 @@
 use providers::{ContentBlock, Message, Role, ToolResultContent};
 use serde_json::{Value, json};
 
-use super::{CorrespondenceError, call_values, call_values_routed, correspondence_values};
+use super::{
+    BOTH_ROUTES, CorrespondenceError, ReplyRoutes, call_values, call_values_routed,
+    correspondence_values,
+};
 use crate::compaction::sdk_result_section::{
     FieldValue, ResultSectionError, render_result_section,
 };
@@ -1065,8 +1068,9 @@ fn a_reply_to_a_candidate_is_recorded_and_never_a_message() {
 fn an_ordinary_send_tagged_with_a_candidate_id_is_checked_as_ordinary_while_the_route_is_off() {
     let id = format!("dcand-{:032x}", 7);
     let tagged = json!({"run_id": "run-3", "kind": "send", "reply_to": id, "message": "hello"});
-    let off =
-        |args: &Value, body: &str| call_values_routed("send", args, false, &[text(body)], false);
+    let off = |args: &Value, body: &str| {
+        call_values_routed("send", args, false, &[text(body)], ReplyRoutes::default())
+    };
     let fields = off(&tagged, "msg-9").unwrap().unwrap().fields;
     assert_eq!(
         fields,
@@ -1502,7 +1506,7 @@ fn mixed_batch() -> Vec<Call> {
 fn typed_values_survive_the_tightest_rendering_of_a_whole_batch() {
     let messages = history(&mixed_batch());
     let before = messages.clone();
-    let values = correspondence_values(&messages, ASSISTANT, true).unwrap();
+    let values = correspondence_values(&messages, ASSISTANT, BOTH_ROUTES).unwrap();
     assert_eq!(messages, before, "the canonical record is never rewritten");
     assert!(!values.contains_key("c-read"));
     assert_eq!(values.len(), 8);
@@ -1610,7 +1614,7 @@ fn one_contradiction_fails_the_batch_and_pairing_errors_pass_through() {
         ),
         call("c-wait", "wait", json!({}), broken),
     ];
-    match correspondence_values(&history(&calls), ASSISTANT, true).unwrap_err() {
+    match correspondence_values(&history(&calls), ASSISTANT, BOTH_ROUTES).unwrap_err() {
         CorrespondenceError::Mismatch { call_id, tool, .. } => {
             assert_eq!((call_id.as_str(), tool.as_str()), ("c-wait", "wait"));
         }
@@ -1629,7 +1633,7 @@ fn one_contradiction_fails_the_batch_and_pairing_errors_pass_through() {
         is_error: false,
     });
     assert_eq!(
-        correspondence_values(&messages, ASSISTANT, true).unwrap_err(),
+        correspondence_values(&messages, ASSISTANT, BOTH_ROUTES).unwrap_err(),
         CorrespondenceError::Batch(ResultSectionError::OrphanResult("stray".into()))
     );
 }
@@ -1646,7 +1650,7 @@ fn hostile_identifiers_stay_on_their_row() {
     wait["events"][4]["call_id"] = json!(hostile);
     wait["shell_jobs"][0]["call_id"] = json!(hostile);
     let messages = history(&[call("c-wait", "wait", json!({}), wait)]);
-    let values = correspondence_values(&messages, ASSISTANT, true).unwrap();
+    let values = correspondence_values(&messages, ASSISTANT, BOTH_ROUTES).unwrap();
     let section = render_result_section(&messages, ASSISTANT, &values, BIG).unwrap();
     let outside_quote: Vec<&str> = section
         .text

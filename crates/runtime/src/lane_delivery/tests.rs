@@ -21,6 +21,7 @@ mod cloud_recovery;
 mod discord_candidates;
 mod finished_wake;
 mod github_candidates;
+mod github_replies;
 mod harness;
 pub(super) mod integration;
 mod lease;
@@ -404,6 +405,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_executor(tools::ToolExecutor::new)
+    }
+    fn with_executor(executor: fn(Arc<EventBus>) -> tools::ToolExecutor) -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let config = storage::StorageConfig {
             db_path: dir.path().join("delivery.db"),
@@ -413,12 +417,8 @@ impl Fixture {
         let model = Arc::new(Model::default());
         let bus = Arc::new(EventBus::new(16384));
         let events = bus.subscribe();
-        let runtime = AgentRuntime::new(
-            bus.clone(),
-            Arc::new(tools::ToolExecutor::new(bus)),
-            model.clone(),
-        )
-        .with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
+        let runtime = AgentRuntime::new(bus.clone(), Arc::new(executor(bus)), model.clone())
+            .with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
         Self {
             runtime,
             storage,

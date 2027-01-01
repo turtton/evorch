@@ -44,8 +44,8 @@ impl StorageHandle {
         self.lane_job(true, move |c| repo::claim(c, &request))
     }
 
-    /// Commits the run snapshot, the receipts, the adopted notices and the round token
-    /// together. `None` when every notice was adopted before.
+    /// Commits the run snapshot, the receipts, the adopted notices and inbox items and, with
+    /// notices, the round token together. `None` when all of it was adopted before.
     ///
     /// # Errors
     /// Returns [`StorageError::LaneDeliveryConflict`] when the claim is no longer current.
@@ -79,11 +79,15 @@ impl StorageHandle {
         self.lane_job(false, move |c| repo::adopted_ids(c, &ids))
     }
 
+    pub fn adopted_github_inbox_ids(&self, ids: Vec<String>) -> Result<Vec<String>, StorageError> {
+        self.lane_job(false, move |c| repo::delivered_inbox_ids(c, &ids))
+    }
+
     pub fn pending_github_destinations(&self, after: String) -> Result<Vec<String>, StorageError> {
         self.lane_job(false, move |c| repo::pending_destinations(c, &after))
     }
 
-    /// Whether any notice waits for the intake thread.
+    /// Whether any notice or inbox item waits for the intake thread.
     pub fn github_delivery_pending(&self, thread: String) -> Result<bool, StorageError> {
         self.lane_job(false, move |c| repo::delivery_pending(c, &thread))
     }

@@ -128,16 +128,21 @@ impl Fixture {
             expect: request.expect.clone(),
             intake_thread: request.intake_thread.clone(),
             run_id: request.run_id.clone(),
-            round_seq: 0,
+            round_seq: None,
             viewer_fence: request.viewer_fence.clone(),
             notices: Vec::new(),
+            inbox: Vec::new(),
         };
         match self.outcome(request) {
             GithubClaimOutcome::Claimed {
-                round_seq, notices, ..
+                round_seq,
+                notices,
+                inbox,
+                ..
             } => GithubNoticeClaim {
                 round_seq,
                 notices,
+                inbox,
                 ..claim
             },
             other => panic!("expected a claim, got {other:?}"),
@@ -1115,6 +1120,7 @@ fn damaged_rows_of_a_do_not_block_b() {
         round_seq,
         viewer_fence: None,
         notices,
+        inbox: Vec::new(),
     })
     .unwrap()
     .unwrap();
@@ -1217,6 +1223,7 @@ fn corrupt_and_valid_pending_rows_mixed_valid_delivered() {
         round_seq,
         viewer_fence: None,
         notices,
+        inbox: Vec::new(),
     })
     .unwrap()
     .unwrap();
@@ -1262,6 +1269,7 @@ fn pending_rows_with_a_wrong_id_are_quarantined_and_the_others_adopted() {
         round_seq,
         viewer_fence: None,
         notices,
+        inbox: Vec::new(),
     })
     .unwrap()
     .unwrap();
