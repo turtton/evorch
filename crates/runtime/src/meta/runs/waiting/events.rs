@@ -82,6 +82,10 @@ pub(super) fn poll_with(
         events
             .push(json!({"kind":"discord_candidate","identity":format!("discord_candidate:{id}")}));
     }
+    let github_candidates = runtime.wait_github_candidate_deliveries(caller);
+    for id in &github_candidates {
+        events.push(json!({"kind":"github_candidate","identity":format!("github_candidate:{id}")}));
+    }
     let executor = request.executor.clone().unwrap_or_else(|| {
         runtime
             .shared
@@ -140,6 +144,7 @@ pub(super) fn poll_with(
         || !attention.is_empty()
         || !lanes.is_empty()
         || !candidates.is_empty()
+        || !github_candidates.is_empty()
         || !shell_jobs.is_empty()
         || events.iter().any(|e| e["kind"] == "parent_terminated");
     let ready = satisfied || (!explicit && !events.is_empty()) || interrupt;

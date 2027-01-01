@@ -304,7 +304,7 @@ async fn the_candidate_keeps_its_identity_and_a_lost_provenance_closes_only_that
         .collect();
     assert_eq!(positions.len(), 1, "{origins:?}");
     let shown = store
-        .notice_messages(&lab.lead.to_string(), &bundle.record.messages_json)
+        .notice_messages(&lab.lead.to_string(), &bundle.record.messages_json, None)
         .unwrap();
     assert_eq!(shown.into_keys().collect::<Vec<_>>(), positions);
 
@@ -313,13 +313,17 @@ async fn the_candidate_keeps_its_identity_and_a_lost_provenance_closes_only_that
         .sql("PRAGMA foreign_keys=OFF; DELETE FROM run_context_provenance;");
     assert!(
         store
-            .notice_messages(&lab.lead.to_string(), &bundle.record.messages_json)
+            .notice_messages(&lab.lead.to_string(), &bundle.record.messages_json, None)
             .is_err(),
         "the lead's history is not shown without the identity of its messages"
     );
     assert!(
         store
-            .notice_messages(&lane.root_run_id.to_string(), &plain.record.messages_json)
+            .notice_messages(
+                &lane.root_run_id.to_string(),
+                &plain.record.messages_json,
+                None
+            )
             .unwrap()
             .is_empty(),
         "a history that never took a candidate stays readable as it was"
@@ -741,11 +745,11 @@ fn a_candidate_source_is_an_element_of_a_read_the_intake_made() {
 }
 
 /// A host that also answers for the reminders of the lead (as the reminder tests' host does).
-struct ReminderLabHost {
-    inner: Arc<Host>,
-    writer: storage::StorageHandle,
-    archived: Arc<AtomicBool>,
-    archive_on_restore: Arc<AtomicBool>,
+pub(super) struct ReminderLabHost {
+    pub(super) inner: Arc<Host>,
+    pub(super) writer: storage::StorageHandle,
+    pub(super) archived: Arc<AtomicBool>,
+    pub(super) archive_on_restore: Arc<AtomicBool>,
 }
 impl LaneDeliveryHost for ReminderLabHost {
     fn resolve(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
