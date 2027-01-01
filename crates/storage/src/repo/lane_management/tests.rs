@@ -242,6 +242,11 @@ fn a_policy_change_or_detach_refuses_a_lane_notice_it_cannot_carry() {
         "thread",
     );
     let instruction = f.instruction();
+    // Received: a change of management carries it, so it has to be readable.
+    f.receipt(
+        &instruction,
+        &Fixture::good_provenance(&instruction, "thread"),
+    );
     let rowid = |id: &str| -> i64 {
         f.c()
             .query_row(

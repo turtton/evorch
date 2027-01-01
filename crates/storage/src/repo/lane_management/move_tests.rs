@@ -775,6 +775,10 @@ fn notices_to_the_lane_are_restamped_and_damaged_ones_refuse_the_move() {
     );
     f.receipt(&answer, &Fixture::good_provenance(&answer, "thread"));
     let instruction = f.instruction();
+    f.receipt(
+        &instruction,
+        &Fixture::good_provenance(&instruction, "thread"),
+    );
     f.mv("move", 1, "target");
     for id in [&answer, &instruction] {
         assert_eq!(f.state(id), "pending");
@@ -810,7 +814,8 @@ fn notices_to_the_lane_are_restamped_and_damaged_ones_refuse_the_move() {
     ];
     for (name, sql) in damages {
         let f = Fixture::new(LanePolicy::Attached);
-        f.instruction();
+        let id = f.instruction();
+        f.receipt(&id, &Fixture::good_provenance(&id, "thread"));
         f.c().execute_batch(sql).unwrap();
         f.refused(unreadable_error(), |f| {
             f.try_move("move", 1, "target", None, false).unwrap_err()

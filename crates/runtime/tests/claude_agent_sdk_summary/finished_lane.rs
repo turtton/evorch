@@ -1439,15 +1439,19 @@ async fn a_close_before_the_receipt_is_judged_again_and_receives_nothing() {
 }
 
 // Given: a woken lane root paused before the receipt
-// When: a person changes the lane's policy
+// When: its input is left behind the lane's management revision
 // Then: the same, with the input judged stale
 #[tokio::test(flavor = "multi_thread")]
 async fn a_policy_change_before_the_receipt_is_judged_again_and_receives_nothing() {
-    judged_again_at_the_receipt(Lane::change_policy, LANE_STALE).await;
+    judged_again_at_the_receipt(
+        |lane| lane.leave_stale_by_sql(&lane.pending_ids(), true),
+        LANE_STALE,
+    )
+    .await;
 }
 
-// Given: a finished lane root, an instruction of its lead, a policy change and a second
-//        instruction of the same lead
+// Given: a finished lane root, an instruction of its lead left behind the lane's management
+//        revision, and a second instruction of the same lead
 // When: the delivery is driven, and the user then presses Continue
 // Then: the wake is refused as stale with both left unreceived; after Continue the two arrive one
 //       per delivery, the earlier first, under the full cache gate
@@ -1455,7 +1459,7 @@ async fn a_policy_change_before_the_receipt_is_judged_again_and_receives_nothing
 async fn a_stale_queued_instruction_refuses_the_wake_until_continue_delivers_in_order() {
     let lane = finished_lane().await;
     let first = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
-    lane.change_policy();
+    lane.leave_stale_by_sql(std::slice::from_ref(&first), true);
     let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
     let start = lane.start();
 
@@ -1562,6 +1566,7 @@ async fn a_detached_lane_root_is_not_woken_by_an_earlier_instruction_until_conti
     let lane = finished_lane().await;
     let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
     lane.detach_by_person();
+    lane.leave_stale_by_sql(std::slice::from_ref(&id), false);
     let start = lane.start();
     let report_seq = lane.latest_report().map(|report| report.report_seq);
 
@@ -1620,7 +1625,7 @@ async fn counted_as_stale(lane: &Lane, start: &Start, id: &str, refused: &sdk::P
 async fn a_stale_instruction_counts_against_a_waiting_lane_root() {
     let (lane, start, _, refused) = refused_then_confirmable().await;
     let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
-    lane.change_policy();
+    lane.leave_stale_by_sql(&lane.pending_ids(), true);
 
     counted_as_stale(&lane, &start, &second, &refused).await;
 }
@@ -1680,7 +1685,7 @@ async fn a_claim_registered_after_a_policy_change_is_judged_by_its_own_notices()
     let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
     lane.advance();
     expire_claim_at_restored(&lane).await;
-    lane.change_policy();
+    lane.leave_stale_by_sql(&lane.pending_ids(), true);
 
     lane.advance();
     // One poll registers B with the live root: it runs up to the wait for the loop's receipt.
@@ -1725,6 +1730,33 @@ impl Lane {
             .unwrap()
             .items
             .remove(0)
+    }
+
+    /// The notices `ids` as a management change left them in a build that restamped queued
+    /// instructions instead of withdrawing them: pending and carried to the lane's revision,
+    /// which `bump` raises first. The revision each was accepted under stays.
+    fn leave_stale_by_sql(&self, ids: &[String], bump: bool) {
+        let lane = format!("lane_id='{}'", self.lane_id);
+        let revision = format!("(SELECT management_revision FROM lanes WHERE {lane})");
+        let raise = if bump {
+            format!("UPDATE lanes SET management_revision=management_revision+1 WHERE {lane};")
+        } else {
+            String::new()
+        };
+        assert!(!ids.is_empty(), "a notice to leave behind");
+        let named = ids
+            .iter()
+            .map(|id| format!("'{id}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        self.store()
+            .execute_batch_for_test(&format!(
+                "{raise}
+                 UPDATE lane_notifications SET state='pending', management_revision={revision},
+                     payload=json_set(payload,'$.management_revision',{revision})
+                 WHERE notification_id IN ({named});"
+            ))
+            .unwrap();
     }
 
     /// A person changes the lane's policy, which raises its management revision.

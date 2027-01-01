@@ -897,9 +897,9 @@ async fn a_fenced_oldest_instruction_still_refuses_the_wake_unless_it_is_current
 
     let stale = f.lane(lead, "fenced-stale").await;
     let first = supplement(&f, lead, &stale, "first");
+    fence(&f, &first, "thread-x");
     change_policy(&f, &stale);
     let second = supplement(&f, lead, &stale, "second");
-    fence(&f, &first, "thread-x");
     assert_eq!(verdict(&f, &stale, &[&second]), STALE);
 
     let current = f.lane(lead, "fenced-current").await;
