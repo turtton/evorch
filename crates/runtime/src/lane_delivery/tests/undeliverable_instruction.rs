@@ -31,11 +31,8 @@ fn lane_host(f: &Fixture, lanes: &[&crate::lanes::LaneOpened]) -> Arc<LaneHost> 
     host
 }
 
-fn read<T: rusqlite::types::FromSql>(f: &Fixture, sql: &str) -> T {
-    rusqlite::Connection::open(&f.config.db_path)
-        .unwrap()
-        .query_row(sql, [], |row| row.get(0))
-        .unwrap()
+fn read<T: rusqlite::types::FromSql + Send + 'static>(f: &Fixture, sql: &str) -> T {
+    f.storage.handle().query_row_for_test(sql).unwrap()
 }
 
 /// The notice ID of the lane's instruction `seq`.

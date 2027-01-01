@@ -189,44 +189,24 @@ impl Fixture {
     /// Every column of every row of `table`. Values are kept as SQLite holds them, so that a
     /// column that does not decode still compares.
     fn rows(&self, table: &str) -> Table {
-        let sql = self.sql();
-        let mut statement = sql
-            .prepare(&format!("SELECT rowid,* FROM {table}"))
-            .unwrap();
-        let names: Vec<String> = statement
-            .column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let mut rows = statement.query([]).unwrap();
-        let mut all = Table::new();
-        while let Some(row) = rows.next().unwrap() {
-            let columns = (1..names.len())
-                .map(|i| (names[i].clone(), format!("{:?}", row.get_ref(i).unwrap())))
-                .collect();
-            all.insert(row.get(0).unwrap(), columns);
-        }
-        all
+        self.h().table_rows_for_test(table).unwrap()
     }
     fn notices(&self) -> Table {
         self.rows("lane_notifications")
     }
     fn rowid(&self, notification_id: &str) -> i64 {
-        self.sql()
-            .query_row(
-                "SELECT rowid FROM lane_notifications WHERE notification_id=?1",
-                [notification_id],
-                |r| r.get(0),
-            )
+        self.h()
+            .query_row_for_test(&format!(
+                "SELECT rowid FROM lane_notifications WHERE notification_id={}",
+                quoted(notification_id)
+            ))
             .unwrap()
     }
     fn state_of(&self, rowid: i64) -> String {
-        self.sql()
-            .query_row(
-                "SELECT state FROM lane_notifications WHERE rowid=?1",
-                [rowid],
-                |r| r.get(0),
-            )
+        self.h()
+            .query_row_for_test(&format!(
+                "SELECT state FROM lane_notifications WHERE rowid={rowid}"
+            ))
             .unwrap()
     }
     /// The notice is `obsolete` now and every other column is as `before` holds it.
@@ -307,54 +287,52 @@ fn enqueue(f: &Fixture, n: u32, source: &str, destination: &str, kind: LaneNotif
         })
         .unwrap();
 }
+/// `text` as an SQL string literal.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
 /// Fault injection: sets columns of one stored notice.
 fn damage(f: &Fixture, id: &str, assignment: &str) {
-    let changed = f
-        .sql()
-        .execute(
-            &format!("UPDATE lane_notifications SET {assignment} WHERE notification_id=?1"),
-            [id],
-        )
+    // Panics when no row, or more than one, has the ID.
+    let rowid = f.rowid(id);
+    f.h()
+        .execute_batch_for_test(&format!(
+            "UPDATE lane_notifications SET {assignment} WHERE rowid={rowid}"
+        ))
         .unwrap();
-    assert_eq!(changed, 1, "{assignment}");
 }
 /// Fault injection: rewrites the payload as the writer would have encoded the changed notice,
 /// so that only the changed field differs.
 fn rewrite(f: &Fixture, id: &str, change: impl FnOnce(&mut LaneNotification)) {
+    let rowid = f.rowid(id);
     let payload: String = f
-        .sql()
-        .query_row(
-            "SELECT payload FROM lane_notifications WHERE notification_id=?1",
-            [id],
-            |r| r.get(0),
-        )
+        .h()
+        .query_row_for_test(&format!(
+            "SELECT payload FROM lane_notifications WHERE rowid={rowid}"
+        ))
         .unwrap();
     let mut notice: LaneNotification = serde_json::from_str(&payload).unwrap();
     change(&mut notice);
-    let changed = f
-        .sql()
-        .execute(
-            "UPDATE lane_notifications SET payload=?2 WHERE notification_id=?1",
-            rusqlite::params![id, serde_json::to_string(&notice).unwrap()],
-        )
+    let payload = quoted(&serde_json::to_string(&notice).unwrap());
+    f.h()
+        .execute_batch_for_test(&format!(
+            "UPDATE lane_notifications SET payload={payload} WHERE rowid={rowid}"
+        ))
         .unwrap();
-    assert_eq!(changed, 1);
 }
 /// Fault injection: no public call writes a tombstone alone (retention confirms and reclaims a
 /// whole thread family), so the row is inserted as the other lane tests do.
 fn tombstone(f: &Fixture, thread: &str) {
-    f.sql()
-        .execute(
-            "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES (?1,?1,50)",
-            [thread],
-        )
+    let thread = quoted(thread);
+    f.h()
+        .execute_batch_for_test(&format!(
+            "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ({thread},{thread},50)"
+        ))
         .unwrap();
 }
 /// The problems the lane list names to `thread`.
 fn issues(f: &Fixture, thread: &str) -> Vec<LaneRecordIssueRow> {
-    let db = f.reader();
-    db.read_snapshot(|db| db.lane_record_issues(thread))
-        .unwrap()
+    f.h().lane_record_issues_for_test(thread).unwrap()
 }
 fn question(n: u32, q: u32) -> UserQuestion {
     UserQuestion::new_single(

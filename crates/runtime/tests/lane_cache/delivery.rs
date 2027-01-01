@@ -330,35 +330,24 @@ impl Fixture {
     /// Makes the stored report `seq` of lane `index` undecodable in place, as another build's row
     /// would be: the immutability trigger is dropped and restored in one transaction.
     fn damage_report(&self, index: usize, seq: u64, artifact_refs_json: &str) {
-        let mut conn = rusqlite::Connection::open(&self.config.db_path).unwrap();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        let db = self.store.handle();
+        let trigger: String = db
+            .query_row_for_test("SELECT sql FROM sqlite_schema WHERE name='lane_reports_immutable'")
             .unwrap();
-        let trigger: String = tx
-            .query_row(
-                "SELECT sql FROM sqlite_schema WHERE name='lane_reports_immutable'",
-                [],
-                |row| row.get(0),
-            )
+        let report = format!("lane_id='{}' AND report_seq={seq}", self.lanes[index]);
+        let found: u64 = db
+            .query_row_for_test(&format!("SELECT COUNT(*) FROM lane_reports WHERE {report}"))
             .unwrap();
-        tx.execute_batch("DROP TRIGGER lane_reports_immutable")
-            .unwrap();
-        assert_eq!(
-            tx.execute(
-                "UPDATE lane_reports SET artifact_refs_json=?3 WHERE lane_id=?1 AND report_seq=?2",
-                rusqlite::params![self.lanes[index], seq, artifact_refs_json],
-            )
-            .unwrap(),
-            1
-        );
-        tx.execute_batch(&trigger).unwrap();
-        tx.commit().unwrap();
+        assert_eq!(found, 1);
+        let refs = artifact_refs_json.replace('\'', "''");
+        self.sql(&format!(
+            "DROP TRIGGER lane_reports_immutable;
+             UPDATE lane_reports SET artifact_refs_json='{refs}' WHERE {report};
+             {trigger};"
+        ));
     }
     fn sql(&self, sql: &str) {
-        rusqlite::Connection::open(&self.config.db_path)
-            .unwrap()
-            .execute_batch(sql)
-            .unwrap();
+        self.store.handle().execute_batch_for_test(sql).unwrap();
     }
 }
 #[tokio::test]

@@ -31,6 +31,86 @@ impl StorageHandle {
         })
     }
 
+    /// Runs `sql` in one immediate transaction on the writer connection, so that a test can
+    /// set up or damage stored state without opening the database a second time.
+    ///
+    /// # Errors
+    /// Returns an error for SQLite failure or a closed writer.
+    #[cfg(feature = "test-support")]
+    pub fn execute_batch_for_test(&self, sql: &str) -> Result<(), StorageError> {
+        let sql = sql.to_owned();
+        self.lane_job(true, move |conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            tx.execute_batch(&sql)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// The first column of the one row `sql` selects.
+    ///
+    /// # Errors
+    /// Returns an error when no row matches, the value does not decode, SQLite fails or the
+    /// writer is closed.
+    #[cfg(feature = "test-support")]
+    pub fn query_row_for_test<T: rusqlite::types::FromSql + Send + 'static>(
+        &self,
+        sql: &str,
+    ) -> Result<T, StorageError> {
+        let sql = sql.to_owned();
+        self.lane_read(move |conn| Ok(conn.query_row(&sql, [], |row| row.get(0))?))
+    }
+
+    /// The problems of stored notices as `thread` is told them.
+    ///
+    /// # Errors
+    /// Returns an error for SQLite failure or a closed writer.
+    #[cfg(feature = "test-support")]
+    pub fn lane_record_issues_for_test(
+        &self,
+        thread: &str,
+    ) -> Result<Vec<crate::lane_delivery::LaneRecordIssueRow>, StorageError> {
+        let thread = thread.to_owned();
+        self.lane_read(move |conn| crate::repo::lane_delivery::record_issues(conn, &thread))
+    }
+
+    /// Every column of every row of `table` by rowid. Values are kept as SQLite holds them, so
+    /// that a column that does not decode still compares.
+    ///
+    /// # Errors
+    /// Returns an error for SQLite failure or a closed writer.
+    #[cfg(feature = "test-support")]
+    pub fn table_rows_for_test(
+        &self,
+        table: &str,
+    ) -> Result<
+        std::collections::BTreeMap<i64, std::collections::BTreeMap<String, String>>,
+        StorageError,
+    > {
+        let sql = format!("SELECT rowid,* FROM {table}");
+        self.lane_read(move |conn| {
+            let mut statement = conn.prepare(&sql)?;
+            let names: Vec<String> = statement
+                .column_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let mut rows = statement.query([])?;
+            let mut all = std::collections::BTreeMap::new();
+            while let Some(row) = rows.next()? {
+                let mut columns = std::collections::BTreeMap::new();
+                for (index, name) in names.iter().enumerate().skip(1) {
+                    columns.insert(name.clone(), format!("{:?}", row.get_ref(index)?));
+                }
+                all.insert(row.get(0)?, columns);
+            }
+            Ok(all)
+        })
+    }
+
     fn lane_write<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Connection) -> Result<T, StorageError> + Send + 'static,

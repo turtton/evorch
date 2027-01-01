@@ -327,7 +327,7 @@ fn close_and_each_user_report_brief_or_management_commit_revoke_cleanup() {
         assert!(!before.is_current(), "close must revoke the previous probe");
         let observed = writer.observe_close_cleanup().unwrap();
         let retained = writer.observe_thread_ledger().unwrap();
-        let lane = f.db().lane("lane-1").unwrap().unwrap();
+        let lane = writer.lane("lane-1").unwrap().unwrap();
         let receipts = storage::HostInputWrite {
             inserts: vec![user_receipt()],
             ..Default::default()

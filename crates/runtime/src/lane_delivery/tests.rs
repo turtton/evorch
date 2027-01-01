@@ -682,13 +682,10 @@ impl Fixture {
         self.runtime.record_lane_report_progress(&report).unwrap()
     }
     fn sql(&self, sql: &str) {
-        rusqlite::Connection::open(&self.config.db_path)
-            .unwrap()
-            .execute_batch(sql)
-            .unwrap()
+        self.storage.handle().execute_batch_for_test(sql).unwrap()
     }
     fn receipts(&self) -> usize {
-        rusqlite::Connection::open(&self.config.db_path).unwrap().query_row("SELECT count(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='lane_notification'",[],|r|r.get(0)).unwrap()
+        self.storage.handle().query_row_for_test("SELECT count(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='lane_notification'").unwrap()
     }
     fn credits(&self, run: RunId) -> crate::budget_tracker::SpawnCredits {
         let record = self

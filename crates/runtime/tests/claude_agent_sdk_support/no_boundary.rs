@@ -15,14 +15,11 @@ pub fn binding_of(dir: &Path) -> Value {
 }
 
 pub fn stored(rig: &Rig, run: RunId) -> storage::RunContextRecord {
-    storage::Database::open(&storage::StorageConfig {
-        db_path: rig.dir.path().join("sdk-e2e.db"),
-        ..Default::default()
-    })
-    .unwrap()
-    .run_context(&run.to_string())
-    .unwrap()
-    .unwrap()
+    rig.runtime
+        .with_storage_reader(|db| db.run_context(&run.to_string()))
+        .unwrap()
+        .expect("the rig has storage")
+        .unwrap()
 }
 
 pub fn stored_messages(rig: &Rig, run: RunId) -> Vec<Value> {
