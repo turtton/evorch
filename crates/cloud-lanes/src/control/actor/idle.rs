@@ -162,9 +162,9 @@ impl PassView {
     }
 
     /// When the environment was unused long enough.
-    fn unused_at(&self, tracked: &Tracked, state: &KeyState) -> Duration {
+    fn unused_at(&self, tracked: &Tracked, state: &KeyState) -> Option<Duration> {
         let used = state.last_real_use.unwrap_or_default().max(self.restored);
-        after(used, IDLE_AFTER).max(tracked.sleep_retry_at)
+        after(used, IDLE_AFTER).map(|at| at.max(tracked.sleep_retry_at))
     }
 
     /// When a read of the gate is due, and why.
@@ -173,7 +173,8 @@ impl PassView {
         if state.gate.hold.is_some() || state.gate.retry_since.is_some() {
             return state.gate.reprobe_at.map(|at| (at, ProbeKind::Reprobe));
         }
-        Some((self.unused_at(tracked, state), ProbeKind::Idle))
+        self.unused_at(tracked, state)
+            .map(|at| (at, ProbeKind::Idle))
     }
 
     /// Whether the environment may be put to sleep now, given a clear gate.
@@ -181,7 +182,9 @@ impl PassView {
         self.quiet(key, tracked).is_some_and(|state| {
             state.gate.hold.is_none()
                 && state.gate.retry_since.is_none()
-                && self.unused_at(tracked, state) <= self.now
+                && self
+                    .unused_at(tracked, state)
+                    .is_some_and(|at| at <= self.now)
         })
     }
 }
@@ -371,8 +374,8 @@ impl Actor {
             };
             Answer::Gate(tokio::select! {
                 biased;
-                read = read => read,
                 () = timeout => GateRead::Failed(GateFailure::TimedOut),
+                read = read => read,
             })
         });
         self.probes.insert(
@@ -453,8 +456,9 @@ impl Actor {
     /// Nothing was sent for the key: it is not looked at again for being unused until the
     /// wait has passed once more.
     pub(super) fn defer(&mut self, key: &Key) {
-        let retry_at = after(self.leases.clock().instant(), IDLE_AFTER);
-        if let Some(tracked) = self.idle.get_mut(key) {
+        if let Some(retry_at) = after(self.leases.clock().instant(), IDLE_AFTER)
+            && let Some(tracked) = self.idle.get_mut(key)
+        {
             tracked.sleep_retry_at = tracked.sleep_retry_at.max(retry_at);
         }
     }

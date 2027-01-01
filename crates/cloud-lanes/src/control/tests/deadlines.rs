@@ -37,6 +37,50 @@ async fn traffic_does_not_put_a_deadline_off() {
     assert_eq!((fixture.gate.reads(1), fixture.gate.reads(2)), (1, 0));
 }
 
+// T15(a)
+// Given: a due deadline, a full mailbox and a pending lease-drop notice
+// When: the actor is released
+// Then: it starts the due probe before taking the queued request
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_probe_precedes_a_full_mailbox_and_pending_lease_drop() {
+    let fixture = Fixture::new();
+    fixture.own(1).await;
+    fixture.own(2).await;
+    let control = fixture.spawn(1);
+    control.reconcile().await.unwrap();
+    let held_lease = lease(&control, 1).await.unwrap();
+    let probe = fixture.gate.hold(1);
+
+    let (first_entered, first_release) = fixture.sync.pause_sleep_binding();
+    let first = tokio::spawn({
+        let control = control.clone();
+        async move { control.sleep(thread(2)).await }
+    });
+    first_entered.await.unwrap();
+
+    let (queued_entered, queued_release) = fixture.sync.pause_sleep_binding();
+    let mut queued = Box::pin(control.sleep(thread(2)));
+    sent(queued.as_mut()).await;
+    assert!(matches!(
+        control.snapshot().await,
+        Err(ControlRefusal::Busy)
+    ));
+
+    drop(held_lease);
+    fixture.clock.advance_to(secs(120));
+    first_release.send(None).unwrap();
+
+    queued_entered.await.unwrap();
+    assert_eq!(control.events().probes, 1);
+    assert_eq!(fixture.gate.reads(1), 1);
+
+    queued_release.send(None).unwrap();
+    assert_eq!(first.await.unwrap(), Ok(ASLEEP));
+    let _ = queued.await;
+    control.stop().await;
+    drop(probe);
+}
+
 // T15(b)
 // Given: environments that are asleep, one of them with a hold
 // When: hours pass
@@ -126,6 +170,32 @@ async fn a_deadline_that_passes_during_an_answer_is_taken_up_next() {
     let events = control.events_when(|events| events.slept == 2).await;
     assert_eq!(events.probes, 2);
     assert_eq!(fixture.gate.reads(2), 1);
+}
+
+// T14
+// Given: a gate read whose answer is held at its 60-second deadline
+// When: the answer and timeout become ready in the same poll
+// Then: the timeout wins and the read is retried later
+#[tokio::test]
+async fn a_probe_timeout_wins_over_an_answer_ready_at_its_deadline() {
+    let (fixture, control) = owning(&[1]).await;
+    let mut read = fixture.gate.hold(1);
+    fixture.clock.advance_to(secs(120));
+    read.entered.await.unwrap();
+
+    // On the current-thread test runtime, these synchronous readiness changes cannot poll the
+    // probe task between them. The gate's entered signal proves its answer future was registered.
+    fixture.clock.advance(secs(60));
+    read.answer.send(GateRead::Free).unwrap();
+
+    let events = control.events_when(|events| events.answers == 1).await;
+    assert_eq!(events.probes, 1);
+    assert!(matches!(
+        about(&control, 1).await[..],
+        [Condition::GateReadRetrying { retrying_for, .. }] if retrying_for.is_zero()
+    ));
+    assert_eq!(fixture.provider.count(Op::Sleep), 0);
+    assert!(read.dropped.try_recv().is_ok());
 }
 
 // T18
