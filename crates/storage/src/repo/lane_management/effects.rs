@@ -1,6 +1,8 @@
 use super::*;
 use crate::lane_delivery::LANE_QUESTIONS_PAGE_BYTES;
-use crate::repo::lane_delivery::OutboxNotice;
+use crate::repo::lane_delivery::{
+    LANE_ROW_COLUMNS, LaneLedgerLink, LaneRowColumns, OutboxNotice, read_lane_row,
+};
 use event_bus::UserQuestion;
 use event_bus::lane::{
     LaneNotification, LaneNotificationKind, LaneNudgeState, LaneStallEpisode, QuestionResponder,
@@ -174,7 +176,7 @@ fn retain(event_kind: &str, destination: &str, new: &LaneRecord, same_lead: bool
     }
 }
 
-type NoticeRow = (String, String, String, String, Option<String>);
+type NoticeRow = (String, String, String, Option<String>);
 
 pub(super) fn notifications(
     c: &Connection,
@@ -183,21 +185,19 @@ pub(super) fn notifications(
     strict: bool,
 ) -> Result<(), StorageError> {
     // Tombstoned destinations are already fenced and must not be updated.
-    let mut s=c.prepare("SELECT notification_id,lane_id,destination_thread_id,event_kind,receipt_prompt_id FROM lane_notifications WHERE source_kind='lane' AND lane_id=?1 AND state='pending' AND ((source_kind='lane' AND event_kind IN ('answer','instruction')) OR source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) AND destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)")?;
+    let mut s=c.prepare("SELECT notification_id,destination_thread_id,event_kind,receipt_prompt_id FROM lane_notifications WHERE source_kind='lane' AND lane_id=?1 AND state='pending' AND ((source_kind='lane' AND event_kind IN ('answer','instruction')) OR source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) AND destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)")?;
     let notices = s
         .query_map([&old.lane_id], |r| {
-            Ok::<NoticeRow, _>((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok::<NoticeRow, _>((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
         .collect::<Result<Vec<_>, _>>();
-    let notices = if strict {
-        strict_read(notices.map_err(Into::into))?
-    } else {
-        notices?
-    };
+    // These columns decide what happens to a row, so one that does not decode refuses every
+    // operation, whether the row would have been restamped or retired.
+    let notices = strict_read(notices.map_err(Into::into))?;
     let same_lead = old.policy.is_managed()
         && new.policy.is_managed()
         && old.lead_thread_id == new.lead_thread_id;
-    for (notification_id, lane_id, destination, event_kind, receipt) in notices {
+    for (notification_id, destination, event_kind, receipt) in notices {
         // Release the entire touched batch so unrelated lanes are immediately
         // retryable. Ownership, destination epoch and Stop are unchanged.
         c.execute("UPDATE lane_delivery_destinations SET claim_epoch=claim_epoch+1,lease_token=NULL,lease_until_ns=NULL WHERE thread_id=?1 AND lease_token IS NOT NULL",[&destination])?;
@@ -210,31 +210,9 @@ pub(super) fn notifications(
         }
         match retain(&event_kind, &destination, new, same_lead) {
             Fate::Restamp => {
-                let payload: Result<String, _> = c.query_row(
-                    "SELECT payload FROM lane_notifications WHERE notification_id=?1",
-                    [&notification_id],
-                    |r| r.get(0),
-                );
-                let payload = if strict {
-                    strict_read(payload.map_err(Into::into))?
-                } else {
-                    payload?
-                };
-                let mut n: LaneNotification = if strict {
-                    strict_read(parse(&payload))?
-                } else {
-                    parse(&payload)?
-                };
-                if strict
-                    && (n.notification_id != notification_id
-                        || n.lane_id != lane_id
-                        || n.destination_thread_id != destination)
-                {
-                    return Err(unreadable());
-                }
-                n.management_revision = new.management_revision;
+                let payload = carried_payload(c, &notification_id, new.management_revision)?;
                 // Same notification ID, semantic key and receipt; never duplicate input.
-                c.execute("UPDATE lane_notifications SET management_revision=?2,payload=?3 WHERE notification_id=?1",params![notification_id,new.management_revision,json(&n)?])?;
+                c.execute("UPDATE lane_notifications SET management_revision=?2,payload=?3 WHERE notification_id=?1",params![notification_id,new.management_revision,payload])?;
             }
             Fate::Retire => {
                 // A received notice is settled, not dropped; Detach and SetPolicy keep
@@ -252,6 +230,35 @@ pub(super) fn notifications(
         }
     }
     Ok(())
+}
+/// The payload of a pending notice carried to `revision`. One this build cannot read or match
+/// to its row, or that no longer fits once carried, refuses the whole operation.
+fn carried_payload(
+    c: &Connection,
+    notification_id: &str,
+    revision: u64,
+) -> Result<String, StorageError> {
+    let mut statement = c.prepare(&format!(
+        "SELECT {LANE_ROW_COLUMNS},i.notification_id IS NOT NULL,i.lane_id,i.instruction_seq,t.thread_id
+         FROM lane_notifications n
+         LEFT JOIN lane_instructions i ON i.notification_id=n.notification_id
+         LEFT JOIN lanes t ON t.lane_id=i.lane_id
+         WHERE n.notification_id=?1"
+    ))?;
+    let mut rows = statement.query([notification_id])?;
+    let row = rows.next()?.ok_or_else(unreadable)?;
+    let columns = LaneRowColumns::read(row, 0)?;
+    let ledger = LaneLedgerLink::read(row, 7)?;
+    let Ok(mut notice) = read_lane_row(&columns, ledger.as_ref()) else {
+        return Err(unreadable());
+    };
+    notice.management_revision = revision;
+    let payload = json(&notice)?;
+    // The size the outbox accepts.
+    if payload.len() > 4096 {
+        return Err(unreadable());
+    }
+    Ok(payload)
 }
 fn receipt_proved(c: &Connection, notification_id: &str) -> Result<bool, StorageError> {
     Ok(c.query_row(

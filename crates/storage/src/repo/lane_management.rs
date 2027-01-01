@@ -200,8 +200,10 @@ pub(crate) fn apply_move(
 ) -> Result<LaneManagementResult, StorageError> {
     apply_inner(c, r, a, g, Some(fence), at, |_| Ok(()))
 }
-/// A refusal of Move and Reattach, the operations that give the lane a new lead: records the
-/// operation touches that cannot be read are never skipped or left half-updated.
+/// A refusal of a management change: records the operation touches that cannot be read are never
+/// skipped or left half-updated. Move and Reattach, which give the lane a new lead, refuse on any
+/// such record; SetPolicy and Detach only on a pending notice whose columns do not decode, or one
+/// they must carry to the new revision and cannot read or match.
 pub(super) fn unreadable() -> StorageError {
     err(LaneManagementError::LaneRecordsUnreadable)
 }
