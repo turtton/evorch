@@ -11,29 +11,17 @@ use workbench_protocol::{
     ErrorCode, RetryAdvice, WorkbenchError,
     commands::{CommandDisposition, CommandReply, CommandResult},
     envelope::{ReplyPayload, ReplyResult, RequestBody},
+    handshake::Capability,
     namespaces::lifecycle::{
         AdminId, AdminOperationState, AdminOutcome, AdminReceipt, LifecycleReply, LifecycleResult,
         quarantine::{
             QuarantineClaim, QuarantineCompletion, QuarantineDetail, QuarantineEligibility,
             QuarantineItem, QuarantineReason,
         },
-        restart::{RestartReply, RestartTarget, RestartTargets},
     },
     queries::QueryReply,
     wire::{InstanceEpoch, Revision},
 };
-
-fn targets() -> RestartTargets {
-    RestartTargets {
-        core_epoch: InstanceEpoch(7),
-        revision: Revision(1),
-        targets: vec![RestartTarget {
-            id: AdminId::new("current").unwrap(),
-            revision: Revision(5),
-        }],
-        truncated: false,
-    }
-}
 
 fn quarantined() -> QuarantineDetail {
     QuarantineDetail {
@@ -161,25 +149,13 @@ async fn an_operation_the_core_does_not_know_is_none_and_a_known_one_is_read() {
 }
 
 #[tokio::test]
-async fn targets_are_read_with_their_epoch() {
-    let (client, mut server) = connected().await;
-    let asked = tokio::spawn({
-        let client = client.clone();
-        async move { RestartAdmin::new(&client).targets().await }
-    });
-    let request = server.recv_request().await.unwrap();
-    server.reply(
-        &request.request_id,
-        ok(ReplyPayload::Query(QueryReply::Lifecycle(
-            LifecycleReply::Restart(RestartReply::Targets(targets())),
-        ))),
-    );
-    assert_eq!(asked.await.unwrap(), Ok(targets()));
-}
-
-#[tokio::test]
 async fn safe_restart_is_offered_only_when_the_core_advertised_it() {
     let (client, _server) = connected().await;
     // The test core advertises what is implemented, which excludes SafeRestart.
     assert!(!RestartAdmin::new(&client).offers_restart());
+}
+
+#[test]
+fn safe_restart_is_a_capability_the_core_must_offer() {
+    assert!(Capability::ALL.contains(&Capability::SafeRestart));
 }

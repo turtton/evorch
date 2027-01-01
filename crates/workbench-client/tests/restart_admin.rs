@@ -1,15 +1,10 @@
-//! Restart client seams: confirmation, intent binding, reconnect rules, the
-//! epoch resume plan and the one-shot command. Nothing here waits on time: the
-//! reconnect machine takes the instants it is given.
+//! Restart client seams: confirmation, the epoch resume plan, the one-shot
+//! command and the wording. Nothing here waits on time.
 
 mod support;
 
 use workbench_client::restart::confirmation::*;
 
-#[path = "restart_admin/intent.rs"]
-mod intent;
-#[path = "restart_admin/reconnect.rs"]
-mod reconnect;
 #[path = "restart_admin/resume.rs"]
 mod resume;
 #[path = "restart_admin/session.rs"]

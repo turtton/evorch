@@ -478,8 +478,8 @@ enum SnapshotFault {
     /// It did not settle, and nothing says another read would.
     Failed(String),
     /// The core ended the subscription while it was paged: what had arrived so
-    /// far, the ending last. It is the core's own word (its goodbye, the evidence
-    /// of a restart) and must reach the caller, not be dropped as a snapshot error.
+    /// far, the ending last. It is the core's own word (its goodbye) and must
+    /// reach the caller, not be dropped as a snapshot error.
     Ended(Vec<EventEnvelope>, Read),
     /// The cut cannot be completed, and a new one on this connection can: the
     /// buffer for the events that arrive meanwhile overflowed, or a page query
@@ -673,15 +673,10 @@ pub async fn serve(
     // Resolved outcomes for features, held until the next snapshot has replaced
     // the projection and reset the features (see `features`).
     let mut held = Vec::<HeldReply>::new();
-    // The successor of a planned restart, already connected and with its session
-    // read, found by a connect-only wait (see `wait_for_successor`).
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut successor: Option<(core_launcher::ConnectedCore, Opened)> = None;
     // The update this window started, kept across the session loop: it outlives a connection.
     let mut update_flow: Option<super::update::actor::FlowHandle> = None;
     let mut update_session = super::update::actor::Session::default();
     loop {
-        let mut prebuilt = None;
         // A window started by an update only connects, until it has reported.
         let handoff_pending = shared
             .lock()
@@ -690,58 +685,52 @@ pub async fn serve(
             .handoff
             .is_some();
         let may_start = std::mem::take(&mut start) && !handoff_pending;
-        let connected = match successor.take() {
-            Some((core, opened)) => {
-                prebuilt = Some(opened);
-                Ok(Some(core))
-            }
-            None => {
-                update(&shared, &ctx, |s| {
-                    s.disconnect();
-                    if may_start {
-                        s.status = CONNECTING.into();
-                        s.launch.connecting();
-                    }
-                });
-                match live.take() {
-                    Some(core) => Ok(Some(core)),
-                    None => {
-                        let before = WaitingNote::take(&shared);
-                        match await_probe(
-                            async {
-                                let observe = logged_observer(shared.clone(), ctx.clone());
-                                if may_start {
-                                    launcher
-                                        .connect_or_start_with_endpoint_observed(observe)
-                                        .await
-                                        .map(Some)
-                                } else {
-                                    launcher
-                                        .connect_existing_observed(LIVE_CORE_PROBE, observe)
-                                        .await
-                                }
-                            },
-                            &mut actions,
-                            &shared,
-                            &ctx,
-                        )
-                        .await
-                        {
-                            Probed::Done(result) => {
-                                // A starting core that went away leaves no progress.
-                                if matches!(result, Ok(None)) {
-                                    before.restore(&shared, &ctx);
-                                }
-                                result
+        let connected = {
+            update(&shared, &ctx, |s| {
+                s.disconnect();
+                if may_start {
+                    s.status = CONNECTING.into();
+                    s.launch.connecting();
+                }
+            });
+            match live.take() {
+                Some(core) => Ok(Some(core)),
+                None => {
+                    let before = WaitingNote::take(&shared);
+                    match await_probe(
+                        async {
+                            let observe = logged_observer(shared.clone(), ctx.clone());
+                            if may_start {
+                                launcher
+                                    .connect_or_start_with_endpoint_observed(observe)
+                                    .await
+                                    .map(Some)
+                            } else {
+                                launcher
+                                    .connect_existing_observed(LIVE_CORE_PROBE, observe)
+                                    .await
                             }
-                            Probed::Reconnect => {
+                        },
+                        &mut actions,
+                        &shared,
+                        &ctx,
+                    )
+                    .await
+                    {
+                        Probed::Done(result) => {
+                            // A starting core that went away leaves no progress.
+                            if matches!(result, Ok(None)) {
                                 before.restore(&shared, &ctx);
-                                start = true;
-                                auto.allow_start();
-                                continue;
                             }
-                            Probed::Stop => return,
+                            result
                         }
+                        Probed::Reconnect => {
+                            before.restore(&shared, &ctx);
+                            start = true;
+                            auto.allow_start();
+                            continue;
+                        }
+                        Probed::Stop => return,
                     }
                 }
             }
@@ -834,36 +823,33 @@ pub async fn serve(
                 }
             }
             let progress = reread::Progress::default();
-            let opened = match prebuilt.take() {
-                Some(opened) => Ok(opened),
-                None => {
-                    launch_progress::note(&shared, &ctx, LaunchProgress::reading_state);
-                    // While a cut that is being replaced is still on screen, what is done
-                    // on it is refused (and the input kept) for the whole read, pages
-                    // included; Reconnect and Shutdown are still heard.
-                    match open_refusing(
-                        &client,
-                        &progress,
-                        resyncs.active(),
-                        &mut actions,
-                        &shared,
-                        &ctx,
-                    )
-                    .await
-                    {
-                        Opening::Done(opened) => *opened,
-                        Opening::Reconnect => {
-                            resyncs.left(&progress);
-                            reconnect_requested = true;
-                            break 'session;
-                        }
-                        Opening::Stop => {
-                            resyncs.left(&progress);
-                            data.stop(&shared, &ctx).await;
-                            discard_unused(&client, &shared).await;
-                            release_own(&client, &shared).await;
-                            return;
-                        }
+            let opened = {
+                launch_progress::note(&shared, &ctx, LaunchProgress::reading_state);
+                // While a cut that is being replaced is still on screen, what is done
+                // on it is refused (and the input kept) for the whole read, pages
+                // included; Reconnect and Shutdown are still heard.
+                match open_refusing(
+                    &client,
+                    &progress,
+                    resyncs.active(),
+                    &mut actions,
+                    &shared,
+                    &ctx,
+                )
+                .await
+                {
+                    Opening::Done(opened) => *opened,
+                    Opening::Reconnect => {
+                        resyncs.left(&progress);
+                        reconnect_requested = true;
+                        break 'session;
+                    }
+                    Opening::Stop => {
+                        resyncs.left(&progress);
+                        data.stop(&shared, &ctx).await;
+                        discard_unused(&client, &shared).await;
+                        release_own(&client, &shared).await;
+                        return;
                     }
                 }
             };
@@ -961,16 +947,6 @@ pub async fn serve(
                     | OpenFailed::Snapshot(_)
                     | OpenFailed::Resync(..)),
                 ) => {
-                    if matches!(failure, OpenFailed::Resync(..))
-                        && planned_restart_seen(&client, &shared)
-                    {
-                        // A cut that could not be completed while the core has announced
-                        // its restart: the restart wait below takes the session over
-                        // before `disconnect` forgets the evidence, and this connection
-                        // is not asked for another subscription.
-                        resyncs.failed(&progress);
-                        break;
-                    }
                     let (stage, error) = match failure {
                         OpenFailed::Subscribe(error) => ("subscribe", error),
                         OpenFailed::Snapshot(error) => ("snapshot", error),
@@ -1012,12 +988,11 @@ pub async fn serve(
                 Err(OpenFailed::Ended(events)) => {
                     resyncs.failed(&progress);
                     // The core spoke while the snapshot was paged: its goodbye
-                    // and the evidence of a restart count as if they had come
-                    // through the session loop, and the session is over. Any
-                    // other ending that is not read again in place (see
-                    // `resyncable`: a resync notice while a restart is planned or
-                    // the connection is gone, any other close) is not the
-                    // person's doing: it is a loss, reconnected below.
+                    // counts as if it had come through the session loop, and the
+                    // session is over. Any other ending that is not read again in
+                    // place (see `resyncable`: a resync notice while the
+                    // connection is gone, any other close) is not the person's
+                    // doing: it is a loss, reconnected below.
                     for event in &events {
                         if event.event.ends_subscription() {
                             ended_by = Some(format!("{:?}", event.event));
@@ -1090,8 +1065,8 @@ pub async fn serve(
                                     ended_by = Some(ending);
                                     ended_epoch = Some(epoch);
                                 }
-                                // A restart that was announced, or a connection that is gone,
-                                // is not read again here: the loss below tells which it was.
+                                // A connection that is gone is not read again here: the loss
+                                // below tells what it was.
                                 if again {
                                     resync_pace = resyncs
                                         .session_ended(web_time::Instant::now(), Cause::Ended);
@@ -1197,10 +1172,9 @@ pub async fn serve(
                     }
                 }
             }
-            // `closed()` and what the core queued before it closed (its goodbye,
-            // the evidence of a restart) can both be ready, and the select may pick
-            // the close. Read what already arrived before deciding how the core
-            // was lost.
+            // `closed()` and what the core queued before it closed (its goodbye)
+            // can both be ready, and the select may pick the close. Read what
+            // already arrived before deciding how the core was lost.
             if !resync {
                 while let Ok(Some(events)) =
                     tokio::time::timeout(std::time::Duration::ZERO, stream.next_ready()).await
@@ -1231,8 +1205,6 @@ pub async fn serve(
                 return;
             }
         }
-        // Read before the features are disconnected: only the core's own evidence
-        // of a restart counts, never the loss of the connection alone.
         if !intentional_stop {
             update(&shared, &ctx, |s| {
                 stop.drain_facts(
@@ -1246,28 +1218,11 @@ pub async fn serve(
             });
         }
         orderly |= intentional_stop;
-        #[cfg(target_os = "linux")]
-        let evidence = (!reconnect_requested && !intentional_stop)
-            .then(|| {
-                let epoch = client.server_hello().instance_epoch;
-                let now = core_launcher::handoff::diagnostics::reconnect::clock_now();
-                shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .features
-                    .planned_restart(epoch, now)
-            })
-            .flatten();
-        #[cfg(target_os = "linux")]
-        let planned = evidence.is_some();
-        #[cfg(not(target_os = "linux"))]
-        let planned = false;
-        // Lost for real, with neither the core's goodbye nor restart evidence:
-        // EOF alone is not a restart, but it is not an orderly stop either. A
-        // subscription the core ended without a goodbye is the same loss even
-        // while the connection still stands: nothing else will read the session.
+        // Lost for real, without the core's goodbye: EOF alone is not an orderly
+        // stop. A subscription the core ended without a goodbye is the same loss
+        // even while the connection still stands: nothing else will read the
+        // session.
         let abnormal = !reconnect_requested
-            && !planned
             && !orderly
             && (ended_by.is_some()
                 || matches!(
@@ -1285,7 +1240,6 @@ pub async fn serve(
                 transport: closed.as_ref(),
                 session,
                 orderly,
-                planned_restart: planned,
                 reconnect_requested,
                 resync,
                 abnormal,
@@ -1306,10 +1260,7 @@ pub async fn serve(
                     "Automatic core connection is paused. Use Reconnect to connect or start again."
                         .into();
                 s.status_detail = None;
-            } else if !orderly
-                && !planned
-                && let Some(error) = &closed
-            {
+            } else if !orderly && let Some(error) = &closed {
                 s.status_detail.get_or_insert_with(|| error.to_string());
             }
         });
@@ -1341,22 +1292,6 @@ pub async fn serve(
             start = true;
             auto.allow_start();
             continue;
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(evidence) = evidence {
-            match wait_for_successor(&launcher, &evidence, &mut actions, &shared, &ctx).await {
-                Waited::Next(next) => {
-                    successor = Some(*next);
-                    continue;
-                }
-                Waited::Reconnect => {
-                    start = true;
-                    auto.allow_start();
-                    continue;
-                }
-                Waited::Stop => return,
-                Waited::Failed => {}
-            }
         }
         if abnormal {
             // A core that still answers lost only the connection: reconnecting
@@ -1444,7 +1379,7 @@ pub async fn serve(
                     update(&shared, &ctx, |s| s.status = auto_reconnect::gave_up());
                 }
             }
-        } else if orderly && !planned {
+        } else if orderly {
             update(&shared, &ctx, |s| s.status = auto_reconnect::orderly_stop());
         }
         auto.connect_only();
@@ -1562,8 +1497,8 @@ async fn open_session<C: CoreLink>(
 
 /// Whether a read of the session that ended is to be done again on this connection,
 /// and why. Only a stable transport qualifies: the core's own `ResyncRequired` (not its
-/// goodbye, not a restart it announced), the local buffer overflowing and a page query
-/// refused as stale. Everything else keeps the handling it had.
+/// goodbye), the local buffer overflowing and a page query refused as stale.
+/// Everything else keeps the handling it had.
 #[cfg(not(target_arch = "wasm32"))]
 fn resyncable(
     failure: &OpenFailed,
@@ -1586,133 +1521,22 @@ fn resyncable(
 }
 
 /// The same test for a read in a running session and one in the snapshot: the transport
-/// stands and the core has not announced a restart (that is the restart wait's, not a
-/// resync's).
+/// stands.
 #[cfg(not(target_arch = "wasm32"))]
-fn stands(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) -> bool {
+fn stands(client: &WorkbenchClient, _shared: &Arc<Mutex<Shared>>) -> bool {
     matches!(
         client.connection_state(),
         workbench_client::ConnectionState::Connected
-    ) && !planned_restart_seen(client, shared)
+    )
 }
 
 /// [`stands`] on a state that is already locked.
 #[cfg(not(target_arch = "wasm32"))]
-fn stands_in(client: &WorkbenchClient, state: &Shared) -> bool {
+fn stands_in(client: &WorkbenchClient, _state: &Shared) -> bool {
     matches!(
         client.connection_state(),
         workbench_client::ConnectionState::Connected
-    ) && !planned_restart_in(client, state)
-}
-
-/// The core's own evidence that it is restarting on purpose.
-#[cfg(target_os = "linux")]
-#[cfg(not(target_arch = "wasm32"))]
-fn planned_restart_seen(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) -> bool {
-    planned_restart_in(
-        client,
-        &shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
     )
-}
-
-#[cfg(target_os = "linux")]
-#[cfg(not(target_arch = "wasm32"))]
-fn planned_restart_in(client: &WorkbenchClient, state: &Shared) -> bool {
-    let epoch = client.server_hello().instance_epoch;
-    let now = core_launcher::handoff::diagnostics::reconnect::clock_now();
-    state.features.planned_restart(epoch, now).is_some()
-}
-
-#[cfg(not(target_os = "linux"))]
-#[cfg(not(target_arch = "wasm32"))]
-fn planned_restart_seen(_client: &WorkbenchClient, _shared: &Arc<Mutex<Shared>>) -> bool {
-    false
-}
-
-#[cfg(not(target_os = "linux"))]
-#[cfg(not(target_arch = "wasm32"))]
-fn planned_restart_in(_client: &WorkbenchClient, _state: &Shared) -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
-enum Waited {
-    Next(Box<(core_launcher::ConnectedCore, Opened)>),
-    /// The person asked to reconnect by hand.
-    Reconnect,
-    /// The wait ended with the reason shown; nothing was started.
-    Failed,
-    Stop,
-}
-
-/// After a planned restart: wait for its successor, connect-only. Nothing here
-/// starts a core, so the restart can neither be raced nor duplicated. The two
-/// windows (120 s for the successor to be ready, 30 s to rebuild this session)
-/// are the pure machine's; the session is read inside the second one. Whatever
-/// the person does meanwhile is refused as for any lost connection.
-#[cfg(target_os = "linux")]
-async fn wait_for_successor(
-    launcher: &core_launcher::Launcher,
-    evidence: &workbench_client::restart::reconnect::PlannedEvidence,
-    actions: &mut mpsc::Receiver<Action>,
-    shared: &Arc<Mutex<Shared>>,
-    ctx: &egui::Context,
-) -> Waited {
-    use super::restart::text;
-    use core_launcher::handoff::diagnostics::reconnect::{
-        ReconnectError, ReconnectPolicy, Reconnected, Target, reconnect_after_planned_restart,
-    };
-    let target = launcher.connect_target();
-    let connector = Target {
-        target: &target,
-        client: launcher.client_config(),
-    };
-    let waiting = reconnect_after_planned_restart(
-        &connector,
-        evidence,
-        ReconnectPolicy::default(),
-        |view| {
-            update(shared, ctx, |s| {
-                s.status = text::reconnect(view.stage, view.remaining);
-            });
-        },
-        |core| async move {
-            match open_session(&core.client, &reread::Progress::default()).await {
-                Ok(opened) => Ok((core, opened)),
-                Err(OpenFailed::Subscribe(error) | OpenFailed::Snapshot(error)) => Err(error),
-                Err(OpenFailed::Ended(..)) => Err("the core ended the subscription".into()),
-                Err(OpenFailed::Resync(..)) => Err("the snapshot could not be completed".into()),
-            }
-        },
-    );
-    tokio::pin!(waiting);
-    let result = loop {
-        tokio::select! {
-            result = &mut waiting => break result,
-            action = actions.recv() => match action {
-                None | Some(Action::Shutdown) => return Waited::Stop,
-                Some(Action::Reconnect) => return Waited::Reconnect,
-                Some(action) => refuse_while_disconnected(shared, ctx, action),
-            },
-        }
-    };
-    match result {
-        Ok(Reconnected::Successor { value, .. } | Reconnected::Predecessor { value }) => {
-            Waited::Next(Box::new(value))
-        }
-        Err(error) => {
-            update(shared, ctx, |s| {
-                s.status = "Could not confirm the restart. Waiting for a running core…".into();
-                s.status_detail = Some(match &error {
-                    ReconnectError::Expired(stage) => text::expired(*stage).to_owned(),
-                    _ => error.to_string(),
-                });
-            });
-            Waited::Failed
-        }
-    }
 }
 
 /// Ask the core what became of every command whose reply was lost, never
@@ -2639,8 +2463,8 @@ enum Dispatched {
 }
 
 /// The reader can already know the subscription is over while `next` still
-/// returns queued events. They retain their order (including restart evidence),
-/// but the cut they describe must no longer authorize actions.
+/// returns queued events. They retain their order, but the cut they describe
+/// must no longer authorize actions.
 fn admit_live_action(
     stream: &impl CoreSubscription,
     shared: &Arc<Mutex<Shared>>,
