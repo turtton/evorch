@@ -245,6 +245,8 @@ fn decode_notice(row: &Row<'_>) -> Result<StoredNotice, StorageError> {
         || created_at.as_deref().is_some_and(|t| !valid_time(t))
         || author_login.as_deref().is_some_and(|a| !valid_author(a))
         || !matches!(state.as_str(), "pending" | "adopted" | "obsolete")
+        // The ID names the receipt, so an empty or foreign one would fail the whole batch.
+        || notice_id != github_notice_id(&binding_key, generation, &repo, kind, number)
         || receipt != expected_receipt
     {
         return Err(damaged());
@@ -683,6 +685,10 @@ pub(crate) fn accept(
     if missing.is_empty() {
         return Ok(None);
     }
+    // A batch is adopted whole: the snapshot written here holds every notice of the claim.
+    if missing.len() != claim.notices.len() {
+        return Err(conflict("stale_notice"));
+    }
     let poll = read_poll(&tx, key)?.map_err(|_| conflict("round_spent"))?;
     if poll.delivered >= claim.round_seq || claim.round_seq > poll.round_seq {
         return Err(conflict("round_spent"));
@@ -744,11 +750,18 @@ pub(crate) fn pending_destinations(
         "SELECT DISTINCT intake_thread FROM github_notices \
          WHERE state = 'pending' AND typeof(intake_thread) = 'text' AND intake_thread > ?1 \
            AND intake_thread NOT IN (SELECT thread_id FROM thread_tombstones) \
-         ORDER BY intake_thread LIMIT 20",
+         ORDER BY intake_thread",
     )?;
-    Ok(statement
-        .query_map([after], |row| row.get(0))?
-        .collect::<Result<_, _>>()?)
+    let mut rows = statement.query([after])?;
+    let mut found = Vec::new();
+    while found.len() < 20 {
+        let Some(row) = rows.next()? else { break };
+        // Text that is not UTF-8 names no thread, and must not hide the other destinations.
+        if let Ok(thread) = row.get(0) {
+            found.push(thread);
+        }
+    }
+    Ok(found)
 }
 
 pub(crate) fn delivery_pending(conn: &Connection, thread: &str) -> Result<bool, StorageError> {

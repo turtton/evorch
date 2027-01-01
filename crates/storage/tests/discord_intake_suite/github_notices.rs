@@ -724,6 +724,41 @@ fn pending_destinations_list_threads_with_pending_notices() {
     );
 }
 
+// Given: a claim of two notices, one of them already adopted
+// Then: the batch is refused whole: no receipt is written and the other stays pending
+#[test]
+fn adoption_refuses_a_batch_adopted_only_in_part() {
+    let f = Fixture::new();
+    f.round("a", items([1, 2]));
+    let claim = f.claimed(f.request("a"));
+    f.sql()
+        .execute(
+            "UPDATE github_notices SET state = 'adopted', \
+             receipt_prompt_id = 'github-notice:' || notice_id WHERE number = 1",
+            [],
+        )
+        .unwrap();
+
+    assert_eq!(conflict(f.adopt(&claim)), "stale_notice");
+    assert_eq!(f.count("SELECT count(*) FROM host_input_receipts"), 0);
+    assert_eq!(f.numbers("a", "pending"), [2]);
+}
+
+// Given: a destination that is not UTF-8 and sorts before a good one
+// Then: the good destination is still listed
+#[test]
+fn unreadable_destination_does_not_hide_the_others() {
+    let f = Fixture::new();
+    f.round("a", items([1]));
+    f.round("b", items([1]));
+    f.damage(
+        "UPDATE github_notices SET intake_thread = CAST(X'61FF' AS TEXT) WHERE binding_key = 'a'",
+    );
+
+    let destinations = f.handle().pending_github_destinations(String::new());
+    assert_eq!(destinations.unwrap(), ["thread-b"]);
+}
+
 // Given: a claim judged under viewer epoch 1
 // When: the epoch moved to 2 before the claim transaction
 // Then: the claim is stale: no slot is used and no notice becomes obsolete, while damaged
@@ -1153,7 +1188,12 @@ fn corrupt_and_valid_pending_rows_mixed_valid_delivered() {
     let f = Fixture::new();
     f.round("a", items(1..=7));
     f.damage("UPDATE github_notices SET generation = 'x' WHERE number IN (1,3,5)");
-    f.damage("UPDATE github_notices SET generation = generation + 1 WHERE number = 4");
+    // A row of another generation carries that generation's ID.
+    let later = f.expect("a").generation + 1;
+    let id = github_notice_id("a", later, REPO, GithubItemKind::Issue, 4);
+    f.damage(&format!(
+        "UPDATE github_notices SET generation = {later}, notice_id = '{id}' WHERE number = 4"
+    ));
 
     let claim = f.claim(f.request("a"));
 
@@ -1180,6 +1220,52 @@ fn corrupt_and_valid_pending_rows_mixed_valid_delivered() {
     .unwrap()
     .unwrap();
     assert_eq!(f.numbers("a", "adopted"), [2, 6, 7]);
+}
+
+// Given: pending rows whose ID is empty, blank or another binding's, beside good ones
+// When: they are claimed and adopted
+// Then: those rows are removed and reported and the good rows are adopted
+#[test]
+fn pending_rows_with_a_wrong_id_are_quarantined_and_the_others_adopted() {
+    let f = Fixture::new();
+    f.round("a", items(1..=5));
+    let foreign = github_notice_id(
+        "b",
+        f.expect("b").generation,
+        REPO,
+        GithubItemKind::Issue,
+        3,
+    );
+    for (number, id) in [(1, ""), (2, "   "), (3, foreign.as_str())] {
+        f.damage(&format!(
+            "UPDATE github_notices SET notice_id = '{id}' WHERE number = {number}"
+        ));
+    }
+
+    let GithubClaimTx {
+        outcome,
+        diagnostics,
+    } = f.claim(f.request("a"));
+
+    assert_eq!(diagnostics, [quarantined(Some("a"), 3)]);
+    let GithubClaimOutcome::Claimed {
+        round_seq, notices, ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    f.adopt(&GithubNoticeClaim {
+        expect: f.expect("a"),
+        intake_thread: thread("a"),
+        run_id: run("a"),
+        round_seq,
+        viewer_fence: None,
+        notices,
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(f.numbers("a", "adopted"), [4, 5]);
+    assert_eq!(f.count("SELECT count(*) FROM github_notices"), 2);
 }
 
 // Given: a slot insert that fails
