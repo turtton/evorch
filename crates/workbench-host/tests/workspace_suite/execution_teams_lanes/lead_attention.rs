@@ -15,19 +15,13 @@ use workbench_protocol::namespaces::lanes::{LaneAttentionTag, LaneDetail, ListLe
 
 /// A lane created through the ledger alone. No root run is started for it, so no monitor of the
 /// runtime observes a stall on it behind the test.
-struct L {
-    lane_id: String,
-    thread_id: String,
-    run: String,
+pub(super) struct L {
+    pub(super) lane_id: String,
+    pub(super) thread_id: String,
+    pub(super) run: String,
 }
 
 impl Fixture {
-    // Keep queued notices pending: the delivery worker's startup scan can otherwise bind
-    // the lead between stop_destination's epoch read and Stop, or claim the notices.
-    async fn with_manual_delivery() -> Self {
-        Self::build(0, false, true).await
-    }
-
     fn lead_page(
         &self,
         lead: &str,
@@ -51,10 +45,6 @@ impl Fixture {
             QueryReply::Lanes(LanesReply::Lane(detail)) => Ok(*detail),
             other => panic!("{other:?}"),
         }
-    }
-
-    fn sql(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(self.dir.path().join("host.db")).unwrap()
     }
 
     /// A question of lane `lane`'s root, routed to the lead through the ledger.
@@ -101,7 +91,7 @@ impl Fixture {
     }
 
     /// A report that also queues a notice for the lane's lead.
-    fn report_with_notice(&self, lane: &L, status: &str, summary: &str) {
+    pub(super) fn report_with_notice(&self, lane: &L, status: &str, summary: &str) {
         self.storage
             .handle()
             .append_lane_report_with_delivery(
@@ -147,7 +137,7 @@ impl Fixture {
     }
 
     /// A lane created through the ledger alone: no root run is started for it.
-    fn ledger_lane(&self, lane_id: &str, n: usize) -> L {
+    pub(super) fn ledger_lane(&self, lane_id: &str, n: usize) -> L {
         self.storage
             .handle()
             .create_lane(storage::lanes::NewLane {

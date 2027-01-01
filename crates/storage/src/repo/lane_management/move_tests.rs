@@ -774,10 +774,7 @@ fn notices_to_the_lane_are_restamped_and_damaged_ones_refuse_the_move() {
         "thread",
     );
     f.receipt(&answer, &Fixture::good_provenance(&answer, "thread"));
-    let instruction = f.notice(
-        LaneNotificationKind::Instruction { instruction_seq: 1 },
-        "thread",
-    );
+    let instruction = f.instruction();
     f.mv("move", 1, "target");
     for id in [&answer, &instruction] {
         assert_eq!(f.state(id), "pending");
@@ -813,10 +810,7 @@ fn notices_to_the_lane_are_restamped_and_damaged_ones_refuse_the_move() {
     ];
     for (name, sql) in damages {
         let f = Fixture::new(LanePolicy::Attached);
-        f.notice(
-            LaneNotificationKind::Instruction { instruction_seq: 1 },
-            "thread",
-        );
+        f.instruction();
         f.c().execute_batch(sql).unwrap();
         f.refused(unreadable_error(), |f| {
             f.try_move("move", 1, "target", None, false).unwrap_err()
@@ -825,10 +819,7 @@ fn notices_to_the_lane_are_restamped_and_damaged_ones_refuse_the_move() {
     }
     // A restamped answer whose receipt is provable stays; an unprovable one refuses.
     let f = Fixture::new(LanePolicy::Attached);
-    let answer = f.notice(
-        LaneNotificationKind::Instruction { instruction_seq: 1 },
-        "thread",
-    );
+    let answer = f.instruction();
     f.receipt(&answer, "not json");
     f.refused(unreadable_error(), |f| {
         f.try_move("move", 1, "target", None, false).unwrap_err()

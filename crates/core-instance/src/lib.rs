@@ -25,9 +25,8 @@ pub mod platform;
 pub use cold_boot_proof::ColdBootProof;
 pub use handoff_proof::InheritedHandoffProof;
 
-/// Owner-free planned handoff. Older tickets are rejected before adoption. Defined on every
-/// platform: restart records carry it even where the handoff itself (Linux and aarch64-darwin
-/// only) cannot run.
+/// Owner-free planned handoff format. Defined on every platform: restart records carry it,
+/// although the handoff itself (exec and physical adoption) was removed (todo 43 BI-3).
 pub const HANDOFF_FORMAT_VERSION: u32 = 2;
 
 /// The running build's identity, `sha256:<hex>` of the running image: on Linux the ELF behind

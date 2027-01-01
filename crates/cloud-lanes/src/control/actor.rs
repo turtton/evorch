@@ -12,7 +12,8 @@
 //! looking at a list.
 //!
 //! It also puts the environment of an open lane to sleep once it was unused for a while; see
-//! [`CloudControl::lease`] for how it is kept awake.
+//! [`CloudControl::lease`] for how it is kept awake. One that was unused for 7 days is
+//! destroyed, counted across restarts by the use records it keeps in the ledger.
 //!
 //! # Caller contract
 //! Two actors of one database must not run at once: the storage fences only the writes of an
@@ -47,9 +48,11 @@ use crate::ledger::{HumanWaiver, LedgerIssue, apply_restore, plan_restore, recor
 
 mod destroy;
 mod dispose;
+mod expiry;
 mod idle;
 mod start;
 mod testing;
+mod uses;
 
 #[cfg(test)]
 pub(super) use destroy::DESTROY_OP;
@@ -272,61 +275,9 @@ impl CloudControl {
         let (mailbox, requests) = mpsc::channel(deps.mailbox.max(1));
         let (stop, stopping) = watch::channel(false);
         let (finished, done) = watch::channel(false);
+        let actor = Actor::new(deps, stopping.clone());
         #[cfg(test)]
-        let (destroyed, destroys_done) = watch::channel(0);
-        #[cfg(test)]
-        let (noted, events) = watch::channel(IdleEvents::default());
-        let kind = deps.provider.kind();
-        let mut nonce = [0; 16];
-        // The standard library panics on the same failure when it seeds a hash map.
-        getrandom::fill(&mut nonce).expect("random source unavailable");
-        let actor = Actor {
-            store: deps.store,
-            provider: deps.provider,
-            kind,
-            limits: deps.limits,
-            retire: deps.retire,
-            stop: stopping.clone(),
-            book: CapBook::new(),
-            epoch: Epoch(0),
-            gate: Gate::AwaitingList,
-            owned: OwnershipTable::default(),
-            names: LedgerNames::default(),
-            name_source: deps.names,
-            issues: Vec::new(),
-            conditions: Vec::new(),
-            unattributed: Vec::new(),
-            retired: BTreeSet::new(),
-            pending: VecDeque::new(),
-            seq: 0,
-            changed: BTreeMap::new(),
-            outbox: VecDeque::new(),
-            waiting: BTreeMap::new(),
-            tasks: JoinSet::new(),
-            sleeps: BTreeMap::new(),
-            starts: BTreeMap::new(),
-            list: None,
-            closes: BTreeMap::new(),
-            auto: BTreeMap::new(),
-            destroys: BTreeMap::new(),
-            held_destroys: VecDeque::new(),
-            disposed: BTreeSet::new(),
-            ambiguous: false,
-            nonce: u128::from_le_bytes(nonce),
-            observation: None,
-            leases: deps.leases,
-            prober: deps.gate,
-            idle: BTreeMap::new(),
-            probes: BTreeMap::new(),
-            restored: Duration::ZERO,
-            power_changes: 0,
-            #[cfg(test)]
-            sync: deps.sync,
-            #[cfg(test)]
-            events: noted,
-            #[cfg(test)]
-            destroys_done: destroyed,
-        };
+        let (destroys_done, events) = (actor.destroys_done.subscribe(), actor.events.subscribe());
         tokio::spawn(actor.run(requests, stopping, finished));
         Self {
             mailbox,
@@ -377,7 +328,8 @@ impl CloudControl {
     }
 
     /// Retries the writes held back, reads the closes of lanes, sends the destroys that are
-    /// due and applies one list. A failed list is shown as [`Condition::ListFailed`].
+    /// due, tries again the records of the destroys of unused environments that failed and
+    /// applies one list. A failed list is shown as [`Condition::ListFailed`].
     ///
     /// # Errors
     /// The actor is halted or stopped, or the bindings cannot be read.
@@ -407,11 +359,13 @@ impl CloudControl {
 
     /// Marks the environment of an incarnation as in use until the lease is dropped: it is
     /// not put to sleep by itself meanwhile, and counts as used up to the drop. A person can
-    /// still put it to sleep or dispose of it. It wakes nothing.
+    /// still put it to sleep or dispose of it. It wakes nothing. When the use record of the
+    /// environment is 10 minutes old or older it is saved before the lease is granted.
     ///
     /// # Errors
-    /// No lease was granted: the environment is not the lane's, something goes on with it, or
-    /// it is not known to be awake ([`ControlRefusal::NotAwake`]).
+    /// No lease was granted: the environment is not the lane's, something goes on with it, it
+    /// is not known to be awake ([`ControlRefusal::NotAwake`]), or the record could not be
+    /// saved ([`ControlRefusal::Storage`]).
     pub async fn lease(
         &self,
         thread_id: String,
@@ -432,7 +386,8 @@ impl CloudControl {
     }
 
     /// Stops the actor and returns once its provider calls have ended. A call that was in
-    /// flight is answered as unknown and nothing is recorded about it.
+    /// flight is answered as unknown and nothing is recorded about it. An actor that did not
+    /// halt then saves the uses and holds its records do not have yet.
     pub async fn stop(&self) {
         self.stop.send_replace(true);
         // An actor that is gone already dropped the sender.
@@ -462,6 +417,12 @@ impl CloudControl {
     #[cfg(test)]
     pub(super) fn events(&self) -> IdleEvents {
         *self.events.borrow()
+    }
+
+    /// Turns true when the actor ran to its end, for a scenario that drops every handle.
+    #[cfg(test)]
+    pub(super) fn ending(&self) -> watch::Receiver<bool> {
+        self.done.clone()
     }
 
     /// Whether the actor ran to its end, rather than panicking on the way.
@@ -596,6 +557,8 @@ struct Actor {
     probes: BTreeMap<task::Id, Probing>,
     /// When the ledger was restored, by the monotonic clock.
     restored: Duration,
+    /// The keys whose record is to be written before the step in progress ends.
+    marked: BTreeSet<Key>,
     /// Numbers the changes of power states.
     power_changes: u64,
     #[cfg(test)]
@@ -607,6 +570,62 @@ struct Actor {
 }
 
 impl Actor {
+    /// An actor that has not restored its ledger yet.
+    fn new(deps: ControlDeps, stop: watch::Receiver<bool>) -> Self {
+        let kind = deps.provider.kind();
+        let mut nonce = [0; 16];
+        // The standard library panics on the same failure when it seeds a hash map.
+        getrandom::fill(&mut nonce).expect("random source unavailable");
+        Self {
+            store: deps.store,
+            provider: deps.provider,
+            kind,
+            limits: deps.limits,
+            retire: deps.retire,
+            stop,
+            book: CapBook::new(),
+            epoch: Epoch(0),
+            gate: Gate::AwaitingList,
+            owned: OwnershipTable::default(),
+            names: LedgerNames::default(),
+            name_source: deps.names,
+            issues: Vec::new(),
+            conditions: Vec::new(),
+            unattributed: Vec::new(),
+            retired: BTreeSet::new(),
+            pending: VecDeque::new(),
+            seq: 0,
+            changed: BTreeMap::new(),
+            outbox: VecDeque::new(),
+            waiting: BTreeMap::new(),
+            tasks: JoinSet::new(),
+            sleeps: BTreeMap::new(),
+            starts: BTreeMap::new(),
+            list: None,
+            closes: BTreeMap::new(),
+            auto: BTreeMap::new(),
+            destroys: BTreeMap::new(),
+            held_destroys: VecDeque::new(),
+            disposed: BTreeSet::new(),
+            ambiguous: false,
+            nonce: u128::from_le_bytes(nonce),
+            observation: None,
+            leases: deps.leases,
+            prober: deps.gate,
+            idle: BTreeMap::new(),
+            probes: BTreeMap::new(),
+            restored: Duration::ZERO,
+            marked: BTreeSet::new(),
+            power_changes: 0,
+            #[cfg(test)]
+            sync: deps.sync,
+            #[cfg(test)]
+            events: watch::Sender::new(IdleEvents::default()),
+            #[cfg(test)]
+            destroys_done: watch::Sender::new(0),
+        }
+    }
+
     async fn run(
         mut self,
         mut requests: mpsc::Receiver<Message>,
@@ -636,7 +655,7 @@ impl Actor {
                 () = timer => {
                     self.noted(Noted::Step);
                     self.settle().await;
-                    self.tick();
+                    self.tick().await;
                 }
                 // A drop or a note may have moved the next deadline.
                 () = leases.notified() => self.noted(Noted::Step),
@@ -656,6 +675,7 @@ impl Actor {
         self.abandon(ControlRefusal::Stopped).await;
         // The queued requests learn of the stop from their dropped replies.
         drop(requests);
+        self.save_on_stop().await;
         drop(self);
         finished.send_replace(true);
     }
@@ -691,6 +711,10 @@ impl Actor {
             Ok(bindings) => bindings,
             Err(error) => return self.halt(restore_halt(&error)).await,
         };
+        let uses = match blocking(&self.store, StorageHandle::cloud_env_uses).await {
+            Ok(uses) => uses,
+            Err(error) => return self.halt(restore_halt(&error)).await,
+        };
         self.owned = derive(self.kind, &restore.ledger, &bindings, &records);
         self.disposed = dispose::disposed(&records.destroys);
         self.ambiguous = restore
@@ -719,7 +743,7 @@ impl Actor {
         for (thread, incarnation) in over {
             self.close_sessions(thread, incarnation);
         }
-        self.track_restored();
+        self.track_restored(uses);
         self.send_list(None);
     }
 
@@ -754,9 +778,16 @@ impl Actor {
                 incarnation,
                 reply,
             } => {
-                let checked = self.lease_check(thread_id, incarnation).await;
+                let checked = match self.lease_check(thread_id, incarnation).await {
+                    Ok(key) => self.save_before_lease(&key).await.map(|()| key),
+                    Err(refusal) => Err(refusal),
+                };
                 // Released again at once when nobody waits for it any more.
-                let _ = reply.send(checked.map(|key| self.leases.grant(key)));
+                let _ = reply.send(checked.map(|key| {
+                    let lease = self.leases.grant(key.clone());
+                    self.forget_retry_if_used(&key);
+                    lease
+                }));
             }
         }
     }
@@ -959,6 +990,9 @@ impl Actor {
         };
         self.retire_closed(bindings.iter().filter_map(closed_lane).collect());
         self.destroy_closed(true).await;
+        if self.may_send().is_ok() {
+            self.retry_idle_destroys().await;
+        }
         if let Gate::Halted(cause) = self.gate {
             let _ = reply.send(Err(ControlRefusal::Halted(cause)));
             return;
@@ -1050,6 +1084,7 @@ impl Actor {
         }
         self.apply(events);
         self.gate = Gate::Open;
+        self.noted(Noted::Listed);
         self.powered_by_list(&plan.observed, &gone);
         self.observe(seq, plan.observed);
     }
@@ -1196,18 +1231,20 @@ impl Actor {
         if !matches!(held.write, Write::Outcome { .. }) {
             events.push(not_running(&held.env));
         }
-        if let Some(entry) = self
-            .owned
-            .incarnations
-            .get_mut(&(held.thread.clone(), held.incarnation))
-        {
+        self.quarantine(held.thread, held.incarnation, held.env);
+    }
+
+    /// The ledger refused a write about the environment for good: nothing more is sent to it.
+    fn quarantine(&mut self, thread: ThreadKey, incarnation: u32, env: EnvKey) {
+        let key = (thread, incarnation);
+        if let Some(entry) = self.owned.incarnations.get_mut(&key) {
             entry.state = entry.state.with(Ownership::Quarantined);
         }
-        self.untrack(&(held.thread.clone(), held.incarnation));
+        self.untrack(&key);
         self.conditions.push(Condition::WriteRefused {
-            thread: held.thread,
-            incarnation: held.incarnation,
-            env: held.env,
+            thread: key.0,
+            incarnation,
+            env,
         });
     }
 
@@ -1340,7 +1377,9 @@ impl Actor {
     }
 
     /// Ends every provider call and withdraws what waits or holds a slot. No answer that
-    /// arrives from now on is used, nothing is recorded and nothing more is sent.
+    /// arrives from now on is used, nothing is recorded and nothing more is sent. The one
+    /// exception is what an actor that stops without a halt saves of its use records
+    /// afterwards.
     async fn abandon(&mut self, refusal: ControlRefusal) {
         self.tasks.shutdown().await;
         // Nothing is recorded about a destroy whose answer was not read.
@@ -1381,6 +1420,7 @@ impl Actor {
             self.release(reservation);
         }
         self.pending.clear();
+        self.marked.clear();
         self.held_destroys.clear();
         self.auto.clear();
         self.observation = None;
@@ -1459,6 +1499,7 @@ impl Actor {
     /// Delivers the decisions of the cap and sends the destroys that are due, until neither
     /// changes anything.
     async fn advance(&mut self) {
+        self.save_marked().await;
         loop {
             self.settle().await;
             if !self.destroy_closed(false).await {

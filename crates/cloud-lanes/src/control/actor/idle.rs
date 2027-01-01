@@ -1,4 +1,4 @@
-//! Putting unused environments to sleep.
+//! Putting unused environments to sleep, and the one timer of the actor.
 //!
 //! The actor tracks the environment of the last incarnation of every open lane that owns one.
 //! Once it is known to be awake, has no lease, has nothing going on and was unused for 120
@@ -7,7 +7,8 @@
 //!
 //! What was used when and what the gates said is in the [`LeaseBook`](super::LeaseBook) of
 //! the process; what the actor knows of the power of an environment, and why it leaves one
-//! alone, is its own.
+//! alone, is its own. The same timer saves the use records (`uses`) and destroys what was
+//! unused for days (`expiry`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future;
@@ -17,6 +18,7 @@ use cloud::{EnvState, EnvironmentId};
 
 use super::start::{BindingRefusal, refusal_of};
 use super::testing::Noted;
+use super::uses::Persist;
 use super::{Actor, Answer, ControlRefusal, Gate};
 use crate::cap::{EnvKey, ThreadKey};
 use crate::control::gate::{GateFailure, GateRead, HoldCause, Verdict, verdict};
@@ -34,7 +36,7 @@ const OVERDUE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// What the actor knows of the power of an environment. The number changes with the state,
 /// so that an answer can tell whether the state it was asked under still holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Power {
+pub(super) enum Power {
     Awake(u64),
     Asleep(u64),
     Unknown,
@@ -43,14 +45,20 @@ enum Power {
 /// One environment that may be put to sleep.
 #[derive(Debug)]
 pub(super) struct Tracked {
-    env: EnvKey,
-    power: Power,
+    pub(super) env: EnvKey,
+    pub(super) power: Power,
     /// A read of its gate is in flight.
-    probing: bool,
+    pub(super) probing: bool,
     /// No read is started for being unused before this.
     sleep_retry_at: Duration,
     /// Why it is left alone, whatever its gate says.
-    off: Option<AutoSleepOffReason>,
+    pub(super) off: Option<AutoSleepOffReason>,
+    pub(super) persist: Persist,
+    /// The record of its destroy failed: only a reconcile tries again.
+    pub(super) destroy_retry: bool,
+    /// No destroy is looked at before this; `None` when it is too far ahead to be
+    /// represented.
+    pub(super) destroy_not_before: Option<Duration>,
 }
 
 impl Tracked {
@@ -61,6 +69,9 @@ impl Tracked {
             probing: false,
             sleep_retry_at: Duration::ZERO,
             off: None,
+            persist: Persist::new(),
+            destroy_retry: false,
+            destroy_not_before: Some(Duration::ZERO),
         }
     }
 }
@@ -73,6 +84,8 @@ pub(super) struct Probing {
     /// Of the awake state the read started under.
     awake: u64,
     kind: ProbeKind,
+    /// A reconcile started it to try a failed record of a destroy again.
+    reconciled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,16 +134,16 @@ impl AutoSleepOffReason {
 }
 
 /// What the deadlines are judged by, taken once for every key of one pass.
-struct PassView {
-    now: Duration,
+pub(super) struct PassView {
+    pub(super) now: Duration,
     /// When the ledger was restored: unused time is not counted from before it.
     restored: Duration,
     /// Changes may be sent.
-    open: bool,
-    busy: BTreeSet<EnvKey>,
+    pub(super) open: bool,
+    pub(super) busy: BTreeSet<EnvKey>,
     /// The environments a waiting start is about.
-    queued: BTreeSet<EnvKey>,
-    book: BTreeMap<Key, KeyState>,
+    pub(super) queued: BTreeSet<EnvKey>,
+    pub(super) book: BTreeMap<Key, KeyState>,
 }
 
 impl PassView {
@@ -149,9 +162,9 @@ impl PassView {
     }
 
     /// When the environment was unused long enough.
-    fn unused_at(&self, tracked: &Tracked, state: &KeyState) -> Duration {
+    fn unused_at(&self, tracked: &Tracked, state: &KeyState) -> Option<Duration> {
         let used = state.last_real_use.unwrap_or_default().max(self.restored);
-        after(used, IDLE_AFTER).max(tracked.sleep_retry_at)
+        after(used, IDLE_AFTER).map(|at| at.max(tracked.sleep_retry_at))
     }
 
     /// When a read of the gate is due, and why.
@@ -160,7 +173,8 @@ impl PassView {
         if state.gate.hold.is_some() || state.gate.retry_since.is_some() {
             return state.gate.reprobe_at.map(|at| (at, ProbeKind::Reprobe));
         }
-        Some((self.unused_at(tracked, state), ProbeKind::Idle))
+        self.unused_at(tracked, state)
+            .map(|at| (at, ProbeKind::Idle))
     }
 
     /// Whether the environment may be put to sleep now, given a clear gate.
@@ -168,7 +182,9 @@ impl PassView {
         self.quiet(key, tracked).is_some_and(|state| {
             state.gate.hold.is_none()
                 && state.gate.retry_since.is_none()
-                && self.unused_at(tracked, state) <= self.now
+                && self
+                    .unused_at(tracked, state)
+                    .is_some_and(|at| at <= self.now)
         })
     }
 }
@@ -185,7 +201,7 @@ impl Actor {
     }
 
     /// Returns whether the key is tracked.
-    fn track(&mut self, key: &Key) -> bool {
+    pub(super) fn track(&mut self, key: &Key) -> bool {
         let Some(env) = self.trackable(key) else {
             return false;
         };
@@ -201,18 +217,6 @@ impl Actor {
         self.leases.retire(key);
     }
 
-    /// Takes up the environments of a restored ledger. Their power is unknown until a list,
-    /// and what the book of the process holds about them stays.
-    pub(super) fn track_restored(&mut self) {
-        self.restored = self.leases.clock().instant();
-        let keys: Vec<Key> = self.owned.incarnations.keys().cloned().collect();
-        for key in keys {
-            if !self.track(&key) {
-                self.leases.retire(&key);
-            }
-        }
-    }
-
     /// A create or wake of the environment took effect and left it in `state`.
     pub(super) fn used(&mut self, key: &Key, state: EnvState) {
         if !self.track(key) {
@@ -222,9 +226,10 @@ impl Actor {
             tracked.off = None;
         }
         self.set_power(key, Some(state));
-        if state == EnvState::Awake {
-            self.leases.touch(key);
-        }
+        // Also when it was left asleep: the days it is unused count from here.
+        self.leases.touch(key);
+        self.marked.insert(key.clone());
+        self.noted(Noted::Adopted);
     }
 
     /// `None` when nothing is known.
@@ -265,7 +270,7 @@ impl Actor {
         }
     }
 
-    fn view(&self) -> PassView {
+    pub(super) fn view(&self) -> PassView {
         PassView {
             now: self.leases.clock().instant(),
             restored: self.restored,
@@ -280,41 +285,74 @@ impl Actor {
         }
     }
 
-    /// When the timer is to fire next.
+    /// When the timer is to fire next. Records are also saved before the first list; reads
+    /// and destroys wait for it.
     pub(super) fn next_deadline(&self) -> Option<Duration> {
-        if self.gate != Gate::Open {
+        if matches!(self.gate, Gate::Halted(_)) {
             return None;
         }
         let view = self.view();
         self.idle
             .iter()
-            .filter_map(|(key, tracked)| view.due(key, tracked))
-            .map(|(at, _)| at)
+            .flat_map(|(key, tracked)| {
+                let save = view
+                    .book
+                    .get(key)
+                    .and_then(|state| tracked.persist.due_at(&self.leases, state, view.now));
+                let read = view.due(key, tracked).map(|(at, _)| at);
+                let destroy = self.destroy_due(&view, key, tracked, false);
+                [save, read, destroy]
+            })
+            .flatten()
             .min()
     }
 
-    /// Starts the reads that are due.
-    pub(super) fn tick(&mut self) {
+    /// Makes the writes that are due, then starts the reads and destroys that are. A key
+    /// that is due for both is looked at for its destroy first.
+    pub(super) async fn tick(&mut self) {
+        self.save_due().await;
         let view = self.view();
-        let due: Vec<(Key, ProbeKind)> = self
-            .idle
-            .iter()
-            .filter_map(|(key, tracked)| {
-                let (at, kind) = view.due(key, tracked)?;
-                (at <= view.now).then(|| (key.clone(), kind))
-            })
-            .collect();
-        for (key, kind) in &due {
-            self.start_probe(key, *kind, &view);
+        let mut reads: Vec<(Key, ProbeKind)> = Vec::new();
+        let mut destroys: Vec<Key> = Vec::new();
+        for (key, tracked) in &self.idle {
+            let destroy = self.destroy_due(&view, key, tracked, false);
+            if destroy.is_some_and(|at| at <= view.now) {
+                match tracked.power {
+                    Power::Asleep(_) => destroys.push(key.clone()),
+                    Power::Awake(_) => reads.push((key.clone(), ProbeKind::Destroy)),
+                    Power::Unknown => {}
+                }
+            } else if let Some((at, kind)) = view.due(key, tracked)
+                && at <= view.now
+            {
+                reads.push((key.clone(), kind));
+            }
+        }
+        for (key, kind) in &reads {
+            self.start_probe(key, *kind, &view, false);
         }
         debug_assert!(
-            due.iter()
+            reads
+                .iter()
                 .all(|(key, _)| self.idle.get(key).is_some_and(|tracked| tracked.probing)),
             "a due key was left due"
         );
+        for key in destroys {
+            // The record of an earlier one may have halted the actor, or a stop arrived.
+            if self.may_send().is_err() {
+                return;
+            }
+            self.idle_destroy(&key, false).await;
+        }
     }
 
-    fn start_probe(&mut self, key: &Key, kind: ProbeKind, view: &PassView) {
+    pub(super) fn start_probe(
+        &mut self,
+        key: &Key,
+        kind: ProbeKind,
+        view: &PassView,
+        reconciled: bool,
+    ) {
         let (Some(tracked), Some(state)) = (self.idle.get_mut(key), view.book.get(key)) else {
             return;
         };
@@ -336,8 +374,8 @@ impl Actor {
             };
             Answer::Gate(tokio::select! {
                 biased;
-                read = read => read,
                 () = timeout => GateRead::Failed(GateFailure::TimedOut),
+                read = read => read,
             })
         });
         self.probes.insert(
@@ -347,13 +385,14 @@ impl Actor {
                 fence: state.fence(),
                 awake,
                 kind,
+                reconciled,
             },
         );
         self.noted(Noted::Probe);
     }
 
-    /// Applies the answer of a read and puts the environment to sleep when everything still
-    /// allows it.
+    /// Applies the answer of a read, and puts the environment to sleep or destroys it when
+    /// everything still allows that.
     pub(super) async fn probed(&mut self, probe: Probing, read: GateRead) {
         if let Some(tracked) = self.idle.get_mut(&probe.key) {
             tracked.probing = false;
@@ -366,7 +405,11 @@ impl Actor {
                 let kind = probe.kind;
                 self.leases
                     .apply_gate(&probe.key, GateInput::StaleClear { kind }, at);
-                self.defer(&probe.key);
+                if kind == ProbeKind::Destroy {
+                    self.hold_back_destroy(&probe.key);
+                } else {
+                    self.defer(&probe.key);
+                }
             }
             Adopt::Take => {
                 let input = GateInput::Probe {
@@ -374,7 +417,19 @@ impl Actor {
                     fence: probe.fence,
                     kind: probe.kind,
                 };
-                if self.leases.apply_gate(&probe.key, input, at) == Applied::Cleared {
+                let applied = self.leases.apply_gate(&probe.key, input, at);
+                if probe.kind == ProbeKind::Destroy {
+                    // A failure does not keep a destroy, and was not checked against the
+                    // start of the read as a clear answer was.
+                    let proceed = applied == Applied::Cleared
+                        || (applied == Applied::Retrying
+                            && self.leases.fence(&probe.key) == Some(probe.fence));
+                    if proceed {
+                        self.idle_destroy(&probe.key, probe.reconciled).await;
+                    } else {
+                        self.hold_back_destroy(&probe.key);
+                    }
+                } else if applied == Applied::Cleared {
                     self.auto_sleep(&probe.key).await;
                 } else {
                     self.defer(&probe.key);
@@ -383,10 +438,16 @@ impl Actor {
         }
         // The same deadline must not be due again at once, or the timer would spin.
         debug_assert!(
-            self.idle
-                .get(&probe.key)
-                .and_then(|tracked| self.view().due(&probe.key, tracked))
-                .is_none_or(|(due, kind)| kind != probe.kind || due > at),
+            self.idle.get(&probe.key).is_none_or(|tracked| {
+                let view = self.view();
+                if probe.kind == ProbeKind::Destroy {
+                    let due = self.destroy_due(&view, &probe.key, tracked, false);
+                    due.is_none_or(|due| due > at)
+                } else {
+                    view.due(&probe.key, tracked)
+                        .is_none_or(|(due, kind)| kind != probe.kind || due > at)
+                }
+            }),
             "an answered key is due again"
         );
         self.noted(Noted::Answer);
@@ -394,9 +455,10 @@ impl Actor {
 
     /// Nothing was sent for the key: it is not looked at again for being unused until the
     /// wait has passed once more.
-    fn defer(&mut self, key: &Key) {
-        let retry_at = after(self.leases.clock().instant(), IDLE_AFTER);
-        if let Some(tracked) = self.idle.get_mut(key) {
+    pub(super) fn defer(&mut self, key: &Key) {
+        if let Some(retry_at) = after(self.leases.clock().instant(), IDLE_AFTER)
+            && let Some(tracked) = self.idle.get_mut(key)
+        {
             tracked.sleep_retry_at = tracked.sleep_retry_at.max(retry_at);
         }
     }
@@ -516,6 +578,14 @@ impl Actor {
         for (key, tracked) in &self.idle {
             let (thread, incarnation) = key.clone();
             let env = tracked.env.clone();
+            conditions.extend(self.use_conditions(key, &tracked.persist, &env, now));
+            if tracked.destroy_retry {
+                conditions.push(Condition::IdleDestroyUnrecorded {
+                    thread: thread.clone(),
+                    incarnation,
+                    env: env.clone(),
+                });
+            }
             if let Some(reason) = tracked.off {
                 conditions.push(Condition::AutoSleepOff {
                     thread: thread.clone(),
@@ -528,7 +598,9 @@ impl Actor {
                 continue;
             };
             if let Some(record) = &state.gate.hold {
-                let held_for = now.saturating_sub(record.since);
+                let held_for = now
+                    .saturating_sub(record.since)
+                    .saturating_add(record.carried);
                 let overdue = held_for >= OVERDUE_AFTER;
                 let (thread, env) = (thread.clone(), env.clone());
                 conditions.push(match record.cause.clone() {
@@ -597,6 +669,7 @@ mod tests {
             fence: Fence::default(),
             awake: 1,
             kind: ProbeKind::Idle,
+            reconciled: false,
         };
         let hold = verdict(&GateRead::Missing);
         let next_generation = BTreeMap::from([(key(2), tracked(Power::Awake(1)))]);

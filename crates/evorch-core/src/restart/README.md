@@ -4,6 +4,10 @@ Amended 2026-12-31 (todo 43, PR #2335): the Linux product no longer offers or ac
 
 Amended 2027-01-01 (todo 43 B-expiry): the planned finalization is removed (stages 9–12, the successor bootstrap and the capture-armed 10 s watchdog deadline). The OS watchdog has only the 85 s ordinary deadline. The preparation side (`request_planned`, restart targets, adoption and the exec primitives) remains until a later unit. The storage-drain and reap contracts shared with the clean stop are now checked by `restart::tests::clean_stop_drain` (T1–T7, T4b). Sections and test names below that describe finalization, M2, D-3b or a planned deadline are historical.
 
+Amended 2027-01-01 (todo 43 BI-3): the exec primitives, the inherited-descriptor inspection, the physical adoption and the boot and physical-adopt deadlines are removed on Linux and aarch64-darwin. `preflight_exec` (used by the Update probe), the entry classification (handoff arguments are still refused), the restart receipt format and `BootFailure` stay. The preparation side, the restart targets and the logical adoption remain until later units. Sections and test names below that describe the exec or the physical adoption are historical.
+
+Amended 2027-01-01 (todo 43 BI-4): the logical adoption (`adopt_restart_handoff`), the planned storage stage, the adopted host bootstrap and its post-Ready activation are compiled only for tests. `take_planned_exit`, `first_five`, the planned cleanup, the restart transaction guard, the bounded drain limits and `planned_probe_stats` are removed. Clean stop, Update, cold recovery and the readers of old records are unchanged. Sections below that describe these items, including the storage drain budget and the explicit shutdown ordering, are historical.
+
 ADR 0045 removed the process-owner registry, permits, handoff holds, worker and
 owner-blocked retry loop. Historical measurement notes below record the earlier
 implementation; their owner-specific assertions are not current contracts or

@@ -6,6 +6,7 @@
 //! keeps a binding's identity. It does not say that the binding is enabled or may act now:
 //! only the file says that.
 
+use crate::github_notice::GithubRowDiagnostic;
 use crate::repo::github_binding as repo;
 use crate::{Database, StorageError};
 
@@ -44,6 +45,8 @@ pub struct ObservedBinding {
     /// The repositories of a usable binding. `None` for one that cannot be used: nothing
     /// read for it is dropped.
     pub repos: Option<Vec<String>>,
+    /// The conversation its candidates go to; `None` for no lead or for the intake itself.
+    pub lead: Option<String>,
     pub config_fp: String,
 }
 
@@ -66,6 +69,8 @@ pub enum GithubObserveOutcome {
         quarantined: Vec<Option<String>>,
         /// Something was written.
         changed: bool,
+        /// The candidate route rows that had to be replaced.
+        diagnostics: Vec<GithubRowDiagnostic>,
     },
     /// The counters do not decode, so no value can be issued: nothing was written.
     StateUnreadable,

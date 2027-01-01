@@ -171,6 +171,12 @@ pub fn reply(name: &str, query: &Value) -> Option<(&'static str, &'static str, V
             let page = json!({"items": items, "snapshot_revision": "1"});
             Some(("lanes", "lanes", page))
         }
+        // No lane notice has a problem, so the board draws no section for them once read.
+        "list_lane_record_issues" => Some((
+            "lanes",
+            "lane_record_issues",
+            json!({"items": [], "snapshot_revision": "1"}),
+        )),
         "get_lane" if query["lane_id"] == "lane-1" => {
             Some(("lanes", "lane", lane("ready", FUTURE)))
         }

@@ -30,6 +30,10 @@ fn board_reply(action: &FeatureAction) -> Option<FeatureReply> {
             json!({"type": "lanes", "payload": {"type": "lead_attention",
             "payload": {"groups": []}}}),
         ),
+        Query::Lanes(LanesQuery::ListLaneRecordIssues(_)) => query_reply(
+            json!({"type": "lanes", "payload": {"type": "lane_record_issues",
+            "payload": {"items": [], "snapshot_revision": "1"}}}),
+        ),
         Query::Execution(ExecutionQuery::GetConversationPlan(q)) => query_reply(
             json!({"type": "execution", "payload": {"type": "conversation_plan", "payload": {
             "thread": q.thread, "plan_id": null, "revision": "0", "progress": progress,
@@ -2628,6 +2632,7 @@ mod board;
 mod board_view;
 mod drag;
 mod pages;
+mod record_issues;
 
 /// A page of lanes that also names the lanes the core could not read (#2002).
 fn lanes_with_warning(items: Vec<Value>, lane_ids: &[&str], omitted: u32) -> FeatureReply {

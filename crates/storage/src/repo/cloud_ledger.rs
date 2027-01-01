@@ -19,6 +19,7 @@ use crate::repo::cloud_environments;
 
 pub(crate) mod destroy;
 pub(crate) mod state;
+pub(crate) mod uses;
 
 #[cfg(test)]
 mod tests;

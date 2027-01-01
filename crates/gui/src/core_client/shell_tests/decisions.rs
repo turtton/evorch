@@ -602,6 +602,8 @@ impl Screen {
                     LanesQuery::GetLane { .. } => {
                         json!({"type": "lane", "payload": core.detail})
                     }
+                    LanesQuery::ListLaneRecordIssues(_) => json!({"type": "lane_record_issues",
+                        "payload": {"items": [], "snapshot_revision": "1"}}),
                     _ => json!({"type": "lanes", "payload": {"items": [],
                         "snapshot_revision": "1"}}),
                 };
@@ -638,6 +640,8 @@ impl Screen {
                     json!({"type": "lead_attention", "payload": page})
                 }
                 LanesQuery::GetLane { .. } => json!({"type": "lane", "payload": core.detail}),
+                LanesQuery::ListLaneRecordIssues(_) => json!({"type": "lane_record_issues",
+                    "payload": {"items": [], "snapshot_revision": "1"}}),
                 _ => json!({"type": "lanes", "payload": {"items": [],
                     "snapshot_revision": "1"}}),
             };

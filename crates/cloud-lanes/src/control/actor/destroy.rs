@@ -10,7 +10,7 @@ use std::sync::Arc;
 use cloud::EnvironmentId;
 use storage::StorageError;
 use storage::cloud_ledger::{
-    DestroyOrigin, DestroyOutcomeTag, DestroyRefusal, DestroyTarget, NewCloudDestroy,
+    DestroyOrigin, DestroyOutcomeTag, DestroyRecord, DestroyRefusal, DestroyTarget, NewCloudDestroy,
 };
 
 use super::{Actor, Answer, DisposeOutcome, HaltCause, Reply, blocking, not_running};
@@ -127,20 +127,10 @@ impl Actor {
     /// Records the destroy of a closed lane and sends it. False when the storage failed the
     /// record and nothing changed.
     async fn destroy_lane(&mut self, key: (ThreadKey, u32), env: EnvKey) -> bool {
-        let destroy = NewCloudDestroy {
-            target: DestroyTarget::Lane {
-                thread_id: key.0.0.clone(),
-                incarnation: key.1,
-            },
-            origin: DestroyOrigin::LaneClose,
-            epoch: self.epoch,
-            at_ns: self.now_ns(),
-        };
-        let recorded = blocking(&self.store, move |store| {
-            store.record_cloud_destroy(destroy)
-        })
-        .await;
-        match recorded {
+        match self
+            .record_host_destroy(&key, DestroyOrigin::LaneClose)
+            .await
+        {
             Ok(Ok(record)) => {
                 self.auto.remove(&key);
                 self.retire(&key.0, key.1, DESTROYED);
@@ -164,18 +154,31 @@ impl Actor {
             }
             Ok(Err(_)) => {
                 self.auto.remove(&key);
-                if let Some(entry) = self.owned.incarnations.get_mut(&key) {
-                    entry.state = entry.state.with(Ownership::Quarantined);
-                }
-                self.untrack(&key);
-                self.conditions.push(Condition::WriteRefused {
-                    thread: key.0,
-                    incarnation: key.1,
-                    env,
-                });
+                self.quarantine(key.0, key.1, env);
             }
         }
         true
+    }
+
+    /// Records a destroy of the host's own of the environment of a lane.
+    pub(super) async fn record_host_destroy(
+        &mut self,
+        key: &(ThreadKey, u32),
+        origin: DestroyOrigin,
+    ) -> Result<Result<DestroyRecord, DestroyRefusal>, StorageError> {
+        let destroy = NewCloudDestroy {
+            target: DestroyTarget::Lane {
+                thread_id: key.0.0.clone(),
+                incarnation: key.1,
+            },
+            origin,
+            epoch: self.epoch,
+            at_ns: self.now_ns(),
+        };
+        blocking(&self.store, move |store| {
+            store.record_cloud_destroy(destroy)
+        })
+        .await
     }
 
     /// Sends the call a committed record is about.

@@ -205,7 +205,10 @@ impl ProtocolVersion {
     /// variants).
     /// Version 84 adds `BindingSettingsView::image_input`, which an earlier peer cannot decode (it denies
     /// unknown fields).
-    pub const CURRENT: Self = Self(84);
+    /// Version 85 adds `LanesQuery::ListLaneRecordIssues`, `LanesReply::LaneRecordIssues`
+    /// (`LaneRecordIssue`, `LaneRecordIssueKind`) and `LaneManagementResult::withdrawn_instructions`; an
+    /// earlier peer cannot decode them (it denies unknown variants and fields).
+    pub const CURRENT: Self = Self(85);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

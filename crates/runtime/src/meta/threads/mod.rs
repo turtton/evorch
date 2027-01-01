@@ -157,9 +157,15 @@ impl<'a> Scope<'a> {
         &self,
         record: &RunContextRecord,
     ) -> Result<normalize::NormalizedRun, String> {
+        let github = self
+            .runtime
+            .shared
+            .github_delivery
+            .get()
+            .map(|_| self.runtime);
         let hidden = self
             .store
-            .notice_messages(&record.run_id, &record.messages_json)
+            .notice_messages(&record.run_id, &record.messages_json, github)
             .map_err(|_| "saved provenance unavailable".to_owned())?;
         normalize::normalize_hiding(record, &self.redactor, &hidden)
     }

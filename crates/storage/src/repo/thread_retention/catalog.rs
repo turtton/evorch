@@ -458,6 +458,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         "where a lane stopped owning an environment, which outlives the lane",
     ),
     (
+        "cloud_env_uses",
+        Keep,
+        "last use and saved hold of each environment, which an idle destroy is decided from",
+    ),
+    (
         "cloud_dispatches",
         Keep,
         "remote tool calls recorded before they were sent; the record outlives its run and is never proven unsent by its absence (ADR 0056 §10)",
@@ -775,6 +780,26 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         "github_wake_slots",
         Keep,
         "wake budget of a binding; deleting an intake thread must not reset it",
+    ),
+    (
+        "github_candidate_routes",
+        Keep,
+        "the lead of a binding and the revision it was set under; a deleted intake thread must not reset it",
+    ),
+    (
+        "github_candidates",
+        ReclaimThread,
+        "candidates of the deleted intake thread: item numbers, author logins and a waiting summary",
+    ),
+    (
+        "github_candidate_receipts",
+        Keep,
+        "which lead run took a candidate; its history stays marked however the intake ends",
+    ),
+    (
+        "github_candidate_budget",
+        Keep,
+        "the unattended room of a binding's lead; deleting an intake thread must not reset it",
     ),
 ];
 

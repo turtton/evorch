@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use crate::StorageError;
 use crate::github_binding::{GithubBindingRow, GithubExpect, GithubObserveOutcome, ObservedGithub};
 use crate::lenient::Skipped;
-use crate::repo::github_notices;
+use crate::repo::{github_candidates, github_notices};
 
 /// The fingerprint of a binding whose removal was observed.
 const REMOVED: &str = "removed";
@@ -94,7 +94,7 @@ pub(crate) fn expect_current(
 }
 
 /// The last generation and revision issued. `None` when they do not decode.
-struct Counters {
+pub(crate) struct Counters {
     generation: u64,
     revision: u64,
 }
@@ -135,7 +135,7 @@ impl Counters {
         Self::next(&mut self.generation)
     }
 
-    fn revision(&mut self) -> Result<u64, StorageError> {
+    pub(crate) fn revision(&mut self) -> Result<u64, StorageError> {
         Self::next(&mut self.revision)
     }
 
@@ -277,6 +277,11 @@ pub(crate) fn observe(
         }
     }
 
+    // After the removals are recorded and before the counters are saved: a replaced route
+    // draws a revision.
+    let routes = github_candidates::apply_routes_in(&tx, &observed.bindings, &rows, &mut counters)?;
+    changed |= routes.changed;
+
     if changed {
         counters.write(&tx)?;
     }
@@ -285,5 +290,6 @@ pub(crate) fn observe(
         rows: rows.into_values().collect(),
         quarantined,
         changed,
+        diagnostics: routes.diagnostics,
     })
 }

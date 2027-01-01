@@ -422,6 +422,7 @@ impl CommandHost {
             changed: op.changed,
             replayed: op.replayed,
             projection_pending: op.projection_pending || outcome.refresh_pending,
+            withdrawn_instructions: None,
         };
         if let Err(error) = self.projection().refresh_models() {
             tracing::warn!(?error.code, "lane projection refresh failed");

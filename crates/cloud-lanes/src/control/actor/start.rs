@@ -553,3 +553,45 @@ impl Actor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use storage::cloud_ledger::EndCause;
+
+    use super::refusal_of;
+    use crate::control::actor::ControlRefusal;
+    use crate::control::ownership::{EndedBy, Ownership};
+
+    #[test]
+    fn ownership_rows_have_their_permanent_refusal() {
+        let cases = [
+            (Ownership::OtherProvider, ControlRefusal::OtherProvider),
+            (
+                Ownership::Ended(EndedBy::DestroyRecorded),
+                ControlRefusal::Ended,
+            ),
+            (
+                Ownership::Ended(EndedBy::EndRecorded(EndCause::Absent)),
+                ControlRefusal::Ended,
+            ),
+            (
+                Ownership::Ended(EndedBy::EndRecorded(EndCause::NotFound)),
+                ControlRefusal::Ended,
+            ),
+            (
+                Ownership::Ended(EndedBy::UnreadableRecord),
+                ControlRefusal::Ended,
+            ),
+            (Ownership::Quarantined, ControlRefusal::Quarantined),
+            (Ownership::Closed, ControlRefusal::Closed),
+            (Ownership::Superseded, ControlRefusal::Quarantined),
+            (Ownership::Unproven, ControlRefusal::OwnershipUnproven),
+            (Ownership::Unestablished, ControlRefusal::NotOpened),
+        ];
+
+        for (ownership, expected) in cases {
+            assert_eq!(refusal_of(ownership), Some(expected), "{ownership:?}");
+        }
+        assert_eq!(refusal_of(Ownership::Owned), None);
+    }
+}

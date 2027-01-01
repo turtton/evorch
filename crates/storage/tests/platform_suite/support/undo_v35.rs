@@ -69,6 +69,8 @@ pub fn undo_v40(connection: &Connection) {
     connection
         .execute_batch(concat!(
             concat!(
+                include_str!("../../../undo/undo_v134.sql"),
+                include_str!("../../../undo/undo_v133.sql"),
                 include_str!("../../../undo/undo_v132.sql"),
                 include_str!("../../../undo/undo_v131.sql"),
                 include_str!("../../../undo/undo_v130.sql"),

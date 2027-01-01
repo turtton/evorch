@@ -7,7 +7,7 @@
 //! * The splash covers the workspace only until this process has installed its
 //!   first projection (`Shared::projection`). A later loss or reconnect keeps the
 //!   conversations and drafts in view and speaks through the footer and the
-//!   restart panel, as before.
+//!   Core dialog, as before.
 //! * It closes when `begin_session` installs the projection, not when the socket
 //!   connects, so a core that answers but cannot yet be read is still "reading".
 //! * A failure is shown with the existing `Shared::status` and `status_detail`;

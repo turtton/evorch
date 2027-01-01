@@ -16,6 +16,7 @@ use storage::StorageError;
 use storage::github_binding::{
     GithubBindingIdentity, GithubBindingRow, GithubObserveOutcome, ObservedBinding, ObservedGithub,
 };
+use storage::github_notice::GithubRowDiagnostic;
 
 use super::designation;
 use super::host::GithubHost;
@@ -28,6 +29,13 @@ pub(crate) struct GithubObservation {
     /// Every stored binding after the commit, removed ones included.
     pub(crate) rows: Vec<GithubBindingRow>,
 }
+
+/// An observation and what its commit had to repair.
+type Committed = (
+    GithubObservation,
+    Vec<Option<String>>,
+    Vec<GithubRowDiagnostic>,
+);
 
 /// Why nothing was observed: nothing was committed either.
 #[derive(Debug)]
@@ -50,7 +58,10 @@ impl GithubHost {
         let outcome = self.read_and_commit();
         // Published only here, after the lock is released: publishing takes a runtime gate.
         match &outcome {
-            Ok((_, quarantined)) => {
+            Ok((_, quarantined, diagnostics)) => {
+                for diagnostic in diagnostics {
+                    self.report(diagnostic.code, &diagnostic.detail());
+                }
                 for key in quarantined {
                     self.report(
                         "github_binding_row_quarantined",
@@ -65,7 +76,7 @@ impl GithubHost {
             }
             Err(ObserveError::Unobservable(_) | ObserveError::Storage(_)) => {}
         }
-        outcome.map(|(observation, _)| observation)
+        outcome.map(|(observation, ..)| observation)
     }
 
     /// [`Self::observe`] for a caller that only has to make it happen.
@@ -79,7 +90,7 @@ impl GithubHost {
         }
     }
 
-    fn read_and_commit(&self) -> Result<(GithubObservation, Vec<Option<String>>), ObserveError> {
+    fn read_and_commit(&self) -> Result<Committed, ObserveError> {
         #[cfg(test)]
         self.hooks.before_lock();
         let _observing = self
@@ -104,7 +115,12 @@ impl GithubHost {
                 rows,
                 quarantined,
                 changed: _,
-            } => Ok((GithubObservation { settings, rows }, quarantined)),
+                diagnostics,
+            } => Ok((
+                GithubObservation { settings, rows },
+                quarantined,
+                diagnostics,
+            )),
             GithubObserveOutcome::StateUnreadable => Err(ObserveError::StateUnreadable),
         }
     }
@@ -137,12 +153,17 @@ fn observed_of(settings: &GithubSettings) -> ObservedGithub {
             }),
             config_fp: fingerprint(binding),
             repos: Some(binding.repos.clone()),
+            lead: binding
+                .conversation_thread
+                .clone()
+                .filter(|lead| binding.intake_thread.as_ref() != Some(lead)),
         });
     let closed = settings.closed.keys().map(|name| ObservedBinding {
         binding_key: name.clone(),
         identity: None,
         config_fp: "closed".into(),
         repos: None,
+        lead: None,
     });
     ObservedGithub {
         enumerable: settings.bindings_enumerable,

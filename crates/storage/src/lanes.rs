@@ -383,7 +383,36 @@ pub(crate) fn lane_id_is_nameable(id: &str) -> bool {
             .is_ok()
 }
 
+/// Longest stored event kind of a lane notice that is shown.
+const LANE_EVENT_KIND_SHOWN_MAX_BYTES: usize = 64;
+
+/// Whether the stored event kind of a lane notice may be shown. The column is untrusted text
+/// once a row is damaged or was written by another build.
+pub(crate) fn kind_is_showable(kind: &str) -> bool {
+    !kind.is_empty()
+        && kind.len() <= LANE_EVENT_KIND_SHOWN_MAX_BYTES
+        && kind
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        && crate::entity::SecretGuard::from_env()
+            .check_text("lane_record_issues", "event_kind", kind)
+            .is_ok()
+}
+
 impl crate::Database {
+    /// The lane notices addressed to `thread_id`, or of a lane it leads or is, that the
+    /// current checks find a problem with, in row order. Read-only. Call it inside
+    /// [`crate::Database::read_snapshot`] so that the rows and their ledger agree.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access fails. A row that cannot be read is listed.
+    pub fn lane_record_issues(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<crate::lane_delivery::LaneRecordIssueRow>, crate::StorageError> {
+        crate::repo::lane_delivery::record_issues(&self.conn, thread_id)
+    }
+
     /// One lane, unless its thread was deleted by retention.
     ///
     /// # Errors
@@ -609,5 +638,34 @@ mod unreadable_tests {
         assert_eq!(warning.lane_ids.len(), LANE_UNREADABLE_NAMED_MAX);
         assert_eq!(warning.omitted, 2);
         assert!(!serde_json::to_string(&warning).unwrap().contains(&secret));
+    }
+}
+
+#[cfg(test)]
+mod shown_text_tests {
+    use super::*;
+
+    #[test]
+    fn a_kind_and_a_lane_id_are_shown_only_when_plain() {
+        // Token-shaped and made of the characters a kind may use.
+        let token = format!("gh{}_{}", "p", "z".repeat(36));
+        assert!(kind_is_showable("future_kind2"));
+        for kind in [
+            "",
+            "Ready",
+            "two\nlines",
+            "has space",
+            token.as_str(),
+            &"k".repeat(LANE_EVENT_KIND_SHOWN_MAX_BYTES + 1),
+        ] {
+            assert!(!kind_is_showable(kind), "{kind:?}");
+        }
+        assert!(kind_is_showable(
+            &"k".repeat(LANE_EVENT_KIND_SHOWN_MAX_BYTES)
+        ));
+        assert!(lane_id_is_nameable(&"x".repeat(LANE_ID_MAX_BYTES)));
+        for id in ["", "two\nlines", token.as_str()] {
+            assert!(!lane_id_is_nameable(id), "{id:?}");
+        }
     }
 }

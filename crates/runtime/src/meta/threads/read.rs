@@ -594,6 +594,7 @@ fn messages(
             "role": match message.notice {
                 Some(NoticeKind::Discord) => "discord_notice",
                 Some(NoticeKind::Github) => "github_notice",
+                Some(NoticeKind::GithubCandidate) => "github_candidate",
                 None => role_label(message.role),
             },
             "blocks": [],

@@ -7,9 +7,7 @@ use workbench_protocol::{
         AdminId, AdminReceipt, LifecycleQuery, LifecycleReply, LifecycleResult,
         owned_graphs::{OwnedGraphsQuery, OwnedGraphsReply},
         quarantine::{QuarantineQuery, QuarantineReply},
-        restart::{
-            RestartManagementStatus, RestartQuery, RestartReply, RestartTargets, ShellBlockers,
-        },
+        restart::{RestartManagementStatus, RestartQuery, RestartReply},
     },
     queries::{Query, QueryReply},
 };
@@ -51,13 +49,6 @@ impl<'a> RestartAdmin<'a> {
         }
     }
 
-    pub async fn targets(&self) -> Result<RestartTargets, AdminError> {
-        match self.restart_query(RestartQuery::Targets).await? {
-            RestartReply::Targets(targets) => Ok(targets),
-            _ => Err(AdminError::Unexpected("targets query")),
-        }
-    }
-
     pub async fn status(&self) -> Result<RestartManagementStatus, AdminError> {
         self.read_status(RestartQuery::Status).await
     }
@@ -79,13 +70,6 @@ impl<'a> RestartAdmin<'a> {
         match self.restart_query(query).await? {
             RestartReply::Status(status) => Ok(*status),
             _ => Err(AdminError::Unexpected("status query")),
-        }
-    }
-
-    pub async fn shell_blockers(&self) -> Result<ShellBlockers, AdminError> {
-        match self.restart_query(RestartQuery::ShellBlockers).await? {
-            RestartReply::ShellBlockers(blockers) => Ok(blockers),
-            _ => Err(AdminError::Unexpected("shell blockers query")),
         }
     }
 

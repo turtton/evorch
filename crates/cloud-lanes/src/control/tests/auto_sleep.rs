@@ -370,7 +370,8 @@ async fn only_owned_environments_of_open_lanes_are_looked_at() {
     fixture.own(5).await;
     fixture.plant(
         "cloud_destroy_ops",
-        "INSERT INTO cloud_destroy_ops VALUES \
+        "INSERT INTO cloud_destroy_ops(op_id,form,provider,env_name,thread_id,incarnation,\
+         origin,surface,client_id,epoch,recorded_at_ns) VALUES \
          (41,'lane','local','BAD','thread-5',1,'lane_close',NULL,NULL,1,1)",
     );
     fixture.create_environment(9).await;
@@ -470,6 +471,84 @@ async fn only_an_effect_of_a_wake_shows_an_environment_awake() {
     assert!(lease(&control, 1).await.is_ok());
 }
 
+// T17(a)
+// Given: an awake but unowned environment selected for a create
+// When: the create is a NoOp or its outcome is unknown
+// Then: the lane is not leased or probed, even after a later list shows it awake
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uncertain_create_does_not_make_an_awake_environment_owned() {
+    let cases = [
+        (
+            CloudError::AlreadyExists { op: Op::Create },
+            OpResult::NoOp(NoOpCause::NoEffect),
+            ControlRefusal::NotOpened,
+        ),
+        (
+            CloudError::OutcomeUnknown { op: Op::Create },
+            OpResult::Unknown,
+            ControlRefusal::OwnershipUnproven,
+        ),
+    ];
+
+    for (error, expected, refusal) in cases {
+        let fixture = Fixture::new();
+        fixture.bind(1, ProviderTag::Local);
+        fixture.names.push(name(1));
+        fixture.create_environment(1).await;
+        let control = fixture.open().await;
+        fixture.provider.inject(Op::Create, When::Before, error);
+
+        assert_eq!(
+            control.open(thread(1)).await,
+            opened(Some(expected), crate::control::actor::WakeStep::Skipped)
+        );
+        assert_eq!(lease(&control, 1).await.err(), Some(refusal));
+        fixture.clock.advance(secs(600));
+        assert_eq!(quiet(&control).await.probes, 0);
+
+        control.reconcile().await.unwrap();
+        assert_eq!(quiet(&control).await.probes, 0);
+        assert_eq!(fixture.provider.count(Op::Sleep), 0);
+    }
+}
+
+// T17(a)
+// Given: an awake environment
+// When: a wake is a NoOp or its outcome is unknown
+// Then: it stays unknown for leases and probes until a fresh list shows it awake
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_effectful_wake_from_awake_waits_for_new_evidence() {
+    let cases = [
+        (
+            CloudError::Unreachable { op: Op::Wake },
+            OpResult::NoOp(NoOpCause::Unsent),
+        ),
+        (
+            CloudError::OutcomeUnknown { op: Op::Wake },
+            OpResult::Unknown,
+        ),
+    ];
+
+    for (error, expected) in cases {
+        let (fixture, control) = owning(&[1]).await;
+        fixture.provider.inject(Op::Wake, When::Before, error);
+        assert_eq!(control.wake(thread(1)).await, Ok(expected));
+        assert_eq!(
+            lease(&control, 1).await.err(),
+            Some(ControlRefusal::NotAwake)
+        );
+
+        fixture.clock.advance(secs(600));
+        assert_eq!(quiet(&control).await.probes, 0);
+        assert_eq!(fixture.provider.count(Op::Sleep), 0);
+
+        control.reconcile().await.unwrap();
+        let events = control.events_when(|events| events.slept == 1).await;
+        assert_eq!(events.probes, 1);
+        assert_eq!(fixture.gate.reads(1), 1);
+    }
+}
+
 // T17(b)
 // Given: a list that saw an environment awake and has not answered yet
 // When: a sleep that is not sent is handled before it does
@@ -559,8 +638,8 @@ async fn the_wall_clock_decides_nothing() {
 #[test]
 fn a_deadline_too_far_to_count_is_never_reached() {
     use crate::control::lease::after;
-    assert_eq!(after(Duration::MAX, secs(1)), Duration::MAX);
-    assert_eq!(after(secs(1), secs(1)), secs(2));
+    assert_eq!(after(Duration::MAX, secs(1)), None);
+    assert_eq!(after(secs(1), secs(1)), Some(secs(2)));
 }
 
 #[tokio::test]

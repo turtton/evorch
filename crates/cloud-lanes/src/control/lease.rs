@@ -4,6 +4,9 @@
 //! The book outlives the actor, so a new actor of the same process starts from it. A lease is
 //! granted only by the actor; dropping one and noting a gate need no actor and no mailbox.
 //! Nothing does I/O or waits while the book is locked.
+//!
+//! Every time in the book is monotonic. The ledger keeps wall times, so the book also fixes
+//! once for the process which wall time its origin had; see [`LeaseBook::eff`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -22,9 +25,17 @@ const REPROBE_AFTER: Duration = Duration::from_secs(5 * 60);
 /// One incarnation of a lane.
 pub(super) type Key = (ThreadKey, u32);
 
-/// `at` plus `wait`; a time too far to be represented is never reached.
-pub(super) fn after(at: Duration, wait: Duration) -> Duration {
-    at.checked_add(wait).unwrap_or(Duration::MAX)
+fn nanos(duration: Duration) -> i128 {
+    i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX)
+}
+
+fn saturated(ns: i128) -> i64 {
+    i64::try_from(ns).unwrap_or(if ns < 0 { i64::MIN } else { i64::MAX })
+}
+
+/// `at` plus `wait`, or no deadline when it is too far to be represented.
+pub(super) fn after(at: Duration, wait: Duration) -> Option<Duration> {
+    at.checked_add(wait)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -65,6 +76,9 @@ pub(super) struct HoldRecord {
     pub(super) cause: HoldCause,
     /// Since when this cause holds.
     pub(super) since: Duration,
+    /// How long it had held before `since`: a hold restored from the ledger may be older than
+    /// the clock of this process reaches back.
+    pub(super) carried: Duration,
 }
 
 /// What must not have changed for a clear read to be believed.
@@ -81,6 +95,8 @@ pub(super) enum ProbeKind {
     Idle,
     /// A hold or a failed read is to be looked at again.
     Reprobe,
+    /// The environment was unused so long that it is to be destroyed.
+    Destroy,
 }
 
 pub(super) enum GateInput {
@@ -118,6 +134,9 @@ struct Book {
 /// The leases and gates of one process. It keeps the clock every time in it is measured with.
 pub struct LeaseBook {
     clock: Arc<dyn Clock>,
+    /// The wall time and the monotonic time when the book was made.
+    origin_wall: i64,
+    origin: Duration,
     book: Mutex<Book>,
     /// Wakes the actor to compute its next deadline again.
     changed: Notify,
@@ -127,6 +146,8 @@ impl LeaseBook {
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
+            origin_wall: clock.now_ns(),
+            origin: clock.instant(),
             clock,
             book: Mutex::default(),
             changed: Notify::new(),
@@ -135,6 +156,60 @@ impl LeaseBook {
 
     pub(super) fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
+    }
+
+    /// The wall time of a monotonic time, by the wall time the process started with. A later
+    /// change of the wall clock does not move it.
+    pub(super) fn eff(&self, at: Duration) -> i64 {
+        saturated(i128::from(self.origin_wall) + nanos(at) - nanos(self.origin))
+    }
+
+    /// The time saved for something that happened at `at`: [`eff`](Self::eff), moved on by as
+    /// much as the wall clock runs ahead of it now. A saved time is never earlier than either.
+    pub(super) fn stamp(&self, at: Duration) -> i64 {
+        let now = self.clock.instant();
+        let ahead = i128::from(self.clock.now_ns()) - i128::from(self.eff(now));
+        saturated(i128::from(self.eff(at)) + ahead.max(0))
+    }
+
+    /// The monotonic time at which [`eff`](Self::eff) reaches `wall_ns`: zero when it did
+    /// already, `None` when it is too far ahead to be represented.
+    pub(super) fn instant_of(&self, wall_ns: i128) -> Option<Duration> {
+        let at = nanos(self.origin).saturating_add(wall_ns - i128::from(self.origin_wall));
+        let Ok(at) = u128::try_from(at) else {
+            return Some(Duration::ZERO);
+        };
+        let secs = u64::try_from(at / 1_000_000_000).ok()?;
+        let rest = u32::try_from(at % 1_000_000_000).ok()?;
+        Some(Duration::new(secs, rest))
+    }
+
+    /// Whether the book holds something about the key.
+    pub(super) fn knows(&self, key: &Key) -> bool {
+        self.lock().keys.contains_key(key)
+    }
+
+    /// Takes up a hold the ledger kept for a tracked key, `age` old at `restored`. It is read
+    /// again like any other hold.
+    pub(super) fn restore_hold(
+        &self,
+        key: &Key,
+        cause: HoldCause,
+        restored: Duration,
+        age: Duration,
+    ) {
+        let mut book = self.lock();
+        let Some(state) = book.keys.get_mut(key) else {
+            return;
+        };
+        let since = restored.saturating_sub(age);
+        state.gate.hold = Some(HoldRecord {
+            cause,
+            since,
+            carried: age.saturating_sub(restored - since),
+        });
+        state.gate.hold_generation += 1;
+        state.gate.reprobe_at = after(restored, REPROBE_AFTER);
     }
 
     /// Notes what a user of an environment saw of its gate. A hold is kept until a read of
@@ -161,10 +236,9 @@ impl LeaseBook {
                 };
                 state.gate.hold(cause, at);
                 // Never put off and never brought forward by a note.
-                state
-                    .gate
-                    .reprobe_at
-                    .get_or_insert(after(at, REPROBE_AFTER));
+                if let Some(reprobe_at) = after(at, REPROBE_AFTER) {
+                    state.gate.reprobe_at.get_or_insert(reprobe_at);
+                }
                 Applied::Held
             }
             GateInput::Probe {
@@ -173,7 +247,7 @@ impl LeaseBook {
             } => {
                 state.gate.hold(cause, at);
                 state.gate.retry_since = None;
-                state.gate.reprobe_at = Some(after(at, REPROBE_AFTER));
+                state.gate.reprobe_at = after(at, REPROBE_AFTER);
                 Applied::Held
             }
             GateInput::Probe {
@@ -181,7 +255,7 @@ impl LeaseBook {
                 ..
             } => {
                 state.gate.retry_since.get_or_insert(at);
-                state.gate.reprobe_at = Some(after(at, REPROBE_AFTER));
+                state.gate.reprobe_at = after(at, REPROBE_AFTER);
                 Applied::Retrying
             }
             GateInput::Probe {
@@ -212,6 +286,11 @@ impl LeaseBook {
     /// Every key, as of one moment.
     pub(super) fn snapshot(&self) -> BTreeMap<Key, KeyState> {
         self.lock().keys.clone()
+    }
+
+    /// One key, as of now.
+    pub(super) fn state_of(&self, key: &Key) -> Option<KeyState> {
+        self.lock().keys.get(key).cloned()
     }
 
     pub(super) fn fence(&self, key: &Key) -> Option<Fence> {
@@ -300,7 +379,11 @@ impl GateState {
     /// Since when a cause holds stays while the same cause is seen again.
     fn hold(&mut self, cause: HoldCause, at: Duration) {
         if self.hold.as_ref().is_none_or(|held| held.cause != cause) {
-            self.hold = Some(HoldRecord { cause, since: at });
+            self.hold = Some(HoldRecord {
+                cause,
+                since: at,
+                carried: Duration::ZERO,
+            });
         }
         self.hold_generation += 1;
     }
@@ -308,11 +391,11 @@ impl GateState {
     /// A read that answered too late to be believed still used up its deadline: without a new
     /// one the same read would be due again at once.
     fn stale_clear(&mut self, kind: ProbeKind, at: Duration) {
-        if kind == ProbeKind::Reprobe
+        if kind != ProbeKind::Idle
             && (self.hold.is_some() || self.retry_since.is_some())
             && self.reprobe_at.is_some_and(|due| due <= at)
         {
-            self.reprobe_at = Some(after(at, REPROBE_AFTER));
+            self.reprobe_at = after(at, REPROBE_AFTER);
         }
     }
 }

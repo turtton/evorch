@@ -27,6 +27,7 @@ mod federation;
 mod federation_link;
 mod file_proposals;
 mod github_binding;
+mod github_candidates;
 mod github_notices;
 mod index;
 mod lane_control;

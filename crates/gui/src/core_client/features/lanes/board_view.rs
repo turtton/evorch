@@ -27,7 +27,7 @@ use workbench_protocol::{
 use super::{
     AttentionSummary, BoardView, CardChoice, CardPlace, CloseChoice, DetailHolder, HeaderView,
     LaneCardView, LaneRefs, LanesFeature, Pending, Reattach, RowView, TreeView, close, lane_body,
-    link_phase, subtree_runs, unreadable_line,
+    link_phase, record_issues, subtree_runs, unreadable_line,
 };
 use crate::core_client::cache::Cache;
 use crate::core_client::decisions::{LaneEntries, Target, lane_entries};
@@ -76,6 +76,8 @@ pub(super) struct BoardUi {
     filter: Option<LaneReportStatus>,
     /// The leads whose detached fold is open.
     detached_open: BTreeSet<ThreadId>,
+    /// The threads whose fold of lane notices to check is open.
+    record_issues_open: BTreeSet<ThreadId>,
     /// The pictures opened in place.
     pictures: Vec<ArtifactRef>,
     /// The lane expanded last, whose detail is scrolled into view once.
@@ -127,6 +129,10 @@ enum Act {
     RetryDetached,
     ToggleDetached,
     MoreDetached,
+    ToggleRecordIssues,
+    MoreRecordIssues,
+    RetryRecordIssues,
+    CheckRecordIssuesAgain,
 }
 
 impl LanesFeature {
@@ -258,6 +264,17 @@ impl LanesFeature {
                 }
             }
             Act::MoreDetached => self.detached_more_requested = true,
+            Act::ToggleRecordIssues => {
+                if let Some(thread) = self.thread.clone()
+                    && !self.view.record_issues_open.remove(&thread)
+                {
+                    self.view.record_issues_open.insert(thread);
+                }
+            }
+            Act::MoreRecordIssues => self.record_issues.more_requested = true,
+            Act::RetryRecordIssues | Act::CheckRecordIssuesAgain => {
+                self.record_issues.stale = true;
+            }
         }
     }
 }
@@ -285,6 +302,7 @@ impl Draw<'_> {
         let wide = ui.available_width() >= WIDE;
         self.header(ui, &board);
         self.warnings(ui, &board);
+        self.record_issues(ui);
         let mut rows: Vec<(&RowView<'_>, LaneEntries)> = board
             .rows
             .iter()
@@ -886,6 +904,72 @@ impl Draw<'_> {
         });
     }
 
+    /// The records with a problem, above the lanes: a thread that leads no lane shows them
+    /// too. Hidden once the read is answered with no record and no further page.
+    fn record_issues(&mut self, ui: &mut Ui) {
+        let feature = self.feature;
+        let Some(thread) = feature.thread.as_ref() else {
+            return;
+        };
+        let held = &feature.record_issues;
+        let reading = feature.record_issues_reading();
+        if let Some(reason) = &held.failure {
+            warning(
+                ui,
+                format!("Could not read lane notices to check: {reason}"),
+            );
+            if reading {
+                loading(ui);
+            } else if ui.button("Retry").clicked() {
+                self.acts.push(Act::RetryRecordIssues);
+            }
+            return;
+        }
+        let more = held.next.is_some();
+        if held.items.is_empty() && !more {
+            // Nothing is known of the records until the first page arrives.
+            if !held.answered() {
+                ui.label(muted("Reading lane notices to check…"));
+            }
+            return;
+        }
+        let title = format!(
+            "Lane notices to check · {} shown{}",
+            held.items.len(),
+            if more { ", more to show" } else { "" }
+        );
+        let open = feature.view.record_issues_open.contains(thread);
+        let caret = if open {
+            icons::CARET_DOWN
+        } else {
+            icons::CARET_RIGHT
+        };
+        let toggle = ui.add(ghost(format!("{caret} {title}")));
+        accessible(&toggle, &title);
+        if toggle.clicked() {
+            self.acts.push(Act::ToggleRecordIssues);
+        }
+        if !open {
+            return;
+        }
+        ui.add(Label::new(muted(record_issues::EXPLANATION)).wrap());
+        for record in &held.items {
+            ui.add(Label::new(record_issues::line(record)).wrap());
+        }
+        ui.horizontal_wrapped(|ui| {
+            if more {
+                if reading {
+                    loading(ui);
+                } else if ui.button("Show more").clicked() {
+                    self.acts.push(Act::MoreRecordIssues);
+                }
+            }
+            if ui.button("Check again").clicked() {
+                self.acts.push(Act::CheckRecordIssuesAgain);
+            }
+        });
+    }
+
     /// The detached lanes of the lead, folded. Their number is exact only for a list read to
     /// its end with every lane readable.
     fn detached(&mut self, ui: &mut Ui, window: &mut ListWindow) {
@@ -968,6 +1052,13 @@ impl Draw<'_> {
             });
         });
     }
+}
+
+fn loading(ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        spinner(ui);
+        ui.label(muted("Loading…"));
+    });
 }
 
 fn warning(ui: &mut Ui, line: String) {

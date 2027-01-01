@@ -21,8 +21,6 @@ mod follow_end;
 mod ref_chips;
 mod reminders;
 mod reread;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod restart;
 mod side_panes;
 mod tab_close;
 use crate::attachments::AttachmentFile;

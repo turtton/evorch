@@ -43,6 +43,58 @@ const _: () = assert!(
 );
 pub const LANE_NO_PROGRESS_LIMIT: u32 = 20;
 
+/// One lane notice that the current checks find a problem with, as
+/// [`crate::Database::lane_record_issues`] lists it. It names no notification or thread and
+/// carries no content: a value that is not safe to show is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneRecordIssueRow {
+    pub lane_id: Option<String>,
+    /// The stored event kind.
+    pub kind: Option<String>,
+    /// The sequence number of the instruction ledger entry the notice is linked to.
+    pub instruction_seq: Option<u64>,
+    pub problem: LaneNoticeProblem,
+    pub state: LaneNoticeState,
+    pub receipt: LaneNoticeReceipt,
+    /// It is the oldest pending instruction of its lane and more are pending after it.
+    pub holds_back_instructions: bool,
+}
+
+/// Why a lane notice is listed. The last three apply to pending notices only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneNoticeProblem {
+    /// A column or the payload does not decode.
+    Unreadable,
+    /// An event kind this build does not know.
+    UnknownKind,
+    /// The payload does not match its row or its instruction ledger entry.
+    Mismatch,
+    /// It belongs to an earlier management revision of the lane.
+    StaleRevision,
+    /// Another notice holds its receipt ID.
+    ReceiptConflict,
+    /// It holds a receipt ID that no receipt proves.
+    ReceiptUnproven,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneNoticeState {
+    Pending,
+    Acknowledged,
+    Retired,
+    /// A retired instruction that was never received.
+    Withdrawn,
+    Unknown,
+}
+
+/// What the receipt column says; no receipt ID does not prove that nothing was received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneNoticeReceipt {
+    NotReceived,
+    Received,
+    ReceivedUnproven,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuestionCapacity {
     /// The request would exceed the recipient's quota for unanswered questions.

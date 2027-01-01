@@ -20,8 +20,8 @@ use cloud::{
 use config::{CloudAtCap, CloudProviderKind};
 use rusqlite::Connection;
 use storage::cloud_ledger::{
-    CloudIncarnationState, DestroyOutcomeTag, Epoch, NewCloudStart, ProviderTag, StartKey,
-    StartKindTag, StartOutcomeTag, StartRecord,
+    CloudIncarnationState, DestroyOutcomeTag, EnvUse, EnvUseRead, Epoch, NewCloudStart, NewEnvUse,
+    ProviderTag, SavedHold, StartKey, StartKindTag, StartOutcomeTag, StartRecord, UseBasis,
 };
 use storage::{Storage, StorageConfig, StorageHandle};
 use tokio::sync::{oneshot, watch};
@@ -299,6 +299,51 @@ pub const fn secs(seconds: u64) -> Duration {
     Duration::from_secs(seconds)
 }
 
+pub const DAY: Duration = secs(24 * 60 * 60);
+/// How long after its saved use an environment is destroyed: 7 days, an hour and 10 minutes.
+pub const THRESHOLD: Duration = secs(7 * 24 * 60 * 60 + 60 * 60 + 10 * 60);
+
+/// The wall time, in a fixture whose wall clock was not set, of the monotonic time `at`.
+pub fn wall(at: Duration) -> i64 {
+    EPOCH_NS + i64::try_from(at.as_nanos()).unwrap()
+}
+
+/// The wall time `ago` before the fixture started.
+pub fn before_start(ago: Duration) -> i64 {
+    EPOCH_NS - i64::try_from(ago.as_nanos()).unwrap()
+}
+
+/// The conditions about the use record and the idle destroy of the lane.
+pub async fn kept(control: &CloudControl, lane: u32) -> Vec<Condition> {
+    let conditions = control.snapshot().await.unwrap().conditions;
+    conditions
+        .into_iter()
+        .filter(|condition| match condition {
+            Condition::UseRecordUnreadable { thread: of, .. }
+            | Condition::UseRecordPending { thread: of, .. }
+            | Condition::IdleDestroyUnrecorded { thread: of, .. }
+            | Condition::IdleDestroyWithheld { thread: of, .. } => of.0 == thread(lane),
+            _ => false,
+        })
+        .collect()
+}
+
+/// As [`quiet`], also when what is due came from outside the actor, such as a note, a drop or
+/// the clock: the first request may be taken up by a wait that looked at the others before
+/// that happened, the second only by a wait set up afterwards.
+pub async fn settled(control: &CloudControl) -> IdleEvents {
+    control.snapshot().await.unwrap();
+    quiet(control).await
+}
+
+/// Returns once every read of a gate that was started is answered and handled.
+pub async fn answered(control: &CloudControl) -> IdleEvents {
+    settled(control).await;
+    control
+        .events_when(|events| events.answers == events.probes)
+        .await
+}
+
 /// The wall clock of a fixture when it starts.
 pub const EPOCH_NS: i64 = 1_800_000_000_000_000_000;
 
@@ -522,6 +567,7 @@ pub struct FaultProvider {
     holds: Mutex<BTreeMap<&'static str, Hold>>,
     asleep_creates: AtomicBool,
     shown: Mutex<BTreeMap<String, EnvState>>,
+    ghosts: Mutex<Vec<EnvironmentInfo>>,
 }
 
 impl FaultProvider {
@@ -542,6 +588,16 @@ impl FaultProvider {
             Some(state) => shown.insert(name(lane), state),
             None => shown.remove(&name(lane)),
         };
+    }
+
+    /// Adds the environment of the lane to the next list alone, as an old listing of one that
+    /// is gone would.
+    pub fn ghost_next_list(&self, lane: u32, state: EnvState) {
+        self.ghosts.lock().unwrap().push(EnvironmentInfo {
+            id: id(lane),
+            state,
+            machine: cloud::MachineCheck::Verified,
+        });
     }
 
     pub fn count(&self, op: Op) -> usize {
@@ -682,6 +738,7 @@ impl CloudProvider for FaultProvider {
                 }
             }
             drop(shown);
+            listed.append(&mut self.ghosts.lock().unwrap());
             Ok(listed)
         };
         self.run(Op::List, list).await
@@ -753,6 +810,7 @@ impl Fixture {
             holds: Mutex::default(),
             asleep_creates: AtomicBool::new(false),
             shown: Mutex::default(),
+            ghosts: Mutex::default(),
         });
         let epoch = store.begin_cloud_restore(1).unwrap().unwrap().mark.epoch;
         let clock = FakeClock::default();
@@ -879,7 +937,11 @@ impl Fixture {
     }
 
     pub fn spawn_with(&self, provider: Arc<dyn CloudProvider>, mailbox: usize) -> CloudControl {
-        CloudControl::spawn(ControlDeps {
+        CloudControl::spawn(self.deps(provider, mailbox))
+    }
+
+    pub fn deps(&self, provider: Arc<dyn CloudProvider>, mailbox: usize) -> ControlDeps {
+        ControlDeps {
             store: self.store.clone(),
             provider,
             limits: Box::new(self.limits.clone()),
@@ -889,7 +951,7 @@ impl Fixture {
             leases: self.leases.clone(),
             gate: self.gate.clone(),
             sync: self.sync.clone(),
-        })
+        }
     }
 
     /// An actor whose first list is applied.
@@ -917,6 +979,54 @@ impl Fixture {
 
     pub fn fail_inserts(&self, table: &'static str) -> FailingInserts {
         self.fail_inserts_where(table, "1")
+    }
+
+    /// Fails every update of `table` until dropped.
+    pub fn fail_updates(&self, table: &'static str) -> FailingInserts {
+        let conn = self.sql();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER injected_{table} BEFORE UPDATE ON {table} \
+             BEGIN SELECT RAISE(ABORT,'injected'); END"
+        ))
+        .unwrap();
+        FailingInserts { conn, table }
+    }
+
+    /// Writes the use record of the first incarnation of a lane, before any actor restored.
+    pub fn save_use(&self, lane: u32, last_used_at_ns: i64, hold: Option<SavedHold>) {
+        self.store
+            .record_cloud_env_use(NewEnvUse {
+                thread_id: thread(lane),
+                incarnation: 1,
+                last_used_at_ns,
+                basis: UseBasis::Use,
+                hold,
+                epoch: self.epoch,
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A use record of 8 days ago: its environment is to be destroyed.
+    pub fn expired(&self, lane: u32) {
+        self.save_use(lane, before_start(8 * DAY), None);
+    }
+
+    /// The readable use record of the lane.
+    pub fn saved(&self, lane: u32) -> Option<EnvUse> {
+        let records = self.store.cloud_env_uses().unwrap();
+        records.into_iter().find_map(|read| match read {
+            EnvUseRead::Readable(record) if record.thread_id == thread(lane) => Some(record),
+            _ => None,
+        })
+    }
+
+    /// How many destroys are recorded for the lane.
+    pub fn destroys_of(&self, lane: u32) -> u64 {
+        self.rows(&format!(
+            "cloud_destroy_ops WHERE thread_id='{}'",
+            thread(lane)
+        ))
     }
 
     pub fn fail_inserts_where(&self, table: &'static str, when: &str) -> FailingInserts {

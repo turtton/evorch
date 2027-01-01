@@ -194,6 +194,7 @@ impl Core {
                         intake_thread: Some(THREAD.into()),
                     }),
                     repos: Some(vec![REPO.into()]),
+                    lead: None,
                     config_fp: "fp".into(),
                 }],
             })
@@ -216,6 +217,9 @@ impl Core {
                 blocked: Vec::new(),
                 wakes_per_hour: 6,
                 viewer: None,
+                intake_thread: THREAD.into(),
+                lead_thread: None,
+                project_key: "/work/project".into(),
             })),
             calls: AtomicU64::new(0),
             hooks: Mutex::default(),

@@ -157,6 +157,16 @@ impl Fixture {
         }
     }
 
+    // Keep queued notices pending: the delivery worker's startup scan can otherwise bind
+    // the lead between a Stop's epoch read and its write, or claim the notices.
+    async fn with_manual_delivery() -> Self {
+        Self::build(0, false, true).await
+    }
+
+    fn sql(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.dir.path().join("host.db")).unwrap()
+    }
+
     fn query(
         &self,
         query: Query,
@@ -260,6 +270,8 @@ fn page_request(limit: u32, cursor: Option<PageCursor>) -> PageRequest {
 
 #[path = "execution_teams_lanes/lead_attention.rs"]
 mod lead_attention;
+#[path = "execution_teams_lanes/record_issues.rs"]
+mod record_issues;
 #[path = "execution_teams_lanes/report_refs.rs"]
 mod report_refs;
 
