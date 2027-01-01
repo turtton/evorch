@@ -14,7 +14,7 @@ cloud = { path = "../cloud" }
 config = { path = "../config" }
 getrandom = { workspace = true }
 storage = { path = "../storage" }
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 async-trait = { workspace = true }

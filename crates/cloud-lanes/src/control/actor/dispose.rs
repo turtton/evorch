@@ -19,8 +19,7 @@ use storage::cloud_ledger::{
 
 use super::destroy::DESTROYED;
 use super::{
-    Actor, Classes, CloseSeen, ControlRefusal, HaltCause, Reply, blocking, class_of, now_ns,
-    provider_tag,
+    Actor, Classes, CloseSeen, ControlRefusal, HaltCause, Reply, blocking, class_of, provider_tag,
 };
 use crate::cap::{EnvKey, ThreadKey};
 use crate::control::ownership::{LaneEnvironment, Ownership};
@@ -196,7 +195,7 @@ impl Actor {
             },
             origin: DestroyOrigin::Human(by.provenance()),
             epoch: self.epoch,
-            at_ns: now_ns(),
+            at_ns: self.now_ns(),
         };
         let recorded = blocking(&self.store, move |store| {
             store.record_cloud_destroy(destroy)
@@ -204,6 +203,9 @@ impl Actor {
         .await;
         match recorded {
             Ok(Ok(record)) => {
+                // As a restore would read it: a row names the environment from now on.
+                let tag = provider_tag(self.kind).as_str().to_owned();
+                self.names.named.insert((tag, env.name.as_str().to_owned()));
                 self.disposed.insert(env);
                 Ok(record.op_id)
             }
@@ -234,7 +236,7 @@ impl Actor {
             },
             origin: DestroyOrigin::Human(by.provenance()),
             epoch: self.epoch,
-            at_ns: now_ns(),
+            at_ns: self.now_ns(),
         };
         let recorded = blocking(&self.store, move |store| {
             store.record_cloud_destroy(destroy)
