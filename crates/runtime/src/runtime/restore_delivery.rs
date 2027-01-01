@@ -239,18 +239,21 @@ impl AgentRuntime {
                 restored.sdk_wake = Wake::ParentSend;
                 let (settlement, incarnation) =
                     self.child_stop_evidence(store, recipient, &bundle.record);
+                // With nothing proven, only a history that ends in a batch has one to summarize.
                 restored.sdk_safe_stop =
-                    crate::sdk_entry::check_entry(Wake::ParentSend, settlement)
-                        .ok()
-                        .filter(|stop| {
-                            *stop == StopPoint::ToolsApplied
-                                || crate::sdk_boundary::last_batch_calls(&restored.messages)
-                                    .is_some()
-                        });
-                evidence = restored
-                    .sdk_safe_stop
-                    .filter(|stop| *stop == StopPoint::ToolsApplied)
-                    .and(incarnation);
+                    match crate::sdk_entry::check_entry(Wake::ParentSend, settlement) {
+                        Ok(StopPoint::ToolsApplied) => Some(StopPoint::ToolsApplied),
+                        Ok(unproven)
+                            if crate::sdk_boundary::last_batch_calls(&restored.messages)
+                                .is_some() =>
+                        {
+                            Some(unproven)
+                        }
+                        _ => None,
+                    };
+                if restored.sdk_safe_stop == Some(StopPoint::ToolsApplied) {
+                    evidence = incarnation;
+                }
             } else if held_retry {
                 restored.sdk_wake = Wake::ParentSend;
             }
