@@ -6,6 +6,20 @@ use crate::{
     thread_index::{SnapshotReceipt, SnapshotWrite},
 };
 
+#[cfg(any(test, feature = "test-support"))]
+fn lost_acks() -> std::sync::MutexGuard<'static, Vec<String>> {
+    static LOST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    LOST.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn take_lost_ack(run_id: &str) -> bool {
+    let mut lost = lost_acks();
+    let found = lost.iter().position(|run| run == run_id);
+    found.map(|index| lost.remove(index)).is_some()
+}
+
 impl StorageHandle {
     /// Commits what one polling round found: the scan positions, the new notices and the next
     /// round token. Nothing is written when the binding or its thread moved on.
@@ -41,7 +55,20 @@ impl StorageHandle {
         snapshot: SnapshotWrite,
         now_ns: i64,
     ) -> Result<Option<SnapshotReceipt>, StorageError> {
-        self.lane_job(true, move |c| repo::accept(c, &claim, snapshot, now_ns))
+        #[cfg(any(test, feature = "test-support"))]
+        let run_id = claim.run_id.clone();
+        let adopted = self.lane_job(true, move |c| repo::accept(c, &claim, snapshot, now_ns));
+        #[cfg(any(test, feature = "test-support"))]
+        if adopted.is_ok() && take_lost_ack(&run_id) {
+            return Err(StorageError::OutOfRange("lost github adoption ack"));
+        }
+        adopted
+    }
+
+    /// The next adoption of `run_id` commits and then loses its acknowledgement.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lose_next_github_adoption_ack_for_test(&self, run_id: &str) {
+        lost_acks().push(run_id.to_owned());
     }
 
     pub fn github_round_plan(&self, binding_key: String) -> Result<GithubRoundPlan, StorageError> {

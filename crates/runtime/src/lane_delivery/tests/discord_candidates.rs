@@ -304,22 +304,22 @@ async fn the_candidate_keeps_its_identity_and_a_lost_provenance_closes_only_that
         .collect();
     assert_eq!(positions.len(), 1, "{origins:?}");
     let shown = store
-        .discord_notice_messages(&lab.lead.to_string(), &bundle.record.messages_json)
+        .notice_messages(&lab.lead.to_string(), &bundle.record.messages_json)
         .unwrap();
-    assert_eq!(shown.into_iter().collect::<Vec<_>>(), positions);
+    assert_eq!(shown.into_keys().collect::<Vec<_>>(), positions);
 
     let plain = store.restore_bundle(lane.root_run_id).unwrap().unwrap();
     lab.f
         .sql("PRAGMA foreign_keys=OFF; DELETE FROM run_context_provenance;");
     assert!(
         store
-            .discord_notice_messages(&lab.lead.to_string(), &bundle.record.messages_json)
+            .notice_messages(&lab.lead.to_string(), &bundle.record.messages_json)
             .is_err(),
         "the lead's history is not shown without the identity of its messages"
     );
     assert!(
         store
-            .discord_notice_messages(&lane.root_run_id.to_string(), &plain.record.messages_json)
+            .notice_messages(&lane.root_run_id.to_string(), &plain.record.messages_json)
             .unwrap()
             .is_empty(),
         "a history that never took a candidate stays readable as it was"

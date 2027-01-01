@@ -807,6 +807,23 @@ pub(crate) fn persist_discord_delivery(
     )
 }
 
+pub(crate) fn persist_github_delivery(
+    state: &LoopState,
+    context: &crate::AgentContext,
+    claim: &storage::github_notice::GithubNoticeClaim,
+    now: i64,
+) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
+    write_snapshot_gated(
+        state,
+        context,
+        "Checkpoint",
+        context.messages.len(),
+        &[],
+        Some(Adoption::Github(claim, now)),
+        None,
+    )
+}
+
 pub(crate) fn persist_discord_candidate_delivery(
     state: &LoopState,
     context: &crate::AgentContext,
@@ -855,7 +872,7 @@ fn write_snapshot(
 }
 
 /// What a snapshot commits together with its receipts: an outbox source's claim (lane, pull
-/// request, reminder) or a batch of Discord notices.
+/// request, reminder) or a batch of Discord or GitHub notices.
 enum Adoption<'a> {
     Outbox(
         (
@@ -869,6 +886,7 @@ enum Adoption<'a> {
         &'a [storage::discord_candidate::DiscordPendingOutcome],
         i64,
     ),
+    Github(&'a storage::github_notice::GithubNoticeClaim, i64),
     /// A Discord candidate the lead takes: its id, the core that reserved it and the time.
     Candidate(&'a str, &'a str, i64),
 }
@@ -1178,6 +1196,12 @@ fn write_snapshot_gated(
         let saved = store
             .handle
             .adopt_discord_batch(claim.clone(), outcomes.to_vec(), write, now)?
+            .ok_or(SnapshotError::RevisionUnknown)?;
+        (saved, Vec::new())
+    } else if let Some(Adoption::Github(claim, now)) = adoption {
+        let saved = store
+            .handle
+            .adopt_github_batch(claim.clone(), write, now)?
             .ok_or(SnapshotError::RevisionUnknown)?;
         (saved, Vec::new())
     } else if let Some(Adoption::Outbox((claim, now, archive))) = adoption {

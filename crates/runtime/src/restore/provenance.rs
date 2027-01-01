@@ -187,6 +187,24 @@ impl ConversationProvenance {
         self.messages = mapped.messages;
     }
 
+    /// A GitHub notice is external activity at the append position, like a Discord one.
+    pub(crate) fn github_notice(&mut self, messages: &[Message], raw_index: usize, ids: &[String]) {
+        let mut mapped = self.map(messages, 0);
+        if let Some(message) = mapped
+            .messages
+            .iter_mut()
+            .find(|m| m.raw_index == raw_index)
+        {
+            for block in &mut message.blocks {
+                block.origin = BlockOrigin::GithubNotice {
+                    notification_ids: ids.to_vec(),
+                };
+                block.excluded_reason = Some(ExcludedReason::GeneratedBoundary);
+            }
+        }
+        self.messages = mapped.messages;
+    }
+
     /// A Discord candidate is outside activity at the append position: it keeps that identity
     /// through restore, summaries and search, and is never the owner's text or request.
     pub(crate) fn discord_candidate(&mut self, messages: &[Message], raw_index: usize, id: &str) {

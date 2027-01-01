@@ -1474,6 +1474,29 @@ mod search_phase_b;
 /// Save an intake conversation whose messages at `notices` (raw indexes) are Discord
 /// notices according to the stored provenance.
 fn save_intake(f: &Fixture, run: &str, thread: &str, messages: &[Message], notices: &[usize]) {
+    use storage::thread_index::BlockOrigin;
+    let origin = |raw_index: usize| BlockOrigin::DiscordNotice {
+        notification_ids: vec![format!("discord:{raw_index}")],
+    };
+    save_intake_of(
+        f,
+        run,
+        thread,
+        messages,
+        notices,
+        ("discord_intake", origin),
+    );
+}
+
+/// A saved intake history of the source named by its configuration marker and notice origin.
+fn save_intake_of(
+    f: &Fixture,
+    run: &str,
+    thread: &str,
+    messages: &[Message],
+    notices: &[usize],
+    (marker, origin): (&str, fn(usize) -> storage::thread_index::BlockOrigin),
+) {
     use storage::thread_index::{
         BlockOrigin, BlockProvenance, ExcludedReason, MessageProvenance, PROVENANCE_FORMAT_VERSION,
         ProvenanceEvidence, ProvenanceMap, ProvenanceStatus, SnapshotWrite,
@@ -1486,9 +1509,7 @@ fn save_intake(f: &Fixture, run: &str, thread: &str, messages: &[Message], notic
             blocks: vec![BlockProvenance {
                 block_index: 0,
                 origin: if notice {
-                    BlockOrigin::DiscordNotice {
-                        notification_ids: vec![format!("discord:{raw_index}")],
-                    }
+                    origin(raw_index)
                 } else {
                     BlockOrigin::Native
                 },
@@ -1502,7 +1523,7 @@ fn save_intake(f: &Fixture, run: &str, thread: &str, messages: &[Message], notic
             role: "Orchestrator".into(),
             name: "intake".into(),
             parent_run_id: None,
-            config_json: json!({"thread_id": thread, "discord_intake": 1}).to_string(),
+            config_json: json!({"thread_id": thread, marker: 1}).to_string(),
             messages_json: serde_json::to_string(messages).unwrap(),
             checkpoints_json: "[]".into(),
             terminal_phase: "Checkpoint".into(),
@@ -1997,4 +2018,53 @@ fn a_message_view_says_why_video_reading_is_not_offered_to_a_run() {
         )
         .unwrap();
     assert!(ordinary.get("video_read").is_none(), "{ordinary}");
+}
+
+#[test]
+fn a_saved_github_notice_is_labelled_as_one_and_never_as_the_user() {
+    let f = Fixture::new();
+    let own = f.own();
+    f.thread("intake", Some(f.project.path()), "run-300", |_| {});
+    save_intake_of(
+        &f,
+        "run-300",
+        "intake",
+        &[
+            user(vec![text("hello owner-words")]),
+            user(vec![text("[GitHub notification] NOTICE-MARKER gnot-abc")]),
+            assistant(vec![text("handled")]),
+        ],
+        &[1],
+        ("github_intake", |raw_index| {
+            storage::thread_index::BlockOrigin::GithubNotice {
+                notification_ids: vec![format!("gnot-{raw_index}")],
+            }
+        }),
+    );
+    let grepped = f
+        .call(
+            own,
+            "thread_grep",
+            json!({"thread": "intake", "pattern": "NOTICE-MARKER"}),
+        )
+        .unwrap();
+    assert_eq!(grepped["hits"], json!([]), "{grepped}");
+    let overview = f
+        .call(own, "thread_read", json!({"thread": "intake"}))
+        .unwrap();
+    // The reply after the notice answers the notice, not the user's turn.
+    assert!(
+        overview["last_exchanges"][0]["assistant"].is_null(),
+        "{overview}"
+    );
+    let around = f
+        .call(
+            own,
+            "thread_read",
+            json!({"thread": "intake", "view": "messages", "around": "run-300#1.0"}),
+        )
+        .unwrap();
+    assert_eq!(around["messages"][1]["role"], "github_notice", "{around}");
+    assert_eq!(around["messages"][1]["blocks"], json!([]));
+    assert!(!around.to_string().contains("NOTICE-MARKER"), "{around}");
 }

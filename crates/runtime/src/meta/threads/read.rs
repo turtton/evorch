@@ -6,6 +6,8 @@ use storage::RunLedgerEntry;
 use storage::thread_index::{GuardedReference, GuardedResolution};
 use storage::threads::{RunTerminalSummary, ThreadRow, ThreadSource};
 
+use crate::run_store::NoticeKind;
+
 use super::conversation::{Around, parse_around};
 use super::normalize::{Block, BlockKind, NormalizedRun, Ref, UNTRUSTED_NOTE};
 use super::search::lineage;
@@ -437,10 +439,10 @@ fn last_exchanges(run: &NormalizedRun, count: usize) -> Vec<Exchange> {
         .filter_map(|(turn, &position)| {
             let (block, text) = text_of(&run.messages[position].blocks)?;
             let next_turn = turns.get(turn + 1).copied().unwrap_or(run.messages.len());
-            // A Discord notice is not this turn's answer and not a turn of its own: what
+            // A notice is not this turn's answer and not a turn of its own: what
             // follows it answers the notice, so the search for an answer stops before it.
             let end = (position + 1..next_turn)
-                .find(|&candidate| run.messages[candidate].discord_notice)
+                .find(|&candidate| run.messages[candidate].notice.is_some())
                 .unwrap_or(next_turn);
             let assistant = (position + 1..end).rev().find_map(|candidate| {
                 let message = &run.messages[candidate];
@@ -589,10 +591,10 @@ fn messages(
     'messages: for message in &run.messages[start.ordinal.min(to)..to] {
         out.push(json!({
             "ordinal": message.ordinal,
-            "role": if message.discord_notice {
-                "discord_notice"
-            } else {
-                role_label(message.role)
+            "role": match message.notice {
+                Some(NoticeKind::Discord) => "discord_notice",
+                Some(NoticeKind::Github) => "github_notice",
+                None => role_label(message.role),
             },
             "blocks": [],
         }));
