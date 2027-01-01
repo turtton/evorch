@@ -73,7 +73,7 @@ fn comparable_normalized(messages: &[Message], redactor: &SecretRedactor) -> Vec
         }
     }
     let (record, _) = fixture(&text_only);
-    decode(&record, redactor, &std::collections::BTreeSet::new())
+    decode(&record, redactor, &Default::default())
         .unwrap()
         .messages
         .into_iter()

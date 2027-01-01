@@ -361,6 +361,7 @@ pub(crate) struct DeliveryRuntime {
     pub worker_steps: Mutex<Option<tokio::sync::mpsc::UnboundedSender<WorkerStep>>>,
     pub(crate) monitor: Mutex<crate::lane_monitor::LaneMonitor>,
     pub(crate) discord: crate::discord_delivery::DiscordDelivery,
+    pub(crate) github: crate::github_delivery::GithubDelivery,
     pub(crate) candidates: crate::discord_candidates::CandidateDelivery,
     host: Mutex<Option<Arc<dyn LaneDeliveryHost>>>,
     pub(crate) flying: Mutex<HashSet<String>>,
@@ -379,6 +380,7 @@ impl Default for DeliveryRuntime {
             wait_lanes: Default::default(),
             monitor: Mutex::new(Default::default()),
             discord: Default::default(),
+            github: Default::default(),
             candidates: Default::default(),
             #[cfg(test)]
             worker_steps: Mutex::new(None),
@@ -564,6 +566,7 @@ impl AgentRuntime {
                 }
                 runtime.schedule_pending_discord_deliveries();
                 runtime.schedule_pending_discord_candidates();
+                runtime.schedule_pending_github_deliveries();
                 if let Err(error) = runtime.drive_pending_lane_deliveries().await {
                     runtime.lane_delivery_diagnostic(
                         None,
@@ -2181,6 +2184,7 @@ impl AgentRuntime {
         self.pr_user_progress(thread, &signal)?;
         self.schedule_lane_deliveries(thread);
         self.discord_owner_acted(thread);
+        self.github_owner_acted(thread);
         Ok(())
     }
     pub(crate) fn record_lane_user_intervention(
@@ -2217,6 +2221,7 @@ impl AgentRuntime {
         }
         self.schedule_lane_deliveries(&thread);
         self.discord_owner_acted(&thread);
+        self.github_owner_acted(&thread);
         self.candidate_owner_acted(&thread, run);
         // The input was accepted although a lane of this lead may not be readable.
         let (_, unreadable) = store
@@ -2739,7 +2744,8 @@ impl crate::agent_loop::LoopState {
         let lane = self.flush_outbox_deliveries()?;
         let notices = self.flush_discord_notices();
         let candidates = self.flush_discord_candidates();
-        Ok(notices || candidates || lane)
+        let github = self.flush_github_notices();
+        Ok(notices || candidates || github || lane)
     }
     fn flush_outbox_deliveries(&mut self) -> Result<bool, String> {
         let Some(runtime) = self.runtime() else {

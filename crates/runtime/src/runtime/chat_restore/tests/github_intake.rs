@@ -680,10 +680,7 @@ async fn saved_github_intake_history_requires_sidecar() {
             .handle()
             .upsert_run_context(&record)
             .unwrap();
-        assert_eq!(
-            store.discord_notice_messages(&record.run_id, "[]"),
-            unverified
-        );
+        assert_eq!(store.notice_messages(&record.run_id, "[]"), unverified);
         rusqlite::Connection::open(fixture._dir.path().join("goal.sqlite3"))
             .unwrap()
             .execute(
@@ -691,7 +688,7 @@ async fn saved_github_intake_history_requires_sidecar() {
                 [&record.run_id],
             )
             .unwrap();
-        assert_eq!(store.discord_notice_messages(&record.run_id, "[]"), missing);
+        assert_eq!(store.notice_messages(&record.run_id, "[]"), missing);
     }
 }
 

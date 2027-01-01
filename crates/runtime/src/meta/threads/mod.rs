@@ -150,7 +150,7 @@ impl<'a> Scope<'a> {
     }
 
     /// A saved history as the history tools show it. Messages the stored provenance names as
-    /// Discord notices keep their position but show no content: outside activity is never
+    /// Discord or GitHub notices keep their position but show no content: outside activity is never
     /// presented as something the user said, whatever the wire role is. A history whose
     /// provenance cannot be read in step with the text is not shown.
     pub(crate) fn normalize(
@@ -159,7 +159,7 @@ impl<'a> Scope<'a> {
     ) -> Result<normalize::NormalizedRun, String> {
         let hidden = self
             .store
-            .discord_notice_messages(&record.run_id, &record.messages_json)
+            .notice_messages(&record.run_id, &record.messages_json)
             .map_err(|_| "saved provenance unavailable".to_owned())?;
         normalize::normalize_hiding(record, &self.redactor, &hidden)
     }

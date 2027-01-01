@@ -328,6 +328,8 @@ pub(crate) struct Shared {
     pub(crate) discord_intake_admitting: Mutex<Vec<RunId>>,
     pub(crate) github_intake: OnceLock<Arc<dyn crate::github_intake::GithubIntakeAuthority>>,
     pub(crate) discord_tools: OnceLock<Arc<dyn crate::discord_tools::DiscordToolSink>>,
+    /// Declared by test builds only.
+    pub(crate) github_delivery: OnceLock<Arc<dyn crate::github_delivery::GithubDeliverySink>>,
     pub(crate) setup_guide: OnceLock<Arc<dyn crate::setup::SetupGuideSource>>,
     pub(crate) project_trust: Mutex<HashMap<PathBuf, crate::rules::ProjectTrust>>,
     /// Allowed directories per canonical project root; runs hold the same live list.
@@ -1132,6 +1134,7 @@ impl AgentRuntime {
                 discord_intake_admitting: Mutex::default(),
                 github_intake: OnceLock::new(),
                 discord_tools: OnceLock::new(),
+                github_delivery: OnceLock::new(),
                 setup_guide: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
                 allowed_directories: Mutex::new(HashMap::new()),
@@ -1623,6 +1626,7 @@ impl AgentRuntime {
                 discord_intake_admitting: Mutex::default(),
                 github_intake: OnceLock::new(),
                 discord_tools: OnceLock::new(),
+                github_delivery: OnceLock::new(),
                 setup_guide: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
                 allowed_directories: Mutex::new(HashMap::new()),

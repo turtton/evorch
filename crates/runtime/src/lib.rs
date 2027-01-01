@@ -63,6 +63,7 @@ pub mod discord_candidates;
 pub mod discord_delivery;
 pub mod discord_intake;
 pub mod discord_tools;
+pub mod github_delivery;
 pub mod github_intake;
 pub mod github_tools;
 pub mod mailbox;

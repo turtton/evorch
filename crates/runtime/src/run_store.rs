@@ -1050,26 +1050,34 @@ mod learning_window_tests {
     }
 }
 
+/// Which outside source a hidden history message came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    Discord,
+    Github,
+}
+
 impl RunStore {
-    /// Raw message indexes of `messages_json` that the stored provenance says are Discord
-    /// notices. The provenance must belong to exactly these bytes: a saved history whose
+    /// Raw message indexes of `messages_json` that the stored provenance says are Discord or
+    /// GitHub notices, and which. The provenance must belong to exactly these bytes: a saved history whose
     /// sidecar is missing, unverified or from another revision is refused rather than shown
     /// without it.
-    pub(crate) fn discord_notice_messages(
+    pub(crate) fn notice_messages(
         &self,
         run_id: &str,
         messages_json: &str,
-    ) -> Result<std::collections::BTreeSet<usize>, String> {
+    ) -> Result<std::collections::BTreeMap<usize, NoticeKind>, String> {
         use storage::thread_index::BlockOrigin;
-        fn is_notice(origin: &BlockOrigin) -> bool {
+        fn notice_kind(origin: &BlockOrigin) -> Option<NoticeKind> {
             match origin {
                 BlockOrigin::DiscordNotice { .. }
                 | BlockOrigin::DiscordCandidate { .. }
-                | BlockOrigin::DiscordOutcome { .. } => true,
+                | BlockOrigin::DiscordOutcome { .. } => Some(NoticeKind::Discord),
+                BlockOrigin::GithubNotice { .. } => Some(NoticeKind::Github),
                 BlockOrigin::ForkCopy {
                     original_origin, ..
-                } => is_notice(original_origin),
-                _ => false,
+                } => notice_kind(original_origin),
+                _ => None,
             }
         }
         let bundle = self
@@ -1102,7 +1110,7 @@ impl RunStore {
             return if intake {
                 Err("provenance missing".into())
             } else {
-                Ok(std::collections::BTreeSet::new())
+                Ok(Default::default())
             };
         };
         if intake
@@ -1117,8 +1125,13 @@ impl RunStore {
             .map
             .messages
             .iter()
-            .filter(|message| message.blocks.iter().any(|block| is_notice(&block.origin)))
-            .map(|message| message.raw_index)
+            .filter_map(|message| {
+                let kind = message
+                    .blocks
+                    .iter()
+                    .find_map(|block| notice_kind(&block.origin))?;
+                Some((message.raw_index, kind))
+            })
             .collect())
     }
 }
