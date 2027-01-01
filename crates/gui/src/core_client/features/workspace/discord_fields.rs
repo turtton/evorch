@@ -392,8 +392,7 @@ fn role_row(
                 }
                 for role in roles {
                     let picked = role.role_id == chosen;
-                    let text = egui::RichText::new(role_label(role, roles)).color(role_color(role));
-                    if ui.selectable_label(picked, text).clicked() {
+                    if role_option(ui, picked, role, roles).clicked() {
                         guild.role = role.role_id.clone();
                     }
                 }
@@ -412,6 +411,21 @@ fn role_row(
             .color(palette().WARNING_FG),
         );
     }
+}
+
+/// One role of the picker's list, in the role's colour. The picked one sits on the selection fill,
+/// on which no role colour can be relied on to read, so it takes the selection's text colour.
+fn role_option(
+    ui: &mut Ui,
+    picked: bool,
+    role: &DiscordRoleChoice,
+    roles: &[DiscordRoleChoice],
+) -> egui::Response {
+    let mut text = egui::RichText::new(role_label(role, roles));
+    if !picked {
+        text = text.color(role_color(role));
+    }
+    ui.selectable_label(picked, text)
 }
 
 /// A role as a choice shows it: its name, with a warning mark when it carries powerful permissions.
@@ -544,4 +558,61 @@ fn channel_fields(ui: &mut Ui, channel: &mut ChannelFields, index: usize, many: 
             "Set apart from the channel’s own switch. Off: every reply in a thread waits for your approval. Counts toward the same 3 per 10 minutes. Nothing is sent to a thread that is not subscribed.",
         ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use egui_kittest::kittest::Queryable as _;
+    use workbench_protocol::namespaces::settings::DiscordRoleChoice;
+
+    use super::{role_color, role_option};
+    use crate::theme::style::{
+        ThemePreset, install_preset,
+        tests::{contrast_ratio, drawn_colors},
+    };
+
+    // Given: roles with no colour, a dark one and a light one, in every preset
+    // When: each is listed as the picked one, at rest, hovered and focused
+    // Then: its name reads at 4.5:1 on what is painted under it; one that is not picked keeps its
+    // role's colour
+    #[test]
+    fn a_picked_role_is_readable_whatever_its_colour_in_every_preset() {
+        for preset in ThemePreset::ALL {
+            for (name, color) in [("Plain", 0), ("Dark", 0x0020_6694), ("Light", 0x002e_cc71)] {
+                for picked in [true, false] {
+                    let role = DiscordRoleChoice {
+                        role_id: "1".into(),
+                        name: name.into(),
+                        color,
+                        powerful: false,
+                    };
+                    let drawn = role.clone();
+                    let mut harness = egui_kittest::Harness::builder()
+                        .allow_missing_glyphs()
+                        .build_ui(move |ui| {
+                            install_preset(ui.ctx(), preset);
+                            role_option(ui, picked, &drawn, std::slice::from_ref(&drawn));
+                        });
+                    for state in ["at rest", "hovered", "focused"] {
+                        let option = harness.get_by_label_contains(name);
+                        match state {
+                            "hovered" => option.hover(),
+                            "focused" => option.focus(),
+                            _ => {}
+                        }
+                        harness.run_steps(3);
+                        // The list is a popup, drawn over the window fill.
+                        let (text, under) = drawn_colors(&harness, name, preset.palette().OVERLAY);
+                        if picked {
+                            let ratio = contrast_ratio(text, under);
+                            assert!(ratio >= 4.5, "{preset:?} {name} {state}: {ratio}");
+                        } else {
+                            // Installed by the harness, so the colourless role is this preset's.
+                            assert_eq!(text, role_color(&role), "{preset:?} {name} {state}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

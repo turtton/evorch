@@ -696,11 +696,13 @@ fn chip(ui: &mut egui::Ui, chip: Chip<'_>) {
             p.WARNING_FG,
             p.WARNING_SURFACE,
         ),
+        // A fainter tint than the other chips: on a stronger one the text selection highlight of
+        // Graphite and High Contrast is below 3:1.
         Chip::Applies => badge(
             ui,
             icons::with_icon(icons::CHECK, "Applies now"),
             p.SUCCESS,
-            p.SUCCESS.gamma_multiply(0.18),
+            p.SUCCESS.gamma_multiply(0.14),
         ),
         Chip::Unavailable(text) => badge(
             ui,
@@ -1641,6 +1643,41 @@ mod web_draft_tests {
         assert_eq!(draft.patch(&web), None);
         draft.enabled = false;
         assert_eq!(draft.patch(&web).unwrap().allowed_hosts, None);
+    }
+}
+
+#[cfg(test)]
+mod applies_chip_tests {
+    use super::*;
+    use crate::theme::style::{
+        ThemePreset, install_preset,
+        tests::{contrast_ratio, drawn_colors},
+        visuals_for,
+    };
+
+    // Given: every preset
+    // When: the "Applies now" chip is drawn on a card
+    // Then: its text reads at 4.5:1 on the chip, and in Graphite and High Contrast the text
+    // selection highlight shows at 3:1 on it
+    #[test]
+    fn the_applies_now_chip_keeps_its_text_and_the_selection_visible() {
+        for preset in ThemePreset::ALL {
+            let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
+                .build_ui(move |ui| {
+                    install_preset(ui.ctx(), preset);
+                    soft_frame(palette().SURFACE).show(ui, |ui| chip(ui, Chip::Applies));
+                });
+            harness.run_steps(3);
+            let (text, under) = drawn_colors(&harness, "Applies now", preset.palette().CANVAS);
+            let ratio = contrast_ratio(text, under);
+            assert!(ratio >= 4.5, "{preset:?} text: {ratio}");
+            // Tokyo Night and Catppuccin Mocha select with a quiet row colour.
+            if matches!(preset, ThemePreset::Graphite | ThemePreset::HighContrast) {
+                let ratio = contrast_ratio(visuals_for(preset).selection.bg_fill, under);
+                assert!(ratio >= 3.0, "{preset:?} highlight: {ratio}");
+            }
+        }
     }
 }
 

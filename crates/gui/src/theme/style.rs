@@ -542,13 +542,24 @@ pub(crate) mod tests {
         }
     }
 
-    /// The contrast of the text that contains `label` with the last opaque fill painted under it,
-    /// or with `ground` where there is none. Panics when the text is not drawn.
+    /// The contrast of the text that contains `label` with what is painted under it, over
+    /// `ground`. Panics when the text is not drawn.
     pub(crate) fn drawn_contrast(
         harness: &egui_kittest::Harness<'_>,
         label: &str,
         ground: Color32,
     ) -> f32 {
+        let (color, under) = drawn_colors(harness, label, ground);
+        contrast_ratio(color, under)
+    }
+
+    /// The colour of the text that contains `label`, and the colour under its centre: `ground`
+    /// with every fill painted there before the text blended over it.
+    pub(crate) fn drawn_colors(
+        harness: &egui_kittest::Harness<'_>,
+        label: &str,
+        ground: Color32,
+    ) -> (Color32, Color32) {
         let shapes = &harness.output().shapes;
         let (at, text) = shapes
             .iter()
@@ -569,14 +580,12 @@ pub(crate) mod tests {
         let center = text.visual_bounding_rect().center();
         let under = shapes[..at]
             .iter()
-            .rev()
-            .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(rect) if rect.fill.is_opaque() && rect.rect.contains(center) => {
-                    Some(rect.fill)
-                }
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.rect.contains(center) => Some(rect.fill),
                 _ => None,
-            });
-        contrast_ratio(color, under.unwrap_or(ground))
+            })
+            .fold(ground, Color32::blend);
+        (color, under)
     }
 
     pub(crate) fn contrast_ratio(foreground: Color32, background: Color32) -> f32 {
