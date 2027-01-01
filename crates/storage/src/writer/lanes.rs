@@ -15,6 +15,24 @@ use crate::lanes::{
 pub(super) type LaneJob = Box<dyn FnOnce(&Connection) + Send>;
 
 impl StorageHandle {
+    /// Tells the leads of the withdrawals an update collected that have not been told, at most
+    /// `limit` of them after record `after_id`. Returns the record to continue after, or `None`
+    /// when none is left.
+    ///
+    /// # Errors
+    /// Returns an error if the records cannot be read or the writer is closed. One record that
+    /// fails is left for a later call.
+    pub fn send_pending_lane_withdrawal_notices(
+        &self,
+        after_id: i64,
+        limit: usize,
+        at_ns: i64,
+    ) -> Result<Option<i64>, StorageError> {
+        self.lane_job(true, move |conn| {
+            crate::repo::lane_withdrawals::send_pending(conn, after_id, limit, at_ns)
+        })
+    }
+
     /// Queues a notice as the lane ledger does, for tests of a notice that no product path
     /// makes. A remote lead's notice is written to its journal.
     ///
