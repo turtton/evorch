@@ -13,6 +13,7 @@ push_calls() { fx_count_calls 'git push'; }
 NOWTS=$(fx_ts "$FX_NOW")
 BTS=$(fx_ts "$FX_BUILT")
 STORE=/nix/store/0123456789abcdfghijklmnpqrsvwxyz-evorch
+EVORCH_STORE=/nix/store/abcdefghijklmnopqrstuvwxyz0123456789abcd-evorch
 no_sign() { GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=gpg.program GIT_CONFIG_VALUE_0=false "$@"; }
 
 # A tag object another party created (reachable under refs/spare, not yet a tag).
@@ -200,6 +201,8 @@ for args in '--rev .' '--rev path:x' "--rev $FX_TREE" '--bogus' '--rev'; do
   build $args
   eq "B12 [$args]" "$rc" 2
 done
+build --bogus
+has 'B12 unknown-argument usage includes the option' "$err" 'usage: build-and-tag.sh [--rev REV] [--print-evorch]'
 GIT_COMMITTER_EMAIL=evil@example.com build
 eq 'B12 untrusted email' "$rc" 2
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=gpg.format GIT_CONFIG_VALUE_0=x509 build
@@ -278,6 +281,55 @@ eq 'B18 the complete stdout' "$out" "sha $FX_S
 out $STORE
 created run/$FX_S"
 has 'B18 the hook did run (stderr)' "$err" 'hook banner on stdout'
+
+# ---- B19: --print-evorch builds after creating the tag, with options in either order
+fx_reset
+build --print-evorch --rev "$FX_S"
+eq 'B19 rc' "$rc" 0
+eq 'B19 stdout' "$out" "sha $FX_S
+out $STORE
+created run/$FX_S
+evorch $EVORCH_STORE"
+eq 'B19 nix calls' "$(nix_calls)" 2
+eq 'B19 nix arguments' "$(grep '^nix ' "$FX_CALLS")" "nix build github:turtton/evorch/$FX_S#default --out-link $("$FX_REAL_GIT" -C "$FX_WORK/work" rev-parse --show-toplevel)/result --print-out-paths
+nix build --no-link --print-out-paths github:turtton/evorch/$FX_S#evorch"
+raw=$("$FX_REAL_GIT" -C "$FX_WORK/work" cat-file tag "$(fx_remote_oid "run/$FX_S")")
+has 'B19 default build remains in the tag message' "$raw" "out $STORE"
+
+# ---- B20: an already-existing accepted tag still builds and prints #evorch
+fx_reset
+fx_plant "run/$FX_S" "$FX_S" "$(fx_run_msg "$FX_S" "$BTS")" "$FX_BUILT"
+build --rev "$FX_S" --print-evorch
+eq 'B20 rc' "$rc" 0
+eq 'B20 stdout' "$out" "sha $FX_S
+exists run/$FX_S
+evorch $EVORCH_STORE"
+eq 'B20 nix calls' "$(nix_calls)" 1
+eq 'B20 nix arguments' "$(grep '^nix ' "$FX_CALLS")" "nix build --no-link --print-out-paths github:turtton/evorch/$FX_S#evorch"
+
+# ---- B21: a tag that wins during the default build still gets its #evorch output
+fx_reset
+spare "$FX_EMAIL"
+nix_hook_set "refs/tags/run/$FX_S" "$FX_OID"
+build --print-evorch
+eq 'B21 rc' "$rc" 0
+eq 'B21 stdout' "$out" "sha $FX_S
+exists run/$FX_S
+evorch $EVORCH_STORE"
+eq 'B21 nix calls' "$(nix_calls)" 2
+
+# ---- B22: failure or non-single-path output after the tag leaves the accepted tag in place
+for mode in fail zero two; do
+  fx_reset
+  case $mode in
+    fail) NIX_EVORCH_FAIL=1 build --print-evorch ;;
+    *) NIX_EVORCH_OUT=$mode build --print-evorch ;;
+  esac
+  eq "B22 $mode rc" "$rc" 1
+  has "B22 $mode tag is reported as accepted" "$err" 'tag step succeeded'
+  [[ -n $(fx_remote_oid "run/$FX_S") ]] || fail "B22 $mode tag remains on the remote"
+  lacks "B22 $mode no evorch stdout line" "$out" 'evorch '
+done
 
 # ---- B16: what the scripts never do (static)
 code=$(cat "$FX_ROOT"/scripts/release/*.sh | grep -v '^[[:space:]]*#')
