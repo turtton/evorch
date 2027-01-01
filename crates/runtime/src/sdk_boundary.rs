@@ -204,8 +204,8 @@ impl crate::agent_loop::LoopState {
             .iter()
             .map(|wait| wait.tool_call_id.clone())
             .collect();
-        // A batch continued without proof that its results never reached the old session is no
-        // restart's: only a human entry may continue it again, and an activation is none.
+        // A batch continued without proof that its results never reached the old session is never
+        // a restart activation's to summarize (ADR 0048, case (2)).
         let completed = activation
             .as_ref()
             .and_then(|activation| {
