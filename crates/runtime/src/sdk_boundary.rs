@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use crate::RunId;
 use providers::{
     cache_observation::CacheMarks,
-    sdk_boundary::{BoundaryFact, RestartFact, SdkBoundary},
+    sdk_boundary::{BoundaryFact, RestartFact, SdkBoundary, StopPoint},
 };
 
 /// How this process came to activate a run it restored by a restart.
@@ -105,7 +105,6 @@ fn completed_batch(
     no_open_wait: bool,
 ) -> Option<BoundaryFact> {
     use crate::checkpoint::CheckpointBoundary;
-    use providers::sdk_boundary::StopPoint;
     let stopped_at = match stopped_at {
         CheckpointBoundary::ToolsApplied => StopPoint::ToolsApplied,
         CheckpointBoundary::BeforeModelRequest => StopPoint::BeforeModelRequest,
@@ -114,6 +113,12 @@ fn completed_batch(
     if !no_open_wait {
         return None;
     }
+    last_batch_calls(messages).map(|calls| BoundaryFact::CompletedBatch { calls, stopped_at })
+}
+
+/// The calls, in order, of the last assistant message of `messages`, when it calls tools and
+/// every one of them has a result after it.
+pub(crate) fn last_batch_calls(messages: &[providers::Message]) -> Option<Vec<String>> {
     let at = messages
         .iter()
         .rposition(|message| message.role == providers::Role::Assistant)?;
@@ -134,32 +139,30 @@ fn completed_batch(
         })
         .collect();
     (!calls.is_empty() && calls.iter().all(|call| answered.contains(call.as_str())))
-        .then_some(BoundaryFact::CompletedBatch { calls, stopped_at })
+        .then_some(calls)
 }
 
-/// [`completed_batch`] of a run no restart activated: only for a user's wake, or a parent's send
-/// to its child, whose consumed restart intent proves it stopped right after applying the batch
-/// ([`crate::sdk_entry`]).
+/// [`completed_batch`] of a run no restart activated: for a user's wake, or a parent's send to
+/// its child, whose consumed restart intent proves it stopped right after applying the batch, and
+/// for a parent's send without that proof ([`crate::sdk_entry`]).
 fn unactivated_completed_batch(
     activated: bool,
     wake: crate::sdk_entry::Wake,
-    safe_stop: Option<crate::checkpoint::CheckpointBoundary>,
+    safe_stop: Option<StopPoint>,
     messages: &[providers::Message],
     no_open_wait: bool,
 ) -> Option<BoundaryFact> {
-    use crate::checkpoint::CheckpointBoundary;
-    match safe_stop {
-        Some(CheckpointBoundary::ToolsApplied)
-            if !activated
-                && matches!(
-                    wake,
-                    crate::sdk_entry::Wake::Human | crate::sdk_entry::Wake::ParentSend
-                ) =>
-        {
-            completed_batch(CheckpointBoundary::ToolsApplied, messages, no_open_wait)
-        }
-        _ => None,
+    use crate::sdk_entry::Wake;
+    let stopped_at = safe_stop?;
+    let admitted = match stopped_at {
+        StopPoint::ToolsApplied => matches!(wake, Wake::Human | Wake::ParentSend),
+        StopPoint::Unknown => wake == Wake::ParentSend,
+        StopPoint::BeforeModelRequest => false,
+    };
+    if activated || !admitted || !no_open_wait {
+        return None;
     }
+    last_batch_calls(messages).map(|calls| BoundaryFact::CompletedBatch { calls, stopped_at })
 }
 
 /// The facts a refused restart summary kept for the run, unless a restart activated the run: an
@@ -201,13 +204,21 @@ impl crate::agent_loop::LoopState {
             .iter()
             .map(|wait| wait.tool_call_id.clone())
             .collect();
-        let completed = activation.as_ref().and_then(|activation| {
-            completed_batch(
-                activation.stopped_at?,
-                &self.context.messages,
-                self.recovery_waits.is_empty(),
-            )
-        });
+        // A batch continued without proof that its results never reached the old session is no
+        // restart's: only a human entry may continue it again, and an activation is none.
+        let completed = activation
+            .as_ref()
+            .and_then(|activation| {
+                completed_batch(
+                    activation.stopped_at?,
+                    &self.context.messages,
+                    self.recovery_waits.is_empty(),
+                )
+            })
+            .filter(|fact| {
+                !matches!(fact, BoundaryFact::CompletedBatch { calls, .. }
+                    if self.sdk_batch_return_unknown.as_ref() == Some(calls))
+            });
         self.unactivated_batch = unactivated_completed_batch(
             activation.is_some(),
             self.sdk_wake,
@@ -215,6 +226,14 @@ impl crate::agent_loop::LoopState {
             &self.context.messages,
             self.recovery_waits.is_empty(),
         );
+        // Marked before the summary and before any safe point of this loop can save the run.
+        if let Some(BoundaryFact::CompletedBatch {
+            calls,
+            stopped_at: StopPoint::Unknown,
+        }) = &self.unactivated_batch
+        {
+            self.sdk_batch_return_unknown = Some(calls.clone());
+        }
         // A run no restart activated and whose summary this core refused for its old session's stop
         // re-enters with the facts that refusal kept (an activation is handed over once and never
         // again, so a retry has nothing else to carry them).
@@ -665,14 +684,14 @@ mod tests {
     }
 
     // Given: a history ending in an answered tool call, for a user's wake or a parent's send that
-    //        proved the run stopped right after applying it
+    //        proved the run stopped right after applying it, or a parent's send with nothing proven
     // When: the batch of a run no restart activated is taken from it, and again with one of the
     //       conditions missing
-    // Then: only all of them together give the batch
+    // Then: only all of them together give the batch; the unproven one is the parent's alone
     #[test]
     fn an_unactivated_batch_needs_a_proven_wake() {
-        use crate::checkpoint::CheckpointBoundary::{BeforeModelRequest, ToolsApplied};
         use crate::sdk_entry::Wake;
+        use providers::sdk_boundary::StopPoint::{BeforeModelRequest, ToolsApplied, Unknown};
         let message = |role, block| providers::Message {
             role,
             content: vec![block],
@@ -705,11 +724,35 @@ mod tests {
                 take(false, wake, proven, &history, true),
                 Some(BoundaryFact::CompletedBatch {
                     calls: vec!["call-1".into()],
-                    stopped_at: providers::sdk_boundary::StopPoint::ToolsApplied,
+                    stopped_at: ToolsApplied,
                 })
             );
             assert_eq!(take(true, wake, proven, &history, true), None);
         }
+        assert_eq!(
+            take(false, Wake::ParentSend, Some(Unknown), &history, true),
+            Some(BoundaryFact::CompletedBatch {
+                calls: vec!["call-1".into()],
+                stopped_at: Unknown,
+            })
+        );
+        for (activated, wake) in [
+            (false, Wake::Human),
+            (false, Wake::Other),
+            (true, Wake::ParentSend),
+        ] {
+            assert_eq!(
+                take(activated, wake, Some(Unknown), &history, true),
+                None,
+                "{activated} {wake:?}"
+            );
+        }
+        assert_eq!(
+            take(false, Wake::ParentSend, Some(Unknown), &history[..1], true),
+            None
+        );
+        assert_eq!(last_batch_calls(&history), Some(vec!["call-1".to_owned()]));
+        assert_eq!(last_batch_calls(&history[..1]), None);
         assert_eq!(take(false, Wake::Other, proven, &history, true), None);
         assert_eq!(take(false, Wake::Human, None, &history, true), None);
         assert_eq!(

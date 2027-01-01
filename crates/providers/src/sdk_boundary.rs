@@ -106,7 +106,8 @@ pub enum BoundaryFact {
     Seal { calls: Vec<String> },
     /// The run stopped at a safe point (`stopped_at`) after a tool batch finished on the host:
     /// these are the calls of that batch, in order, and the host holds every result. The SDK
-    /// session never received them (b2 plan, U3).
+    /// session never received them (b2 plan, U3), except with [`StopPoint::Unknown`], where the
+    /// host cannot prove it.
     CompletedBatch {
         calls: Vec<String>,
         stopped_at: StopPoint,
@@ -157,14 +158,16 @@ impl FinishedPhase {
     }
 }
 
-/// The safe point a run stopped at with a completed tool batch the SDK never received. The set is
-/// closed: no other stop leaves a batch in that state.
+/// The safe point a run stopped at with a completed tool batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopPoint {
-    /// Right after the batch's results were applied.
+    /// Right after the batch's results were applied: the SDK never received them.
     ToolsApplied,
-    /// Right before the next model request.
+    /// Right before the next model request: the SDK never received them.
     BeforeModelRequest,
+    /// Nothing proves where the run stopped: the SDK session may already have received the
+    /// results. It stands beside an unactivated restore only, never a planned or cold restart.
+    Unknown,
 }
 
 impl StopPoint {
@@ -173,6 +176,7 @@ impl StopPoint {
         match self {
             Self::ToolsApplied => "tools_applied",
             Self::BeforeModelRequest => "before_model_request",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -315,9 +319,9 @@ impl fmt::Display for BoundaryDiagnosis {
         )?;
         match &self.finding {
             Finding::CopyMissing => f.write_str("the session copy is missing"),
-            Finding::CompletedBatch => {
-                f.write_str("the completed tool batch was not returned to the session")
-            }
+            Finding::CompletedBatch => f.write_str(
+                "the session record still waits for a completed tool batch whose results the host holds",
+            ),
             Finding::CatalogChanged => {
                 f.write_str("the saved session was started with another tool catalog")
             }
@@ -480,18 +484,35 @@ impl SdkBoundary {
                 let open_and_done = [BoundaryFactKind::Seal, BoundaryFactKind::CompletedBatch];
                 // A restored run's evidence stands alone: no other fact may share its boundary.
                 // An unactivated restore stands beside the compaction that follows it and beside
-                // the completed batch the run stopped right after applying, nothing else.
+                // the completed batch the run stopped right after applying, or of which nothing
+                // proves where the run stopped, nothing else.
                 let unactivated = BoundaryFactKind::Unactivated;
                 let beside_unactivated = |other: &BoundaryFact| {
                     matches!(
                         other,
                         BoundaryFact::Compaction { .. }
                             | BoundaryFact::CompletedBatch {
-                                stopped_at: StopPoint::ToolsApplied,
+                                stopped_at: StopPoint::ToolsApplied | StopPoint::Unknown,
                                 ..
                             }
                     )
                 };
+                // A batch of which nothing is proven is never a restart's.
+                let unproven = |other: &BoundaryFact| {
+                    matches!(
+                        other,
+                        BoundaryFact::CompletedBatch {
+                            stopped_at: StopPoint::Unknown,
+                            ..
+                        }
+                    )
+                };
+                if unproven(earlier) && restarts.contains(&b) {
+                    return Err(BoundaryError::Conflict(a, b));
+                }
+                if unproven(fact) && restarts.contains(&a) {
+                    return Err(BoundaryError::Conflict(b, a));
+                }
                 let compaction = BoundaryFactKind::Compaction;
                 // A finished run's continuation stands beside its compaction, nothing else.
                 let finished = BoundaryFactKind::Finished;
@@ -819,8 +840,8 @@ mod tests {
 
     // Given: an unactivated restore fact beside each other kind of fact, in both orders
     // When: the declaration is built and, for the ones that stand, claimed
-    // Then: only the compaction and a batch stopped right after it was applied may stand beside
-    //       it, and it proves no tool change of any kind
+    // Then: only the compaction and a batch stopped right after it was applied, or of which
+    //       nothing is proven, may stand beside it, and it proves no tool change of any kind
     #[test]
     fn an_unactivated_restore_stands_only_beside_its_compaction_and_applied_batch() {
         let unactivated = || BoundaryFact::Unactivated {
@@ -866,6 +887,21 @@ mod tests {
             calls: vec!["call-1".into()],
             stopped_at: StopPoint::ToolsApplied,
         };
+        let unproven = || BoundaryFact::CompletedBatch {
+            calls: vec!["call-1".into()],
+            stopped_at: StopPoint::Unknown,
+        };
+        for restart in [fact_cold(), BoundaryFact::Planned(RestartFact::default())] {
+            for facts in [
+                vec![unproven(), restart.clone()],
+                vec![restart.clone(), unproven()],
+            ] {
+                assert_eq!(
+                    SdkBoundary::new("b", "r", facts).unwrap_err(),
+                    BoundaryError::Conflict(BoundaryFactKind::CompletedBatch, restart.kind())
+                );
+            }
+        }
         for facts in [
             vec![unactivated()],
             vec![unactivated(), compaction()],
@@ -874,6 +910,10 @@ mod tests {
             vec![applied(), unactivated()],
             vec![unactivated(), applied(), compaction()],
             vec![compaction(), applied(), unactivated()],
+            vec![unactivated(), unproven()],
+            vec![unproven(), unactivated()],
+            vec![unactivated(), unproven(), compaction()],
+            vec![compaction(), unproven(), unactivated()],
         ] {
             let b = boundary(facts);
             assert!(b.kinds().contains(&BoundaryFactKind::Unactivated));
@@ -886,6 +926,18 @@ mod tests {
             assert_eq!(claimed.restored_tool_change(), None);
         }
         assert_eq!(BoundaryFactKind::Unactivated.as_str(), "unactivated");
+        assert_eq!(StopPoint::Unknown.as_str(), "unknown");
+        // The finding of a batch says what the record holds, not that the results never arrived.
+        assert_eq!(
+            BoundaryDiagnosis {
+                boundary_id: "b".into(),
+                run_id: "r".into(),
+                facts: vec![BoundaryFactKind::CompletedBatch],
+                finding: Finding::CompletedBatch,
+            }
+            .to_string(),
+            "boundary b of r (completed_batch): the session record still waits for a completed tool batch whose results the host holds"
+        );
         assert_eq!(
             BoundaryDiagnosis {
                 boundary_id: "b".into(),

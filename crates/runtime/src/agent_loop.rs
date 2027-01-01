@@ -303,7 +303,10 @@ pub(crate) struct LoopState {
     pub(crate) sdk_finished: Option<crate::sdk_finished::FinishedPlan>,
     /// Who woke this restored run, and the safe point its consumed restart intent proved.
     pub(crate) sdk_wake: crate::sdk_entry::Wake,
-    pub(crate) sdk_safe_stop: Option<crate::checkpoint::CheckpointBoundary>,
+    pub(crate) sdk_safe_stop: Option<providers::sdk_boundary::StopPoint>,
+    /// The calls of a batch summarized without proof, saved while it is the last step (see
+    /// [`crate::restore::RunRestoreDescriptor::sdk_batch_return_unknown`]).
+    pub(crate) sdk_batch_return_unknown: Option<Vec<String>>,
     /// The non-human recovery allowance, used up: saved with every snapshot (see
     /// [`crate::restore::RunRestoreDescriptor::sdk_unattended_boundary`]).
     pub(crate) sdk_unattended_boundary: bool,
@@ -480,6 +483,7 @@ impl LoopState {
             sdk_finished: None,
             sdk_wake: Default::default(),
             sdk_safe_stop: None,
+            sdk_batch_return_unknown: None,
             sdk_unattended_boundary: false,
             sdk_user_origin: false,
             unactivated_batch: None,
@@ -680,6 +684,10 @@ pub(crate) async fn run_agent(
         Some(state) => (state.sdk_wake, state.sdk_safe_stop),
         None => (crate::sdk_entry::Wake::Other, None),
     };
+    let sdk_batch_return_unknown = match &restored {
+        Some(state) => state.sdk_batch_return_unknown.clone(),
+        None => None,
+    };
     let (sdk_unattended_boundary, sdk_user_origin) = match &restored {
         Some(state) => (state.sdk_unattended_boundary, state.sdk_user_origin),
         None => (false, false),
@@ -846,6 +854,7 @@ pub(crate) async fn run_agent(
     state.recovery_waits = recovery_waits;
     state.sdk_wake = sdk_wake;
     state.sdk_safe_stop = sdk_safe_stop;
+    state.sdk_batch_return_unknown = sdk_batch_return_unknown;
     state.sdk_unattended_boundary = sdk_unattended_boundary;
     state.sdk_user_origin = sdk_user_origin;
     state.declare_restored_sdk_boundary();

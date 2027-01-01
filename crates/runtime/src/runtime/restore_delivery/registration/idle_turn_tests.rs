@@ -111,6 +111,7 @@ impl Fixture {
             cloud_interruptions: None,
             sdk_wake: Default::default(),
             sdk_safe_stop: None,
+            sdk_batch_return_unknown: None,
             sdk_unattended_boundary: false,
             sdk_user_origin: false,
             previous_end_cause: None,

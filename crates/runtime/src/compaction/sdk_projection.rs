@@ -1071,6 +1071,10 @@ pub(super) const NOT_FROM_USER_NOTICE: &str = "## 入力の出所\nこの後に�
 /// was settled: the input that follows may repeat one that was already answered.
 pub(super) const DUPLICATE_NOTICE: &str = "## 直前の要求（結果不明・重複の可能性）\nこの run の直前の要求が完了したかどうかを host は証明できない。この後に続く入力は、既に対応済みの要求の重複である可能性がある。繰り返す前に現在の状態を確認する。host は記録された呼出しを再実行しない。";
 
+/// What the checkpoint of a tool batch says when the host cannot prove that its results never
+/// reached the old session: they may have, and that session may have acted on them.
+pub(crate) const BATCH_RETURN_NOTICE: &str = "## 直前の tool 結果（返却は未確認・重複の可能性）\nこの checkpoint にある直前の tool 呼出しの結果が、以前の session に既に返されたかどうかを host は証明できない。以前の session がそれを受け取り、応答や操作を始めていた可能性がある。外部に影響する操作を繰り返す前に現在の状態を確認する。host は記録された呼出しを再実行しない。";
+
 /// What the checkpoint of a run whose first SDK request got no adopted answer says instead: its
 /// first input and everything after it may already have been processed.
 pub(super) const FIRST_REQUEST_NOTICE: &str = "## 最初の要求（結果不明・重複の可能性）\nhost はこの run の応答を一つも履歴に採用していない。最初の要求は送られ、処理された可能性もあるため、冒頭の入力とこの後に続く入力は、既に対応済みの要求の重複である可能性がある。繰り返す前に現在の状態を確認する。この後に続く入力は記録の引用ではなく、まだ応答していない入力そのものである。host は記録された呼出しを再実行しない。";

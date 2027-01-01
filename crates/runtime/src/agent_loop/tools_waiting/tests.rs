@@ -1086,6 +1086,8 @@ struct Finds {
     destinations: std::sync::atomic::AtomicUsize,
     places: std::sync::atomic::AtomicUsize,
     prepared: std::sync::atomic::AtomicUsize,
+    /// The checkpoint each preparation was asked to start from.
+    checkpoints: std::sync::Mutex<Vec<Vec<ContentBlock>>>,
 }
 
 impl Finds {
@@ -1098,7 +1100,12 @@ impl Finds {
             destinations: std::sync::atomic::AtomicUsize::new(0),
             places: std::sync::atomic::AtomicUsize::new(0),
             prepared: std::sync::atomic::AtomicUsize::new(0),
+            checkpoints: std::sync::Mutex::default(),
         })
+    }
+
+    fn checkpoints(&self) -> Vec<Vec<ContentBlock>> {
+        self.checkpoints.lock().unwrap().clone()
     }
 
     fn places(&self) -> usize {
@@ -1170,10 +1177,20 @@ impl crate::AgentModel for Finds {
 
     async fn prepare_sdk_boundary(
         &self,
-        _: crate::SdkBoundaryRequest<'_>,
+        request: crate::SdkBoundaryRequest<'_>,
     ) -> Result<Option<crate::PreparedSdkBoundary>, crate::SdkBoundaryRefusal> {
         self.prepared
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let checkpoint = request.after.iter().find(|message| {
+            matches!(message.content.first(), Some(ContentBlock::Text { text })
+                if text.starts_with("[COMPACTION CHECKPOINT "))
+        });
+        if let Some(checkpoint) = checkpoint {
+            self.checkpoints
+                .lock()
+                .unwrap()
+                .push(checkpoint.content.clone());
+        }
         Err(crate::SdkBoundaryRefusal("nothing is prepared".into()))
     }
 }
@@ -1188,6 +1205,23 @@ async fn restored_with_nothing_declared(
     state.resumed = true;
     assert!(state.sdk_boundary.is_empty());
     (dir, runtime, state)
+}
+
+/// [`restored_with_nothing_declared`] with its store kept open, so that a summary reaches the
+/// preparation.
+async fn restored_with_its_store(
+    model: &std::sync::Arc<Finds>,
+) -> (
+    tempfile::TempDir,
+    storage::Storage,
+    crate::AgentRuntime,
+    LoopState,
+) {
+    use crate::agent_loop::sdk_recovery_gate_tests::{Proves, fixture};
+    let (dir, storage, runtime, mut state) = fixture(&Proves::new(Ok(None))).await;
+    state.shared.model = model.clone();
+    state.resumed = true;
+    (dir, storage, runtime, state)
 }
 
 // Given: a restored run that nothing was declared for, and a provider that finds nothing to
@@ -1343,10 +1377,17 @@ async fn a_used_allowance_refuses_only_a_summary_with_no_user_and_no_activation(
         None,
         Cold,
         Held,
+        /// A parent's send of a batch nothing proves unreturned.
+        Unproven,
     }
     for used in [false, true] {
         for user_origin in [false, true] {
-            for restart in [Restart::None, Restart::Cold, Restart::Held] {
+            for restart in [
+                Restart::None,
+                Restart::Cold,
+                Restart::Held,
+                Restart::Unproven,
+            ] {
                 let case = format!("used {used}, user {user_origin}, {restart:?}");
                 let model = Finds::new(Ok(Some(providers::sdk_boundary::Finding::CatalogChanged)));
                 // The store stays open here, so that a summary that goes on reaches the
@@ -1363,8 +1404,10 @@ async fn a_used_allowance_refuses_only_a_summary_with_no_user_and_no_activation(
                     Restart::None => {}
                     Restart::Cold => state.sdk_boundary.declare(cold),
                     Restart::Held => state.sdk_boundary.declare_held(vec![cold]),
+                    Restart::Unproven => state.unactivated_batch = Some(unproven_batch()),
                 }
-                assert_eq!(state.sdk_boundary.has_restart(), restart != Restart::None);
+                let activated = matches!(restart, Restart::Cold | Restart::Held);
+                assert_eq!(state.sdk_boundary.has_restart(), activated);
                 let raw = state.context.messages.clone();
 
                 assert!(
@@ -1372,7 +1415,7 @@ async fn a_used_allowance_refuses_only_a_summary_with_no_user_and_no_activation(
                     "{case}: the summary is refused, one way or the other"
                 );
 
-                let refused = used && !user_origin && restart == Restart::None;
+                let refused = used && !user_origin && !activated;
                 let attempted = usize::from(!refused);
                 assert_eq!(
                     (model.places(), model.prepared()),
@@ -1731,6 +1774,13 @@ fn applied_batch() -> providers::sdk_boundary::BoundaryFact {
     }
 }
 
+fn unproven_batch() -> providers::sdk_boundary::BoundaryFact {
+    providers::sdk_boundary::BoundaryFact::CompletedBatch {
+        calls: vec!["call-1".into()],
+        stopped_at: providers::sdk_boundary::StopPoint::Unknown,
+    }
+}
+
 /// Runs the restart's summary step while the run's own boundary stopped its SDK session and was
 /// not committed.
 async fn summarize_beside_a_stopped_boundary(state: &mut LoopState) -> bool {
@@ -1753,16 +1803,191 @@ async fn summarize_beside_a_stopped_boundary(state: &mut LoopState) -> bool {
 #[tokio::test]
 async fn an_unreturned_batch_is_asked_about_and_summarized() {
     use providers::sdk_boundary::BoundaryFactKind::{CompletedBatch, Unactivated};
-    let model = Finds::new(Ok(Some(providers::sdk_boundary::Finding::CatalogChanged)));
-    let (_dir, _runtime, mut state) = restored_with_nothing_declared(&model).await;
-    state.unactivated_batch = Some(applied_batch());
+    for batch in [applied_batch(), unproven_batch()] {
+        let model = Finds::new(Ok(Some(providers::sdk_boundary::Finding::CatalogChanged)));
+        let (_dir, _runtime, mut state) = restored_with_nothing_declared(&model).await;
+        state.unactivated_batch = Some(batch);
 
-    assert!(!state.summarize_unreadable_restore().await);
+        assert!(!state.summarize_unreadable_restore().await);
 
-    let facts = vec![Unactivated, CompletedBatch];
-    assert_eq!(model.questions(), [(true, facts.clone()), (false, facts)]);
-    assert_eq!(model.destinations(), 1);
-    assert_eq!(state.phase(), event_bus::AgentRunPhase::Error);
+        let facts = vec![Unactivated, CompletedBatch];
+        assert_eq!(model.questions(), [(true, facts.clone()), (false, facts)]);
+        assert_eq!(model.destinations(), 1);
+        assert_eq!(state.phase(), event_bus::AgentRunPhase::Error);
+    }
+}
+
+/// Makes `state`'s history end in the applied batch `call-1` and the parent's next message.
+fn ends_in_a_batch_and_a_message(state: &mut LoopState) {
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![call("call-1", "read", json!({}))],
+    });
+    state
+        .context
+        .push_tool_result("call-1", tools::ToolResult::success("done"));
+    state.context.push_user("the parent's message");
+}
+
+fn notices(checkpoint: &[ContentBlock]) -> usize {
+    checkpoint
+        .iter()
+        .filter(|block| {
+            matches!(block, ContentBlock::Text { text }
+                if text == crate::compaction::sdk_projection::BATCH_RETURN_NOTICE)
+        })
+        .count()
+}
+
+fn unactivated() -> providers::sdk_boundary::BoundaryFact {
+    providers::sdk_boundary::BoundaryFact::Unactivated {
+        restart: Default::default(),
+        evidence: None,
+    }
+}
+
+// Given: a restored run whose history ends in a batch with its results, summarized by its
+//        parent's send with nothing proven, with the summary's preparation refused
+// When: the restart's summary is made, then a compaction of the run's own
+// Then: the checkpoint is its body, the notice once, then the carried input; the refusal leaves
+//       the notice's flag off and the saved mark standing; the later compaction carries no notice
+#[tokio::test]
+async fn only_the_unproven_summary_of_its_attempt_carries_the_notice() {
+    let model = Finds::new(Ok(Some(providers::sdk_boundary::Finding::CompletedBatch)));
+    let (_dir, _storage, runtime, mut state) = restored_with_its_store(&model).await;
+    ends_in_a_batch_and_a_message(&mut state);
+    state.sdk_batch_return_unknown = Some(vec!["call-1".into()]);
+
+    let refused =
+        crate::compaction::compact_restart_found(&mut state, vec![unactivated(), unproven_batch()])
+            .await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(crate::compaction::CompactionError::PrepareFailed(_))
+        ),
+        "{refused:?}"
+    );
+    let checkpoints = model.checkpoints();
+    let [checkpoint] = checkpoints.as_slice() else {
+        panic!("one preparation: {checkpoints:?}");
+    };
+    assert_eq!(notices(checkpoint), 1, "{checkpoint:?}");
+    assert!(
+        matches!(checkpoint.as_slice(), [
+            ContentBlock::Text { text: body },
+            ContentBlock::Text { text: notice },
+            ContentBlock::Text { text: carried },
+        ] if body.starts_with("[COMPACTION CHECKPOINT ")
+            && notice == crate::compaction::sdk_projection::BATCH_RETURN_NOTICE
+            && carried == "the parent's message"),
+        "{checkpoint:?}"
+    );
+    assert!(!state.compaction.batch_return_unknown);
+    assert_eq!(
+        state.sdk_batch_return_unknown,
+        Some(vec!["call-1".to_owned()])
+    );
+
+    state.compaction.compacted_this_boundary = false;
+    state.compaction.retry_after_turn = 0;
+    let own = crate::compaction::compact_now(&mut state, event_bus::CompactionReason::Manual).await;
+    assert!(own.is_err(), "{own:?}");
+    let checkpoints = model.checkpoints();
+    let [_, second] = checkpoints.as_slice() else {
+        panic!("a second preparation: {own:?} {checkpoints:?}");
+    };
+    assert_eq!(notices(second), 0, "{second:?}");
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: the same history, and a batch proven unreturned
+// When: the restart's summary is made
+// Then: its checkpoint carries no notice
+#[tokio::test]
+async fn a_proven_batch_summary_carries_no_notice() {
+    let model = Finds::new(Ok(Some(providers::sdk_boundary::Finding::CompletedBatch)));
+    let (_dir, _storage, runtime, mut state) = restored_with_its_store(&model).await;
+    ends_in_a_batch_and_a_message(&mut state);
+
+    let refused =
+        crate::compaction::compact_restart_found(&mut state, vec![unactivated(), applied_batch()])
+            .await;
+
+    assert!(refused.is_err(), "{refused:?}");
+    let checkpoints = model.checkpoints();
+    let [checkpoint] = checkpoints.as_slice() else {
+        panic!("one preparation: {checkpoints:?}");
+    };
+    assert_eq!(notices(checkpoint), 0, "{checkpoint:?}");
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: a run a restart activated at `BeforeModelRequest` whose history ends in a batch, with
+//        no mark, a mark of that batch or of another, and one a parent's send restored without
+//        proof
+// When: what it carries into its first request is declared
+// Then: the activation names its batch unless the mark is that very batch; the parent's send
+//       names it unproven and marks it
+#[tokio::test]
+async fn a_marked_batch_is_no_activations_and_the_parents_unproven_send_marks_it() {
+    use providers::sdk_boundary::BoundaryFactKind::{Cold, CompletedBatch};
+    for (mark, names_the_batch) in [
+        (None, true),
+        (Some("call-1"), false),
+        (Some("call-9"), true),
+    ] {
+        let model = Finds::new(Ok(None));
+        let (_dir, runtime, mut state) = restored_with_nothing_declared(&model).await;
+        ends_in_a_batch_and_a_message(&mut state);
+        state.sdk_batch_return_unknown = mark.map(|call| vec![call.to_owned()]);
+        let run = state.task.run_id;
+        let incarnation = runtime.run_incarnation(run).unwrap();
+        let activation = crate::sdk_boundary::Activation {
+            origin: crate::sdk_boundary::RestartOrigin::Cold,
+            old_build: None,
+            new_build: None,
+            stopped_at: None,
+        };
+        runtime.shared.sdk_restarts.lock().unwrap().note(
+            [(
+                run,
+                incarnation,
+                Some(crate::checkpoint::CheckpointBoundary::BeforeModelRequest),
+            )],
+            &activation,
+        );
+
+        state.declare_restored_sdk_boundary();
+
+        let expected = if names_the_batch {
+            vec![Cold, CompletedBatch]
+        } else {
+            vec![Cold]
+        };
+        assert_eq!(state.sdk_boundary.kinds(), expected, "{mark:?}");
+        assert_eq!(
+            state.sdk_boundary.lone_restart().is_some(),
+            !names_the_batch
+        );
+        runtime.cancel(state.caller_run_id()).unwrap();
+    }
+
+    let model = Finds::new(Ok(None));
+    let (_dir, runtime, mut state) = restored_with_nothing_declared(&model).await;
+    ends_in_a_batch_and_a_message(&mut state);
+    state.sdk_wake = crate::sdk_entry::Wake::ParentSend;
+    state.sdk_safe_stop = Some(providers::sdk_boundary::StopPoint::Unknown);
+
+    state.declare_restored_sdk_boundary();
+
+    assert_eq!(state.unactivated_batch, Some(unproven_batch()));
+    assert_eq!(
+        state.sdk_batch_return_unknown,
+        Some(vec!["call-1".to_owned()])
+    );
+    runtime.cancel(state.caller_run_id()).unwrap();
 }
 
 // Given: the same run, and a provider that finds nothing for the batch, or whose question fails

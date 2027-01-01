@@ -96,6 +96,7 @@ pub(crate) fn persist_escalation_seed(
         }),
         completed_turn_end: None,
         sdk_unattended_boundary: false,
+        sdk_batch_return_unknown: None,
         route_pins: vec![],
         allowed_directories: Default::default(),
         allowed_instructions: Default::default(),

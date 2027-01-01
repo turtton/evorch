@@ -702,6 +702,22 @@ async fn an_unactivated_batch_is_retried_only_over_the_very_batch() {
     let held = batch(&["c1", "c2"], StopPoint::ToolsApplied);
     let verified = Some(sha(b"binding"));
 
+    // A batch held unproven is retried as unproven only, never as applied, nor the other way.
+    let unproven = batch(&["c1", "c2"], StopPoint::Unknown);
+    let n = rig.refuse(
+        StopCause::NotRecorded,
+        std::slice::from_ref(&unproven),
+        verified,
+    );
+    assert_eq!(
+        held_retry(&rig.run, std::slice::from_ref(&unproven), true),
+        Some((n, sha(b"binding")))
+    );
+    assert_eq!(
+        held_retry(&rig.run, std::slice::from_ref(&held), true),
+        None
+    );
+
     let n = rig.refuse(
         StopCause::NotRecorded,
         std::slice::from_ref(&held),
@@ -715,6 +731,7 @@ async fn an_unactivated_batch_is_retried_only_over_the_very_batch() {
         batch(&["c2", "c1"], StopPoint::ToolsApplied),
         batch(&["c1"], StopPoint::ToolsApplied),
         batch(&["c1", "c2"], StopPoint::BeforeModelRequest),
+        unproven,
     ] {
         assert_eq!(held_retry(&rig.run, &[other], true), None);
     }

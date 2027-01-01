@@ -1,6 +1,8 @@
 //! What may start the host summary of an SDK run restored with no restart activation (ADR 0048,
 //! case (2), a completed tool batch): who woke the run (its user, or for a child its parent's own
-//! send), and what its restart intent proves of the point the restored snapshot stopped at.
+//! send), and what its restart intent proves of the point the restored snapshot stopped at. A
+//! parent's send to its child also continues it when nothing is proven; the summary then marks
+//! the batch as a possible duplicate.
 //!
 //! The evidence is read before the restore writes anything and is used up by the durable write
 //! that admits the run, so that nothing runs while the intent still names it.
@@ -11,6 +13,7 @@
 //! ([`crate::restore::RunRestoreDescriptor::sdk_unattended_boundary`]).
 
 use crate::{checkpoint::CheckpointBoundary, quiesce::ResumeIntent};
+use providers::sdk_boundary::StopPoint;
 
 /// Which entry the spent non-human allowance refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,15 +112,17 @@ pub(crate) fn settlement(
 /// Admits a user's wake, or a parent's send to its child, of a run that stopped right after
 /// applying a tool batch. No other safe point shows that the results were never returned: a later
 /// execution of the run can write a `BeforeModelRequest` checkpoint too.
-pub(crate) fn check_entry(
-    wake: Wake,
-    settlement: Settlement,
-) -> Result<CheckpointBoundary, EntryRefusal> {
-    if !matches!(wake, Wake::Human | Wake::ParentSend) {
-        return Err(EntryRefusal::Source);
-    }
-    match settlement {
-        Settlement::Settled(boundary @ CheckpointBoundary::ToolsApplied) => Ok(boundary),
+///
+/// A parent's send is the one exception (ADR 0048, case (2)): with nothing proven, or only
+/// `BeforeModelRequest`, it continues the child with [`StopPoint::Unknown`].
+pub(crate) fn check_entry(wake: Wake, settlement: Settlement) -> Result<StopPoint, EntryRefusal> {
+    match (wake, settlement) {
+        (Wake::Other, _) => Err(EntryRefusal::Source),
+        (_, Settlement::Settled(CheckpointBoundary::ToolsApplied)) => Ok(StopPoint::ToolsApplied),
+        (
+            Wake::ParentSend,
+            Settlement::Unproven | Settlement::Settled(CheckpointBoundary::BeforeModelRequest),
+        ) => Ok(StopPoint::Unknown),
         _ => Err(EntryRefusal::Unproven),
     }
 }
@@ -248,17 +253,22 @@ mod tests {
 
     // Given: every wake and every settlement
     // When: the entry is checked
-    // Then: only the user's wake or the parent's send with the `ToolsApplied` safe point is
-    //       admitted; anyone else is refused for the source, and every other safe point as
-    //       unproven
+    // Then: the user's wake or the parent's send with the `ToolsApplied` safe point is admitted
+    //       as proven; the parent's send alone is also admitted, as unproven, with nothing proven
+    //       or `BeforeModelRequest`; anyone else is refused for the source, and everything else
+    //       as unproven
     #[test]
-    fn only_a_human_wake_or_parent_send_after_the_applied_batch_is_admitted() {
-        use CheckpointBoundary::{BeforeModelRequest, ToolsApplied, ToolsWaiting, TurnEnd};
+    fn only_a_parent_send_is_admitted_without_the_applied_batch_proven() {
+        use CheckpointBoundary::{
+            BeforeModelRequest, Idle, Terminal, ToolsApplied, ToolsWaiting, TurnEnd,
+        };
         let settlements = [
             Settlement::Settled(ToolsApplied),
             Settlement::Settled(BeforeModelRequest),
             Settlement::Settled(ToolsWaiting),
             Settlement::Settled(TurnEnd),
+            Settlement::Settled(Terminal),
+            Settlement::Settled(Idle),
             Settlement::Unproven,
         ];
         for settlement in settlements {
@@ -266,13 +276,19 @@ mod tests {
                 check_entry(Wake::Other, settlement),
                 Err(EntryRefusal::Source)
             );
-            let expected = if settlement == Settlement::Settled(ToolsApplied) {
-                Ok(ToolsApplied)
-            } else {
-                Err(EntryRefusal::Unproven)
+            let (human, parent) = match settlement {
+                Settlement::Settled(ToolsApplied) => {
+                    (Ok(StopPoint::ToolsApplied), Ok(StopPoint::ToolsApplied))
+                }
+                Settlement::Unproven | Settlement::Settled(BeforeModelRequest) => {
+                    (Err(EntryRefusal::Unproven), Ok(StopPoint::Unknown))
+                }
+                Settlement::Settled(ToolsWaiting | TurnEnd | Terminal | Idle) => {
+                    (Err(EntryRefusal::Unproven), Err(EntryRefusal::Unproven))
+                }
             };
-            assert_eq!(check_entry(Wake::Human, settlement), expected);
-            assert_eq!(check_entry(Wake::ParentSend, settlement), expected);
+            assert_eq!(check_entry(Wake::Human, settlement), human);
+            assert_eq!(check_entry(Wake::ParentSend, settlement), parent);
         }
     }
 }

@@ -171,6 +171,22 @@ impl Lab {
             .unwrap();
     }
 
+    /// Saves the child as stopped mid-run after a turn that ended in its reply.
+    fn stopped_between_turns(&self) {
+        let mut record = self.record();
+        let messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
+        assert!(
+            crate::sdk_boundary::last_batch_calls(&messages).is_none(),
+            "{messages:?}"
+        );
+        record.terminal_phase = "Checkpoint".into();
+        self.fixture
+            .storage
+            .handle()
+            .upsert_run_context(&record)
+            .unwrap();
+    }
+
     /// The parent's own `send`.
     fn send(&self) -> Result<String, RuntimeError> {
         let token = self
@@ -330,23 +346,32 @@ async fn only_a_parents_send_judges_an_sdk_child_saved_mid_run() {
     std::fs::remove_file(dir).unwrap();
 }
 
-// Given: an SDK child saved mid-run, with and without the proof that its batch was applied
+// Given: an SDK child saved mid-run after a batch, with and without the proof that it was
+//        applied, and one saved between turns
 // When: the parent's execution is replaced after the restore read the stop evidence, before the
 //       admission
-// Then: with the proof the send is refused and the evidence and record stay; without it the
-//       child is restored as before
+// Then: a send that would summarize the batch is refused and the evidence and record stay; the
+//       child saved between turns is restored as before
 #[tokio::test]
 async fn a_replaced_parent_execution_admits_no_child_on_the_stop_evidence() {
-    for boundary in [Some(CheckpointBoundary::ToolsApplied), None] {
+    for (batch, boundary) in [
+        (true, Some(CheckpointBoundary::ToolsApplied)),
+        (true, None),
+        (false, None),
+    ] {
         let lab = Lab::new(sdk_answered()).await;
-        lab.stopped_mid_run(boundary);
+        if batch {
+            lab.stopped_mid_run(boundary);
+        } else {
+            lab.stopped_between_turns();
+        }
         record_session(lab.child);
         let (record, intent) = (lab.record(), lab.intent());
         lab.replace_parent_execution_at_prepared();
 
         let sent = lab.send();
 
-        if boundary.is_some() {
+        if batch {
             assert!(
                 matches!(&sent, Err(RuntimeError::RunTerminated { run_id }) if *run_id == lab.parent.to_string()),
                 "{sent:?}"

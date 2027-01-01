@@ -6030,7 +6030,7 @@ mod tests {
         assert_eq!(
             shown[0].detail,
             format!(
-                "boundary b-1 of {} (cold): the completed tool batch was not returned to the session",
+                "boundary b-1 of {} (cold): the session record still waits for a completed tool batch whose results the host holds",
                 test_run_id()
             )
         );
@@ -6312,8 +6312,8 @@ mod tests {
     }
 
     // Given: every combination of the facts a boundary can declare (both restarts, a sealed
-    //        wait with and without calls, a batch at each stop point, the checkpoint, a member),
-    //        in the order given and reversed
+    //        wait with and without calls, a batch at each stop point or with none proven, the
+    //        checkpoint, a member), in the order given and reversed
     // When: the boundary is read as the one a summary stages
     // Then: only a host compaction (alone or with a member switch), or a restart (with a sealed wait that
     //       names its calls, or none) and the checkpoint, is a summary boundary, and it names the
@@ -6334,6 +6334,10 @@ mod tests {
             BoundaryFact::CompletedBatch {
                 calls: vec!["toolu_2".into()],
                 stopped_at: crate::sdk_boundary::StopPoint::ToolsApplied,
+            },
+            BoundaryFact::CompletedBatch {
+                calls: vec!["toolu_2".into()],
+                stopped_at: crate::sdk_boundary::StopPoint::Unknown,
             },
             BoundaryFact::Compaction {
                 checkpoint: "ckpt-1".into(),
@@ -6388,29 +6392,37 @@ mod tests {
                     assert_eq!(read.checkpoint, "ckpt-1");
                     assert_eq!(read.seal.is_some(), sealed);
                     assert_eq!(read.completed.is_some(), batch);
-                    let applied = has(&|f| {
-                        matches!(
-                            f,
-                            BoundaryFact::CompletedBatch {
-                                stopped_at: crate::sdk_boundary::StopPoint::ToolsApplied,
-                                ..
-                            }
-                        )
-                    });
+                    let stopped = |wanted: crate::sdk_boundary::StopPoint| {
+                        has(&|f| {
+                            matches!(
+                                f,
+                                BoundaryFact::CompletedBatch { stopped_at, .. }
+                                    if *stopped_at == wanted
+                            )
+                        })
+                    };
+                    let applied = stopped(crate::sdk_boundary::StopPoint::ToolsApplied);
+                    let unproven = stopped(crate::sdk_boundary::StopPoint::Unknown);
                     assert_eq!(
                         read.provenance.finding.as_deref(),
                         batch.then_some(if applied {
                             "completed_batch:tools_applied"
+                        } else if unproven {
+                            "completed_batch:unknown"
                         } else {
                             "completed_batch:before_model_request"
                         })
                     );
                     if unactivated && batch {
                         assert!(
-                            applied,
-                            "an unactivated batch is one stopped right after it"
+                            applied || unproven,
+                            "an unactivated batch is one stopped right after it, or unproven"
                         );
                     }
+                    assert!(
+                        !unproven || unactivated,
+                        "an unproven batch is an unactivated restore's alone"
+                    );
                     assert!(!(sealed && batch), "an open wait and a finished batch");
                     assert_eq!(read.restart_copy, restart && !sealed && !batch);
                     assert_eq!(read.catalog_only, unactivated);
@@ -6440,8 +6452,8 @@ mod tests {
         // The compaction alone, the compaction with a member switch (7b), each restart with the
         // checkpoint, and each with its sealed wait or its finished batch (at either stop point)
         // too, and an unactivated restore with the checkpoint, alone or with the batch stopped
-        // right after it was applied, each read in both orders.
-        assert_eq!(accepted, 24);
+        // right after it was applied or with no stop point proven, each read in both orders.
+        assert_eq!(accepted, 26);
     }
 
     // Given: a record, and restart facts that name an old build with and without the token of
