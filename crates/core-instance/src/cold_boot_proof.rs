@@ -116,8 +116,8 @@ mod tests {
         let mut instance =
             Arc::new(Instance::acquire(&launch, std::path::Path::new("/tmp")).unwrap());
         assert!(instance.cold_boot_proof(0).is_err());
-        // The private origin installed by adopt_handoff, never a boot-mode flag
-        // supplied by persistence or a caller of the proof API.
+        // The private origin formerly set by physical adoption (no production path sets it
+        // now), never a boot-mode flag supplied by persistence or a caller of the proof API.
         Arc::get_mut(&mut instance).unwrap().cold_proof = None;
         assert!(instance.cold_boot_proof(2).is_err());
     }

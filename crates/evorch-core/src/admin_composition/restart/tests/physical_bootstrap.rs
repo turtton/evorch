@@ -1,12 +1,8 @@
-//! Test-binary physical entry: real exec, inherited OFD, ticket and transaction adoption.
+//! Test-binary entry: a cold `Instance`, a seeded Armed planned transaction and a synthetic
+//! inherited-handoff proof (`core_instance::test_support`). No exec (todo 43 BI-3).
 use core_instance::{
     ConfigIdentity, InheritedHandoffProof, Instance, LaunchGuard,
-    handoff::{
-        BlockedShutdownSignals, HandoffRecord,
-        boot::BootDeadline,
-        entry::{BootMode, EntryOptions},
-        running_elf_identity,
-    },
+    handoff::{BlockedShutdownSignals, running_elf_identity},
 };
 use std::{
     collections::BTreeSet,
@@ -36,47 +32,27 @@ static PHYSICAL_ENTRY: extern "C" fn() = {
         };
         let sockets = PathBuf::from(std::env::var_os(SOCKETS).unwrap());
         let mask = Arc::new(BlockedShutdownSignals::at_entry().unwrap());
-        let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-        let options = EntryOptions::parse(args.clone()).unwrap();
         let identity = ConfigIdentity::new(&root).unwrap();
-        match options.mode {
-            BootMode::PlannedHandoff(planned) => {
-                // SAFETY: constructor precedes libtest and owns inherited FDs.
-                let inspected = unsafe { planned.inspect() }.unwrap();
-                let (instance, proof) =
-                    Instance::adopt_handoff(&identity, &sockets, inspected).unwrap();
-                assert!(
-                    ENTRY
-                        .set(Mutex::new(Some(Entry {
-                            instance: Arc::new(instance),
-                            proof,
-                            mask,
-                        })))
-                        .is_ok()
-                );
-            }
-            BootMode::Cold => {
-                let launch = LaunchGuard::acquire(&identity).unwrap();
-                let instance = Instance::acquire(&launch, &sockets).unwrap();
-                drop(launch);
-                seed(&root, &identity);
-                let record = HandoffRecord {
-                    restart_id: TX.into(),
-                    config_identity: identity.identity().into(),
-                    predecessor_epoch: 1,
-                    successor_epoch: 2,
-                    nonce_hash: "composed-nonce".into(),
-                    successor_build: running_elf_identity().unwrap(),
-                    boot_deadline: BootDeadline::start().unwrap(),
-                };
-                // SAFETY: seed workers/writer are joined; this constructor is
-                // single-threaded and owns its entire FD inventory.
-                let result = unsafe {
-                    instance.exec_handoff(&mask, &std::env::current_exe().unwrap(), &args, record)
-                };
-                panic!("physical fixture exec failed: {result:?}");
-            }
-        }
+        let launch = LaunchGuard::acquire(&identity).unwrap();
+        let instance = Instance::acquire(&launch, &sockets).unwrap();
+        drop(launch);
+        seed(&root, &identity);
+        let proof = core_instance::test_support::inherited_handoff_proof(
+            TX.into(),
+            identity.identity().into(),
+            2,
+            "composed-nonce".into(),
+            running_elf_identity().unwrap(),
+        );
+        assert!(
+            ENTRY
+                .set(Mutex::new(Some(Entry {
+                    instance: Arc::new(instance),
+                    proof,
+                    mask,
+                })))
+                .is_ok()
+        );
     }
     entry
 };

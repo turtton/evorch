@@ -1,7 +1,5 @@
-//! macOS equivalents of the Linux exec-boundary primitives (ADR 0054 D1, "Linux primitives and
-//! their macOS equivalents"). Step 1 of ADR 0054: nothing in the product calls this module yet.
-pub mod deadline;
-pub mod exec;
+//! macOS equivalents of the Linux signal, identity and inheritance primitives (ADR 0054 D1,
+//! "Linux primitives and their macOS equivalents").
 pub mod image;
 pub mod lock;
 pub mod process;

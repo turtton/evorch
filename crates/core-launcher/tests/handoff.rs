@@ -1,5 +1,4 @@
 #![cfg(all(target_os = "linux", feature = "handoff-test-support"))]
-use core_instance::{ConfigIdentity, LaunchGuard};
 use core_launcher::{
     CoreBinary,
     handoff::{HandoffTarget, ProbeLimits},
@@ -12,8 +11,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
 };
 fn fixture() -> PathBuf {
     std::env::var_os("CARGO_BIN_EXE_core-handoff-fixture")
@@ -265,161 +264,6 @@ async fn dropping_probe_future_reaps_supervisor_and_escaped_descendants() {
     probe_cleanup("escape", ProbeEnd::Drop).await;
 }
 
-struct Process {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-impl Process {
-    fn start(config: &Path, ipc: &Path, target: &Path, scenario: &str) -> Self {
-        let mut child = Command::new(fixture())
-            .args(["--scenario", scenario, "--config"])
-            .arg(config)
-            .arg("--ipc-parent")
-            .arg(ipc)
-            .arg("--target")
-            .arg(target)
-            .current_dir(config)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let input = child.stdin.take().unwrap();
-        let output = BufReader::new(child.stdout.take().unwrap());
-        Self {
-            child,
-            input,
-            output,
-        }
-    }
-    async fn line(&mut self) -> String {
-        let mut s = String::new();
-        assert!(
-            self.output.read_line(&mut s).await.unwrap() > 0,
-            "fixture exited: {:?}",
-            self.child.try_wait()
-        );
-        s.trim().into()
-    }
-    async fn go(&mut self) {
-        self.input.write_all(b"x").await.unwrap();
-    }
-    async fn finish(mut self) {
-        assert!(self.child.wait().await.unwrap().success());
-    }
-}
-#[tokio::test]
-async fn multithread_shell_wrapper_exec_preserves_lock_fd_allowlist_signals_cwd_env_and_pid() {
-    let config = tempfile::tempdir().unwrap();
-    let ipc = test_socket_dir::SocketDir::new();
-    let dist = tempfile::tempdir().unwrap();
-    let path = wrapper(dist.path(), "", true);
-    let mut p = Process::start(config.path(), ipc.path(), &path, "multithread");
-    let pid = p.child.id().unwrap();
-    assert_eq!(p.line().await, "before-exec");
-    let identity = ConfigIdentity::new(config.path()).unwrap();
-    let launch = LaunchGuard::acquire(&identity).unwrap();
-    assert!(!launch.lifetime_available().unwrap());
-    // Queue both signals while the predecessor still has multiple threads.
-    // They must cross raw execve AND the bash wrapper's exec as pending signals.
-    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGINT) }, 0);
-    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
-    p.go().await;
-    assert_eq!(p.line().await, "wrapper");
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    let pending = u64::from_str_radix(
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix("ShdPnd:"))
-            .unwrap()
-            .trim(),
-        16,
-    )
-    .unwrap();
-    let both = (1 << (libc::SIGINT - 1)) | (1 << (libc::SIGTERM - 1));
-    assert_eq!(pending & both, both);
-    p.input.write_all(b"continue\n").await.unwrap();
-    let line = p.line().await;
-    assert!(
-        line.starts_with(&format!("adopted {pid} 1 signals=3 path=/fixture/bin:")),
-        "{line}"
-    );
-    assert!(!launch.lifetime_available().unwrap());
-    p.go().await;
-    p.finish().await;
-    assert!(launch.lifetime_available().unwrap());
-}
-#[tokio::test]
-async fn repeated_wrapper_exec_uses_new_ticket_without_stale_launch_arguments() {
-    let config = tempfile::tempdir().unwrap();
-    let ipc = test_socket_dir::SocketDir::new();
-    let dist = tempfile::tempdir().unwrap();
-    let path = wrapper(dist.path(), "", false);
-    let mut p = Process::start(config.path(), ipc.path(), &path, "twice");
-    let pid = p.child.id().unwrap();
-    assert_eq!(p.line().await, "before-exec");
-    p.go().await;
-    assert!(p.line().await.starts_with(&format!("adopted {pid} 1 ")));
-    assert_eq!(p.line().await, "before-exec");
-    p.go().await;
-    let line = p.line().await;
-    assert!(line.starts_with(&format!("adopted {pid} 2 ")));
-    assert!(line.contains("path=/fixture/bin:/fixture/bin:"));
-    p.go().await;
-    p.finish().await;
-}
-#[tokio::test]
-async fn fallback_wrapper_exec_with_concurrent_cloexec_open_and_close() {
-    let config = tempfile::tempdir().unwrap();
-    let ipc = test_socket_dir::SocketDir::new();
-    let dist = tempfile::tempdir().unwrap();
-    let path = wrapper(dist.path(), "", false);
-    let mut p = Process::start(config.path(), ipc.path(), &path, "fallback-churn");
-    let pid = p.child.id().unwrap();
-    assert_eq!(p.line().await, "before-exec");
-    let identity = ConfigIdentity::new(config.path()).unwrap();
-    let launch = LaunchGuard::acquire(&identity).unwrap();
-    assert!(!launch.lifetime_available().unwrap());
-    p.go().await;
-    assert!(
-        p.line()
-            .await
-            .starts_with(&format!("adopted {pid} 1 signals=0 path=/fixture/bin:"))
-    );
-    assert!(!launch.lifetime_available().unwrap());
-    p.go().await;
-    p.finish().await;
-    assert!(launch.lifetime_available().unwrap());
-}
-#[tokio::test]
-async fn db_stage_failures_do_not_fall_back_after_physical_adopt() {
-    for (scenario, message) in [
-        ("leak", "rejected-fds"),
-        ("mismatch", "rejected-adoption"),
-        ("callback-fails", "rejected-adoption"),
-    ] {
-        let config = tempfile::tempdir().unwrap();
-        let ipc = test_socket_dir::SocketDir::new();
-        let mut p = Process::start(config.path(), ipc.path(), &fixture(), scenario);
-        assert_eq!(p.line().await, "before-exec");
-        p.go().await;
-        assert_eq!(p.line().await, message);
-        if scenario != "leak" {
-            let identity = ConfigIdentity::new(config.path()).unwrap();
-            assert!(
-                !LaunchGuard::acquire(&identity)
-                    .unwrap()
-                    .lifetime_available()
-                    .unwrap()
-            );
-            p.go().await;
-        }
-        p.finish().await;
-    }
-}
-
 #[tokio::test]
 async fn configured_target_freezes_selection_and_checks_all_three_boundaries() {
     use core_launcher::handoff::{
@@ -656,28 +500,6 @@ async fn fixed_target_capture_reprobes_the_wrapper_and_rejects_a_changed_elf_sel
         .err()
         .expect("the unchanged wrapper now chooses a different ELF");
     assert_eq!(error.to_string(), "handoff target changed");
-}
-
-#[tokio::test]
-async fn failed_exec_restores_attributes_and_keeps_lifetime_lock() {
-    let config = tempfile::tempdir().unwrap();
-    let ipc = test_socket_dir::SocketDir::new();
-    let mut p = Process::start(config.path(), ipc.path(), &fixture(), "exec-failure");
-    assert_eq!(p.line().await, "exec-failed-restored");
-    let identity = ConfigIdentity::new(config.path()).unwrap();
-    let launch = LaunchGuard::acquire(&identity).unwrap();
-    assert!(!launch.lifetime_available().unwrap());
-    p.go().await;
-    p.finish().await;
-    assert!(launch.lifetime_available().unwrap());
-}
-#[tokio::test]
-async fn final_fence_rejects_worker_that_unblocks_shutdown_signals() {
-    let config = tempfile::tempdir().unwrap();
-    let ipc = test_socket_dir::SocketDir::new();
-    let mut p = Process::start(config.path(), ipc.path(), &fixture(), "thread-fence");
-    assert_eq!(p.line().await, "thread-fence-rejected");
-    p.finish().await;
 }
 
 #[tokio::test]
