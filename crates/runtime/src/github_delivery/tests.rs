@@ -450,18 +450,29 @@ async fn notice_at_tool_boundary_is_one_tail_append() {
 
     let next = lab.request().await;
     let wire = next.wire();
-    assert_eq!(wire.len(), sent.len() + 3, "{wire:?}");
-    assert_eq!(wire[..sent.len()], sent[..]);
     assert_eq!(next.tools, tools);
-    assert!(matches!(
-        &next.messages[sent.len()].content[..],
-        [ContentBlock::ToolUse { id, .. }] if id == "call-read"
-    ));
-    assert!(matches!(
-        &next.messages[sent.len() + 1].content[..],
-        [ContentBlock::ToolResult { tool_call_id, .. }] if tool_call_id == "call-read"
-    ));
-    assert_eq!(wire[sent.len() + 2], notice_message(&lab, &[7]));
+    let call = Message {
+        role: providers::Role::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "call-read".into(),
+            name: "github_read".into(),
+            input: json!({}),
+        }],
+    };
+    let result = Message {
+        role: providers::Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_call_id: "call-read".into(),
+            content: vec![providers::ToolResultContent::Text {
+                text: "stub".into(),
+            }],
+            is_error: false,
+        }],
+    };
+    let mut expected = sent;
+    expected.extend(self::wire(&[call, result]));
+    expected.push(notice_message(&lab, &[7]));
+    assert_eq!(wire, expected);
     assert_eq!(
         drive.await.unwrap(),
         GithubDeliveryOutcome::Delivered { notices: 1 }
@@ -486,9 +497,16 @@ async fn waiting_intake_woken_once_prefix_kept() {
 
     let next = lab.request().await;
     let wire = next.wire();
-    assert_eq!(wire[..sent.len()], sent[..]);
-    assert_eq!(wire.len(), sent.len() + 2, "{wire:?}");
-    assert_eq!(wire[sent.len() + 1], notice_message(&lab, &[7, 8]));
+    let reply = Message {
+        role: providers::Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: "done".into(),
+        }],
+    };
+    let mut expected = sent;
+    expected.extend(self::wire(&[reply]));
+    expected.push(notice_message(&lab, &[7, 8]));
+    assert_eq!(wire, expected);
     assert_eq!(
         drive.await.unwrap(),
         GithubDeliveryOutcome::Delivered { notices: 2 }
@@ -821,20 +839,22 @@ async fn owner_input_takes_no_slot_and_schedules() {
     lab.until(run, AgentRunPhase::Waiting).await;
     bind_without_worker(&lab.runtime);
     lab.round(&[(8, "alice")]);
-    while lab.views.try_recv().is_ok() {}
+    let (told, mut scheduled) = mpsc::unbounded_channel();
+    *lab.runtime
+        .shared
+        .lanes
+        .delivery
+        .github
+        .scheduled
+        .lock()
+        .unwrap() = Some(told);
 
     lab.runtime
         .record_lane_user_intervention(run, "prompt-owner")
         .unwrap();
-    lab.views.recv().await.unwrap();
-    // The scheduled delivery ends before this one can run.
-    let capped = loop {
-        match lab.drive().await {
-            GithubDeliveryOutcome::Held(GithubHold::Busy) => tokio::task::yield_now().await,
-            outcome => break outcome,
-        }
-    };
-    assert_eq!(capped, GithubDeliveryOutcome::Held(GithubHold::WakeCap));
+    let capped = GithubDeliveryOutcome::Held(GithubHold::WakeCap);
+    assert_eq!(scheduled.recv().await, Some(capped));
+    assert_eq!(lab.drive().await, capped);
     assert_eq!((lab.slots(), lab.in_state("pending")), (1, 1));
 }
 

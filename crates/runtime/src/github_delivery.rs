@@ -116,9 +116,23 @@ pub(crate) struct GithubPending {
 pub(crate) struct GithubDelivery {
     pending: Mutex<HashMap<RunId, GithubPending>>,
     flying: Mutex<HashSet<String>>,
+    /// Told the outcome of each scheduled delivery once it has ended.
+    #[cfg(test)]
+    scheduled: Mutex<Option<tokio::sync::mpsc::UnboundedSender<GithubDeliveryOutcome>>>,
 }
 
 impl GithubDelivery {
+    #[cfg(test)]
+    fn ended(&self, outcome: &Result<GithubDeliveryOutcome, LaneError>) {
+        let scheduled = self
+            .scheduled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let (Some(told), Ok(outcome)) = (scheduled.as_ref(), outcome) {
+            let _ = told.send(*outcome);
+        }
+    }
+
     fn pending(&self) -> MutexGuard<'_, HashMap<RunId, GithubPending>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -394,7 +408,10 @@ impl AgentRuntime {
         let runtime = self.clone();
         let thread = thread.to_owned();
         handle.spawn(async move {
-            if let Err(error) = runtime.drive_github_delivery(&thread).await {
+            let outcome = runtime.drive_github_delivery(&thread).await;
+            #[cfg(test)]
+            runtime.shared.lanes.delivery.github.ended(&outcome);
+            if let Err(error) = outcome {
                 runtime.lane_delivery_diagnostic(
                     None,
                     "github_delivery_failed",
