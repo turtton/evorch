@@ -6,6 +6,7 @@ use runtime::github_delivery::{GithubDeliverySink, GithubDeliveryView};
 use storage::github_binding::GithubExpect;
 
 use super::host::GithubHost;
+use crate::discord_binding::canonical;
 
 pub(crate) struct GithubDeliverySinkImpl {
     pub(crate) host: Arc<GithubHost>,
@@ -22,6 +23,8 @@ impl GithubDeliverySink for GithubDeliverySinkImpl {
             .rows
             .iter()
             .find(|row| row.binding_key == *key && !row.removed)?;
+        // The canonical root, which a candidate stores; as written when it cannot be resolved.
+        let root = canonical(&binding.project_root).unwrap_or_else(|| binding.project_root.clone());
         Some(GithubDeliveryView {
             expect: GithubExpect {
                 binding_key: key.clone(),
@@ -33,6 +36,12 @@ impl GithubDeliverySink for GithubDeliverySinkImpl {
             blocked: binding.blocked.clone(),
             wakes_per_hour: u32::from(binding.intake_wakes_per_hour),
             viewer: self.host.viewer(),
+            intake_thread: thread.to_owned(),
+            lead_thread: binding
+                .conversation_thread
+                .clone()
+                .filter(|lead| lead != thread),
+            project_key: root.to_string_lossy().into_owned(),
         })
     }
 }
