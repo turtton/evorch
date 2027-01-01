@@ -37,6 +37,8 @@ impl LoopState {
                     self.task.parent.is_none(),
                     Some(self.run_config()),
                 ),
+                // Only whether the catalog is empty is read here.
+                image_targets: Default::default(),
             },
         );
         let invocation = AgentInvocationContext {

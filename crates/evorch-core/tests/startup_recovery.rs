@@ -288,8 +288,7 @@ impl workbench_host::bootstrap::core_startup::CoreStartupHook for ProbeHook {
         if !self.0.starts_with("cold") && self.0 != "observe" {
             inputs.runtime.install_planned_recovery_fixture().unwrap();
             // This fixture exercises post-Ready graph recovery, not physical
-            // bootstrap. Its explicit mode must agree with its injected proof;
-            // planned_bootstrap.rs covers the real pre-Adopt/claim pipeline.
+            // bootstrap. Its explicit mode must agree with its injected proof.
             if inputs.runtime.has_planned_restart_handoff() {
                 inputs.mode = workbench_host::bootstrap::core_startup::CoreBootMode::PlannedHandoff;
             }

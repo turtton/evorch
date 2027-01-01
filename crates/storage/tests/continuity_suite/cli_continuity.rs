@@ -875,6 +875,7 @@ fn undoing_v72_then_opening_migrates_again() {
     let sql = f.sql();
     sql.execute_batch(concat!(
         include_str!("../../undo/undo_v133.sql"),
+        include_str!("../../undo/undo_v132.sql"),
         include_str!("../../undo/undo_v131.sql"),
         include_str!("../../undo/undo_v130.sql"),
         include_str!("../../undo/undo_v129.sql"),

@@ -884,6 +884,7 @@ async fn planned_preview_matches_provider_wire_for_edit_patch_switchable_readonl
                     run_js_settings: &Default::default(),
                     family: crate::ModelFamily::Gpt,
                     candidate_send: false,
+                    image_targets: Default::default(),
                 },
             );
             let mut preview = crate::edit_tools::preview(

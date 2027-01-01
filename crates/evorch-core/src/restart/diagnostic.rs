@@ -211,7 +211,6 @@ impl RestartCoordinator {
         let mut state = self.0.state.lock().unwrap();
         // An owned cancellation keeps the stage it began at for its diagnostic.
         if state.id == Some(id)
-            && !state.capture_started
             && state.owned_cancel().is_none()
             && state.preparation_stage != stage
         {

@@ -13,8 +13,6 @@ pub mod instance;
 pub mod lifecycle;
 pub mod logging;
 pub mod malloc_trim;
-#[cfg(target_os = "linux")]
-pub mod planned_bootstrap;
 pub mod restart;
 #[cfg(all(
     test,

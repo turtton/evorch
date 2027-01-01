@@ -1,5 +1,5 @@
 #[cfg(target_os = "linux")]
-use std::{io::Write, path::Path};
+use std::path::Path;
 use std::{
     io::{BufRead, BufReader, Read},
     process::{Command, Stdio},
@@ -59,7 +59,6 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
     )?;
     let mut child = Child(child);
     let mut stdout = BufReader::new(child.0.stdout.take().unwrap());
-    let mut adopted = false;
     let mut scratch = None;
     loop {
         let mut line = String::new();
@@ -67,12 +66,6 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
             let mut stderr = String::new();
             child.0.stderr.take().unwrap().read_to_string(&mut stderr)?;
             return Err(format!("worker ended before checkpoint: {stderr}").into());
-        }
-        #[cfg(target_os = "linux")]
-        if line.starts_with("PREEXEC") {
-            assert_watchdog_thread(child.0.id());
-            child.0.stdin.as_mut().unwrap().write_all(b"exec\n")?;
-            child.0.stdin.take();
         }
         if let Some(path) = line.strip_prefix("SCRATCH ") {
             scratch = Some(std::path::PathBuf::from(path.trim_end()));
@@ -86,98 +79,53 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
             assert!(status.success(), "{status}");
             return Ok(());
         }
-        if line.starts_with("ADOPTED ") {
-            adopted = true;
-        }
         if line.starts_with("BLOCKED ") {
             break;
         }
     }
     // Only the clean-stop cells run on macOS, and they end at CLEAN_STOP_FINISHED above.
     #[cfg(not(target_os = "linux"))]
-    return Err(
-        format!("{case}: a planned-shutdown cell is Linux-only ({adopted}, {scratch:?})").into(),
-    );
+    return Err(format!("{case}: the expiry cell is Linux-only ({scratch:?})").into());
     #[cfg(target_os = "linux")]
-    blocked(
-        case,
-        child,
-        stdout,
-        root.path(),
-        sockets.path(),
-        adopted,
-        scratch,
-        product_case,
-    )
+    blocked(case, child, root.path(), sockets.path(), scratch)
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
 fn blocked(
     case: &str,
     mut child: Child,
-    mut stdout: BufReader<std::process::ChildStdout>,
     root: &Path,
     sockets: &Path,
-    adopted: bool,
     scratch: Option<std::path::PathBuf>,
-    product_case: bool,
 ) -> Result<(), workbench_host::bootstrap::BootstrapError> {
-    assert_eq!(adopted, case.starts_with("planned_"));
-    let thread_root = if product_case {
-        sockets.join("evorch/threads")
-    } else {
-        sockets.join("owners")
-    };
+    let thread_root = sockets.join("evorch/threads");
     assert!(!thread_root.join("owners.db").exists());
-    let pending_only = matches!(
-        case,
-        "cold_executor" | "cold_host_lock" | "cold_stopped_join" | "cold_control_web"
-    );
+    assert_watchdog_thread(child.0.id());
     let pid = rustix::process::Pid::from_raw(child.0.id() as i32).unwrap();
     rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
-    // The outer shutdown announces cleanup before waiting for the pending
-    // planned resources. Observe that boundary before inspecting the transaction.
-    if !pending_only {
-        let mut line = String::new();
-        assert_ne!(stdout.read_line(&mut line)?, 0);
-        assert_eq!(line, "SHUTDOWN_CLEANUP\n");
-    }
     let transaction_before = transaction(root);
+    assert_eq!(
+        transaction_before.phase,
+        storage::recovery::restart::RestartPhase::Committed
+    );
+    assert!(transaction_before.manifest_digest.is_some());
     let status = child.0.wait()?;
     let mut stderr = String::new();
     child.0.stderr.take().unwrap().read_to_string(&mut stderr)?;
     let scratch = scratch.expect("scratch event");
-    if case == "cold_cleanup_returns" {
-        assert_eq!(status.code(), Some(1), "{stderr}");
-        assert!(
-            stderr.contains("planned exit prohibited by lifecycle latch"),
-            "{stderr}"
-        );
-        assert!(!stderr.contains("planned shutdown exceeded 10s"));
-        // Preserve the existing canceled-capture latch error, not a successful
-        // resource/scratch release. OUTER_COMPLETED proves Drop and watcher join.
-        let mut output = String::new();
-        stdout.read_to_string(&mut output)?;
-        assert!(
-            output.contains("OUTER_COMPLETED"),
-            "outer lifetime did not complete/join: {output}"
-        );
-    } else {
-        assert_eq!(status.code(), Some(74), "{case}: {stderr}");
-        assert!(stderr.contains("planned shutdown exceeded 10s"), "{stderr}");
-        assert!(!thread_root.join("owners.db").exists());
-        assert_transaction_retained(transaction_before, transaction(root));
-        assert_eq!(std::fs::read(&scratch)?, b"watchdog-retained");
-    }
-    assert!(!Path::new(&format!("/proc/{pid}")).exists());
-    if case == "product_after_expiry" {
-        cold_after_expiry(root, sockets, &scratch)?;
-    }
-    println!(
-        "{case}: exit {}; completion/expiry disposition checked",
-        status.code().unwrap()
+    assert_eq!(status.code(), Some(74), "{case}: {stderr}");
+    assert!(stderr.contains("shutdown exceeded 85s"), "{stderr}");
+    assert!(!stderr.contains("planned shutdown"), "{stderr}");
+    assert!(!thread_root.join("owners.db").exists());
+    assert_eq!(
+        transaction_before,
+        transaction(root),
+        "expiry changed the old record"
     );
+    assert_eq!(std::fs::read(&scratch)?, b"watchdog-retained");
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    cold_after_expiry(root, sockets, &scratch)?;
+    println!("{case}: exit 74; completion/expiry disposition checked");
     Ok(())
 }
 
@@ -200,7 +148,7 @@ fn assert_watchdog_thread(pid: u32) {
             found = true;
         }
     }
-    assert!(found, "OS watchdog must exist before exec");
+    assert!(found, "OS watchdog thread not found");
 }
 #[cfg(target_os = "linux")]
 fn cold_after_expiry(
@@ -245,31 +193,4 @@ fn transaction(root: &Path) -> storage::recovery::restart::RestartTransaction {
     .restart_transaction("expiry")
     .unwrap()
     .unwrap()
-}
-
-#[cfg(target_os = "linux")]
-fn assert_transaction_retained(
-    mut before: storage::recovery::restart::RestartTransaction,
-    after: storage::recovery::restart::RestartTransaction,
-) {
-    if before != after {
-        // Existing M2 drain has its own async failure deadline, shorter than
-        // watchdog expiry. Preserve it, but never allow adoption/re-exec/Ready.
-        assert_eq!(
-            after.phase,
-            storage::recovery::restart::RestartPhase::Invalidated
-        );
-        assert!(
-            after
-                .failure_reason
-                .as_deref()
-                .unwrap()
-                .contains("deadline exceeded")
-        );
-        assert!(after.revision > before.revision);
-        before.phase = after.phase;
-        before.revision = after.revision;
-        before.failure_reason = after.failure_reason.clone();
-    }
-    assert_eq!(before, after, "expiry changed metadata/checkpoints/Ready");
 }

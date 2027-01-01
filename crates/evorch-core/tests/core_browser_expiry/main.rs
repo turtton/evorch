@@ -1,5 +1,5 @@
 //! B3-08b: real Chromium and real CEF, navigation complete, then the real
-//! ten-second planned-shutdown expiry (exit 74) and reaping of the owned
+//! 85-second shutdown watchdog expiry (exit 74) and reaping of the owned
 //! children. Release-profile, opt-in (ignored) harness=false leaf; see
 //! README.md for what this does and does not establish (class T).
 #[cfg(target_os = "linux")]
@@ -47,13 +47,6 @@ fn main() {}
 #[cfg(target_os = "linux")]
 fn run() -> Result<(), workbench_host::bootstrap::BootstrapError> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args == ["--describe-handoff"] {
-        println!(
-            "{}",
-            serde_json::to_string(&evorch_core::handoff_description::describe()?)?
-        );
-        return Ok(());
-    }
     if args.iter().any(|arg| arg == "--watchdog-child") {
         composition::OWNED_FIXTURE
             .set(fixture::start)

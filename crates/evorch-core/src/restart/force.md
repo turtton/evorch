@@ -22,9 +22,9 @@ answered background call keep their existing owner. Provider streaming,
 compaction, model switch preparation and mixed delegate batches that cannot be
 parked also wait at their existing boundaries.
 
-The deadline and capture race under the existing coordinator latch. Expiry
-before capture reopens the old core without undoing any completed results;
-after capture it prohibits exec and the existing finalizer owns invalidation.
+Expiry reopens the old core without undoing any completed results. The planned
+finalization that captured the sealed run, and its post-capture failed-closed
+branch, were removed (todo 43 B-expiry).
 Checkpoint and capture still use the existing acknowledged storage/Barrier path.
 A non-dispatch receipt is tied to the complete tool batch in the snapshot; the
 result text alone is not proof. An already dispatched interruption without

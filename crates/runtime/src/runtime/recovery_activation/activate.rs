@@ -51,6 +51,10 @@ impl AgentRuntime {
                     .and_then(|state| state.tool_descriptions.as_ref()),
                 source.record.thread.as_deref(),
                 crate::restore::video_history_of(restored.as_ref()),
+                restored
+                    .as_ref()
+                    .map(|state| state.image_targets.hidden())
+                    .unwrap_or_default(),
             )?;
         }
         Ok(())

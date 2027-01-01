@@ -136,11 +136,13 @@ fn observed_of(settings: &GithubSettings) -> ObservedGithub {
                 intake_thread: binding.intake_thread.clone(),
             }),
             config_fp: fingerprint(binding),
+            repos: Some(binding.repos.clone()),
         });
     let closed = settings.closed.keys().map(|name| ObservedBinding {
         binding_key: name.clone(),
         identity: None,
         config_fp: "closed".into(),
+        repos: None,
     });
     ObservedGithub {
         enumerable: settings.bindings_enumerable,

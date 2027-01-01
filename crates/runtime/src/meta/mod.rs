@@ -34,7 +34,7 @@ pub(crate) use runs::drop_ignored_arguments;
 pub(crate) use runs::waiting::durable_contract as wait_contract;
 mod skills;
 mod specs;
-pub(crate) use specs::tool_spec;
+pub(crate) use specs::{delegate_offers_looker, hide_image_targets, tool_spec};
 pub(crate) use threads::bound_result as bound_thread_result;
 pub use threads::{HOST_SEARCH_MAX_LIMIT, HostSearchIndex, HostThreadHit, HostThreadSearch};
 mod threads;

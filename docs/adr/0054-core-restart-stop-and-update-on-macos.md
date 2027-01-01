@@ -17,6 +17,8 @@ Done so far: plan steps 1 to 4, 4a and 6. The ADR is marked implemented once ste
 
 Amended 2026-12-31 (todo 43, PR #2335): the Linux product no longer offers or accepts a planned restart: its restart leaf answers status only, as on aarch64-darwin; a planned-handoff entry is refused before any I/O without a cold fallback; the Linux `--describe-handoff` reports handoff format 3, so an older core's preflight refuses this build before capture or exec; and a planned adoption grants no tool-schema cache boundary (the AGENTS.md rule was removed). Clean stop, Update and cold recovery, the seal (2), the snapshot (5), the restart format, the schema and the protocol are unchanged; the remaining planned code is removed by later units. Plan step 5 (the macOS planned restart) will not be implemented.
 
+Amended 2027-01-01 (todo 43 B-expiry): the Linux planned finalization (capture, stages 9–12 and the successor bootstrap) and the watchdog's 10 s capture-armed deadline are removed. The shutdown watchdog has one deadline on both platforms: 85 s from the first real signal or the start of teardown, then `_exit(74)`. The release expiry cells now check that deadline. The storage drain and reap contracts the removed finalization shared with the clean stop are checked on the clean stop itself. Records an older build left behind (committed, with a manifest, never adopted) are still not adopted and not changed by a cold start.
+
 ## Threat model and guarantees
 
 This section comes first; the means below serve it and add nothing beyond it.

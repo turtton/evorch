@@ -1,8 +1,8 @@
 use providers::{ContentBlock, Message, ToolResultContent, ToolSpec};
 
 /// History for the resolved model. A model without image input gets
-/// tool-result images as notes naming the saved file, and, when it can
-/// delegate, how to have `multimodal_looker` inspect it.
+/// tool-result images as notes naming the saved file, and, when its `delegate`
+/// offers `multimodal_looker`, how to have it inspect the file.
 pub(super) fn for_model(
     messages: &[Message],
     tools: &[ToolSpec],
@@ -11,7 +11,7 @@ pub(super) fn for_model(
     if accepts_images {
         return messages.to_vec();
     }
-    let can_delegate = tools.iter().any(|tool| tool.name == "delegate");
+    let can_delegate = tools.iter().any(crate::meta::delegate_offers_looker);
     // The frames a native video result carries are the model's own answer to its own call:
     // a request that declares video reading sends them as they are.
     let native: std::collections::BTreeSet<&str> = if providers::message::video::declares(tools) {
@@ -145,10 +145,31 @@ mod tests {
 
     #[test]
     fn non_vision_model_gets_the_path_and_a_looker_hint_only_when_it_can_delegate() {
-        let delegating = texts(&for_model(&history(), &[tool("delegate")], false));
+        let delegate = crate::meta::tool_spec("delegate");
+        let delegating = texts(&for_model(
+            &history(),
+            std::slice::from_ref(&delegate),
+            false,
+        ));
         assert_eq!(delegating[0], "Image /w/shot.png");
-        assert!(delegating[1].contains("/w/shot.png"));
-        assert!(delegating[1].contains("multimodal_looker"));
+        assert_eq!(
+            delegating[1],
+            "[Image omitted: the current model cannot view images. It is saved at /w/shot.png. To inspect it, delegate to multimodal_looker and ask it to read that path.]"
+        );
+
+        let mut without_looker = delegate;
+        crate::meta::hide_image_targets(
+            &mut without_looker,
+            &crate::compose::FrozenImageTargets {
+                multimodal_looker: true,
+                worker_visual: false,
+            },
+        );
+        let hidden = texts(&for_model(&history(), &[without_looker], false));
+        assert_eq!(
+            hidden[1],
+            "[Image omitted: the current model cannot view images. It is saved at /w/shot.png.]"
+        );
 
         let leaf = texts(&for_model(&history(), &[tool("read")], false));
         assert!(leaf[1].contains("/w/shot.png"));

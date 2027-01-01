@@ -65,6 +65,7 @@ async fn restored_publication_invalidates_unused_scratch_observation() {
                         host_inputs: Vec::new(),
                         cache_observation: None,
                         reasoning_pin: None,
+                        image_targets: Default::default(),
                         sdk_unsent_basis: false,
                         cloud_interruptions: None,
                         sdk_wake: Default::default(),

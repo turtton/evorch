@@ -96,29 +96,29 @@ exit "${FAKE_RC:-0}"
 EOF
 chmod +x "$work/guard"
 
-all_cells='core_expiry:expiry_capture_first core_expiry:expiry_signal_first core_browser_expiry:expiry_chromium_t core_browser_expiry:expiry_chromium_stopped_t core_browser_expiry:expiry_cef_t core_browser_expiry:expiry_cef_stopped_t'
+all_cells='core_expiry:expiry_after_signal core_browser_expiry:expiry_chromium_t core_browser_expiry:expiry_chromium_stopped_t core_browser_expiry:expiry_cef_t core_browser_expiry:expiry_cef_stopped_t'
 tree_script="$work/tree/scripts/release-expiry.sh"
 
-ok "the six cells partition into the three groups" env FAKE_CELLS="$all_cells" PATH="$work/bin:$PATH" "$tree_script" check-inventory "$work/meta"
-[[ "$(wc -l < "$work/meta/cells/core" | tr -d ' ')" == 2 ]] || { echo "FAIL: core selects two cells" >&2; fails=$((fails + 1)); }
+ok "the five cells partition into the three groups" env FAKE_CELLS="$all_cells" PATH="$work/bin:$PATH" "$tree_script" check-inventory "$work/meta"
+[[ "$(wc -l < "$work/meta/cells/core" | tr -d ' ')" == 1 ]] || { echo "FAIL: core selects one cell" >&2; fails=$((fails + 1)); }
 [[ "$(cat "$work/meta/cells/chromium" "$work/meta/cells/cef" | LC_ALL=C sort | tr '\n' ' ')" == 'expiry_cef_stopped_t expiry_cef_t expiry_chromium_stopped_t expiry_chromium_t ' ]] \
   || { echo "FAIL: the Chromium and CEF groups select the four browser cells" >&2; fails=$((fails + 1)); }
 rejects_with "a browser cell no group selects" "do not cover the ignored cells exactly" \
   env FAKE_CELLS="$all_cells core_browser_expiry:expiry_new_t" PATH="$work/bin:$PATH" "$tree_script" check-inventory "$work/meta"
 rejects_with "a binary without any cell" "no ignored cell" \
   env FAKE_CELLS="" PATH="$work/bin:$PATH" "$tree_script" check-inventory "$work/meta"
-for lost in core_expiry:expiry_capture_first core_expiry:expiry_signal_first core_browser_expiry:expiry_chromium_t \
-  core_browser_expiry:expiry_chromium_stopped_t core_browser_expiry:expiry_cef_t core_browser_expiry:expiry_cef_stopped_t; do
-  rejects_with "the cell $lost missing from the binaries" "the ignored cells are not the expected six" \
+for lost in core_browser_expiry:expiry_chromium_t core_browser_expiry:expiry_chromium_stopped_t \
+  core_browser_expiry:expiry_cef_t core_browser_expiry:expiry_cef_stopped_t; do
+  rejects_with "the cell $lost missing from the binaries" "the ignored cells are not the expected five" \
     env FAKE_CELLS="${all_cells/$lost/}" PATH="$work/bin:$PATH" "$tree_script" check-inventory "$work/meta"
 done
-rejects_with "a seventh cell in core_expiry" "the ignored cells are not the expected six" \
+rejects_with "a sixth cell in core_expiry" "the ignored cells are not the expected five" \
   env FAKE_CELLS="$all_cells core_expiry:expiry_extra" PATH="$work/bin:$PATH" "$tree_script" check-inventory "$work/meta"
-rejects_with "a renamed cell" "the ignored cells are not the expected six" \
-  env FAKE_CELLS="${all_cells/expiry_signal_first/expiry_signal_second}" PATH="$work/bin:$PATH" "$tree_script" check-inventory "$work/meta"
+rejects_with "a renamed cell" "the ignored cells are not the expected five" \
+  env FAKE_CELLS="${all_cells/expiry_after_signal/expiry_after_signal_renamed}" PATH="$work/bin:$PATH" "$tree_script" check-inventory "$work/meta"
 rejects_with "a lost CEF cell pair" "group cef selects no cell" \
-  env FAKE_CELLS='core_expiry:expiry_capture_first core_browser_expiry:expiry_chromium_t' PATH="$work/bin:$PATH" "$tree_script" check-inventory "$work/meta"
-rejects_with "a lost worker cell pair" "group core selects no cell" \
+  env FAKE_CELLS='core_expiry:expiry_after_signal core_browser_expiry:expiry_chromium_t' PATH="$work/bin:$PATH" "$tree_script" check-inventory "$work/meta"
+rejects_with "a lost worker cell" "group core selects no cell" \
   env FAKE_CELLS='core_browser_expiry:expiry_chromium_t core_browser_expiry:expiry_cef_t' PATH="$work/bin:$PATH" "$tree_script" check-inventory "$work/meta"
 mkdir -p "$work/overlap/scripts"
 sed "s/test(=expiry_cef_t) |/test(=expiry_cef_t) | test(=expiry_chromium_t) |/" scripts/release-expiry.sh > "$work/overlap/scripts/release-expiry.sh"
@@ -142,17 +142,17 @@ for want in 'run' '--cargo-metadata' "$work/meta/cargo.json" '--binaries-metadat
   '--run-ignored' 'only' '--test-threads' '1' '--success-output' 'immediate' '--no-tests' 'fail' "evidence=$work/evidence/chromium"; do
   grep -qxF -- "$want" "$work/record" || { echo "FAIL: the run lacks the argument: $want" >&2; fails=$((fails + 1)); }
 done
-ok "the worker group passes with its evidence" run core FAKE_EVIDENCE='expiry_capture_first expiry_signal_first'
+ok "the worker group passes with its evidence" run core FAKE_EVIDENCE='expiry_after_signal'
 ok "the CEF group passes with the CEF environment" run cef GITHUB_ACTIONS=true CEF_PATH=/r/cef-dist LD_LIBRARY_PATH=/r/cef-dist FAKE_EVIDENCE='expiry_cef_t expiry_cef_stopped_t'
 rejects_with "a cell without evidence" "without its death evidence" run cef FAKE_EVIDENCE='expiry_cef_t'
 rejects_with "no evidence at all" "without its death evidence" run core
-rejects "a failing run" run core FAKE_RC=1 FAKE_EVIDENCE='expiry_capture_first expiry_signal_first'
+rejects "a failing run" run core FAKE_RC=1 FAKE_EVIDENCE='expiry_after_signal'
 rejects_with "the CEF loader path on the worker cells" "must not see the CEF distribution" \
-  run core GITHUB_ACTIONS=true LD_LIBRARY_PATH=/r/cef-dist FAKE_EVIDENCE='expiry_capture_first expiry_signal_first'
+  run core GITHUB_ACTIONS=true LD_LIBRARY_PATH=/r/cef-dist FAKE_EVIDENCE='expiry_after_signal'
 rejects_with "CEF_PATH on the Chromium cells" "must not see the CEF distribution" \
   run chromium GITHUB_ACTIONS=true CEF_PATH=/r/cef-dist FAKE_EVIDENCE='expiry_chromium_t expiry_chromium_stopped_t'
 [[ ! -e "$work/record" ]] || { echo "FAIL: a run with a CEF environment still started" >&2; fails=$((fails + 1)); }
-ok "outside CI the CEF environment is not refused (dev shells carry it)" run core LD_LIBRARY_PATH=/r/cef-dist FAKE_EVIDENCE='expiry_capture_first expiry_signal_first'
+ok "outside CI the CEF environment is not refused (dev shells carry it)" run core LD_LIBRARY_PATH=/r/cef-dist FAKE_EVIDENCE='expiry_after_signal'
 rejects_with "an unknown group" "unknown group" run nowhere
 rejects_with "a run before the inventory check" "run check-inventory first" \
   env FAKE_RECORD="$work/record" EVORCH_RELEASE_EXPIRY_GUARD_CARGO="$work/guard" "$tree_script" run "$work/nowhere" core "$work/evidence"

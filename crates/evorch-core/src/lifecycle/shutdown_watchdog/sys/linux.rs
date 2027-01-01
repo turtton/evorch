@@ -1,5 +1,5 @@
 //! Linux-only bounded syscall surface. No logging on the termination path.
-use super::{NORMAL_DIAGNOSTIC, PLANNED_DIAGNOSTIC, state::Kind};
+use super::{NORMAL_DIAGNOSTIC, state::Kind};
 use std::{
     ffi::{c_int, c_short, c_void},
     fs::{File, OpenOptions},
@@ -207,11 +207,10 @@ impl Diagnostic {
     }
     pub(super) fn terminate(&self, kind: Kind) -> ! {
         // No destructor, error construction, retry, logger, heap or lock: the
-        // kind only selects one of two static byte strings.
+        // kind only selects a static byte string.
         // SIGPIPE was blocked before ACK; socket additionally uses NOSIGNAL.
         let message = match kind {
             Kind::Normal => NORMAL_DIAGNOSTIC,
-            Kind::Planned => PLANNED_DIAGNOSTIC,
         };
         unsafe {
             match self {

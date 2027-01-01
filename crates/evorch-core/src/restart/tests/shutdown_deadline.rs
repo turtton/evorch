@@ -362,7 +362,6 @@ async fn a_failed_signal_reader_starts_the_ordinary_budget_before_waiting_for_a_
                 let mut loop_host = crate::lifecycle::loop_host::LoopHost::Owned {
                     host: &mut host,
                     context: &exit,
-                    inbox: None,
                 };
                 crate::lifecycle::start_signal_stop(&mut loop_host, &core, 0, Some(&observer))
             });

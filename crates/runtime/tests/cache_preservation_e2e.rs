@@ -718,6 +718,10 @@ fn successor_prompts() -> Arc<SystemPromptCatalog> {
 }
 
 fn prompts_with_baseline(baseline: &str) -> Arc<SystemPromptCatalog> {
+    Arc::new(prompt_builder(baseline).build().unwrap())
+}
+
+fn prompt_builder(baseline: &str) -> runtime::prompt::SystemPromptCatalogBuilder {
     let mut prompts = SystemPromptCatalog::builder()
         .category_overlay("conversation", conversation_overlay_asset());
     for role in [
@@ -743,7 +747,7 @@ fn prompts_with_baseline(baseline: &str) -> Arc<SystemPromptCatalog> {
     ] {
         prompts = prompts.family_section(family, "Use tools and preserve context");
     }
-    Arc::new(prompts.build().unwrap())
+    prompts
 }
 
 fn read_response(index: usize) -> ScriptedResponse {

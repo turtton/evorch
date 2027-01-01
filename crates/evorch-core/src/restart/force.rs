@@ -61,7 +61,7 @@ impl RestartCoordinator {
         let mut state = self.0.state.lock().unwrap();
         // A deadline after an owned cancellation began neither cancels again
         // nor replaces its reason, and must not wait for runtime here.
-        if state.id != Some(id) || state.capture_started || state.owned_cancel().is_some() {
+        if state.id != Some(id) || state.owned_cancel().is_some() {
             return;
         }
         let pending = self.0.runtime.pending_approvals().len();
@@ -96,8 +96,6 @@ impl RestartCoordinator {
         self.publish(&mut state, phase);
         let owner = Arc::downgrade(&self.0);
         tokio::spawn(async move {
-            // Capture replaces the preparation worker. The force deadline
-            // remains active independently and must not cancel that finalizer.
             tokio::time::sleep_until(deadline).await;
             if let Some(owner) = owner.upgrade() {
                 RestartCoordinator(owner).force_deadline_reached(id);
@@ -106,34 +104,11 @@ impl RestartCoordinator {
     }
 
     fn force_deadline_reached(&self, id: RestartId) {
-        let mut state = self.0.state.lock().unwrap();
+        let state = self.0.state.lock().unwrap();
         if state.id != Some(id) || !state.force.expired() || state.owned_cancel().is_some() {
             return;
         }
-        if state.capture_started {
-            if matches!(
-                state.phase,
-                RestartPhase::Capturing | RestartPhase::Finalizing
-            ) {
-                self.record_preparation_failure(
-                    &mut state,
-                    PreparationFailure::InterruptDeadline,
-                    None,
-                );
-                if let Some(attempt) = &state.attempt {
-                    let _ = self.0.runtime.fail_restart_attempt(
-                        attempt,
-                        "restart interrupt deadline expired after capture",
-                    );
-                }
-                self.0
-                    .gate
-                    .transition(id.generation, HostRestartPhase::FailedClosed);
-                self.publish(&mut state, RestartPhase::FailedClosed);
-            }
-        } else {
-            drop(state);
-            self.cancel_for_failure(id, PreparationFailure::InterruptDeadline, None);
-        }
+        drop(state);
+        self.cancel_for_failure(id, PreparationFailure::InterruptDeadline, None);
     }
 }

@@ -548,3 +548,20 @@ mod observation_retry {
         host.shutdown().await.unwrap();
     }
 }
+
+// The preparation itself stops the retention producer: its seal must not race an archive write.
+#[tokio::test]
+async fn planned_sealing_pauses_the_auto_archive_owner() {
+    let (_dir, mut host) = boot().await;
+    host.enable_retention_producers_for_test().unwrap();
+    let archive = host.restart_producers().last().unwrap().clone();
+    assert!(archive.is_open());
+    let core = RestartCoordinator::new(&host);
+    let id = core
+        .request_planned(std::collections::BTreeMap::new())
+        .unwrap();
+    core.wait_sealed(id).await.unwrap();
+    assert!(!archive.is_open() && archive.active() == 0);
+    core.cancel(id).unwrap();
+    host.shutdown().await.unwrap();
+}

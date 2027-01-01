@@ -1,4 +1,4 @@
-//! Single-thread raw-handoff composition. Only this test target owns fixture
+//! Single-thread watchdog composition. Only this test target owns fixture
 //! argv; the feature-free product has no clock/fault injection interface.
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod clean_stop;
@@ -8,20 +8,12 @@ mod composition;
 mod parent;
 #[cfg(target_os = "linux")]
 const CELLS: &[&str] = &[
-    "cold_flush",
-    "planned_flush",
-    "cold_final_usage",
-    "cold_writer_barrier",
-    "cold_executor",
-    "cold_host_lock",
-    "cold_stopped_join",
-    "cold_control_web",
-    "cold_cleanup_returns",
     "product_after_expiry",
     clean_stop::SIGNAL,
     clean_stop::EXPIRE,
 ];
-/// ADR 0054 step 3: on macOS the clean stop runs, while every other cell needs a planned restart.
+/// ADR 0054 step 3: on macOS only the clean stop runs; the expiry cell needs Linux pidfds and
+/// process groups.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const CELLS: &[&str] = &[clean_stop::SIGNAL, clean_stop::EXPIRE];
 
@@ -38,20 +30,13 @@ fn main() {}
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn run() -> Result<(), workbench_host::bootstrap::BootstrapError> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args == ["--describe-handoff"] {
-        println!(
-            "{}",
-            serde_json::to_string(&evorch_core::handoff_description::describe()?)?
-        );
-        return Ok(());
-    }
     if args.iter().any(|arg| arg == "--watchdog-child") {
         let case = std::env::var("EVORCH_WATCHDOG_CASE")?;
         if matches!(case.as_str(), clean_stop::SIGNAL | clean_stop::EXPIRE) {
             return clean_stop::child(&case);
         }
         #[cfg(not(target_os = "linux"))]
-        return Err(format!("{case}: a planned-shutdown cell is Linux-only").into());
+        return Err(format!("{case}: the expiry cell is Linux-only").into());
         #[cfg(target_os = "linux")]
         return composition::run(args);
     }

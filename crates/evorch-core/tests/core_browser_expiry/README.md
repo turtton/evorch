@@ -1,4 +1,7 @@
-# B3-08b real Chromium and real CEF, navigation complete, then the real ten-second expiry (Linux)
+# B3-08b real Chromium and real CEF, navigation complete, then the real 85-second expiry (Linux)
+
+Updated 2027-01-01 (todo 43 B-expiry): the planned finalization and its 10 s deadline are
+deleted, so these cells now expire on the ordinary 85 s shutdown watchdog.
 
 Separate harness=false, release-profile, ignored leaf. It is the expiry half of
 B3-08, after the SIGKILL half (`tests/core_browser_sigkill/`, unchanged) and the
@@ -12,8 +15,8 @@ extension point, see below), the B3-06 kill observer
 ## What is claimed, and what is not
 
 **Class T.** The owner is the B3-07 composition worker, a release **test**
-binary built from the product's components (real `LifecycleDriver`, real restart
-drain, the real ten-second watchdog). It is not the product ELF. The engines and
+binary built from the product's components (real `LifecycleDriver`, real signal
+reader, the real 85-second watchdog). It is not the product ELF. The engines and
 their launch/ownership code are the product's: Chromium is started by the real
 `AgentBrowser` (B3-04 owned launch) and CEF by the real `RendererOwner` through
 `RuntimePages::open_artifact` (the code behind `inspect_artifact`). The cells are
@@ -36,10 +39,8 @@ worker's `_exit(74)`.
 Not claimed: a product-ELF expiry; that cleanup or lease release succeeded
 (code 74 certifies neither); any guarantee for `setsid`-escaped processes (the
 crashpad handlers are observed and required to die, as in B3-08, which is not an
-ownership claim); speed; the other incarnation, capture-only or signal-only
-negatives and the deadline-update path (B3-07 and the unit tests named in
-`tests/core_expiry/README.md`; this leaf runs only the capture-first order);
-`renderer`/`CEF` failure injection (B3-08).
+ownership claim); speed; the deadline-update path (the unit tests named in
+`tests/core_expiry/README.md`); `renderer`/`CEF` failure injection (B3-08).
 
 ## Sequence and events
 
@@ -53,21 +54,21 @@ negatives and the deadline-update path (B3-07 and the unit tests named in
    page's script does that; the B3-08 `cef_p` cell checks that no such member
    exists without a script). Engine processes are also required (renderer and
    GPU/utility for Chromium, zygote-forked and utility for CEF).
-3. The worker enters the stage-11 stall (`BLOCKED stopped_join`), which comes
-   **after** the irreversible capture, hence after the navigation. The
-   controller requires this event second, then pins the owner-rooted tree by
+3. The worker then holds its host mutex and prints `BLOCKED host_lock`; the
+   lifecycle loop blocks on that mutex, so no cleanup runs. The controller
+   requires this event second, then pins the owner-rooted tree by
    pidfd (re-validated through `/proc`), the target root, the guard
    (`--launch`, owner argv equals the worker) and every descendant, with
    PID/PPID/PGID/SID/starttime, and pins processes outside that graph whose
    command line carries the cell's private directory.
 4. `_stopped_` cells SIGSTOP the members other than root and guard.
-5. The controller waits 11 s (more than the watchdog): the worker, root and
-   guard must still be alive, and stopped members must still be alive (a stopped
-   member cannot exit by itself, so only a kill can end it). That is the
-   capture-only negative, which has no event.
-6. SIGTERM to the worker. The lower bound is causal: the worker may not die
-   earlier than 10.000 s after the moment just before the send. There is **no
-   upper bound** on speed; only failure backstops (below).
+5. The worker, root and guard (and the stopped members) must be alive just
+   before the signal.
+6. SIGTERM to the worker. About 80 s after it they must still all be alive (a
+   stopped member cannot exit by itself, so only a kill can end it). The lower
+   bound is causal: the worker may not die earlier than 85 s after the moment
+   just before the send. There is **no upper bound** on speed; only failure
+   backstops (below).
 7. Exit status 74 with no signal and the fixed stderr diagnostic. Then every
    pinned member, the guard and every pinned process outside the graph must be
    **dead by pidfd readiness**, before any cleanup. A process whose parent or
@@ -75,13 +76,17 @@ negatives and the deadline-update path (B3-07 and the unit tests named in
 
 ## Bounds
 
+Exit 74 is observed within `EXPIRY + BACKSTOP` = 115 s of the SIGTERM send. That
+is one budget from one instant, including the liveness check at 80 s; the causal
+lower bound of 85 s starts at the same instant.
+
 Failure watchdogs only: navigation event 100 s (the worker's own bound is
 90 s). The Chromium worker uses that same budget for its endpoint wait via
 `browser/startup-test-support` (enabled only by `bootstrap-test-support`): this
 cell tests expiry after navigation, not the product's 20 s startup deadline.
-`BLOCKED` 60 s, exit 74 after the signal 30 s, each death/reap 30 s, the
-whole cell 300 s, then 30 s of controller cleanup and 5 s of runtime shutdown.
-The nextest override for this binary is 420 s. Cleanup uses retained pidfds and a
+`BLOCKED` 60 s, each death/reap 30 s, the
+whole cell 360 s, then 30 s of controller cleanup and 5 s of runtime shutdown.
+The nextest override for this binary is 480 s. Cleanup uses retained pidfds and a
 subreaper controller, never an unbounded `waitid`; it runs after success,
 failure and panic. No virtual time is used with the real I/O.
 
@@ -109,7 +114,8 @@ timeout -k 30 900 scripts/guard-cargo.sh run -p evorch-core --release \
 
 ## Mutations (disposable checkout; code is not committed)
 
-Run locally on a disposable edit of the worktree (reverted with `git checkout`),
+Run before todo 43 B-expiry (10 s planned deadline, capture-first order), on a
+disposable edit of the worktree (reverted with `git checkout`),
 each after the engines were running. A mutation counts only when the cell
 fails **for the intended reason**.
 

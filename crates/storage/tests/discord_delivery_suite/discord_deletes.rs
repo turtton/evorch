@@ -385,6 +385,7 @@ fn the_reply_ledger_of_an_earlier_build_keeps_its_reservation_its_single_send_an
         let conn = db.sql();
         conn.execute_batch(concat!(
             include_str!("../../undo/undo_v133.sql"),
+            include_str!("../../undo/undo_v132.sql"),
             include_str!("../../undo/undo_v131.sql"),
             include_str!("../../undo/undo_v130.sql"),
             include_str!("../../undo/undo_v129.sql"),

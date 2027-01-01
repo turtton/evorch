@@ -568,6 +568,7 @@ impl AgentRuntime {
         descriptions: Option<&crate::tool_descriptions::FrozenToolDescriptions>,
         review_thread: Option<&str>,
         video_history: providers::message::video::HistoryVideo,
+        image_targets: crate::compose::FrozenImageTargets,
     ) -> Result<(), RuntimeError> {
         self.read_adopted_recovery(false)?;
         let (candidate, catalog, policy) = self.restart_tool_candidate(
@@ -583,6 +584,7 @@ impl AgentRuntime {
             review_thread,
             None,
             video_history,
+            image_targets,
         )?;
         let evidence =
             self.prepare_restart_tool_evidence(run, incarnation, &candidate, &catalog, &policy)?;
@@ -609,6 +611,7 @@ impl AgentRuntime {
         review_thread: Option<&str>,
         validated_edit: Option<config::EditToolConfig>,
         video_history: providers::message::video::HistoryVideo,
+        image_targets: crate::compose::FrozenImageTargets,
     ) -> Result<
         (
             crate::quiesce::ProviderInput,
@@ -675,6 +678,7 @@ impl AgentRuntime {
                     parent.is_none(),
                     Some(config),
                 ),
+                image_targets,
             },
         );
         let effective = request_tools_preview(

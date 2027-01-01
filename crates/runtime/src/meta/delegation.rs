@@ -1,9 +1,11 @@
 //! delegate メタ操作のハンドラ。
 
+use config::agent_categories::CategoryId;
 use serde::Deserialize;
 
 use super::{DispatchResult, error, parse, parse_category, parse_role, success};
 use crate::agent_loop::LoopState;
+use crate::compose::FrozenImageTargets;
 use crate::{AgentRuntime, InterruptKind, RunConfig};
 
 #[derive(Deserialize)]
@@ -48,8 +50,22 @@ fn present_category<'de, D: serde::Deserializer<'de>>(
     String::deserialize(deserializer).map(Some)
 }
 
+/// The refusal of a delegation to an image target that no configured model can serve.
+fn target_unavailable(role: agents::Role, category: Option<&str>) -> String {
+    serde_json::json!({
+        "code":"target_unavailable", "role":crate::compose::role_key(role), "category":category,
+        "reason":"image_input",
+        "message":crate::compose::image_target_unavailable(role, category)
+    })
+    .to_string()
+}
+
 impl DelegateTarget {
-    fn resolve(self) -> Result<(agents::Role, Option<String>), String> {
+    /// `hidden` names what the run is not offered: it is refused, and named in no suggestion.
+    fn resolve(
+        self,
+        hidden: &FrozenImageTargets,
+    ) -> Result<(agents::Role, Option<String>), String> {
         // Reject Orchestrator under any spelling before the registry lookup, so the
         // caller learns why, rather than that the role is unknown.
         if parse_role(&self.role).is_ok_and(|role| role == agents::Role::Orchestrator) {
@@ -67,23 +83,31 @@ impl DelegateTarget {
             .to_string());
         };
         let role = parse_role(&self.role)?;
+        if hidden.multimodal_looker && role == agents::Role::MultimodalLooker {
+            return Err(target_unavailable(role, self.category.as_deref()));
+        }
         let Some(category) = self.category else {
             return Ok((role, None));
         };
+        let offered = |id: CategoryId| !(hidden.worker_visual && id == CategoryId::Visual);
+        if role == agents::Role::Worker && parse_category(&category).is_ok_and(|id| !offered(id)) {
+            return Err(target_unavailable(role, Some(&category)));
+        }
         let categories: Vec<_> = target
             .public_categories()
             .map(|category| category.id)
+            .filter(|id| offered(*id))
             .collect();
         if categories.is_empty() {
-            let owner = parse_category(&category).map_or_else(
-                |_| String::new(),
-                |category| {
+            let owner = parse_category(&category)
+                .ok()
+                .filter(|id| offered(*id))
+                .map_or_else(String::new, |category| {
                     format!(
                         " Category `{category}` belongs to target.role={}.",
                         category.role()
                     )
-                },
-            );
+                });
             return Err(format!(
                 "target.role={} has no public categories; omit target.category. Use target={}.{owner}",
                 self.role,
@@ -102,6 +126,12 @@ impl DelegateTarget {
                 self.role, self.role
             )
         })?;
+        if !offered(category) {
+            return Err(format!(
+                "target.category `{category}` is not offered. Valid target.category for target.role={}: {valid}; omit target.category to use the {} base binding.",
+                self.role, self.role
+            ));
+        }
         if !categories.contains(&category) {
             let owner = category.role();
             return Err(format!(
@@ -114,18 +144,23 @@ impl DelegateTarget {
 }
 
 /// Rejects top-level role/category, echoing the caller's own values as a target.
-fn misplaced_target_error(input: &serde_json::Value) -> String {
+fn misplaced_target_error(input: &serde_json::Value, hidden: &FrozenImageTargets) -> String {
     let message = "invalid arguments: put role and category inside the required target object.";
     let role = input.get("role").and_then(serde_json::Value::as_str);
     let category = input
         .get("category")
         .and_then(serde_json::Value::as_str)
-        .and_then(|category| parse_category(category).ok());
+        .and_then(|category| parse_category(category).ok())
+        .filter(|category| !(hidden.worker_visual && *category == CategoryId::Visual));
+    let offered = |role: &str| {
+        config::agent_roles::delegate_spelling(role)
+            .is_some_and(|target| !(hidden.multimodal_looker && target.role == "multimodal_looker"))
+    };
     let target = match (role, category) {
         (_, Some(category)) => {
             serde_json::json!({"role": category.role(), "category": category.as_str()})
         }
-        (Some(role), None) if config::agent_roles::delegate_spelling(role).is_some() => {
+        (Some(role), None) if offered(role) => {
             serde_json::json!({"role": role})
         }
         _ => return message.to_owned(),
@@ -246,8 +281,9 @@ pub(crate) fn spawn_delegate(
     let _external = runtime
         .external_admission_guard()
         .map_err(|e| error(e.to_string()))?;
+    let hidden = state.image_targets.hidden();
     if input.get("role").is_some() || input.get("category").is_some() {
-        return Err(error(misplaced_target_error(&input)));
+        return Err(error(misplaced_target_error(&input, &hidden)));
     }
     let attachments_present = input.get("output_attachments").is_some();
     let args = match parse::<DelegateArgs>(input) {
@@ -259,7 +295,7 @@ pub(crate) fn spawn_delegate(
         args.target.role,
         args.target.category.as_deref().unwrap_or("-")
     );
-    let (role, category) = match args.target.resolve() {
+    let (role, category) = match args.target.resolve(&hidden) {
         Ok(target) => target,
         Err(message) => return Err(error(message)),
     };
@@ -311,6 +347,24 @@ pub(crate) fn spawn_delegate(
         )
         .map_err(error)?;
         config.prepared_initial_prompt = Some(final_prompt);
+    }
+    // An offered image target is judged once more, before the child exists, against the model
+    // that would serve it: the one of the project it inherits, which may have changed since
+    // this run started.
+    let role_key = crate::compose::role_key(role);
+    if config::delegation_targets::requirement(role_key, config.category.as_deref()).is_some() {
+        let mut probe = config.clone();
+        runtime
+            .shared
+            .bind_project(Some(state.caller_run_id()), &mut probe);
+        if runtime
+            .shared
+            .model_for(&probe)
+            .image_target_refusal(role, config.category.as_deref())
+            .is_some()
+        {
+            return Err(error(target_unavailable(role, config.category.as_deref())));
+        }
     }
     let plan_request = crate::conversation_plan::link::DelegatePlanRequest {
         task_id: args.plan_task_id.clone(),
@@ -611,6 +665,52 @@ pub(crate) async fn cleanup_delegates(
 mod tests {
     use super::*;
 
+    /// A target the run is not offered is refused under every spelling, and no message about
+    /// another input error names it.
+    #[test]
+    fn a_hidden_image_target_is_refused_and_never_suggested() {
+        let both = FrozenImageTargets {
+            multimodal_looker: true,
+            worker_visual: true,
+        };
+        let refusal = |role: &str, category: Option<&str>| {
+            let mut input = serde_json::json!({"role": role});
+            if let Some(category) = category {
+                input["category"] = category.into();
+            }
+            let target: DelegateTarget = serde_json::from_value(input).unwrap();
+            target.resolve(&both).unwrap_err()
+        };
+        for (role, category, key) in [
+            ("multimodal_looker", None, "multimodal_looker"),
+            ("multimodallooker", None, "multimodal_looker"),
+            ("worker", Some("visual"), "worker"),
+        ] {
+            let error: serde_json::Value = serde_json::from_str(&refusal(role, category)).unwrap();
+            assert_eq!(error["code"], "target_unavailable");
+            assert_eq!(error["reason"], "image_input");
+            assert_eq!(error["role"], key);
+            assert_eq!(error["category"], serde_json::json!(category));
+        }
+        for (role, category) in [
+            ("explorer", "visual"),
+            ("reviewer", "visual"),
+            ("worker", "unknown"),
+            ("reviewer", "unknown"),
+        ] {
+            let error = refusal(role, Some(category));
+            let named = error
+                .replace(&format!("`{category}`"), "")
+                .replace(&format!("unknown category: {category}"), "");
+            assert!(!named.contains("visual"), "{error}");
+        }
+        let misplaced = misplaced_target_error(
+            &serde_json::json!({"role": "multimodal_looker", "category": "visual"}),
+            &both,
+        );
+        assert!(!misplaced.contains("Use target="), "{misplaced}");
+    }
+
     /// The dispatch decision for every accepted and refused spelling, byte for byte.
     #[test]
     fn delegate_resolution_matrix_is_locked() {
@@ -646,7 +746,7 @@ mod tests {
                 input["category"] = category.into();
             }
             let target: DelegateTarget = serde_json::from_value(input.clone()).unwrap();
-            match target.resolve() {
+            match target.resolve(&Default::default()) {
                 Ok((role, category)) => {
                     serde_json::json!({"input": input, "ok": [role, category]})
                 }
@@ -670,7 +770,7 @@ mod tests {
         }
         for role in ACCEPTED.into_iter().chain(REFUSED) {
             let input = serde_json::json!({"role": role});
-            let error = misplaced_target_error(&input);
+            let error = misplaced_target_error(&input, &Default::default());
             rows.push(serde_json::json!({"misplaced": input, "error": error}));
         }
         let rows: Vec<_> = rows.iter().map(ToString::to_string).collect();

@@ -30,7 +30,6 @@ mod sys;
 pub(crate) mod test_clock;
 use state::{COMPLETED, DORMANT, Deadline, EXPIRED, Kind, deadline_of, kind_of};
 
-const CAPTURE: u8 = 1;
 const SIGNAL: u8 = 2;
 /// The product's signal source is live: the watcher itself observes (without
 /// consuming) a pending signal, even while lifecycle is stuck.
@@ -39,12 +38,10 @@ const HOOK: u8 = 1;
 const PUBLISHER: u8 = 2;
 const LIFECYCLE: u8 = 4;
 const WIRED: u8 = HOOK | PUBLISHER | LIFECYCLE;
-const PLANNED_DIAGNOSTIC: &[u8] =
-    b"evorch-core: planned shutdown exceeded 10s; exiting with code 74\n";
 // Does not claim a cause: it is not known whether a writer, a join or a drop stalled.
 const NORMAL_DIAGNOSTIC: &[u8] = b"evorch-core: shutdown exceeded 85s; writer acknowledgements and cleanup cannot be confirmed; exiting with code 74\n";
 // POSIX minimum PIPE_BUF: one write is atomic and never partially blocks.
-const _: () = assert!(PLANNED_DIAGNOSTIC.len() < 512 && NORMAL_DIAGNOSTIC.len() < 512);
+const _: () = assert!(NORMAL_DIAGNOSTIC.len() < 512);
 
 #[derive(Clone)]
 enum Clock {
@@ -85,18 +82,13 @@ struct Shared {
 }
 impl Shared {
     fn signal(&self) {
-        // One RMW modification order: the second event observes the first.
-        let previous = self.observations.fetch_or(SIGNAL, Ordering::AcqRel);
-        let now = self.clock.now();
-        // Any real signal starts the ordinary budget; the capture that makes
-        // it a planned shutdown can only shorten it. A repeat never extends.
-        self.deadline.arm(now, Kind::Normal);
-        if previous & CAPTURE != 0 {
-            self.deadline.arm(now, Kind::Planned);
-        }
+        // The bit stops the watcher polling the still-readable descriptor.
+        self.observations.fetch_or(SIGNAL, Ordering::AcqRel);
+        // A repeated signal never extends the ordinary budget.
+        self.deadline.arm(self.clock.now(), Kind::Normal);
     }
     fn notify(&self) {
-        // Both waits, including capture-free ordinary shutdown, are covered.
+        // Both kinds of wait are covered.
         self.unpark();
         sys::wake(self.wake.as_raw_fd());
     }
@@ -124,16 +116,6 @@ impl Shared {
 #[derive(Clone)]
 pub struct Observer(Arc<Shared>);
 impl Observer {
-    pub(crate) fn capture_started(&self) {
-        let previous = self.0.observations.fetch_or(CAPTURE, Ordering::AcqRel);
-        if previous & SIGNAL != 0 {
-            self.0.deadline.arm(self.0.clock.now(), Kind::Planned);
-        }
-        // No fd I/O in the capture publication critical section. A watcher
-        // that already saw the signal waits with park_timeout, so this unpark
-        // makes it pick up the shortened deadline.
-        self.0.unpark();
-    }
     /// The product's signal source is live. From now on the watcher observes a
     /// pending signal itself, so the ordinary budget starts even when the
     /// lifecycle task is blocked and never reads it. Idempotent.
@@ -302,8 +284,8 @@ fn watch(shared: Arc<Shared>, inbox: OwnedFd, control: UnixStream, diagnostic: s
         }
         let observations = shared.observations.load(Ordering::Acquire);
         // Once a signal is known the unconsumed signalfd stays readable, so
-        // polling it again would spin. The reader hooks and capture's unpark
-        // wake the later waits instead.
+        // polling it again would spin. The reader hooks wake the later waits
+        // instead.
         let inbox_fd = if observations & MONITOR != 0 && observations & SIGNAL == 0 {
             monitor
         } else {
@@ -348,7 +330,7 @@ fn watch(shared: Arc<Shared>, inbox: OwnedFd, control: UnixStream, diagnostic: s
     }
 }
 
-/// A setup error retains the not-yet-consumed planned boot context.
+/// A setup error retains the not-yet-consumed boot context.
 pub struct SetupFailure<C> {
     pub error: io::Error,
     pub context: C,

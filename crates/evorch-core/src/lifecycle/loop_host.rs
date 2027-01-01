@@ -1,6 +1,4 @@
-//! Shared hosts have neither an inbox nor a path to mutable finalization.
-#[cfg(target_os = "linux")]
-use super::finalization::{FinalizationHandle, FinalizationInbox, PreparedFinalization};
+//! Only the owned host can start a clean stop; shared hosts are read only.
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use super::product_exit::ProductExitContext;
 use workbench_host::bootstrap::BootstrappedHost;
@@ -26,8 +24,6 @@ pub(crate) enum LoopHost<'a> {
     Owned {
         host: &'a mut BootstrappedHost,
         context: &'a ProductExitContext,
-        #[cfg(target_os = "linux")]
-        inbox: Option<FinalizationInbox>,
     },
 }
 impl LoopHost<'_> {
@@ -36,38 +32,6 @@ impl LoopHost<'_> {
             Self::Shared(host) => host,
             #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             Self::Owned { host, .. } => host,
-        }
-    }
-    #[cfg(target_os = "linux")]
-    pub(super) async fn recv_finalization(&mut self) -> Option<PreparedFinalization> {
-        match self {
-            Self::Shared(_) => std::future::pending().await,
-            Self::Owned {
-                inbox: Some(inbox), ..
-            } => inbox.recv().await,
-            Self::Owned { inbox: None, .. } => std::future::pending().await,
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    pub(super) async fn recv_finalization(&mut self) -> Option<()> {
-        std::future::pending().await
-    }
-    /// A mailbox winner must observe an already-ready signal before capture.
-    /// This adds no priority changes among the loop's non-mailbox branches.
-    #[cfg(target_os = "linux")]
-    pub(super) async fn dispatch(
-        &mut self,
-        command: PreparedFinalization,
-        handle: &FinalizationHandle,
-        signals: &mut super::OperatorSignals,
-    ) -> bool {
-        tokio::select! {
-            biased;
-            _ = signals.received() => false,
-            _ = std::future::ready(()) => {
-                if let Self::Owned { host, context, .. } = self { command.execute(host, context, handle); }
-                true
-            },
         }
     }
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
@@ -87,11 +51,5 @@ impl LoopHost<'_> {
             _ => context.clean_metadata(host),
         };
         coordinator.request_product_stop(host, origin, receipts, metadata)
-    }
-    pub(super) fn close_finalization(&mut self) {
-        #[cfg(target_os = "linux")]
-        if let Self::Owned { inbox, .. } = self {
-            drop(inbox.take());
-        }
     }
 }

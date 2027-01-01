@@ -216,9 +216,16 @@ impl AgentRuntime {
             .execution_policy(request.role)
             .for_run_config(&config, !request.child)
             .with_image_generation(shared.model.image_generation_enabled());
+        // One judgment for the System prompt and the tools, from what is already loaded.
+        let image_targets = if policy.authorize("delegate").is_ok() {
+            shared.startup_model.hidden_image_targets(None)
+        } else {
+            None
+        }
+        .unwrap_or_default();
         let mut selected_model = shared.startup_model.selected_model(request.role, category);
         let (tools, excluded_tools, has_tools) =
-            self.preview_tools(shared, &policy, &request, &selected_model)?;
+            self.preview_tools(shared, &policy, &request, &selected_model, image_targets)?;
         let selected = shared.startup_model.initial_prompt_selection(
             &crate::AgentInvocationContext {
                 run_id: "runtime-selected-model".into(),
@@ -276,6 +283,7 @@ impl AgentRuntime {
                 active_root: active_root.as_deref(),
                 allowed_directories: &allowed_directories,
                 intake: config.purpose.intake_kind(),
+                image_targets,
             },
             selected.as_ref(),
         )
@@ -389,6 +397,7 @@ impl AgentRuntime {
         policy: &ExecutionPolicy,
         request: &BaseContextRequest,
         selected_model: &str,
+        image_targets: crate::compose::FrozenImageTargets,
     ) -> Result<(Vec<ContextTool>, Vec<ContextExclusion>, bool), RuntimeError> {
         let all = standard_tool_specs(&shared.executor);
         let web_tools_enabled = self.web_tools_enabled();
@@ -423,6 +432,7 @@ impl AgentRuntime {
                     !request.child,
                     None,
                 ),
+                image_targets,
             },
         );
         let choice = shared

@@ -75,8 +75,6 @@ impl OperatorSignals {
 }
 /// Shared signal/idle/restart arbitration. Client loss never cancels a restart attempt.
 pub mod control;
-#[cfg(target_os = "linux")]
-pub mod finalization;
 pub(crate) mod loop_host;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod product_exit;
@@ -92,10 +90,6 @@ pub struct LifecycleDriver {
     control: control::ControlDrainHandle,
     control_requests: tokio::sync::mpsc::UnboundedReceiver<control::Request>,
     pub restart: crate::restart::RestartCoordinator,
-    #[cfg(target_os = "linux")]
-    finalization: finalization::FinalizationHandle,
-    #[cfg(target_os = "linux")]
-    finalization_inbox: Option<finalization::FinalizationInbox>,
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     stop: stop::StopHandle,
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
@@ -118,8 +112,6 @@ impl LifecycleDriver {
     pub fn new(host: &workbench_host::bootstrap::BootstrappedHost) -> Self {
         let (send, control_requests) = tokio::sync::mpsc::unbounded_channel();
         let restart = crate::restart::RestartCoordinator::new(host);
-        #[cfg(target_os = "linux")]
-        let (finalization, inbox) = finalization::channel(restart.clone());
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         let (stop, stop_requests) = tokio::sync::mpsc::unbounded_channel();
         Self {
@@ -128,10 +120,6 @@ impl LifecycleDriver {
             control: control::ControlDrainHandle(send),
             control_requests,
             restart: restart.clone(),
-            #[cfg(target_os = "linux")]
-            finalization,
-            #[cfg(target_os = "linux")]
-            finalization_inbox: Some(inbox),
             #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             stop: stop::StopHandle(stop, restart),
             #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
@@ -181,10 +169,6 @@ impl LifecycleDriver {
     pub fn control_drain(&self) -> control::ControlDrainHandle {
         self.control.clone()
     }
-    #[cfg(target_os = "linux")]
-    pub fn finalization(&self) -> finalization::FinalizationHandle {
-        self.finalization.clone()
-    }
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn stop_handle(&self) -> stop::StopHandle {
         self.stop.clone()
@@ -206,8 +190,8 @@ impl LifecycleDriver {
         Some(operation)
     }
 
-    /// Product entry exclusively borrows the stack-owned host. Only this loop
-    /// can dispatch prepared commands; no storage/probe work is awaited here.
+    /// Product entry exclusively borrows the stack-owned host, which the loop
+    /// needs mutably to start a clean stop.
     pub async fn run_owned_with_web(
         &mut self,
         host: &mut workbench_host::bootstrap::BootstrappedHost,
@@ -218,18 +202,9 @@ impl LifecycleDriver {
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))] context: &product_exit::ProductExitContext,
     ) -> std::io::Result<()> {
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-        let host =
-            LoopHost::Owned {
-                host,
-                context,
-                #[cfg(target_os = "linux")]
-                inbox: Some(self.finalization_inbox.take().ok_or_else(|| {
-                    std::io::Error::other("finalization receiver already consumed")
-                })?),
-            };
+        let host = LoopHost::Owned { host, context };
         #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
         let host = LoopHost::Shared(host);
-        // The inbox guard already lives in this scope if validation fails.
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         self.validate_signals(&signals)?;
         self.run_loop(
@@ -283,9 +258,6 @@ impl LifecycleDriver {
         web: Option<workbench_web::WebServer>,
         signals: OperatorSignals,
     ) -> std::io::Result<()> {
-        // Shared callers cannot retain a live but unserviced receiver.
-        #[cfg(target_os = "linux")]
-        drop(self.finalization_inbox.take());
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         self.validate_signals(&signals)?;
         self.run_with_clock(
@@ -310,8 +282,6 @@ impl LifecycleDriver {
         signals: OperatorSignals,
         clock: &C,
     ) -> std::io::Result<()> {
-        #[cfg(target_os = "linux")]
-        drop(self.finalization_inbox.take());
         self.run_loop(
             LoopHost::Shared(host),
             backend,
@@ -426,17 +396,6 @@ impl LifecycleDriver {
                     #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
                     let _ = request;
                 }
-                command = host.recv_finalization() => {
-                    #[cfg(target_os = "linux")]
-                    if let Some(command) = command
-                        && !host.dispatch(command, &self.finalization, &mut signals).await {
-                        initial_receipts = signals.receipts();
-                        clean_stop = start_signal_stop(&mut host, &self.restart, initial_receipts, self.watchdog.as_ref());
-                        break Ok(());
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    let _ = command;
-                },
                 Some(request) = self.control_requests.recv() => {
                     // A caller that retained web ownership cannot supply a receipt.
                     if untracked_web {
@@ -588,7 +547,6 @@ impl LifecycleDriver {
                 "core is shutting down with pending approvals; they are lost and are not restored"
             );
         }
-        host.close_finalization();
         // No change of the web listener follows a stop that has begun.
         if let Some(inbox) = web_inbox.as_mut() {
             inbox.close();
@@ -612,7 +570,7 @@ impl LifecycleDriver {
         #[cfg(target_os = "linux")]
         self.restart.wait_for_resolution().await;
         // Connections of the servers that were replaced or stopped; the work they accepted is
-        // not waited for here (only a planned restart does).
+        // not waited for here (only a control drain does).
         while let Some(joined) = retiring.join_next().await {
             if let Ok(Err(error)) = joined {
                 tracing::warn!(%error, "a stopped web server did not close its connections cleanly");
@@ -702,6 +660,8 @@ pub(crate) fn start_signal_stop(
 }
 #[cfg(test)]
 mod idle;
+#[cfg(all(test, target_os = "linux"))]
+mod loop_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

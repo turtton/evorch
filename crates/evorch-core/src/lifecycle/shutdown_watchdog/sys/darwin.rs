@@ -4,7 +4,7 @@
 //! stays readable once a shutdown signal was delivered and is never read here, so the watcher
 //! observes a signal without consuming it, as it does with the Linux `signalfd`.
 //! No logging on the termination path.
-use super::{NORMAL_DIAGNOSTIC, PLANNED_DIAGNOSTIC, state::Kind};
+use super::{NORMAL_DIAGNOSTIC, state::Kind};
 use crate::lifecycle::signals::ShutdownInbox;
 use std::{
     io,
@@ -171,10 +171,9 @@ impl Diagnostic {
     }
     pub(super) fn terminate(&self, kind: Kind) -> ! {
         // No destructor, error construction, retry, logger, heap or lock: the
-        // kind only selects one of two static byte strings.
+        // kind only selects a static byte string.
         let message = match kind {
             Kind::Normal => NORMAL_DIAGNOSTIC,
-            Kind::Planned => PLANNED_DIAGNOSTIC,
         };
         unsafe {
             // macOS cannot open a second description of an anonymous pipe (Linux opens
