@@ -400,7 +400,8 @@ async fn h5_a_withdrawn_instruction_and_a_deleted_senders_instruction_reach_the_
             reason: LaneNoticeProblem::UnknownKind,
             state: LaneNoticeState::Pending,
             receipt: LaneNoticeReceipt::NotReceived,
-            holds_back_instructions: true,
+            // The tombstone fence keeps the row as it is and delivery passes over it.
+            holds_back_instructions: false,
         }
     );
 }
