@@ -272,7 +272,8 @@ pub(crate) mod tests {
     // Given: every preset
     // Then: selected text reads at 4.5:1 on the selection fill; in Graphite and High Contrast its
     // colour also reads without the fill (a field's focus outline, a selected icon button), and
-    // High Contrast keeps a highlight of its own that shows at 3:1 on every ground
+    // High Contrast keeps a highlight of its own that shows at 3:1 on every ground and semantic
+    // surface
     #[test]
     fn selected_text_contrasts_with_the_selection_fill() {
         for preset in ThemePreset::ALL {
@@ -283,7 +284,8 @@ pub(crate) mod tests {
         let graphite = visuals_for(ThemePreset::Graphite).selection;
         let high_contrast = visuals_for(ThemePreset::HighContrast).selection;
         assert_ne!(high_contrast.bg_fill, graphite.bg_fill);
-        for (ground, fill) in grounds(&ThemePreset::HighContrast.palette()) {
+        let p = ThemePreset::HighContrast.palette();
+        for (ground, fill) in grounds(&p).into_iter().chain(semantic_surfaces(&p)) {
             for (preset, selection) in [("Graphite", &graphite), ("High Contrast", &high_contrast)]
             {
                 let ratio = contrast_ratio(selection.stroke.color, fill);
@@ -304,13 +306,7 @@ pub(crate) mod tests {
         for preset in ThemePreset::ALL {
             let p = preset.palette();
             let link = visuals_for(preset).hyperlink_color;
-            for (ground, fill) in grounds(&p).into_iter().chain([
-                ("ERROR_SURFACE", p.ERROR_SURFACE),
-                ("WARNING_SURFACE", p.WARNING_SURFACE),
-                ("QUESTION_SURFACE", p.QUESTION_SURFACE),
-                ("UNREAD_SURFACE", p.UNREAD_SURFACE),
-                ("EXTERNAL_WORKING_SURFACE", p.EXTERNAL_WORKING_SURFACE),
-            ]) {
+            for (ground, fill) in grounds(&p).into_iter().chain(semantic_surfaces(&p)) {
                 let ratio = contrast_ratio(link, fill);
                 assert!(ratio >= 4.5, "{preset:?} link on {ground}: {ratio}");
             }
@@ -327,6 +323,16 @@ pub(crate) mod tests {
             ("HOVER_ROW", p.HOVER_ROW),
             ("ACTIVE_ROW", p.ACTIVE_ROW),
             ("SELECTED_ROW", p.SELECTED_ROW),
+        ]
+    }
+
+    fn semantic_surfaces(p: &Palette) -> [(&'static str, Color32); 5] {
+        [
+            ("ERROR_SURFACE", p.ERROR_SURFACE),
+            ("WARNING_SURFACE", p.WARNING_SURFACE),
+            ("QUESTION_SURFACE", p.QUESTION_SURFACE),
+            ("UNREAD_SURFACE", p.UNREAD_SURFACE),
+            ("EXTERNAL_WORKING_SURFACE", p.EXTERNAL_WORKING_SURFACE),
         ]
     }
 

@@ -56,7 +56,7 @@ The Web UI uses the same dark presets; it does not switch to a separate light th
 | プリセット | selection.bg_fill | selection.stroke（幅 1） |
 |---|---|---|
 | Graphite | `ACCENT` | `ACCENT_FG` |
-| HighContrast | `HIGH_CONTRAST_SELECTION` `#8a6400` | `ACCENT_FG` |
+| HighContrast | `HIGH_CONTRAST_SELECTION` `#946b00` | `ACCENT_FG` |
 | TokyoNight | `SELECTED_ROW` | `ACCENT` |
 | CatppuccinMocha | `SELECTED_ROW` | `ACCENT` |
 
