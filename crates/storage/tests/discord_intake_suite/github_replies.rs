@@ -507,29 +507,30 @@ fn route_changed_coalesced_and_delivered_once() {
 // Given: a deleted intake thread whose lead changes while another binding is switched off or
 //        removed
 // When: that is observed
-// Then: the observation commits, the other binding's candidate is retired and nothing is
-//       queued for the deleted conversation
+// Then: the observation commits what it says of the other binding, and nothing is queued for
+//       the deleted conversation
 #[test]
 fn deleted_intake_route_change_with_b_off_or_removed_commits_b_notifies_no_one() {
     let f = Fixture::new();
     let b = f.queued("b", 1);
+    let before = f.expect("b").config_revision;
     f.tombstone(&thread("a"));
+    let told_a = "SELECT count(*) FROM github_intake_inbox WHERE binding_key = 'a'";
 
-    f.observe(&[bound("a", Some("other")), bound("b", Some("else"))]);
+    // `b` switched off: its revision moves and its route and candidate are kept.
+    let mut off = bound("b", Some(LEAD));
+    off.config_fp = "off".into();
+    f.observe(&[bound("a", Some("other")), off]);
 
-    assert_eq!(f.state(&b), GithubCandidateState::Retired);
-    assert_eq!(
-        f.count("SELECT count(*) FROM github_intake_inbox WHERE binding_key = 'a'"),
-        0
-    );
+    assert!(f.expect("b").config_revision > before);
+    assert_eq!(f.state(&b), GithubCandidateState::Queued);
+    assert_eq!(f.count(told_a), 0);
 
+    // `b` removed.
     f.observe(&[bound("a", Some(LEAD))]);
 
-    assert!(f.expect("a").config_revision > 0);
-    assert_eq!(
-        f.count("SELECT count(*) FROM github_intake_inbox WHERE binding_key = 'a'"),
-        0
-    );
+    assert_eq!(f.state(&b), GithubCandidateState::Retired);
+    assert_eq!(f.count(told_a), 0);
 }
 
 // Given: a readable and an unreadable inbox row
