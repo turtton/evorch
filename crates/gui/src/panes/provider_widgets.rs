@@ -27,7 +27,8 @@ pub const fn provider_kind_label(
 }
 
 pub fn provider_type_badge(ui: &mut egui::Ui, label: &str) {
-    crate::theme::widgets::badge(ui, label, palette().ACCENT, palette().SURFACE);
+    // `LINK`, not `ACCENT`: Graphite's accent is too dark to be read as text.
+    crate::theme::widgets::badge(ui, label, palette().LINK, palette().SURFACE);
 }
 
 /// Where a ChatGPT plan's usage and limits are reviewed. The Sign in with ChatGPT guidelines
@@ -47,4 +48,28 @@ pub fn manage_usage_link(ui: &mut egui::Ui) -> egui::Response {
         super::web_link::open_web_url(ui.ctx(), egui::OpenUrl::new_tab(CHATGPT_USAGE_URL));
     }
     link
+}
+
+#[cfg(test)]
+mod tests {
+    use super::provider_type_badge;
+    use crate::theme::style::{ThemePreset, install_preset, tests::drawn_contrast};
+
+    // Given: every preset
+    // When: a provider's type badge is drawn
+    // Then: its text reads at 4.5:1 on the badge
+    #[test]
+    fn the_provider_type_badge_is_readable_in_every_preset() {
+        for preset in ThemePreset::ALL {
+            let mut harness = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
+                .build_ui(move |ui| {
+                    install_preset(ui.ctx(), preset);
+                    provider_type_badge(ui, "OpenAI-compatible");
+                });
+            harness.run_steps(3);
+            let ratio = drawn_contrast(&harness, "OpenAI-compatible", preset.palette().CANVAS);
+            assert!(ratio >= 4.5, "{preset:?}: {ratio}");
+        }
+    }
 }

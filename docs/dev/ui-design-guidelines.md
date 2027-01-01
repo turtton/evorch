@@ -290,7 +290,7 @@ Use the shared run, question, approval, and notice widgets. Keep connection and 
 
 ### 9.2 ネイティブ: テーマ別の選択色（`style.rs` `visuals_for`）
 
-§2.2 の表（Graphite / HighContrast / TokyoNight / CatppuccinMocha で `selection.bg_fill` と `selection.stroke` が異なる）。HighContrast の違いはこの選択色だけで、Palette は Graphite と同じ。選択文字は全プリセットで 4.5:1 以上（`selected_text_contrasts_with_the_selection_fill`）。ステータス色のラベルは選択中だけ `status_label_color` を通し、Graphite / HighContrast では選択文字の色にする（塗りの上ではどのステータス色も 4.5:1 に届かない）。選択 stroke は、フォーカス中の入力欄の枠、選択中のアイコンボタン、ブラウザのタブ名では塗りなしで暗い面に直接描かれる。塗りだけに合わせて暗い色にしない。
+§2.2 の表（Graphite / HighContrast / TokyoNight / CatppuccinMocha で `selection.bg_fill` と `selection.stroke` が異なる）。HighContrast の違いはこの選択色だけで、Palette は Graphite と同じ。選択文字は全プリセットで 4.5:1 以上（`selected_text_contrasts_with_the_selection_fill`）。ステータス色のラベルは選択中だけ `status_label_color` を通し、Graphite / HighContrast では選択文字の色にする（塗りの上ではどのステータス色も 4.5:1 に届かない）。ロール色など任意の色のラベル（Discord の quarantine role の選択肢）は、全プリセットで選択中は色を指定せず選択文字の色にする。Features の "Applies now" チップの塗りは、Graphite / HighContrast の選択ハイライトが 3:1 以上になるよう `SUCCESS` の 14%（他のチップより薄い）。選択 stroke は、フォーカス中の入力欄の枠、選択中のアイコンボタン、ブラウザのタブ名では塗りなしで暗い面に直接描かれる。塗りだけに合わせて暗い色にしない。
 
 ### 9.3 ネイティブ: 寸法・文字・時間
 
