@@ -12,7 +12,7 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 134;
+const LATEST_SCHEMA: u32 = 135;
 
 const EXPECTED_TABLES: [&str; 198] = [
     "cloud_environments",
@@ -215,8 +215,11 @@ const EXPECTED_TABLES: [&str; 198] = [
     "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 169] = [
+const EXPECTED_INDICES: [&str; 172] = [
     "cloud_destroy_ops_auto_once",
+    "cloud_destroy_ops_env",
+    "cloud_destroy_ops_thread",
+    "cloud_destroy_ops_unattributed",
     "federated_lanes_remote",
     "federated_lanes_lead",
     "federation_outbound_pending",

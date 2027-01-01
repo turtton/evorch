@@ -224,7 +224,7 @@ async fn a_chat_root_a_waiting_child_and_a_lane_resume_over_a_database_without_a
     let mut core = Core::boot_in(dir, 0, None).await;
     {
         let db = sql(&core.config_dir);
-        assert_eq!(number(&db, "PRAGMA user_version"), 134);
+        assert_eq!(number(&db, "PRAGMA user_version"), 135);
         assert_eq!(
             number(&db, "SELECT reducer_version FROM history_control"),
             9

@@ -603,14 +603,18 @@ fn incarnation_row(
 ) -> Result<Option<IncarnationRead>, StorageError> {
     Ok(conn
         .query_row(
-            &format!(
-                "SELECT {INCARNATION_COLUMNS} FROM cloud_incarnations \
-                 WHERE thread_id=?1 AND incarnation=?2"
-            ),
+            &incarnation_row_sql(),
             params![thread_id, incarnation],
             read_incarnation,
         )
         .optional()?)
+}
+
+fn incarnation_row_sql() -> String {
+    format!(
+        "SELECT {INCARNATION_COLUMNS} FROM cloud_incarnations \
+         WHERE thread_id=?1 AND incarnation=?2"
+    )
 }
 
 /// `None` when no start has this ID, which includes IDs SQLite cannot hold.
