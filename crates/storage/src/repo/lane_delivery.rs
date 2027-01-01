@@ -15,6 +15,9 @@ mod question_groups;
 mod recovery;
 mod user_answers;
 mod waiting;
+pub(crate) use classify::{
+    LANE_ROW_COLUMNS, LaneLedgerLink, LaneRowColumns, classify_lane_row, column, read_lane_row,
+};
 pub(crate) use delivery::*;
 pub(crate) use guards::*;
 pub(crate) use issues::record_issues;

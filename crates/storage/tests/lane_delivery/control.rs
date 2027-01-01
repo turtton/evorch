@@ -65,6 +65,51 @@ fn started(f: &Fixture) -> LaneDeliveryOwner {
         .unwrap();
     owner
 }
+/// A further started lane `n` with run `run-n` and its destination bound. The lead's saved root
+/// context, which an instruction requires, is [`started`]'s and the caller's.
+fn open_lane(f: &Fixture, n: u32) -> LaneDeliveryOwner {
+    f.lane(n, LanePolicy::Attached);
+    let root_run_id = format!("run-{n}");
+    f.h()
+        .start_lane_run(&format!("lane-{n}"), 0, &root_run_id, 2)
+        .unwrap();
+    let owner = LaneDeliveryOwner {
+        root_run_id,
+        generation: 1,
+    };
+    f.h()
+        .bind_lane_delivery_destination(
+            format!("thread-{n}"),
+            0,
+            owner.clone(),
+            LaneDestinationAction::Bind,
+        )
+        .unwrap();
+    owner
+}
+/// The lead's supplement to lane `n` at a management revision; the notice's ID.
+fn supplement_to(f: &Fixture, n: u32, operation: &str, management_revision: u64) -> String {
+    f.h()
+        .apply_lane_instruction(
+            storage::lane_instructions::LaneInstructionRequest {
+                operation_id: operation.into(),
+                lane_id: format!("lane-{n}"),
+                expected_management_revision: management_revision,
+                expected_brief_revision: 1,
+                action: storage::lane_instructions::LaneInstructionAction::Supplement {
+                    message: operation.into(),
+                },
+            },
+            storage::lane_instructions::LaneInstructionActor {
+                thread_id: "lead".into(),
+                root_run_id: "lead-root".into(),
+            },
+            4,
+        )
+        .unwrap()
+        .notification_id
+        .unwrap()
+}
 fn observation(f: &Fixture, owner: &LaneDeliveryOwner) -> ObserveLaneStall {
     ObserveLaneStall {
         lane_id: "lane-1".into(),

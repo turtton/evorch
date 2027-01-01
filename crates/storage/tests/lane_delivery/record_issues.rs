@@ -7,11 +7,6 @@ use storage::lane_management::*;
 
 const LANE_THREAD: &str = "thread-1";
 
-fn issues(f: &Fixture, thread: &str) -> Vec<LaneRecordIssueRow> {
-    let db = f.db();
-    db.read_snapshot(|db| db.lane_record_issues(thread))
-        .unwrap()
-}
 fn problems(rows: &[LaneRecordIssueRow]) -> Vec<(&str, LaneNoticeProblem)> {
     rows.iter()
         .map(|row| (row.lane_id.as_deref().unwrap_or("-"), row.problem))
@@ -36,49 +31,6 @@ fn row_id(f: &Fixture, lane: u32, kind: &str) -> String {
             |r| r.get(0),
         )
         .unwrap()
-}
-/// Fault injection: sets columns of one stored notice.
-fn damage(f: &Fixture, id: &str, assignment: &str) {
-    let changed = f
-        .sql()
-        .execute(
-            &format!("UPDATE lane_notifications SET {assignment} WHERE notification_id=?1"),
-            [id],
-        )
-        .unwrap();
-    assert_eq!(changed, 1, "{assignment}");
-}
-/// Fault injection: rewrites the payload as the writer would have encoded the changed notice,
-/// so that only the changed field differs.
-fn rewrite(f: &Fixture, id: &str, change: impl FnOnce(&mut LaneNotification)) {
-    let payload: String = f
-        .sql()
-        .query_row(
-            "SELECT payload FROM lane_notifications WHERE notification_id=?1",
-            [id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let mut notice: LaneNotification = serde_json::from_str(&payload).unwrap();
-    change(&mut notice);
-    let changed = f
-        .sql()
-        .execute(
-            "UPDATE lane_notifications SET payload=?2 WHERE notification_id=?1",
-            rusqlite::params![id, serde_json::to_string(&notice).unwrap()],
-        )
-        .unwrap();
-    assert_eq!(changed, 1);
-}
-/// Fault injection: no public call writes a tombstone alone (retention confirms and reclaims a
-/// whole thread family), so the row is inserted as the other lane tests do.
-fn tombstone(f: &Fixture, thread: &str) {
-    f.sql()
-        .execute(
-            "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES (?1,?1,50)",
-            [thread],
-        )
-        .unwrap();
 }
 /// A started lane 1 whose lead has the saved root context an instruction requires.
 fn open(f: &Fixture) -> LaneDeliveryOwner {
@@ -476,9 +428,10 @@ fn s4_every_state_of_an_unreadable_notice_is_listed() {
     );
 }
 
-// Given: the oldest pending instruction of a deleted lead, of a kind this build does not know
+// Given: the oldest pending instruction of a deleted lead, of a kind this build does not know,
+//        which the tombstone fence keeps as it is
 // When: the lane's thread lists the problems
-// Then: it is listed as holding back the next one, which is not listed itself
+// Then: it is listed, and does not hold back the next one, which delivery passes it over for
 #[test]
 fn s5_a_deleted_senders_oldest_instruction_is_listed() {
     let f = Fixture::new();
@@ -498,7 +451,7 @@ fn s5_a_deleted_senders_oldest_instruction_is_listed() {
             problem: LaneNoticeProblem::UnknownKind,
             state: LaneNoticeState::Pending,
             receipt: LaneNoticeReceipt::NotReceived,
-            holds_back_instructions: true,
+            holds_back_instructions: false,
         }]
     );
 }
@@ -579,13 +532,13 @@ fn s5_the_list_covers_the_thread_and_the_lanes_it_leads_or_is() {
 
 // Given: two queued instructions
 // When: one of them has a problem
-// Then: only the oldest pending one with another behind it is marked as holding back
+// Then: only the oldest queued one with another behind it is marked as holding back
 #[test]
 fn s6_only_the_oldest_pending_instruction_holds_back() {
     let held = |f: &Fixture| {
         issues(f, "lead")
             .into_iter()
-            .map(|row| (row.instruction_seq.unwrap(), row.holds_back_instructions))
+            .filter_map(|row| Some((row.instruction_seq?, row.holds_back_instructions)))
             .collect::<Vec<_>>()
     };
     let two = || {
@@ -608,10 +561,63 @@ fn s6_only_the_oldest_pending_instruction_holds_back() {
     damage(&f, &second, "payload=X'00'");
     assert_eq!(held(&f), [(2, false)]);
 
-    // The claim's predicate is "pending": a receipt ID does not move the head on.
+    // A received instruction is no longer queued.
     let (f, (first, _)) = two();
     damage(&f, &first, "receipt_prompt_id='lane-notification:other'");
+    assert_eq!(held(&f), [(1, false)]);
+
+    // One whose receipt ID another notice holds is still queued: the next claim withdraws it.
+    let (f, (first, _)) = two();
+    ready_of_the_started_lane(&f);
+    damage(
+        &f,
+        &row_id(&f, 1, "ready"),
+        &format!("receipt_prompt_id='lane-notification:{first}'"),
+    );
     assert_eq!(held(&f), [(1, true)]);
+    assert!(issues(&f, "lead").iter().any(|row| {
+        row.instruction_seq == Some(1) && row.problem == LaneNoticeProblem::ReceiptConflict
+    }));
+}
+fn ready_of_the_started_lane(f: &Fixture) {
+    f.h()
+        .append_lane_report_with_delivery("lane-1".into(), 1, report(LaneStatus::Ready), 5)
+        .unwrap();
+}
+
+// Given: an instruction whose destination and lane columns name other threads and lanes
+// When: threads of the ledger lane, unrelated threads and deleted ones are involved
+// Then: it is listed under its ledger lane to that lane's thread and current lead only
+#[test]
+fn s9_an_instruction_is_listed_under_its_ledger_lane_to_its_thread_and_current_lead_only() {
+    let f = Fixture::new();
+    open(&f);
+    open_lane(&f, 3);
+    f.lane(2, LanePolicy::Attached);
+    let first = supplement(&f, "s1");
+    supplement_to(&f, 3, "other-1", 1);
+    let moved = supplement_to(&f, 3, "other-2", 1);
+    let lane_1 = [("lane-1", LaneNoticeProblem::Mismatch)];
+
+    damage(&f, &first, "destination_thread_id='unrelated'");
+    for thread in ["lead", LANE_THREAD] {
+        assert_eq!(problems(&issues(&f, thread)), lane_1, "{thread}");
+    }
+    assert!(issues(&f, "unrelated").is_empty());
+
+    damage(&f, &first, "lane_id='lane-2'");
+    tombstone(&f, "thread-2");
+    for thread in ["lead", LANE_THREAD] {
+        assert_eq!(problems(&issues(&f, thread)), lane_1, "{thread}");
+    }
+    assert!(issues(&f, "unrelated").is_empty());
+
+    // The ledger lane of this one is deleted, whatever its column names.
+    damage(&f, &moved, "lane_id='lane-1'");
+    tombstone(&f, "thread-3");
+    for thread in ["lead", LANE_THREAD] {
+        assert_eq!(problems(&issues(&f, thread)), lane_1, "{thread}");
+    }
 }
 
 fn stored_rows(f: &Fixture) -> Vec<Vec<rusqlite::types::Value>> {
