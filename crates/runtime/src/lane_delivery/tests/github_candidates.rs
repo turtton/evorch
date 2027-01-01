@@ -635,6 +635,54 @@ async fn adoption_view_revision_or_viewer_epoch_moved_nacks_stale() {
     assert_eq!(header_count(&lab.last_request()), 1);
 }
 
+// Given: a view that names one project, a candidate row that names another, and a lead in the
+//        row's project
+// When: the candidate is delivered, or the view moves only between reservation and adoption
+// Then: nothing is reserved or shown and no receipt exists
+#[tokio::test]
+async fn candidate_row_of_another_project_than_the_view_is_never_delivered() {
+    let mut lab = Lab::new().await;
+    let id = lab.propose("a", 1);
+    let requests = lab.requests().len();
+    let project_of_view = |project: &str| {
+        lab.sink
+            .views
+            .lock()
+            .unwrap()
+            .get_mut("a")
+            .unwrap()
+            .project_key = project.into();
+    };
+
+    project_of_view("/a");
+    assert_eq!(
+        lab.drive("a").await,
+        Held(CandidateHold::WaitsForOwner),
+        "before the reservation"
+    );
+    project_of_view(&lab.project);
+
+    let moved: [fn(&mut Option<GithubDeliveryView>); 2] = [
+        |view| view.as_mut().unwrap().project_key = "/a".into(),
+        |view| view.as_mut().unwrap().intake_thread = "another-thread".into(),
+    ];
+    for hook in moved {
+        lab.sink.on_call(2, hook);
+        assert_eq!(
+            lab.drive("a").await,
+            Nacked(CandidateNack::Stale),
+            "before the adoption"
+        );
+    }
+
+    assert_eq!(lab.state(&id), GithubCandidateState::Queued);
+    assert_eq!(lab.presented("a"), 0);
+    assert_eq!(lab.receipts(), 0);
+    assert_eq!(lab.requests().len(), requests);
+    lab.deliver("a").await;
+    assert_eq!(header_count(&lab.last_request()), 1);
+}
+
 // Given: two bindings with one lead; the first cannot deliver: its budget row is damaged, or its
 //        candidate belongs to another project
 // When: one scheduling pass runs for the lead
@@ -700,6 +748,8 @@ async fn bind_settles_other_core_reservations_as_held() {
         .reserve_github_candidate(GithubCandidateClaim {
             binding_key: "a".into(),
             lead_thread: LEAD_THREAD.into(),
+            project_key: lab.project.clone(),
+            intake_thread: intake_thread("a"),
             core_epoch: "dead-core".into(),
             expect: lab.expect("a"),
             viewer_fence: None,

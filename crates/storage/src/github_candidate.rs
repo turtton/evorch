@@ -120,6 +120,10 @@ pub struct GithubProposeTx {
 pub struct GithubCandidateClaim {
     pub binding_key: String,
     pub lead_thread: String,
+    /// The binding's project and intake thread now. A change of either is a new generation, so a
+    /// queued row of this generation that names another is damaged.
+    pub project_key: String,
+    pub intake_thread: String,
     pub core_epoch: String,
     pub expect: GithubExpect,
     /// Present when the lists name `@me`.

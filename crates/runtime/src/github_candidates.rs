@@ -221,8 +221,9 @@ impl AgentRuntime {
             flying: &delivery.flying,
             thread: lead_thread,
         };
-        // The lead may have changed while the host was asked.
-        let (root, revive) = match self.classify_lead(&*host, lead_thread, &queued.project_key)? {
+        // The lead may have changed while the host was asked. It must be in the project the binding
+        // has now, not only in the one the row names.
+        let (root, revive) = match self.classify_lead(&*host, lead_thread, &view.project_key)? {
             Lead::Live(root) => (root, false),
             Lead::Revivable(root) => (root, true),
             Lead::Hold(reason) => return Ok(Held(reason)),
@@ -239,6 +240,8 @@ impl AgentRuntime {
             .reserve_github_candidate(GithubCandidateClaim {
                 binding_key: binding_key.to_owned(),
                 lead_thread: lead_thread.to_owned(),
+                project_key: view.project_key.clone(),
+                intake_thread: view.intake_thread.clone(),
                 core_epoch: core.clone(),
                 expect: view.expect.clone(),
                 viewer_fence: viewer_fence.clone(),
@@ -551,7 +554,11 @@ impl crate::agent_loop::LoopState {
         let view = sink
             .binding_view(&pending.binding_key)
             .ok_or(CandidateNack::Stale)?;
-        if view.expect != pending.expect || viewer_moved(pending.viewer_fence.as_ref(), &view) {
+        if view.expect != pending.expect
+            || view.project_key != reserved.project_key
+            || view.intake_thread != reserved.intake_thread
+            || viewer_moved(pending.viewer_fence.as_ref(), &view)
+        {
             return Err(CandidateNack::Stale);
         }
         let gate = runtime.stop_restore_gate(self.task.run_id);
