@@ -5,7 +5,6 @@ use crate::core_client::features::diagnostics::DiagnosticsFeature;
 use crate::panes::theme_widgets::NO_SETTINGS_PATH;
 use crate::theme::style::{ThemePreset, style_for};
 use egui_kittest::kittest::NodeT;
-use std::time::Duration;
 use workbench_protocol::{
     events::UiEvent,
     ids::OperationId,
@@ -463,12 +462,11 @@ fn is_japanese(c: char) -> bool {
     matches!(c, '\u{3000}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')
 }
 
-// Given: each status the connection, the automatic reconnect and the restart wait can set
+// Given: each status the connection and the automatic reconnect can set
 // When: the footer is drawn / Then: it reads in English with no permanent Reconnect
 #[test]
 fn the_status_line_reads_english_in_every_connection_state() {
-    use crate::core_client::{auto_reconnect, connection, restart::text};
-    use workbench_client::restart::reconnect::Stage;
+    use crate::core_client::{auto_reconnect, connection};
     let budget = core_launcher::LaunchError::Budget(core_launcher::BudgetError::Ledger {
         path: "/c/.evorch-core.crash-budget".into(),
         reason: "not parseable".into(),
@@ -503,11 +501,6 @@ fn the_status_line_reads_english_in_every_connection_state() {
                 },
             ),
         ),
-        (
-            false,
-            text::reconnect(Stage::RestartingToReady, Duration::from_secs(97)),
-        ),
-        (false, text::expired(Stage::ReadyToReconnect).to_owned()),
         (true, crate::core_client::QUEUE_FULL.to_owned()),
     ];
     let mut screen = screen(egui::vec2(1440.0, 900.0));

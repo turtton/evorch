@@ -3,7 +3,7 @@ use workbench_client::{
     ClientError, TransportError,
     restart::{
         confirmation::confirm,
-        intent::{TargetSelector, plan_restart, request_restart},
+        recovery::discard_quarantined,
         session::{AdminError, RestartAdmin},
     },
 };
@@ -11,23 +11,33 @@ use workbench_protocol::{
     ErrorCode, RetryAdvice, WorkbenchError,
     commands::{CommandDisposition, CommandReply, CommandResult},
     envelope::{ReplyPayload, ReplyResult, RequestBody},
+    handshake::Capability,
     namespaces::lifecycle::{
         AdminId, AdminOperationState, AdminOutcome, AdminReceipt, LifecycleReply, LifecycleResult,
-        restart::{RestartReply, RestartTarget, RestartTargets},
+        quarantine::{
+            QuarantineClaim, QuarantineCompletion, QuarantineDetail, QuarantineEligibility,
+            QuarantineItem, QuarantineReason,
+        },
     },
     queries::QueryReply,
     wire::{InstanceEpoch, Revision},
 };
 
-fn targets() -> RestartTargets {
-    RestartTargets {
+fn quarantined() -> QuarantineDetail {
+    QuarantineDetail {
+        item: QuarantineItem {
+            graph_id: AdminId::new("q-1").unwrap(),
+            revision: Revision(3),
+            cold: true,
+            restart_tx_id: AdminId::new("tx-q").unwrap(),
+            capture_id: AdminId::new("capture-q").unwrap(),
+            reason: QuarantineReason::ColdBoot,
+            eligibility: QuarantineEligibility::Open,
+            claim: QuarantineClaim::Absent,
+            completion: QuarantineCompletion::NotStarted,
+            members: 2,
+        },
         core_epoch: InstanceEpoch(7),
-        revision: Revision(1),
-        targets: vec![RestartTarget {
-            id: AdminId::new("current").unwrap(),
-            revision: Revision(5),
-        }],
-        truncated: false,
     }
 }
 
@@ -43,14 +53,11 @@ fn receipt(op: &str, state: AdminOperationState, outcome: AdminOutcome) -> Admin
 #[tokio::test]
 async fn a_command_whose_reply_is_lost_is_unknown_and_is_never_sent_again() {
     let (client, mut server) = connected().await;
-    let binding = plan_restart(
-        &targets(),
-        &TargetSelector::Current,
+    let command = discard_quarantined(
+        &quarantined(),
         AdminId::new("op-1").unwrap(),
-        false,
-    )
-    .unwrap();
-    let command = request_restart(binding, confirm(false, true, false).unwrap());
+        confirm(false, true, false).unwrap(),
+    );
     let call = tokio::spawn({
         let client = client.clone();
         async move { RestartAdmin::new(&client).send(command).await }
@@ -78,14 +85,11 @@ async fn a_command_whose_reply_is_lost_is_unknown_and_is_never_sent_again() {
 #[tokio::test]
 async fn the_receipt_comes_from_the_accepted_result() {
     let (client, mut server) = connected().await;
-    let binding = plan_restart(
-        &targets(),
-        &TargetSelector::Current,
+    let command = discard_quarantined(
+        &quarantined(),
         AdminId::new("op-2").unwrap(),
-        false,
-    )
-    .unwrap();
-    let command = request_restart(binding, confirm(false, true, false).unwrap());
+        confirm(false, true, false).unwrap(),
+    );
     let call = tokio::spawn({
         let client = client.clone();
         async move { RestartAdmin::new(&client).send(command).await }
@@ -145,25 +149,13 @@ async fn an_operation_the_core_does_not_know_is_none_and_a_known_one_is_read() {
 }
 
 #[tokio::test]
-async fn targets_are_read_with_their_epoch() {
-    let (client, mut server) = connected().await;
-    let asked = tokio::spawn({
-        let client = client.clone();
-        async move { RestartAdmin::new(&client).targets().await }
-    });
-    let request = server.recv_request().await.unwrap();
-    server.reply(
-        &request.request_id,
-        ok(ReplyPayload::Query(QueryReply::Lifecycle(
-            LifecycleReply::Restart(RestartReply::Targets(targets())),
-        ))),
-    );
-    assert_eq!(asked.await.unwrap(), Ok(targets()));
-}
-
-#[tokio::test]
 async fn safe_restart_is_offered_only_when_the_core_advertised_it() {
     let (client, _server) = connected().await;
     // The test core advertises what is implemented, which excludes SafeRestart.
     assert!(!RestartAdmin::new(&client).offers_restart());
+}
+
+#[test]
+fn safe_restart_is_a_capability_the_core_must_offer() {
+    assert!(Capability::ALL.contains(&Capability::SafeRestart));
 }

@@ -1,13 +1,13 @@
-//! What the actor does when the core is lost without a planned restart, and what
-//! it tells the person. Pure decisions, tested without a core.
+//! What the actor does when the core is lost, and what it tells the person.
+//! Pure decisions, tested without a core.
 //!
-//! An abnormal loss (no `CoreShuttingDown` notice, no planned-restart evidence,
-//! the connection really closed) is answered with a *bounded* number of
-//! automatic `connect_or_start` attempts: the launcher's shared crash budget
-//! decides whether a core may be started, so several clients losing the same
-//! core start one. After an orderly shutdown, a refusal or the bound, recovery
-//! continues connect-only. Only a session opening or an explicit reconnect can
-//! allow starts again; elapsed time alone cannot.
+//! An abnormal loss (no `CoreShuttingDown` notice, the connection really closed)
+//! is answered with a *bounded* number of automatic `connect_or_start`
+//! attempts: the launcher's shared crash budget decides whether a core may be
+//! started, so several clients losing the same core start one. After an orderly
+//! shutdown, a refusal or the bound, recovery continues connect-only. Only a
+//! session opening or an explicit reconnect can allow starts again; elapsed
+//! time alone cannot.
 #[cfg(not(target_arch = "wasm32"))]
 use core_launcher::{CRASH_BUDGET_LIMIT, CRASH_BUDGET_WINDOW, LaunchError};
 #[cfg(not(target_arch = "wasm32"))]
