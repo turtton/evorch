@@ -463,7 +463,27 @@ async fn nothing_is_destroyed_without_a_list_that_shows_it() {
     assert_eq!(fixture.provider.count(Op::Destroy), 0);
 }
 
-// T38(h), T38(s)
+// T38(s)
+// Given: the read before a destroy in flight
+// When: a lease is taken and dropped, and the read times out only once the environment is due
+// again, counted from the drop
+// Then: nothing is recorded
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_from_before_a_use_records_no_destroy() {
+    let fixture = Fixture::new();
+    expired(&fixture, 1, false).await;
+    let read = fixture.gate.hold(1);
+    let control = fixture.open().await;
+    read.entered.await.unwrap();
+    drop(lease(&control, 1).await.unwrap());
+    // Neither a hold nor the time keeps the destroy: only the fence of the read tells the use.
+    fixture.clock.advance(THRESHOLD);
+    control.events_when(|events| events.answers == 1).await;
+
+    assert_eq!(fixture.destroys_of(1), 0);
+}
+
+// T38(h)
 // Given: the read before a destroy in flight
 // When: a lease is taken and dropped before it answers free, or a hold is noted before it
 // fails
@@ -940,6 +960,37 @@ async fn an_unreadable_record_keeps_only_its_own_environment() {
     assert_eq!(
         fixture.rows("cloud_env_uses WHERE thread_id='thread-1' AND basis='bad'"),
         1
+    );
+}
+
+// K-4a-ii-8
+// Given: a long unused environment whose readable record names another environment
+// When: the actor restores it and time passes
+// Then: it is shown, never destroyed, and the record is left as it is
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_of_another_environment_keeps_its_environment() {
+    let fixture = Fixture::new();
+    expired(&fixture, 1, true).await;
+    let other = name(2);
+    fixture.plant(
+        "cloud_env_uses",
+        &format!("UPDATE cloud_env_uses SET env_name='{other}'"),
+    );
+    let control = fixture.open().await;
+
+    never_destroyed(&fixture, &control, 1).await;
+    assert_eq!(
+        kept(&control, 1).await,
+        [Condition::UseRecordUnreadable {
+            thread: ThreadKey(thread(1)),
+            incarnation: 1,
+            env: env(1),
+        }]
+    );
+    let record = fixture.saved(1).unwrap();
+    assert_eq!(
+        (record.env_name, record.last_used_at_ns),
+        (other, before_start(8 * DAY))
     );
 }
 
