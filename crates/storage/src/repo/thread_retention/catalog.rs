@@ -386,6 +386,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         "bounded instruction operation receipts of the deleted lane",
     ),
     (
+        "lane_instruction_withdrawals",
+        ReclaimThread,
+        "withdrawal records of the deleted lane; a deleted lead thread does not take them",
+    ),
+    (
         "pr_auto_fix_state",
         Keep,
         "PR-wide budget, policy and source guard survive thread deletion",
