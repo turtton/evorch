@@ -255,7 +255,7 @@ fn render_markdown_headings_emphasis_and_links() {
     assert!(harness.query_by_label("website").is_some());
     assert_eq!(
         text_shape(&harness, "website").fallback_color,
-        crate::theme::tokens::palette().ACCENT
+        crate::theme::tokens::palette().LINK
     );
     assert!(harness.query_by_label("quoted").is_some());
 }

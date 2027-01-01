@@ -314,9 +314,9 @@ impl Row {
         }
     }
 }
-/// The fill behind a selected row. The theme's selection fill is the accent in Graphite and the
-/// warning colour in High Contrast, which a stopped job's colour there matches. Row text is the
-/// palette's `TEXT`: the muted default falls under 3:1 on it in Tokyo Night.
+/// The fill behind a selected row. The theme's selection fill is the accent in Graphite and a dark
+/// amber in High Contrast, too close to some status colours. Row text is the palette's `TEXT`: the
+/// muted default falls under 3:1 on it in Tokyo Night.
 fn selected_fill(palette: &crate::theme::tokens::Palette) -> egui::Color32 {
     palette.ACTIVE_ROW
 }

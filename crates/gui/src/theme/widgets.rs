@@ -749,7 +749,7 @@ pub fn status_lines_in_view(ui: &mut Ui, id: egui::Id, lines: &[&str]) {
 
 /// egui paints a selected button's label and selected text in `selection.stroke`; where
 /// that equals the selection fill, the label vanishes, so it takes the accent's foreground.
-/// Graphite avoids that case by setting its selection stroke to the accent foreground.
+/// Graphite and High Contrast avoid that case by setting its selection stroke to the accent foreground.
 pub fn selected_text_color(visuals: &egui::Visuals, on_accent: Color32) -> Color32 {
     if visuals.selection.stroke.color == visuals.selection.bg_fill {
         on_accent
@@ -812,19 +812,19 @@ mod tests {
     use crate::theme::tokens::Palette;
 
     // Given: each preset's visuals / When: a selected label's colour is chosen
-    // Then: Graphite provides the accent foreground directly, while other presets keep their stroke.
+    // Then: Graphite and High Contrast provide the accent foreground directly, while other presets
+    // keep their stroke.
     #[test]
     fn selected_labels_stay_readable_in_every_preset() {
         let on_accent = Palette::graphite().ACCENT_FG;
-        assert_eq!(
-            selected_text_color(&visuals_for(ThemePreset::Graphite), on_accent),
-            on_accent
-        );
-        for preset in [
-            ThemePreset::TokyoNight,
-            ThemePreset::HighContrast,
-            ThemePreset::CatppuccinMocha,
-        ] {
+        for preset in [ThemePreset::Graphite, ThemePreset::HighContrast] {
+            assert_eq!(
+                selected_text_color(&visuals_for(preset), on_accent),
+                on_accent,
+                "{preset:?}"
+            );
+        }
+        for preset in [ThemePreset::TokyoNight, ThemePreset::CatppuccinMocha] {
             let visuals = visuals_for(preset);
             assert_eq!(
                 selected_text_color(&visuals, on_accent),

@@ -31,7 +31,7 @@ The native workbench uses a dock. The Web workbench reuses its theme and permitt
 ネイティブ（`style.rs` の `ThemePreset`、`visuals_for`、`install_preset`）:
 
 - プリセットは **Graphite / HighContrast / TokyoNight / CatppuccinMocha** の 4 つ。既定は Graphite。
-- **HighContrast は Graphite と同じ `Palette`** を使い、テキスト選択の色だけが違う（§2.2）。名前に反して高コントラスト化された配色ではなく、選択ハイライト以外は Graphite と同一。Theme settings のラジオに hover で "Same colors as Graphite; only the selection highlight differs" と出る。選択文字のコントラストは既知の未解決事項（§11.1 N6）。
+- **HighContrast は Graphite と同じ `Palette`** を使い、テキスト選択の色だけが違う（§2.2）。名前に反して高コントラスト化された配色ではなく、選択ハイライト以外は Graphite と同一。Theme settings のラジオに hover で "Same colors as Graphite; only the selection highlight differs" と出る。
 - 4 つとも暗色の `Visuals::dark()` を土台にする。`Theme::Light` 側にも同じ暗色スタイルを設定する（ライト配色は存在しない）。
 - パレットは `tokens.rs` の `Palette`（`Palette::graphite()` / `Palette::tokyo_night()` / `Palette::catppuccin_mocha()`）。描画側は `palette()` 経由で現在の値を読む。
 - **CatppuccinMocha** uses only the official Mocha colours ([palette](https://github.com/catppuccin/palette)) in the roles of the official [style guide](https://github.com/catppuccin/catppuccin/blob/main/docs/style-guide.md), or one of them at a stated opacity over Base. Its `OVERLAY` is Mantle, a secondary pane darker than the canvas, not a lighter step above `SURFACE_RAISED`: muted and red text would fall under 4.5:1 on Surface 1. Every text colour reaches 4.5:1 on every ground (`catppuccin_mocha_text_reaches_aa_on_every_ground`); keep it so when changing a colour.
@@ -45,7 +45,7 @@ The Web UI uses the same dark presets; it does not switch to a separate light th
 ネイティブ（トークン名は §9.1）:
 
 - **面の階層**: `CANVAS`（ペイン背景）< `SURFACE` < `SURFACE_RAISED`（コード・通常ボタン・タブ active）< `OVERLAY`（ウィンドウ・モーダル背景）。入力欄は `INPUT`。`visuals_for` の割当: panel_fill=`CANVAS`、window_fill=`OVERLAY`、faint_bg=`SURFACE`、code_bg=`SURFACE_RAISED`、extreme_bg / text_edit_bg=`INPUT`。
-- **文字**: 通常 `TEXT`、弱い `TEXT_MUTED`。アクセント面上は `ACCENT_FG`。リンクは `ACCENT`。
+- **文字**: 通常 `TEXT`、弱い `TEXT_MUTED`。アクセント面上は `ACCENT_FG`。リンクは `LINK`（どの面でも 4.5:1 以上。Graphite の `ACCENT` は文字としては暗いため分ける。`links_reach_aa_on_every_ground_in_every_preset`）。
 - **行の状態**: hover `HOVER_ROW`、active `ACTIVE_ROW`、選択 `SELECTED_ROW`（使われる箇所は限定的: TokyoNight・CatppuccinMocha のテキスト選択背景（§2.2）、plan の選択行、model picker の選択行。値は §9.1）。
 - **意味色**: error / warning / success / info / running / waiting。error と warning は「基本色（`ERROR` `WARNING`）」「前景（`*_FG`）」「面（`*_SURFACE`）」の 3 段を持つ。状態を文字・アイコン・進捗の色で伝えるときは**前景（`*_FG`）と `SUCCESS` / `RUNNING` / `WAITING`** を使い、状態の割当は §7.1・§7.2 を参照する。基本色は状態語の色の基準ではなく、認証状態が `ERROR`、添付失敗の枠が `WARNING` のように一部の枠・強調に残っている。実際の画面は主に `*_FG` と `*_SURFACE` の組を使う。
 - **値ではなく役割でトークンを分ける**: 2 つのトークンが片方のテーマで偶然同値でも、役割が違えば別トークンのまま残す（例: `INFO` と `WAITING` は Graphite と TokyoNight で同値だが「情報」と「待機」は別の意味。`BORDER` は Graphite では `OVERLAY`、TokyoNight では `SURFACE_RAISED` と同値になるだけ）。統合してよいのは、利用先が同じで将来も独立に選ぶ理由がないときだけ。かつてあった `SIDEBAR` は、サイドバーの面が dock のタブ本体と同じ `CANVAS` で、どこからも読まれていなかったため削除した。
@@ -56,11 +56,11 @@ The Web UI uses the same dark presets; it does not switch to a separate light th
 | プリセット | selection.bg_fill | selection.stroke（幅 1） |
 |---|---|---|
 | Graphite | `ACCENT` | `ACCENT_FG` |
-| HighContrast | `WARNING_FG` | `ACCENT` |
+| HighContrast | `HIGH_CONTRAST_SELECTION` `#8a6400` | `ACCENT_FG` |
 | TokyoNight | `SELECTED_ROW` | `ACCENT` |
 | CatppuccinMocha | `SELECTED_ROW` | `ACCENT` |
 
-- 他: hyperlink=`ACCENT`、error_fg=`ERROR_FG`、warn_fg=`WARNING_FG`、weak_text=`TEXT_MUTED`、dock 区切り線は idle `BORDER` / hover `TEXT_MUTED` / drag `ACCENT`。
+- 他: hyperlink=`LINK`、error_fg=`ERROR_FG`、warn_fg=`WARNING_FG`、weak_text=`TEXT_MUTED`、dock 区切り線は idle `BORDER` / hover `TEXT_MUTED` / drag `ACCENT`。
 
 Web（`app.css` の変数名）:
 
@@ -263,8 +263,9 @@ Use the shared run, question, approval, and notice widgets. Keep connection and 
 | `TEXT_MUTED` | `#818181` | `#9aa5ce` | `#a6adc8` | 弱い文字 |
 | `BORDER` | `#191919` | `#292e42` | `#45475a` | 境界線 |
 | `INPUT` | `#1e1e1e` | `#16161e` | `#11111b` | 入力背景 |
-| `ACCENT` | `#346bf1` | `#7aa2f7` | `#89b4fa` | アクセント・リンク |
+| `ACCENT` | `#346bf1` | `#7aa2f7` | `#89b4fa` | アクセント |
 | `ACCENT_FG` | `#ffffff` | `#1a1b26` | `#1e1e2e` | アクセント上の文字 |
+| `LINK` | `#60a5fa` | `#7aa2f7` | `#89b4fa` | リンクの文字 |
 | `HOVER_ROW` | `#131313` | `#1f2335` | `#282839` | hover 行 |
 | `ACTIVE_ROW` | `#1a1b1b` | `#283457` | `#3b3d4f` | active 行・フォーカス中タブ |
 | `SELECTED_ROW` | `#111111` | `#283457` | `#3b3d4f` | 選択行 |
@@ -289,7 +290,7 @@ Use the shared run, question, approval, and notice widgets. Keep connection and 
 
 ### 9.2 ネイティブ: テーマ別の選択色（`style.rs` `visuals_for`）
 
-§2.2 の表（Graphite / HighContrast / TokyoNight / CatppuccinMocha で `selection.bg_fill` と `selection.stroke` が異なる）。HighContrast の違いはこの選択色だけで、Palette は Graphite と同じ。`WARNING_FG` 背景×`ACCENT` 線の選択文字は 4.5:1 を満たさず、`selected_text_contrasts_with_the_selection_fill` の検査対象から外している（未解決。§11.1 N6）。選択 stroke は入力欄だけでなく選択ボタンなどにも効くため、この色だけを変えて解決済みとはしない。
+§2.2 の表（Graphite / HighContrast / TokyoNight / CatppuccinMocha で `selection.bg_fill` と `selection.stroke` が異なる）。HighContrast の違いはこの選択色だけで、Palette は Graphite と同じ。選択文字は全プリセットで 4.5:1 以上（`selected_text_contrasts_with_the_selection_fill`）。選択 stroke は、フォーカス中の入力欄の枠、選択中のアイコンボタン、ブラウザのタブ名では塗りなしで暗い面に直接描かれる。塗りだけに合わせて暗い色にしない。
 
 ### 9.3 ネイティブ: 寸法・文字・時間
 
@@ -341,9 +342,12 @@ The design tokens are shared. Window, local preview, Terminal, and other desktop
 
 ### 11.1 ネイティブ
 
-| ID | 場所 | 内容 | 影響 |
-|---|---|---|---|
-| N6 | `style.rs` `ThemePreset::HighContrast` | 配色は変えない。Palette は Graphite と同一で選択色だけが違い、`WARNING_FG` 背景×`ACCENT` 線の選択文字は 4.5:1 を満たさない（`selected_text_contrasts_with_the_selection_fill` が除外。選択 stroke は入力欄以外の選択ボタンなどにも効くため、この色だけを変える解決はしない）。範囲は §2.1・§2.2・§9.2 に書き、Theme settings の hover で「Graphite と同じ色で選択ハイライトだけが違う」ことを案内する | 名称から期待されるコントラスト強化がなく、選択文字の可読性は未解決 |
+None open. N6 (selected text in High Contrast at 2.70:1) was fixed in #2339.
+
+**Not planned (user decision `question-6a6dc098e35fd8a3b5776c1e795830b5-0`, #2339)**: these are below 4.5:1 and stay as they are. Do not report them as new findings.
+
+- Muted text in Graphite and High Contrast on the input, active-row and status-tinted surfaces: 4.0 - 4.4.
+- Code-block syntax colours: comments (Graphite 4.17, Tokyo Night 3.04, Catppuccin Mocha 2.85), strings (Tokyo Night 4.43, Catppuccin Mocha 4.14), keywords (Catppuccin Mocha 4.35), literals (Catppuccin Mocha 4.42).
 
 ### 11.2 Web
 

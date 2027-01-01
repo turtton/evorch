@@ -38,6 +38,8 @@ pub struct Palette {
     pub INPUT: Color32,
     pub ACCENT: Color32,
     pub ACCENT_FG: Color32,
+    /// Link text. Graphite's `ACCENT` is too dark to be read as text (under 4.5:1 on its grounds).
+    pub LINK: Color32,
     pub HOVER_ROW: Color32,
     pub ACTIVE_ROW: Color32,
     pub SELECTED_ROW: Color32,
@@ -81,6 +83,7 @@ impl Palette {
             BORDER: Color32::from_rgb(0x29, 0x2e, 0x42),
             INPUT: Color32::from_rgb(0x16, 0x16, 0x1e),
             ACCENT: Color32::from_rgb(0x7a, 0xa2, 0xf7),
+            LINK: Color32::from_rgb(0x7a, 0xa2, 0xf7),
             ACCENT_FG: Color32::from_rgb(0x1a, 0x1b, 0x26),
             HOVER_ROW: Color32::from_rgb(0x1f, 0x23, 0x35),
             ACTIVE_ROW: Color32::from_rgb(0x28, 0x34, 0x57),
@@ -146,6 +149,7 @@ impl Palette {
             INPUT: CRUST,
             ACCENT: BLUE,
             ACCENT_FG: BASE,
+            LINK: BLUE,
             // Surface 0 at 50%, as the official VS Code port hovers a list row.
             HOVER_ROW: Color32::from_rgb(0x28, 0x28, 0x39),
             ACTIVE_ROW: SELECTION,
@@ -184,6 +188,7 @@ impl Palette {
             BORDER: Color32::from_rgb(0x19, 0x19, 0x19),
             INPUT: Color32::from_rgb(0x1e, 0x1e, 0x1e),
             ACCENT: Color32::from_rgb(0x34, 0x6b, 0xf1),
+            LINK: Color32::from_rgb(0x60, 0xa5, 0xfa),
             ACCENT_FG: Color32::from_rgb(0xff, 0xff, 0xff),
             HOVER_ROW: Color32::from_rgb(0x13, 0x13, 0x13),
             ACTIVE_ROW: Color32::from_rgb(0x1a, 0x1b, 0x1b),
@@ -248,6 +253,10 @@ pub fn install_palette(p: Palette) {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = p;
     }
 }
+/// The selection fill of High Contrast, whose palette is Graphite's: its `WARNING_FG` at 54%, dark
+/// enough for `ACCENT_FG` on it to be read.
+pub const HIGH_CONTRAST_SELECTION: Color32 = Color32::from_rgb(0x8a, 0x64, 0x00);
+
 pub const STATUS_STROKE: f32 = 1.0;
 
 pub const SP_1: f32 = 4.0;
