@@ -113,6 +113,18 @@ mod enabled {
         host
     }
 
+    /// Binds `tool` to a read sink of `host`.
+    #[cfg(test)]
+    pub(crate) fn install_read(
+        host: &Arc<GithubHost>,
+        runtime: &AgentRuntime,
+        tool: &runtime::github_tools::GithubReadTool,
+        gh: crate::github::gh::GhClient,
+    ) -> bool {
+        let sink = crate::github::read::GithubReadSink::new(host.clone(), gh);
+        tool.bind(runtime, Arc::new(sink))
+    }
+
     impl GithubHost {
         fn intake_config(&self, thread: &str) -> Option<RunConfig> {
             // A quick look first, so that a send to any other thread observes nothing.
