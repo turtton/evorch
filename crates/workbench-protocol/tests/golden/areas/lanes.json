@@ -29,6 +29,18 @@
     },
     "type": "lanes"
   },
+  "query/lanes/list_lane_record_issues": {
+    "payload": {
+      "payload": {
+        "page": {
+          "limit": 50
+        },
+        "thread": "thread-1"
+      },
+      "type": "list_lane_record_issues"
+    },
+    "type": "lanes"
+  },
   "query/lanes/list_lanes": {
     "payload": {
       "payload": {
@@ -220,6 +232,66 @@
         "thread_id": "thread-2"
       },
       "type": "lane_close_preview"
+    },
+    "type": "lanes"
+  },
+  "query_reply/lanes/lane_record_issues": {
+    "payload": {
+      "payload": {
+        "items": [
+          {
+            "issue": {
+              "payload": {
+                "holds_back_instructions": true,
+                "instruction_seq": "2",
+                "kind": "instruction",
+                "reason": "unreadable",
+                "receipt": "not_received",
+                "state": "pending"
+              },
+              "type": "notice"
+            },
+            "lane_id": "lane-1"
+          },
+          {
+            "issue": {
+              "payload": {
+                "reason": "unknown_kind",
+                "receipt": "received_unproven",
+                "state": "acknowledged"
+              },
+              "type": "notice"
+            }
+          },
+          {
+            "issue": {
+              "payload": {
+                "cause": "management_change",
+                "change_revision": "4",
+                "notice": {
+                  "payload": {
+                    "reason": "no lead"
+                  },
+                  "type": "unreachable"
+                },
+                "recorded_at": "1700000000004",
+                "withdrawn_instructions": 3
+              },
+              "type": "instructions_withdrawn"
+            },
+            "lane_id": "lane-2"
+          },
+          {
+            "issue": {
+              "payload": {},
+              "type": "unreadable_withdrawal_record"
+            }
+          }
+        ],
+        "next_cursor": "cursor-1",
+        "snapshot_revision": "7"
+      },
+      "type": "lane_record_issues"
     },
     "type": "lanes"
   },

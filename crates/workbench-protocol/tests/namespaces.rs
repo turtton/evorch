@@ -985,3 +985,127 @@ fn a_features_view_carries_saved_run_js_scopes_within_the_bounds_and_only_counts
     );
     assert!(reply(feature(None, 2), feature(Some(2), 2)).is_err());
 }
+
+#[test]
+fn lane_record_issues_round_trip_and_refuse_unknown_fields_and_variants() {
+    use workbench_protocol::namespaces::{LanesQuery, LanesReply};
+    let issue = |issue: Value| {
+        json!({"type": "lane_record_issues", "payload": {
+            "items": [{"lane_id": "lane-1", "issue": issue}], "snapshot_revision": "3"}})
+    };
+    let notice = json!({"type": "notice", "payload": {
+        "kind": "ready", "reason": "mismatch", "state": "retired", "receipt": "received"}});
+    let withdrawn = |notice: Value| {
+        json!({"type": "instructions_withdrawn", "payload": {
+            "withdrawn_instructions": 1, "cause": "update_closed_lane", "change_revision": "2",
+            "recorded_at": "5", "notice": notice}})
+    };
+    let unreadable = json!({"type": "unreadable_withdrawal_record", "payload": {}});
+    for value in [
+        notice.clone(),
+        withdrawn(json!({"type": "not_yet"})),
+        withdrawn(json!({"type": "sent"})),
+        withdrawn(json!({"type": "unreachable", "payload": {"reason": "gone"}})),
+        unreadable,
+    ] {
+        let wire = issue(value);
+        let reply: LanesReply = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
+        assert!(reply.validate(&WireLimits::default()).is_ok());
+    }
+
+    // An unknown field or variant anywhere is refused, never skipped.
+    for (pointer, value) in [
+        ("/payload/items/0/extra", json!(1)),
+        ("/payload/items/0/issue/payload/extra", json!(1)),
+        ("/payload/items/0/issue/type", json!("later_record")),
+        (
+            "/payload/items/0/issue/payload/reason",
+            json!("later_reason"),
+        ),
+        ("/payload/items/0/issue/payload/state", json!("later_state")),
+        (
+            "/payload/items/0/issue/payload/receipt",
+            json!("later_receipt"),
+        ),
+    ] {
+        let mut wire = issue(notice.clone());
+        let (parent, field) = pointer.rsplit_once('/').unwrap();
+        wire.pointer_mut(parent).unwrap()[field] = value;
+        assert!(
+            serde_json::from_value::<LanesReply>(wire).is_err(),
+            "{pointer}"
+        );
+    }
+    let query = json!({"type": "list_lane_record_issues", "payload": {"thread": "thread-1"}});
+    let decoded: LanesQuery = serde_json::from_value(query.clone()).unwrap();
+    assert!(decoded.validate(&WireLimits::default()).is_ok());
+    let mut extra = query;
+    extra["payload"]["lane_id"] = json!("lane-1");
+    assert!(serde_json::from_value::<LanesQuery>(extra).is_err());
+}
+
+#[test]
+fn lane_record_issues_are_bounded() {
+    use workbench_protocol::limits::MAX_PAGE_SIZE;
+    use workbench_protocol::namespaces::LanesReply;
+    use workbench_protocol::namespaces::lanes::{
+        MAX_LANE_NOTICE_KIND_BYTES, MAX_LANE_WITHDRAWAL_REASON_BYTES,
+    };
+    let valid = |items: Vec<Value>| {
+        serde_json::from_value::<LanesReply>(json!({"type": "lane_record_issues", "payload": {
+            "items": items, "snapshot_revision": "3"}}))
+        .unwrap()
+        .validate(&WireLimits::default())
+        .is_ok()
+    };
+    let notice = |kind: &str| {
+        json!({"issue": {"type": "notice", "payload": {
+            "kind": kind, "reason": "unreadable", "state": "unknown", "receipt": "not_received"}}})
+    };
+    let unreachable = |reason: &str| {
+        json!({"issue": {"type": "instructions_withdrawn", "payload": {
+            "withdrawn_instructions": 1, "cause": "update_earlier_management",
+            "change_revision": "2", "recorded_at": "5",
+            "notice": {"type": "unreachable", "payload": {"reason": reason}}}}})
+    };
+    assert!(valid(vec![notice(&"k".repeat(MAX_LANE_NOTICE_KIND_BYTES))]));
+    for kind in [
+        "",
+        "Ready",
+        "a-b",
+        "two\nlines",
+        &"k".repeat(MAX_LANE_NOTICE_KIND_BYTES + 1),
+    ] {
+        assert!(!valid(vec![notice(kind)]), "{kind:?}");
+    }
+    assert!(valid(vec![unreachable(
+        &"r".repeat(MAX_LANE_WITHDRAWAL_REASON_BYTES)
+    )]));
+    assert!(!valid(vec![unreachable(
+        &"r".repeat(MAX_LANE_WITHDRAWAL_REASON_BYTES + 1)
+    )]));
+    let many = |count: u32| (0..count).map(|_| notice("ready")).collect::<Vec<_>>();
+    assert!(valid(many(MAX_PAGE_SIZE)));
+    assert!(!valid(many(MAX_PAGE_SIZE + 1)));
+}
+
+#[test]
+fn a_management_result_may_omit_the_withdrawal_count() {
+    use workbench_protocol::lane_management::LaneManagementResult;
+    let without = json!({
+        "operation_id": "op", "lane_id": "lane-1", "thread_id": "thread-1",
+        "lead_thread_id": null, "policy": "detached", "management_revision": "2",
+        "detached_since_management_revision": "2", "family_topology_revision": "1",
+        "changed": true, "replayed": false, "projection_pending": false
+    });
+    let result: LaneManagementResult = serde_json::from_value(without.clone()).unwrap();
+    assert_eq!(result.withdrawn_instructions, None);
+    assert_eq!(serde_json::to_value(&result).unwrap(), without);
+
+    let mut with = without;
+    with["withdrawn_instructions"] = json!(3);
+    let result: LaneManagementResult = serde_json::from_value(with.clone()).unwrap();
+    assert_eq!(result.withdrawn_instructions, Some(3));
+    assert_eq!(serde_json::to_value(&result).unwrap(), with);
+}

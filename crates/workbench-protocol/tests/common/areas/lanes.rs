@@ -49,6 +49,24 @@ fn close_preview() -> Value {
     })
 }
 
+fn record_issues() -> Value {
+    json!({
+        "items": [
+            {"lane_id": "lane-1", "issue": {"type": "notice", "payload": {
+                "kind": "instruction", "instruction_seq": "2", "reason": "unreadable",
+                "state": "pending", "receipt": "not_received", "holds_back_instructions": true}}},
+            {"issue": {"type": "notice", "payload": {
+                "reason": "unknown_kind", "state": "acknowledged", "receipt": "received_unproven"}}},
+            {"lane_id": "lane-2", "issue": {"type": "instructions_withdrawn", "payload": {
+                "withdrawn_instructions": 3, "cause": "management_change", "change_revision": "4",
+                "recorded_at": "1700000000004",
+                "notice": {"type": "unreachable", "payload": {"reason": "no lead"}}}}},
+            {"issue": {"type": "unreadable_withdrawal_record", "payload": {}}}
+        ],
+        "next_cursor": "cursor-1", "snapshot_revision": "7"
+    })
+}
+
 fn detail() -> Value {
     json!({
         "summary": summary(),
@@ -107,6 +125,10 @@ pub fn samples() -> AreaSamples {
                 json!({"type": "lanes", "payload": {"type": "get_lane_close_preview", "payload": {
                 "lane_id": "lane-1"}}}),
             ),
+            de::<Query>(
+                json!({"type": "lanes", "payload": {"type": "list_lane_record_issues", "payload": {
+                "thread": "thread-1"}}}),
+            ),
         ],
         ui_events: vec![de::<UiEvent>(json!({"type": "lanes", "payload": {
             "type": "lane_changed", "payload": {"lane": summary()}}}))],
@@ -128,6 +150,9 @@ pub fn samples() -> AreaSamples {
             ),
             de::<QueryReply>(
                 json!({"type": "lanes", "payload": {"type": "lane_close_preview", "payload": close_preview()}}),
+            ),
+            de::<QueryReply>(
+                json!({"type": "lanes", "payload": {"type": "lane_record_issues", "payload": record_issues()}}),
             ),
         ],
     }

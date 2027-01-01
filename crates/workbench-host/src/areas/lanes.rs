@@ -145,6 +145,12 @@ impl LanesArea {
             LanesQuery::ListLeadAttention(q) => {
                 LanesReply::LeadAttention(Box::new(lead_attention(runtime, q)?))
             }
+            LanesQuery::ListLaneRecordIssues(_) => {
+                return Err(error(
+                    ErrorCode::NotFound,
+                    "record issues are not served yet",
+                ));
+            }
         };
         Ok(QueryReply::Lanes(reply))
     }

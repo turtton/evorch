@@ -38,6 +38,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_lane",
     "get_lane_close_preview",
     "list_lead_attention",
+    "list_lane_record_issues",
 ];
 pub const EVENT_TYPES: &[&str] = &["lane_changed"];
 
@@ -53,6 +54,10 @@ pub const MAX_CLOSE_PREVIEW_OBJECTIVE_BYTES: usize = 4096;
 pub const MAX_CLOSE_PREVIEW_ITEM_BYTES: usize = 512;
 /// The most threads a lane change names besides its lane thread and current lead.
 pub const MAX_LANE_EVENT_THREADS: usize = 4;
+/// Longest stored event kind a [`LaneNoticeIssue`] names.
+pub const MAX_LANE_NOTICE_KIND_BYTES: usize = 64;
+/// Longest reason of a [`LaneWithdrawalNotice::Unreachable`].
+pub const MAX_LANE_WITHDRAWAL_REASON_BYTES: usize = 256;
 
 /// Whether a lane's root run was ever started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -560,6 +565,9 @@ pub enum LanesQuery {
         lane_id: LaneId,
     },
     ListLeadAttention(ListLeadAttention),
+    /// The lane records of a thread that the core cannot vouch for. The reply is
+    /// [`LanesReply::LaneRecordIssues`].
+    ListLaneRecordIssues(ListLaneRecordIssues),
 }
 
 impl LanesQuery {
@@ -575,6 +583,166 @@ impl LanesQuery {
             | Self::GetLaneClosePreview { .. }
             | Self::ListLeadAttention(_) => Ok(()),
             Self::ListLanes(q) => q.page.validate(),
+            Self::ListLaneRecordIssues(q) => q.page.validate(),
+        }
+    }
+}
+
+/// The lane records addressed to `thread`, or of a lane it leads or is, that the core finds a
+/// problem with. Reading changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListLaneRecordIssues {
+    pub thread: ThreadId,
+    #[serde(default)]
+    pub page: PageRequest,
+}
+
+/// One record with a problem. It names no notice or thread and carries no content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneRecordIssue {
+    /// Absent when the stored id cannot be shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_id: Option<LaneId>,
+    pub issue: LaneRecordIssueKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "payload",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum LaneRecordIssueKind {
+    /// A stored lane notice.
+    Notice(LaneNoticeIssue),
+    /// Undelivered instructions that were withdrawn.
+    InstructionsWithdrawn(LaneWithdrawalRecord),
+    /// A record of a withdrawal that the core cannot read.
+    UnreadableWithdrawalRecord(UnreadableLaneWithdrawalRecord),
+}
+
+/// A stored lane notice that the current checks find a problem with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneNoticeIssue {
+    /// The stored event kind; absent when it cannot be shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The instruction the notice carries, as the instruction ledger numbers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_seq: Option<Sequence>,
+    pub reason: LaneNoticeProblem,
+    pub state: LaneNoticeState,
+    pub receipt: LaneNoticeReceipt,
+    /// It is the oldest pending instruction of its lane and more are pending after it.
+    /// Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holds_back_instructions: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneNoticeProblem {
+    /// This core cannot read it.
+    Unreadable,
+    /// Its kind is one this core does not know.
+    UnknownKind,
+    /// It does not match its record.
+    Mismatch,
+    /// It belongs to an earlier management revision of the lane.
+    StaleRevision,
+    /// Another notice holds its receipt id.
+    ReceiptConflict,
+    /// Its receipt cannot be proven.
+    ReceiptUnproven,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneNoticeState {
+    Pending,
+    Acknowledged,
+    Retired,
+    /// An instruction withdrawn before it was received.
+    Withdrawn,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneNoticeReceipt {
+    /// It has no receipt marker; that does not prove it was never received.
+    NotReceived,
+    Received,
+    /// It has a receipt marker that no receipt proves.
+    ReceivedUnproven,
+}
+
+/// Undelivered instructions of a lane that the core withdrew.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneWithdrawalRecord {
+    pub withdrawn_instructions: u32,
+    pub cause: LaneWithdrawalCause,
+    /// The management revision right after the change that withdrew them.
+    pub change_revision: Revision,
+    pub recorded_at: UnixMillis,
+    /// Whether the lane's lead was told.
+    pub notice: LaneWithdrawalNotice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneWithdrawalCause {
+    ManagementChange,
+    UpdateClosedLane,
+    UpdateEarlierManagement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "payload",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum LaneWithdrawalNotice {
+    NotYet,
+    Sent,
+    Unreachable {
+        /// At most [`MAX_LANE_WITHDRAWAL_REASON_BYTES`].
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnreadableLaneWithdrawalRecord {}
+
+impl LaneRecordIssue {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        match &self.issue {
+            LaneRecordIssueKind::Notice(LaneNoticeIssue {
+                kind: Some(kind), ..
+            }) => {
+                check_bytes("kind", kind, MAX_LANE_NOTICE_KIND_BYTES, false)?;
+                if kind
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+                {
+                    Ok(())
+                } else {
+                    Err(ValidationError::InvalidChars { field: "kind" })
+                }
+            }
+            LaneRecordIssueKind::InstructionsWithdrawn(LaneWithdrawalRecord {
+                notice: LaneWithdrawalNotice::Unreachable { reason },
+                ..
+            }) => check_bytes("reason", reason, MAX_LANE_WITHDRAWAL_REASON_BYTES, true),
+            _ => Ok(()),
         }
     }
 }
@@ -641,6 +809,7 @@ pub enum LanesReply {
     Lane(Box<LaneDetail>),
     LaneClosePreview(Box<LaneClosePreview>),
     LeadAttention(Box<LeadAttentionPage>),
+    LaneRecordIssues(Page<LaneRecordIssue>),
 }
 
 impl LanesReply {
@@ -651,6 +820,10 @@ impl LanesReply {
             Self::Lane(lane) => lane.validate(),
             Self::LaneClosePreview(preview) => preview.validate(),
             Self::LeadAttention(page) => page.validate(),
+            Self::LaneRecordIssues(page) => {
+                check_count("items", page.items.len(), MAX_PAGE_SIZE as usize)?;
+                page.items.iter().try_for_each(LaneRecordIssue::validate)
+            }
         }?;
         super::browser::validate_wire_size(self, limits)
     }
