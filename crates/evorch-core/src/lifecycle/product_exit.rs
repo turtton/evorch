@@ -6,10 +6,10 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-/// The entry's blocked shutdown signals, kept for the planned exec.
+/// The entry's blocked shutdown signals.
 #[cfg(target_os = "linux")]
 pub type EntryMask = core_instance::handoff::BlockedShutdownSignals;
-/// The entry's blocked shutdown signals, kept for the planned exec.
+/// The entry's blocked shutdown signals.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub type EntryMask = super::signals::BlockedShutdownSignals;
 
@@ -40,8 +40,8 @@ impl ProductOptions {
 }
 
 /// The SAME entry instance, mask, signal reader and lifecycle drain owner.
-/// Construction/getters are memory-only. The finalization leaf builds an
-/// environment from these references only when the owned loop accepts a command.
+/// Construction/getters are memory-only. Only the clean stop and the admin
+/// composition read it: the product no longer builds an exec environment.
 pub struct ProductExitContext {
     instance: Arc<core_instance::Instance>,
     mask: Arc<EntryMask>,

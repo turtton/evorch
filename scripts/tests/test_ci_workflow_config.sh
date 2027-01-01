@@ -39,7 +39,7 @@
 #     job, release-expiry, that the `ci` gate needs: both release test binaries
 #     are prepared once and their listing is checked against the three groups
 #     before the product is installed, nothing compiles after the install, the
-#     six cells run once each from that one prepared metadata, and the CEF
+#     five cells run once each from that one prepared metadata, and the CEF
 #     distribution reaches only the CEF helper build and the CEF cells' step (never
 #     GITHUB_ENV; core and Chromium cells run without it). The shards, browser-e2e
 #     and cef-e2e no longer run them, and their SIGKILL cells stay.
@@ -547,7 +547,7 @@ check_release_expiry() { # <ci.yml>
     echo "release-expiry: the CEF paths and the browser do not belong on the job" >&2
     bad=1
   fi
-  for label in 'Build the CEF helper and renderer' 'Real CEF navigation then ten-second expiry'; do
+  for label in 'Build the CEF helper and renderer' 'Real CEF navigation then 85-second expiry'; do
     step=$(step_with "$f" "name: $label") || step=''
     [[ -n "$step" ]] || { echo "release-expiry lacks the step: $label" >&2; bad=1; continue; }
     grep -qF 'CEF_PATH: ${{ steps.cef.outputs.cef-path }}' <<< "$step" \
@@ -565,9 +565,9 @@ check_release_expiry() { # <ci.yml>
     function flush() {
       if (step ~ /(LD_LIBRARY_PATH|CEF_PATH|steps\.cef\.outputs)/ \
           && step !~ /name: Build the CEF helper and renderer/ \
-          && step !~ /name: Real CEF navigation then ten-second expiry/ \
+          && step !~ /name: Real CEF navigation then 85-second expiry/ \
           && step !~ /actions\/setup-cef/) { print "a step other than the CEF ones names the CEF environment:" step; bad = 1 }
-      if (step ~ /(CHROME:|steps\.chrome\.outputs)/ && step !~ /name: Real Chromium navigation then ten-second expiry/) {
+      if (step ~ /(CHROME:|steps\.chrome\.outputs)/ && step !~ /name: Real Chromium navigation then 85-second expiry/) {
         print "a step other than the Chromium cells names CHROME:" step; bad = 1
       }
     }
@@ -609,8 +609,7 @@ check_release_expiry_script() { # <release-expiry.sh>
     '--cargo-metadata "$dir/cargo.json" --binaries-metadata "$dir/default-binaries.json"'
     '--run-ignored only "${extra[@]}" --message-format json'
     '*-$cell-*-death.json'
-    'evorch-core::core_expiry expiry_capture_first \'
-    'evorch-core::core_expiry expiry_signal_first \'
+    'evorch-core::core_expiry expiry_after_signal \'
     'evorch-core::core_browser_expiry expiry_chromium_t \'
     'evorch-core::core_browser_expiry expiry_chromium_stopped_t \'
     'evorch-core::core_browser_expiry expiry_cef_t \'
@@ -1261,7 +1260,7 @@ mutate expiry-filter.sh 's/ | test(=expiry_cef_stopped_t)//' "$script"
 rejects "a CEF group that lost a cell" check_release_expiry_script "$work/expiry-filter.sh"
 mutate expiry-compile.sh 's/^  cargo nextest list /  cargo build --release\n  cargo nextest list /' "$script"
 rejects "an expiry script that compiles" check_release_expiry_script "$work/expiry-compile.sh"
-for cell in expiry_capture_first expiry_signal_first expiry_chromium_t expiry_chromium_stopped_t expiry_cef_t expiry_cef_stopped_t; do
+for cell in expiry_after_signal expiry_chromium_t expiry_chromium_stopped_t expiry_cef_t expiry_cef_stopped_t; do
   mutate "expiry-expected-$cell.sh" "/^    evorch-core::core_[a-z_]* $cell \\\\$/d" "$script"
   rejects "an expected-cell list without $cell" check_release_expiry_script "$work/expiry-expected-$cell.sh"
 done
@@ -1449,7 +1448,7 @@ rejects "expiry: the wrapper on the debug CEF helper build" check_sccache_workfl
 mutate_job ci-sx-helper-dir.yml release-expiry '/^      - name: Build the CEF helper and renderer/,/^        run:/ { /^          CARGO_TARGET_DIR/a\          SCCACHE_DIR: /tmp/x
 }' "$ci"
 rejects "expiry: an sccache setting on the debug CEF helper build" check_sccache_workflow "$work/ci-sx-helper-dir.yml"
-mutate_job ci-sx-cell.yml release-expiry '/^      - name: Real planned-shutdown expiry/,/^        run:/ { /^          CARGO_TARGET_DIR/a\          RUSTC_WRAPPER: sccache
+mutate_job ci-sx-cell.yml release-expiry '/^      - name: Real shutdown watchdog expiry/,/^        run:/ { /^          CARGO_TARGET_DIR/a\          RUSTC_WRAPPER: sccache
 }' "$ci"
 rejects "expiry: the wrapper on a cell step" check_sccache_workflow "$work/ci-sx-cell.yml"
 mutate_job ci-sx-nowrapper.yml release-expiry '/^          RUSTC_WRAPPER: sccache$/d' "$ci"

@@ -8,18 +8,18 @@ test-threads = 4
 # period を大きく取り、その後の terminate のみを担う。
 slow-timeout = { period = "180s", terminate-after = 1, grace-period = "30s" }
 
-# crates/evorch-core/tests/core_expiry: a cell's own failure backstops end at 180s
-# and its controller then cleans up for up to 30s, so the runner must not
+# crates/evorch-core/tests/core_expiry: a cell's whole-cell failure watchdog is
+# 240s and its controller then cleans up for up to 30s, so the runner must not
 # terminate before that (it would cut cleanup short). Only this binary.
 [[profile.default.overrides]]
 filter = 'binary(=core_expiry)'
-slow-timeout = { period = "240s", terminate-after = 1, grace-period = "30s" }
+slow-timeout = { period = "300s", terminate-after = 1, grace-period = "30s" }
 
 # crates/evorch-core/tests/core_browser_expiry: a cell's whole-cell failure watchdog is
-# 300s, then controller cleanup (30s) and a 5s runtime shutdown bound.
+# 360s, then controller cleanup (30s) and a 5s runtime shutdown bound.
 [[profile.default.overrides]]
 filter = 'binary(=core_browser_expiry)'
-slow-timeout = { period = "420s", terminate-after = 1, grace-period = "30s" }
+slow-timeout = { period = "480s", terminate-after = 1, grace-period = "30s" }
 
 # crates/providers/tests/claude_agent_sdk_bridge
 # the_pinned_cli_carries_the_levels_it_reports_and_the_guard_names_the_rest: the ignored effort

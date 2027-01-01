@@ -153,19 +153,6 @@ impl OperatorSignals {
     }
 }
 impl StoppedSignals {
-    /// No allocation, logging or signal consumption inside the final latch.
-    pub(crate) fn exec_pending(&self) -> io::Result<bool> {
-        let state = self.owner.0.lock().unwrap();
-        if state.shutdown {
-            return Ok(true);
-        }
-        self.inbox
-            .as_ref()
-            .expect("owned stopped reader")
-            .get_ref()
-            .is_pending()
-    }
-
     /// Nonblocking, also covers a shutdown consumed before the transfer.
     pub fn check_pending(&self) -> io::Result<()> {
         let mut state = self.owner.0.lock().unwrap();

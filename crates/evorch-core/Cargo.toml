@@ -25,13 +25,6 @@ required-features = ["renderer-test-helper"]
 test = false
 bench = false
 
-[[bin]]
-name = "core-bootstrap-harness"
-path = "harness/bootstrap.rs"
-required-features = ["bootstrap-test-support"]
-test = false
-bench = false
-
 [[test]]
 name = "planned_shutdown_watchdog_composition"
 path = "tests/planned_shutdown_watchdog_composition/main.rs"

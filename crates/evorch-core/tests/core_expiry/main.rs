@@ -1,4 +1,4 @@
-//! B3-07: real ten-second planned-shutdown expiry, exit 74 and reaping of
+//! B3-07: real 85-second shutdown watchdog expiry, exit 74 and reaping of
 //! owned children. Release-profile, opt-in (ignored) harness=false leaf; see
 //! README.md for what this does and does not establish.
 #[cfg(target_os = "linux")]
@@ -15,7 +15,7 @@ mod observer;
 mod peer;
 
 #[cfg(target_os = "linux")]
-const CELLS: &[&str] = &["expiry_capture_first", "expiry_signal_first"];
+const CELLS: &[&str] = &["expiry_after_signal"];
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -30,13 +30,6 @@ fn main() {}
 #[cfg(target_os = "linux")]
 fn run() -> Result<(), workbench_host::bootstrap::BootstrapError> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args == ["--describe-handoff"] {
-        println!(
-            "{}",
-            serde_json::to_string(&evorch_core::handoff_description::describe()?)?
-        );
-        return Ok(());
-    }
     if args.first().is_some_and(|arg| arg == "--peer") {
         let args: Vec<String> = args
             .iter()

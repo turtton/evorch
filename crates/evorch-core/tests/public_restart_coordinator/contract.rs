@@ -589,16 +589,10 @@ async fn fixed_target_with_another_protocol_is_refused_naming_both_versions() {
 }
 
 #[tokio::test]
-async fn public_cancel_checks_revision_and_existing_capture_boundary() {
-    use core_launcher::handoff::{
-        ProbeLimits,
-        targets::{RestartTarget, TargetRequirements, TargetSelection},
-    };
-    use storage::recovery::restart::{RestartMetadata, RestartMutation};
-    let mut f = Fixture::new().await;
+async fn public_cancel_checks_revision() {
+    let f = Fixture::new().await;
     result(&f, f.request("capture").await).await.unwrap();
     f.finalizer.reached.notified().await;
-    let id = f.core.snapshot().id.unwrap();
     let before = f.core.snapshot();
     let mut stale = f.cancel("stale-cancel");
     let LifecycleCommand::Restart(RestartCommand::Cancel(ref mut c)) = stale else {
@@ -607,78 +601,6 @@ async fn public_cancel_checks_revision_and_existing_capture_boundary() {
     c.expected_revision = Revision(before.revision + 1);
     assert!(f.submit(stale).is_err());
     assert_eq!(before.revision, f.core.snapshot().revision);
-    let path = f.root().join("target.sh");
-    let checked = RestartTarget::preflight(
-        TargetSelection {
-            id: "selected",
-            configured_path: Some(&path),
-            timeout: std::time::Duration::from_secs(300),
-        },
-        &f.current,
-        TargetRequirements {
-            handoff: 1,
-            restart: storage::recovery::restart::RESTART_FORMAT_VERSION,
-            snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
-            storage_schema: 62,
-            protocol: f.description.protocol,
-            platform: &f.description.platform,
-        },
-        ProbeLimits::default(),
-        std::future::pending(),
-    )
-    .await
-    .unwrap()
-    .before_capture(&f.current, ProbeLimits::default(), std::future::pending())
-    .await
-    .unwrap();
-    let metadata = RestartMetadata {
-        restart_id: "capture-tx".into(),
-        capture_id: "capture".into(),
-        config_identity: "config".into(),
-        old_epoch: 7,
-        old_build: "old".into(),
-        purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
-            storage::recovery::restart::PlannedTarget {
-                successor_epoch: 8,
-                successor_build: f.description.build_identity.clone(),
-                target_identity: "selected".into(),
-            },
-        ),
-        handoff_version: 1,
-        snapshot_version: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
-        storage_version: 62,
-        old_builtin_tool_names: f.host.runtime.restart_builtin_tool_names(),
-        old_compiled_catalog_fingerprint: None,
-        new_compiled_catalog_fingerprint: None,
-        old_effective_tools_fingerprint: None,
-        new_effective_tools_fingerprint: None,
-    };
-    let tx = f
-        .host
-        .composition
-        .storage_writer
-        .mutate_restart(
-            "capture-tx".into(),
-            None,
-            RestartMutation::Create(Box::new(metadata)),
-        )
-        .unwrap();
-    f.core
-        .start_finalization(
-            id,
-            &mut f.host,
-            tx,
-            evorch_core::restart::FinalizationTarget::new(f.current.clone(), checked),
-        )
-        .unwrap();
-    assert!(f.submit(f.cancel("after-capture")).is_err());
-    assert_ne!(
-        f.core.snapshot().phase,
-        evorch_core::restart::RestartPhase::Running
-    );
-    // #710 intentionally ends fail-closed without an installed exec environment.
-    assert!(f.core.wait_finalization(id).await.is_err());
-    assert!(f.submit(f.cancel("after-finalization")).is_err());
     f.shutdown().await;
 }
 

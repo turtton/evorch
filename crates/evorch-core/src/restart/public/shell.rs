@@ -101,7 +101,6 @@ impl PublicRestartCoordinator {
         connection: &VerifiedConnection,
     ) -> Result<RestartShellJob, AdminFailure> {
         if !allowed(state.phase)
-            || state.capture_started
             || binding.core_epoch != self.epoch
             || !connection.matches(binding.connection_epoch)
             || binding.revision.get() != state.revision
@@ -187,9 +186,7 @@ impl PublicRestartCoordinator {
                     super::super::RestartPhase::WaitingSafePoint => RestartPhase::WaitingSafePoint,
                     _ => return Poll::Ready(Err(conflict())),
                 };
-                if state.capture_started
-                    || state.id.and_then(|id| public_id(id).ok()).as_ref()
-                        != Some(&binding.restart_id)
+                if state.id.and_then(|id| public_id(id).ok()).as_ref() != Some(&binding.restart_id)
                     || state.revision != binding.revision.get()
                     || phase != binding.phase
                     || !connection.matches(binding.connection_epoch)
@@ -199,7 +196,7 @@ impl PublicRestartCoordinator {
                 }
                 // #710 validates run incarnation + opaque job and sends its signal
                 // before its first await. First poll is inside the same mutex as
-                // cancel/capture; subsequent polls only await terminal reap, unlocked.
+                // cancel; subsequent polls only await terminal reap, unlocked.
                 signalled = true;
                 interrupt
                     .as_mut()

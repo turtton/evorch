@@ -98,7 +98,7 @@ pub fn wait(child: &mut Child, code: i32) -> String {
         .read_to_string(&mut error)
         .unwrap();
     assert_eq!(status.code(), Some(code), "{error}");
-    assert!(!error.contains("planned shutdown exceeded 10s"), "{error}");
+    assert!(!error.contains("shutdown exceeded"), "{error}");
     assert!(!error.contains("watchdog wiring incomplete"), "{error}");
     error
 }

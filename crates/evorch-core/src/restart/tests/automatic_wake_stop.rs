@@ -1,9 +1,7 @@
 //! The Stop of a root that an automatic wake restarted and that failed again
 //! (`StopExpectation::AutomaticWakeFailure`, #1863), around a restart: the existing Stop's rules
 //! about the preparation and about the capture are the ones that apply, unchanged.
-use super::finalization::transaction;
 use super::*;
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use workbench_host::commands::{HostCommand, HostEvent, RejectKind, StopExpectation};
 
@@ -95,43 +93,6 @@ fn stop_chat(host: &BootstrappedHost, run: RunId, execution: &str) -> Vec<HostEv
         },
         &workbench_host::provenance::local_desktop(),
     )
-}
-
-// Given: a failed root marked as restarted automatically, and a restart whose capture began
-// When: the screen's Stop for it arrives
-// Then: it is refused as the existing Stop is (StopUnconfirmed on Linux, Failed elsewhere), and
-//       nothing changed: the mark stays, no Stop is latched, the restart is still capturing
-#[tokio::test]
-async fn a_stop_after_the_capture_began_is_refused_and_changes_nothing() {
-    let model = Arc::new(Failing(AtomicBool::new(true)));
-    let (dir, mut host) = boot_with_model(model).await;
-    let core = RestartCoordinator::new(&host);
-    let (run, execution) = failed_root(&host, dir.path()).await;
-    let id = core.request_planned(BTreeMap::new()).unwrap();
-    core.wait_sealed(id).await.unwrap();
-    let tx = transaction(&host);
-    core.start_finalization_without_target(id, &mut host, tx)
-        .unwrap();
-    assert_eq!(core.snapshot().phase, RestartPhase::Capturing);
-
-    let events = stop_chat(&host, run, &execution);
-    let expected = if cfg!(any(
-        target_os = "linux",
-        all(target_os = "macos", target_arch = "aarch64")
-    )) {
-        RejectKind::StopUnconfirmed
-    } else {
-        RejectKind::Failed
-    };
-    assert!(
-        matches!(events.as_slice(), [HostEvent::ChatRejected { kind, .. }] if *kind == expected),
-        "{events:?}"
-    );
-    assert_eq!(host.runtime.automatic_wake_failure(run), Some(execution));
-    assert!(!host.runtime.graceful_stop_requested(run));
-    assert_eq!(core.snapshot().phase, RestartPhase::Capturing);
-    // The capture is not undone by the refusal; the same cleanup as the other Capturing tests.
-    assert!(core.cancel(id).is_err());
 }
 
 // Given: a failed root marked as restarted automatically, and a restart waiting for its safe

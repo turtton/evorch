@@ -4,7 +4,6 @@ use crate::{
     lifecycle::LifecycleDriver,
     restart::clean_stop::{CleanStopOrigin, CleanStopProgress},
 };
-use std::collections::BTreeMap;
 use storage::admin_audit::{AuditOutcome, AuditState};
 use tokio::{net::UnixStream, sync::watch};
 use workbench_client::{ClientConfig, UnixTransport, WorkbenchClient};
@@ -99,103 +98,6 @@ fn state(reply: CommandReply) -> AdminOperationState {
         Some(CommandResult::Lifecycle(LifecycleResult::Accepted(receipt))) => receipt.state,
         _ => panic!("expected a management receipt: {reply:?}"),
     }
-}
-
-#[tokio::test]
-async fn started_public_stop_loses_to_capture_and_cold_reconciles_unknown() {
-    let (dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
-    let mut driver = LifecycleDriver::new(&host);
-    let core = driver.restart.clone();
-    let backend = publish(&host, &driver);
-    let goodbye = watch::channel(false).0;
-    let (client, server) = connect(&backend, &goodbye, "capture-race-owner").await;
-    let (other, other_server) = connect(&backend, &goodbye, "capture-race-other").await;
-    let request = intent(&client, "started-before-planned-capture");
-    let key = request.operation_id.as_str().to_owned();
-    let mut fact = client.observe_clean_stop(&request).unwrap();
-    let unrelated = other.observe_clean_stop(&request).unwrap();
-    assert_eq!(
-        state(client.request_clean_stop(request).await.unwrap()),
-        AdminOperationState::Started
-    );
-
-    // The durable Start is complete; leave the handoff queued while planned
-    // crosses the real capture boundary. No sleep or worker-order assumption.
-    let planned = core.request_planned(BTreeMap::new()).unwrap();
-    core.wait_sealed(planned).await.unwrap();
-    let tx = finalization::transaction(&host);
-    core.start_finalization_without_target(planned, &mut host, tx)
-        .unwrap();
-    assert_eq!(core.snapshot().phase, RestartPhase::Capturing);
-    let meta = clean_stop::metadata(&host);
-    assert!(
-        driver
-            .decide_next_public_stop_for_test(|| {
-                core.request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
-            })
-            .await
-            .is_none()
-    );
-    let received = fact
-        .wait_for(|f| f.decision.is_some())
-        .await
-        .unwrap()
-        .clone();
-    assert_eq!(
-        received.decision,
-        Some(StopFact::OwnerRejected {
-            reason: StopRejection::Busy
-        })
-    );
-    assert!(received.terminal.is_none());
-    goodbye.send_replace(true);
-    server.await.unwrap().unwrap();
-    other_server.await.unwrap().unwrap();
-    other.closed().await;
-    assert!(
-        unrelated.borrow().decision.is_none() && unrelated.borrow().terminal.is_none(),
-        "other connection must not see the rejection: {:?}",
-        *unrelated.borrow()
-    );
-
-    let db_path = host.storage_config().db_path.clone();
-    let read_audit = || {
-        storage::Database::open_read_only(&db_path)
-            .unwrap()
-            .admin_audit_record(&key)
-            .unwrap()
-            .unwrap()
-    };
-    let started = read_audit();
-    assert_eq!(started.state, AuditState::Started);
-    assert_eq!((started.restart_id, started.outcome), (None, None));
-    assert!(
-        core.wait_finalization(planned).await.is_err(),
-        "fixture cannot exec a successor"
-    );
-    core.transition_to_shutdown();
-    let _ = host.shutdown().await;
-    let resources = core.0.state.lock().unwrap().finalization.clone().unwrap();
-    resources.lock().await.cleanup().await.unwrap();
-    drop((client, other, backend, host, driver, core, resources));
-    let root = dir.path().canonicalize().unwrap();
-    let mut cold = BootstrappedHost::open_for_core(
-        BootstrapOptions {
-            config_dir: root.clone(),
-            project_root: root.clone(),
-            ownership_root: root.join("o"),
-        },
-        &crate::recovery_service::CoreGraphRecovery,
-    )
-    .await
-    .unwrap();
-    let reconciled = read_audit();
-    assert_eq!(reconciled.state, AuditState::Finished);
-    assert_eq!(
-        (reconciled.restart_id, reconciled.outcome),
-        (None, Some(AuditOutcome::Unknown))
-    );
-    cold.shutdown().await.unwrap();
 }
 
 #[tokio::test]

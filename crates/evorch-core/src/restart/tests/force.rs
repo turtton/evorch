@@ -199,58 +199,6 @@ async fn force_does_not_bypass_approval_or_missing_recipe() {
     host.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn fixed_force_deadline_after_capture_is_failed_closed_and_invalidates_the_same_tx() {
-    use storage::recovery::restart::{RestartMutation, RestartPhase as TxPhase};
-    let (_dir, mut host, model, run, core) = pending().await;
-    let clock = ManualClock::pause().await;
-    let id = core
-        .request_planned_with_policy(
-            recipes(run),
-            PreparationPolicy {
-                natural_wait: NATURAL,
-                interrupt_on_timeout: true,
-            },
-        )
-        .unwrap();
-    wait_stage(&core, PreparationStage::SafePoints).await;
-    tokio::time::advance(NATURAL + Duration::from_millis(1)).await;
-    wait_stage(&core, PreparationStage::ForcedSafePoints).await;
-    model.release.add_permits(1);
-    core.wait_sealed(id).await.unwrap();
-    let mut metadata = super::restart_metadata::metadata();
-    metadata.old_builtin_tool_names = host.runtime.restart_builtin_tool_names();
-    let tx = host
-        .storage_writer()
-        .mutate_restart(
-            "restart".into(),
-            None,
-            RestartMutation::Create(Box::new(metadata)),
-        )
-        .unwrap();
-    // Pause exactly between crossing the irreversible latch and transferring
-    // ownership to the DB worker. Passing the deadline cannot reopen work.
-    let begun = core.capture_boundary(id, &tx).unwrap();
-    assert_eq!(core.snapshot().phase, RestartPhase::Capturing);
-    tokio::time::advance(FIXED_FORCE).await;
-    phase(&core, RestartPhase::FailedClosed).await;
-    let diagnostic = core.preparation_diagnostic(id).unwrap();
-    assert_eq!(diagnostic.reason, PreparationFailure::InterruptDeadline);
-    assert!(!diagnostic.retryable);
-    assert!(core.cancel(id).is_err());
-    core.own_finalizer(id, &mut host, begun, tx, None);
-    assert!(core.wait_finalization(id).await.is_err());
-    let db = storage::Database::open(host.storage_config()).unwrap();
-    assert_eq!(
-        db.restart_transaction("restart").unwrap().unwrap().phase,
-        TxPhase::Invalidated
-    );
-    assert_eq!(core.0.gate.phase(), HostRestartPhase::FailedClosed);
-    drop(clock);
-    core.transition_to_shutdown();
-    let _ = host.shutdown().await;
-}
-
 #[test]
 fn a_pre_combination_snapshot_target_cannot_be_used_for_capture() {
     let current = crate::handoff_description::describe().unwrap();

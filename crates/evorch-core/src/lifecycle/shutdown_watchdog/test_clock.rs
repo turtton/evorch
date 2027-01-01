@@ -9,12 +9,10 @@ use std::sync::{
     mpsc::{Receiver, Sender},
 };
 
-pub(crate) const DORMANT_STATE: u64 = DORMANT;
 pub(crate) const COMPLETED_STATE: u64 = COMPLETED;
 pub(crate) const EXPIRED_STATE: u64 = EXPIRED;
 pub(crate) use super::state::Kind;
 pub(crate) const NORMAL_NS: u64 = super::state::NORMAL_BUDGET_NS;
-pub(crate) const PLANNED_NS: u64 = super::state::PLANNED_BUDGET_NS;
 
 /// What the watcher is about to wait on, reported just before it waits.
 /// Observation only: it never wakes the watcher or moves a clock.

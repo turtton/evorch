@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The real planned-shutdown expiry cells of the `release-expiry` CI job: the
+# The real shutdown watchdog expiry cells of the `release-expiry` CI job: the
 # release test binaries `core_expiry` and `core_browser_expiry` of evorch-core
 # (B3-07, B3-08b). They are ignored tests, so no debug inventory run selects
 # them; this is their only run. They are not product-ELF checks (5a-V T3).
@@ -13,13 +13,13 @@
 # scripts/guard-cargo.sh, which binds them to the sealed helper bundle.
 #
 # The cells are partitioned into groups by the environment they need:
-#   core      the two worker cells of core_expiry
+#   core      the worker cell of core_expiry
 #   chromium  the two Chromium cells of core_browser_expiry (CHROME, certutil)
 #   cef       the two CEF cells of core_browser_expiry (the real renderer and
 #             helper, EVORCH_RENDERER_EXE, CEF on the loader path)
 #
 # check-inventory   Lists the ignored tests of both binaries and fails unless they
-#                   are exactly the six expected cells (expected_cells below) and
+#                   are exactly the five expected cells (expected_cells below) and
 #                   the groups are non-empty, disjoint and together exactly that
 #                   list: a cell that vanishes, one nobody selects and one selected
 #                   twice are all errors.
@@ -36,12 +36,11 @@ cd "$(dirname "$0")/.."
 guard_cargo=${EVORCH_RELEASE_EXPIRY_GUARD_CARGO:-scripts/guard-cargo.sh}
 groups=(core chromium cef)
 
-# The ignored cells the binaries must list, `binary-id<TAB>test`: all six, by name.
+# The ignored cells the binaries must list, `binary-id<TAB>test`: all five, by name.
 # A cell that vanishes (or appears) is a change to make here, not a silent pass.
 expected_cells() {
   printf '%s\t%s\n' \
-    evorch-core::core_expiry expiry_capture_first \
-    evorch-core::core_expiry expiry_signal_first \
+    evorch-core::core_expiry expiry_after_signal \
     evorch-core::core_browser_expiry expiry_chromium_t \
     evorch-core::core_browser_expiry expiry_chromium_stopped_t \
     evorch-core::core_browser_expiry expiry_cef_t \
@@ -108,7 +107,7 @@ check_inventory() { # <metadata-dir>
     comm -13 <(sort <<< "$all") <(expected_cells) | sed 's/^/  /' >&2
     echo "cells the binaries list that are not expected:" >&2
     comm -23 <(sort <<< "$all") <(expected_cells) | sed 's/^/  /' >&2
-    die 'the ignored cells are not the expected six'
+    die 'the ignored cells are not the expected five'
   fi
 }
 

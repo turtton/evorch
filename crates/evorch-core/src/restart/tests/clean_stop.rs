@@ -929,7 +929,6 @@ async fn clean_stop_takes_over_reversible_planned_preparation_without_reopening(
             .is_err()
     );
     assert_eq!(core.0.gate.phase(), HostRestartPhase::ShuttingDown);
-    assert!(!core.0.state.lock().unwrap().capture_started);
 }
 
 #[derive(Default)]

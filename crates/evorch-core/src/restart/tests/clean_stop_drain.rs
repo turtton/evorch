@@ -11,10 +11,6 @@ use storage::recovery::{
 
 mod trace;
 use trace::{Observer, Trace};
-// Shared with the planned exit test until that module is removed and the file
-// moves here.
-#[allow(clippy::duplicate_mod)]
-#[path = "finalization/guard_lost.rs"]
 mod guard_lost;
 
 const WORKER: &str = "restart::tests::clean_stop_drain::clean_stop_drain_worker";
