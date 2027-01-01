@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use crate::StorageError;
 use crate::github_binding::{GithubBindingRow, GithubExpect, GithubObserveOutcome, ObservedGithub};
 use crate::lenient::Skipped;
+use crate::repo::github_notices;
 
 /// The fingerprint of a binding whose removal was observed.
 const REMOVED: &str = "removed";
@@ -243,6 +244,13 @@ pub(crate) fn observe(
                 row
             }
         };
+        // What was read for an earlier generation is never delivered to the next one.
+        if before.is_none_or(|stored| stored.generation != after.generation) {
+            changed |= github_notices::drop_binding(&tx, &after.binding_key)? > 0;
+        }
+        if let Some(repos) = &seen.repos {
+            changed |= github_notices::drop_unlisted_repos(&tx, &after.binding_key, repos)? > 0;
+        }
         if before != Some(&after) {
             put(&tx, &after)?;
             rows.insert(after.binding_key.clone(), after);
@@ -264,6 +272,7 @@ pub(crate) fn observe(
             row.config_fp = REMOVED.into();
             row.config_revision = counters.revision()?;
             put(&tx, row)?;
+            github_notices::drop_binding(&tx, &row.binding_key)?;
             changed = true;
         }
     }

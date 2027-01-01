@@ -12,9 +12,9 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 131;
+const LATEST_SCHEMA: u32 = 132;
 
-const EXPECTED_TABLES: [&str; 189] = [
+const EXPECTED_TABLES: [&str; 193] = [
     "cloud_environments",
     "cloud_restores",
     "cloud_incarnations",
@@ -157,6 +157,10 @@ const EXPECTED_TABLES: [&str; 189] = [
     "user_question_wake",
     "github_intake_state",
     "github_binding_state",
+    "github_poll_state",
+    "github_scan_state",
+    "github_notices",
+    "github_wake_slots",
     "run_ledger",
     "run_contexts",
     "task_queue_ledger",
@@ -206,7 +210,7 @@ const EXPECTED_TABLES: [&str; 189] = [
     "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 161] = [
+const EXPECTED_INDICES: [&str; 164] = [
     "cloud_destroy_ops_auto_once",
     "federated_lanes_remote",
     "federated_lanes_lead",
@@ -329,6 +333,9 @@ const EXPECTED_INDICES: [&str; 161] = [
     "idx_thread_start_states_captured",
     "thread_root_starts_thread",
     "github_binding_state_thread",
+    "github_notices_binding",
+    "github_notices_thread",
+    "github_wake_slots_claimed",
     "review_evidence_id",
     "review_evidence_target",
     "review_evidence_root",
@@ -1460,6 +1467,7 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     connection
         .execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v132.sql"),
                 include_str!("../../undo/undo_v131.sql"),
                 include_str!("../../undo/undo_v130.sql"),
                 include_str!("../../undo/undo_v129.sql"),
@@ -1655,6 +1663,7 @@ fn removing_team_ledger_preserves_run_task_and_shared_memory_data() {
     };
     let conn = Connection::open(&previous).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../../undo/undo_v132.sql"),
         include_str!("../../undo/undo_v131.sql"),
         include_str!("../../undo/undo_v130.sql"),
         include_str!("../../undo/undo_v129.sql"),
