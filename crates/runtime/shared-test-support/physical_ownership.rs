@@ -1,29 +1,38 @@
-//! Real exec + sealed-ticket + inherited-OFD bootstrap shared by the recovery-graph tests.
-//! No inherited-proof/evidence/authority constructor is used here, and no process
-//! ownership exists: the graph is adopted through the planned-handoff proof, and
-//! disposal runs under the current writer leases and the thread binding.
-use core_instance::handoff::{
-    BlockedShutdownSignals, HandoffRecord,
-    boot::BootDeadline,
-    entry::{BootMode, EntryOptions},
-    running_elf_identity,
-};
-use core_instance::{ConfigIdentity, Instance, LaunchGuard};
-use event_bus::EventBus;
+//! Real physical cold bootstrap shared by the recovery-graph tests. A predecessor
+//! process writes a genuine clean seal under its own instance lock and exits. A
+//! fresh successor process acquires the real instance lock and the startup and
+//! writer leases, issues its one cold proof and adopts the unique seal. No
+//! inherited-proof, evidence or authority constructor is used. Disposal runs under
+//! the current writer leases and the thread binding.
+use core_instance::{ConfigIdentity, Instance, LaunchGuard, running_build_identity};
+use event_bus::{AgentMessage, AgentMessageKind, EventBus};
 use runtime::{AgentRuntime, RunStore, quiesce::*, scratch::ThreadScratch};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 use storage::{
     Database, Storage, StorageConfig,
-    recovery::{graph_control::GraphControlCas, restart::*, *},
+    recovery::{
+        graph_control::GraphControlCas,
+        restart::{
+            clean_stop::{Inventory, SealCommit},
+            *,
+        },
+        *,
+    },
 };
 
 pub const TX: &str = "i6-restart";
 pub const CAPTURE: &str = "i6-capture";
 pub const THREADS: [&str; 2] = ["a", "b"];
+/// The epoch the successor adopts at; the predecessor seals at epoch 1.
+const SUCCESSOR_EPOCH: u64 = 2;
+const SNAPSHOT_VERSION: u32 = 5;
+/// The commit permit's own deadline, far beyond any run. It is not a wait.
+const SEAL_BUDGET: Duration = Duration::from_secs(24 * 60 * 60);
 pub fn run_id(thread: &str) -> runtime::RunId {
     runtime::RunId::new(match thread {
         "a" => 1,
@@ -58,7 +67,7 @@ pub struct Fixture {
     /// The existing writer leases the disposal context retains.
     pub leases: Arc<storage::WriterLeases>,
     _maintenance: storage::SharedLeases,
-    _instance: Instance,
+    _instance: Arc<Instance>,
 }
 impl Fixture {
     pub fn db(&self) -> Database {
@@ -134,6 +143,31 @@ fn state_root(root: &Path) -> PathBuf {
 fn sidebar_path(root: &Path) -> PathBuf {
     root.join("sidebar.json")
 }
+/// A pending message from run `a`, kept in `thread`'s own record: the delivery
+/// that joins a grouped case into one component without changing any root.
+fn link(thread: &str) -> DurableDelivery {
+    let message_id = format!("link-{thread}");
+    let (sender, recipient) = (run_id("a"), run_id(thread));
+    DurableDelivery {
+        message_id: message_id.clone(),
+        sender,
+        recipient,
+        sequence: 0,
+        state: DurableDeliveryState::Mailbox,
+        consumed_receipt: None,
+        notice: DurableNotice::Explicit,
+        message: Some(AgentMessage {
+            message_id,
+            sender_run_id: sender.to_string(),
+            recipient_run_id: recipient.to_string(),
+            kind: AgentMessageKind::Send,
+            content: "physical fixture link".into(),
+            reply_to: None,
+        }),
+    }
+}
+/// The predecessor's whole life after acquiring the instance: the graph and a
+/// genuine clean seal for it. Its storage writer is closed before it returns.
 fn seed(root: &Path, identity: &ConfigIdentity, case: &str) {
     std::fs::create_dir_all(root.join("project")).unwrap();
     std::fs::create_dir_all(state_root(root)).unwrap();
@@ -141,7 +175,8 @@ fn seed(root: &Path, identity: &ConfigIdentity, case: &str) {
     let storage = Storage::open(storage_config(root)).unwrap();
     let handle = storage.handle();
     let mut expected = vec![];
-    let threads: Vec<String> = if matches!(case, "diagnostic-64" | "diagnostic-oversize") {
+    let grouped = matches!(case, "diagnostic-64" | "diagnostic-oversize");
+    let threads: Vec<String> = if grouped {
         let extra = if case == "diagnostic-64" { 62 } else { 63 };
         THREADS
             .into_iter()
@@ -217,7 +252,6 @@ fn seed(root: &Path, identity: &ConfigIdentity, case: &str) {
             lane_id: None,
         });
     }
-    let build = running_elf_identity().unwrap();
     // The schema the DB really has, as the production finalization records it.
     let schema = u32::try_from(
         Database::open(&storage_config(root))
@@ -231,16 +265,10 @@ fn seed(root: &Path, identity: &ConfigIdentity, case: &str) {
         capture_id: CAPTURE.into(),
         config_identity: identity.identity().into(),
         old_epoch: 1,
-        old_build: build.clone(),
-        purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
-            storage::recovery::restart::PlannedTarget {
-                successor_epoch: 2,
-                successor_build: build,
-                target_identity: "self".into(),
-            },
-        ),
+        old_build: running_build_identity().unwrap(),
+        purpose: RestartPurpose::CleanStop,
         handoff_version: core_instance::HANDOFF_FORMAT_VERSION,
-        snapshot_version: 1,
+        snapshot_version: SNAPSHOT_VERSION,
         storage_version: schema,
         old_builtin_tool_names: BTreeSet::new(),
         old_compiled_catalog_fingerprint: None,
@@ -256,49 +284,91 @@ fn seed(root: &Path, identity: &ConfigIdentity, case: &str) {
             .mutate_restart(TX.into(), Some(tx.revision), m)
             .unwrap();
     };
-    step(RestartMutation::BeginCapture(expected.clone()));
-    let groups: Vec<_> = if matches!(case, "i9-batch" | "diagnostic-64" | "diagnostic-oversize") {
-        vec![expected.iter().collect::<Vec<_>>()]
+    let records: Vec<RunRecoveryRecord> = threads
+        .iter()
+        .map(|thread| {
+            let mut record = recovery_record(root, thread);
+            if grouped && thread != "a" {
+                record.deliveries.push(link(thread));
+            }
+            record
+        })
+        .collect();
+    // Read back from the records, in the order the runtime derives edges, so the
+    // inventory and the manifest cannot disagree with the members they name.
+    let edges: Vec<RecoveryEdge> = records
+        .iter()
+        .flat_map(|record| &record.deliveries)
+        .map(|d| (d.sender.to_string(), d.recipient.to_string()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|(from, to)| RecoveryEdge {
+            from,
+            to,
+            kind: "delivery".into(),
+        })
+        .collect();
+    step(RestartMutation::BeginCleanCapture {
+        expected: expected.clone(),
+        inventory: Inventory {
+            members: expected.iter().map(|m| m.run_id.clone()).collect(),
+            edges: edges.clone(),
+            excluded: vec![],
+        },
+    });
+    let members: Vec<_> = expected.iter().zip(&records).collect();
+    let groups: Vec<_> = if grouped {
+        vec![(members, edges)]
     } else {
-        expected.iter().map(|m| vec![m]).collect()
+        members.into_iter().map(|m| (vec![m], vec![])).collect()
     };
-    for members in groups {
-        let thread = members[0].thread_id.as_deref().unwrap();
+    for (members, edges) in groups {
+        let thread = members[0].0.thread_id.as_deref().unwrap();
         step(RestartMutation::SaveComponent(RecoveryManifestRecord {
             manifest_id: format!("graph-{thread}"),
             schema_version: RECOVERY_SCHEMA_VERSION,
             committed: false,
             superseded: false,
-            edges: vec![],
+            edges,
             members: members
                 .into_iter()
-                .map(|m| RecoveryMemberRecord {
+                .map(|(m, record)| RecoveryMemberRecord {
                     run_id: m.run_id.clone(),
                     incarnation: m.incarnation.clone(),
                     intent_revision: 0,
                     snapshot: None,
                     resume: true,
-                    record_json: serde_json::to_string(&recovery_record(
-                        root,
-                        m.thread_id.as_deref().unwrap(),
-                    ))
-                    .unwrap(),
+                    record_json: serde_json::to_string(record).unwrap(),
                 })
                 .collect(),
         }));
     }
     step(RestartMutation::Commit);
-    step(RestartMutation::Arm {
-        nonce_hash: "i6-nonce".into(),
-    });
+    let commit = SealCommit::new(Instant::now() + SEAL_BUDGET);
+    handle.barrier_for_clean_stop(&commit).unwrap();
+    handle
+        .mutate_restart(
+            TX.into(),
+            Some(tx.revision),
+            RestartMutation::SealCleanStop {
+                capture_digest: tx.manifest_digest.unwrap(),
+                commit,
+            },
+        )
+        .unwrap();
+    Database::open(&storage_config(root))
+        .unwrap()
+        .read_clean_stop_seal(TX, schema)
+        .unwrap();
     drop(handle);
     storage.close();
 }
 #[path = "physical_test_harness.rs"]
 mod harness;
 
-/// Each case is a fresh process: physical adoption must precede all DB/runtime threads.
-/// Child exit is the completion event; no sleeps, polling, or test-local timeout.
+/// Each case is two fresh processes; the successor acquires the instance before any
+/// DB or runtime thread. Child exit is the completion event; no sleeps, polling, or
+/// test-local timeout.
 pub type RuntimeSetup = (
     Arc<::tools::ToolExecutor>,
     Arc<dyn runtime::AgentModel>,
@@ -318,7 +388,7 @@ pub fn run(cases: &[&str], check: fn(&Fixture, &str)) {
     run_with(cases, check, default_factory);
 }
 
-/// Test-only dependency composition, after real sealed adoption. No authority
+/// Test-only dependency composition, around a real cold adoption. No authority
 /// constructor or access to runtime internals is introduced.
 pub fn run_with(cases: &[&str], check: fn(&Fixture, &str), factory: RuntimeFactory) {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
@@ -329,12 +399,14 @@ pub fn run_with(cases: &[&str], check: fn(&Fixture, &str), factory: RuntimeFacto
         };
         for case in selected {
             let dir = test_socket_dir::SocketDir::new();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--case", case, "--fixture-root"])
-                .arg(dir.path())
-                .status()
-                .unwrap();
-            assert!(status.success(), "I-6 {case} failed: {status}");
+            for phase in ["seal", "adopt"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--case", case, "--phase", phase, "--fixture-root"])
+                    .arg(dir.path())
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "I-6 {case} {phase} failed: {status}");
+            }
             println!("I-6 {case}: PASS");
         }
         return;
@@ -344,36 +416,19 @@ pub fn run_with(cases: &[&str], check: fn(&Fixture, &str), factory: RuntimeFacto
         cases.contains(&case.as_str()),
         "unknown physical fixture case {case}"
     );
-    let signals = BlockedShutdownSignals::at_entry().unwrap();
-    let options = EntryOptions::parse(args.clone()).unwrap();
-    let entry = match options.mode {
-        BootMode::Cold => None,
-        BootMode::PlannedHandoff(p) => Some(unsafe { p.inspect() }.unwrap()),
-    };
+    let phase = value("--phase").unwrap().into_string().unwrap();
+    assert!(
+        matches!(phase.as_str(), "seal" | "adopt"),
+        "unknown physical fixture phase {phase}"
+    );
     let identity = ConfigIdentity::new(&root.join("config")).unwrap();
-    let (instance, proof) = if let Some(entry) = entry {
-        Instance::adopt_handoff(&identity, &root, entry).unwrap()
-    } else {
-        let launch = LaunchGuard::acquire(&identity).unwrap();
-        let instance = Instance::acquire(&launch, &root).unwrap();
-        drop(launch);
+    let launch = LaunchGuard::acquire(&identity).unwrap();
+    let instance = Arc::new(Instance::acquire(&launch, &root).unwrap());
+    drop(launch);
+    if phase == "seal" {
         seed(&root, &identity, &case);
-        let record = HandoffRecord {
-            restart_id: TX.into(),
-            config_identity: identity.identity().into(),
-            predecessor_epoch: 1,
-            successor_epoch: 2,
-            nonce_hash: "i6-nonce".into(),
-            successor_build: running_elf_identity().unwrap(),
-            boot_deadline: BootDeadline::start().unwrap(),
-        };
-        // SAFETY: all fixture-owned workers are stopped/joined, no children exist;
-        // this single-threaded entry owns the entire FD inventory and signal mask.
-        let result = unsafe {
-            instance.exec_handoff(&signals, &std::env::current_exe().unwrap(), &args, record)
-        };
-        panic!("physical exec failed: {result:?}");
-    };
+        return;
+    }
     let executor = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -420,10 +475,26 @@ pub fn run_with(cases: &[&str], check: fn(&Fixture, &str), factory: RuntimeFacto
         .with_run_store(RunStore::open(&config, storage.handle()).unwrap());
         let scratch = Arc::new(ThreadScratch::at(root.join("scratch")));
         runtime.set_thread_scratch(scratch.clone());
-        runtime.set_disposal_context(leases.clone(), state, sidebar);
+        runtime.set_disposal_context(leases.clone(), state.clone(), sidebar);
+        let boot = runtime
+            .prepare_clean_cold_boot(
+                instance.cold_boot_proof(SUCCESSOR_EPOCH).unwrap(),
+                maintenance
+                    .recovery_startup_complete(&config.db_path, &state)
+                    .unwrap(),
+                &state,
+                SNAPSHOT_VERSION,
+            )
+            .unwrap();
+        let mut seals = runtime
+            .inspect_clean_stop_seals(boot.storage_evidence())
+            .unwrap();
+        assert_eq!(seals.len(), 1, "the predecessor left exactly one seal");
+        let seal = seals.remove(0);
+        assert_eq!(seal.id(), TX);
         runtime
-            .adopt_restart_handoff(proof)
-            .unwrap_or_else(|e| panic!("DB Adopt failed: {}", e.error));
+            .adopt_clean_restart(boot, seal)
+            .unwrap_or_else(|e| panic!("cold Adopt failed: {e}"));
         let f = Fixture {
             root,
             runtime,
@@ -435,6 +506,7 @@ pub fn run_with(cases: &[&str], check: fn(&Fixture, &str), factory: RuntimeFacto
             _instance: instance,
         };
         assert_eq!(f.tx().phase, RestartPhase::Adopted);
+        assert_eq!(f.tx().adopted_epoch, Some(SUCCESSOR_EPOCH));
         check(&f, &case);
     });
 }

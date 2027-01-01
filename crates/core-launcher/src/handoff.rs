@@ -1,16 +1,11 @@
 //! Target probing and revalidation. No runtime/storage dependency, target
 //! configuration, production request entry, or capability advertisement.
 use crate::CoreBinary;
+use core_instance::handoff::preflight_exec;
 #[cfg(target_os = "linux")]
 use core_instance::handoff::{elf_identity, running_elf_identity};
-use core_instance::{
-    Instance,
-    handoff::{BlockedShutdownSignals, HandoffRecord, preflight_exec},
-};
 use sha2::{Digest, Sha256};
 use std::{
-    convert::Infallible,
-    ffi::OsString,
     fs::File,
     future::Future,
     io::{self, Read},
@@ -283,22 +278,6 @@ impl HandoffTarget {
             return Err(changed());
         }
         Ok(())
-    }
-    /// # Safety
-    /// All Instance::exec_handoff final-fence requirements apply. An error is
-    /// FailedClosed; retain Instance, never acquire again or retry automatically.
-    pub unsafe fn exec(
-        &self,
-        instance: &Instance,
-        signals: &BlockedShutdownSignals,
-        args: &[OsString],
-        record: HandoffRecord,
-    ) -> io::Result<Infallible> {
-        self.revalidate()?;
-        if record.successor_build != self.description.build_identity {
-            return Err(changed());
-        }
-        unsafe { instance.exec_handoff(signals, &self.binary.0, args, record) }
     }
 }
 

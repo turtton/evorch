@@ -4,9 +4,10 @@
 //! The switches and numbers edit a draft. Nothing is sent until Save, and one Save sends
 //! every changed section in one `save_feature_settings`. The core writes the file, and
 //! follows the PR view, Agent web tools and run_js at once; what it cannot follow (the
-//! browser and thread cleanup) is listed by the view as waiting for a restart, which the band
-//! at the top shows with the way to the Restart screen. The screen keeps no state of its own about
-//! that: the band is the view's `restart_pending`, so it goes away when a value is put back.
+//! browser and thread cleanup) is listed by the view as waiting for a restart, which stopping
+//! and starting the core, or an Update, applies. The band at the top shows that list. The screen
+//! keeps no state of its own about that: the band is the view's `restart_pending`, so it goes
+//! away when a value is put back.
 use super::*;
 use crate::core_client::features::{FeatureError, pull_requests::PullRequestIntent};
 use crate::theme::{

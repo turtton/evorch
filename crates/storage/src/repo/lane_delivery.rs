@@ -15,6 +15,9 @@ mod question_groups;
 mod recovery;
 mod user_answers;
 mod waiting;
+pub(crate) use classify::{
+    LANE_ROW_COLUMNS, LaneLedgerLink, LaneRowColumns, classify_lane_row, column, read_lane_row,
+};
 pub(crate) use delivery::*;
 pub(crate) use guards::*;
 pub(crate) use issues::record_issues;
@@ -214,14 +217,11 @@ pub(super) fn enqueue(
     if matches!(notice.kind, LaneNotificationKind::Milestone) {
         // Coalesce only work never claimed: an in-flight/received notice is an
         // immutable snapshot reference and must not be rewritten under a claimant.
-        let unsent: Option<String> = conn.query_row(
-            "SELECT notification_id FROM lane_notifications WHERE lane_id=?1 AND management_revision=?2 AND destination_thread_id=?3 AND event_kind='milestone' AND state='pending' AND claim_epoch IS NULL LIMIT 1",
-            params![notice.lane_id,notice.management_revision,notice.destination_thread_id],|r|r.get(0)).optional()?;
-        if let Some(original) = unsent {
+        if let Some((rowid, original)) = unsent_milestone(conn, &notice)? {
             notice.notification_id = original.clone();
             conn.execute(
-                "UPDATE lane_notifications SET payload=?2 WHERE notification_id=?1",
-                params![original, json(&notice)?],
+                "UPDATE lane_notifications SET payload=?2 WHERE rowid=?1",
+                params![rowid, json(&notice)?],
             )?;
             return Ok(original);
         }
@@ -238,6 +238,33 @@ pub(super) fn enqueue(
         return Err(conflict("invalid_artifact_revision"));
     }
     insert_notice(conn, notice, event_kind, &key)
+}
+
+/// The row and ID of the milestone a further one of the same lane and destination is merged
+/// into: never claimed or received, its receipt ID free, and one this build reads. Any other is
+/// left as it is, as it may not be delivered.
+fn unsent_milestone(
+    conn: &Connection,
+    notice: &LaneNotification,
+) -> Result<Option<(i64, String)>, StorageError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT n.rowid,{LANE_ROW_COLUMNS} FROM lane_notifications n
+         WHERE n.lane_id=?1 AND n.management_revision=?2 AND n.destination_thread_id=?3 AND n.event_kind='milestone' AND n.state='pending' AND n.claim_epoch IS NULL AND n.receipt_prompt_id IS NULL
+           AND NOT EXISTS(SELECT 1 FROM lane_notifications o WHERE o.receipt_prompt_id='{prefix}'||n.notification_id)
+         ORDER BY n.rowid",
+        prefix = LaneNotification::RECEIPT_PREFIX,
+    ))?;
+    let mut rows = statement.query(params![
+        notice.lane_id,
+        notice.management_revision,
+        notice.destination_thread_id
+    ])?;
+    while let Some(row) = rows.next()? {
+        if let Ok(original) = read_lane_row(&LaneRowColumns::read(row, 1)?, None) {
+            return Ok(Some((row.get(0)?, original.notification_id)));
+        }
+    }
+    Ok(None)
 }
 
 /// [`enqueue`] in a transaction of its own, for tests of a notice that no product path makes.
@@ -844,7 +871,8 @@ fn mutate_member(
     if question.answer.is_some() {
         return Err(StorageError::QuestionAlreadyAnswered);
     }
-    tx.execute("UPDATE lane_notifications SET state='obsolete' WHERE lane_id=?1 AND event_kind='question' AND json_extract(payload,'$.kind.question_id')=?2 AND state='pending'", params![request.lane_id,request.question_id])?;
+    // Another question's notice may hold a payload that is not JSON: it is no match here.
+    tx.execute("UPDATE lane_notifications SET state='obsolete' WHERE lane_id=?1 AND event_kind='question' AND CASE WHEN typeof(payload)='text' AND json_valid(payload) THEN json_extract(payload,'$.kind.question_id') END=?2 AND state='pending'", params![request.lane_id,request.question_id])?;
     route.routing_revision = route
         .routing_revision
         .checked_add(1)

@@ -4,6 +4,31 @@ use super::*;
 use crate::lanes::LaneError;
 use event_bus::lane::{LaneNotificationKind, QuestionRouting};
 
+/// The receipts stored under `ids`. One that does not decode must not stop the continuation of
+/// other children, so the others are then read one at a time; a database failure propagates.
+fn answer_receipts(
+    store: &storage::StorageHandle,
+    ids: &[String],
+) -> Result<Vec<storage::HostInputReceipt>, LaneError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    match store.host_input_receipts(ids) {
+        Err(error) if error.is_data_decode_error() => {}
+        read => return Ok(read?),
+    }
+    let mut receipts = Vec::new();
+    let mut unreadable = 0usize;
+    for id in ids {
+        match store.host_input_receipts(std::slice::from_ref(id)) {
+            Err(error) if error.is_data_decode_error() => unreadable += 1,
+            read => receipts.extend(read?),
+        }
+    }
+    tracing::warn!(unreadable, "unreadable lane answer receipts skipped");
+    Ok(receipts)
+}
+
 impl AgentRuntime {
     pub(crate) fn forward_lane_question_group(
         &self,
@@ -114,15 +139,18 @@ impl AgentRuntime {
                 .clone();
             let ids = notices
                 .iter()
+                .filter(|n| matches!(n.kind, LaneNotificationKind::Answer { .. }))
                 .map(|n| format!("lane-notification:{}", n.notification_id))
                 .collect::<Vec<_>>();
-            let receipts = store.handle.host_input_receipts(&ids)?;
+            let receipts = answer_receipts(&store.handle, &ids)?;
             for notice in notices {
                 let LaneNotificationKind::Answer { question_id, .. } = &notice.kind else {
                     continue;
                 };
+                let prompt_id = format!("lane-notification:{}", notice.notification_id);
                 if !receipts.iter().any(|r| {
-                    r.status == storage::HostInputStatus::Delivered
+                    r.prompt_id == prompt_id
+                        && r.status == storage::HostInputStatus::Delivered
                         && r.provenance
                             == storage::HostInputProvenance::LaneNotification {
                                 notification_id: notice.notification_id.clone(),

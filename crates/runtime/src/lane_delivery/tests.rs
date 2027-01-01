@@ -36,6 +36,7 @@ mod setup_required;
 mod stalled;
 mod stop_before_ack;
 mod typed_refs;
+mod undeliverable_instruction;
 mod unreadable_report;
 mod wake;
 mod withdrawn;

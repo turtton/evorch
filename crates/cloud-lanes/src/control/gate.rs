@@ -87,6 +87,16 @@ pub(super) enum Verdict {
     Retry,
 }
 
+/// The longest call ID a use record keeps.
+const CALL_ID_MAX_CHARS: usize = 256;
+
+/// Whether a holder can be a record ID. A hold is saved with its holder, and the ledger keeps
+/// only 1 to 256 characters and counts them up to the first NUL.
+fn is_record_id(holder: &CallId) -> bool {
+    let id = &holder.0;
+    !id.is_empty() && !id.contains('\0') && id.chars().count() <= CALL_ID_MAX_CHARS
+}
+
 pub(super) fn verdict(read: &GateRead) -> Verdict {
     let anomaly = |kind, holder: Option<&CallId>| {
         Verdict::Hold(HoldCause::Anomaly {
@@ -100,6 +110,9 @@ pub(super) fn verdict(read: &GateRead) -> Verdict {
             state: HeldState::Final,
             ..
         } => Verdict::Clear,
+        GateRead::Held { holder, .. } if !is_record_id(holder) => {
+            anomaly(AnomalyKind::Contradictory, None)
+        }
         GateRead::Held {
             holder,
             state: HeldState::Running,

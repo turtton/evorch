@@ -1,5 +1,4 @@
 //! Entry classification has no filesystem, executor or database side effects.
-use super::HandoffEntry;
 use std::{ffi::OsString, io};
 
 /// Mode is determined by argv, never inferred from absence of a registered proof.
@@ -7,9 +6,9 @@ pub enum BootMode {
     Cold,
     PlannedHandoff(PlannedHandoff),
 }
+/// Inherited planned-handoff arguments, recognised only to be refused (todo 43).
 pub struct PlannedHandoff {
-    lifetime: i32,
-    ticket: i32,
+    _private: (),
 }
 pub struct EntryOptions {
     pub mode: BootMode,
@@ -70,7 +69,7 @@ impl EntryOptions {
         let mode = match (lifetime, ticket) {
             (None, None) => BootMode::Cold,
             (Some(lifetime), Some(ticket)) if lifetime != ticket && !launch && !describe => {
-                BootMode::PlannedHandoff(PlannedHandoff { lifetime, ticket })
+                BootMode::PlannedHandoff(PlannedHandoff { _private: () })
             }
             _ => return Err(invalid()),
         };
@@ -79,14 +78,6 @@ impl EntryOptions {
             describe,
             args: remaining,
         })
-    }
-}
-impl PlannedHandoff {
-    /// # Safety
-    /// Must be called at single-threaded process entry, with exclusive ownership
-    /// of the OS-provided FDs. Errors are fatal, never permission for Cold.
-    pub unsafe fn inspect(self) -> io::Result<HandoffEntry> {
-        unsafe { HandoffEntry::inspect(self.lifetime, self.ticket) }
     }
 }
 fn invalid() -> io::Error {

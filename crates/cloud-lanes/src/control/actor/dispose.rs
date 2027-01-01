@@ -358,7 +358,7 @@ impl Actor {
         })
     }
 
-    fn reevaluate(&mut self) {
+    pub(super) fn reevaluate(&mut self) {
         let decisions = self.book.reevaluate(&*self.limits);
         self.outbox.extend(decisions);
     }
