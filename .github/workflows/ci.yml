@@ -656,10 +656,9 @@ jobs:
           timeout -k 5s 20s strace -f -qq -e trace=process -o "$RUNNER_TEMP/ptrace-check" true
           test -s "$RUNNER_TEMP/ptrace-check"
           test -c /dev/ptmx
-          cargo build --locked -p evorch --bin evorch -p evorch-js-worker --bin evorch-js-worker -p remote-exec --bin evorch-tool-executor
+          cargo build --locked -p evorch --bin evorch -p evorch-js-worker --bin evorch-js-worker
           echo "EVORCH_B3_CLI_EXE=$PWD/target/ci-shared/debug/evorch" >> "$GITHUB_ENV"
           echo "EVORCH_B3_JS_WORKER_EXE=$PWD/target/ci-shared/debug/evorch-js-worker" >> "$GITHUB_ENV"
-          echo "EVORCH_TOOL_EXECUTOR_EXE=$PWD/target/ci-shared/debug/evorch-tool-executor" >> "$GITHUB_ENV"
           echo "EVORCH_B3_BWRAP_EXE=$(command -v bwrap)" >> "$GITHUB_ENV"
           echo "EVORCH_B3_EVIDENCE_DIR=$RUNNER_TEMP/core-sigkill" >> "$GITHUB_ENV"
       # The running totals after the CLI build; the statistics after the inventory
@@ -722,6 +721,17 @@ jobs:
         run: scripts/wait-product-artifact.sh check-source "$RUNNER_TEMP/product-download"
       - name: Install the sealed product artifact
         run: scripts/product-artifact.sh install "$RUNNER_TEMP/product-download" "$RUNNER_TEMP/evorch-product" >> "$GITHUB_ENV"
+      # ADR 0056: the cloud end-to-end tests of the runtime group run the distributed
+      # environment bundle and nothing else. `install` checks its source commit and receipts
+      # before it runs any of it, and starts both programs in an empty root.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: matrix.group == 'runtime'
+        with:
+          name: cloud-env-bundle
+          path: ${{ runner.temp }}/cloud-env-download
+      - name: Install the cloud environment bundle
+        if: matrix.group == 'runtime'
+        run: scripts/cloud-env-bundle.sh install --source-sha "$GITHUB_SHA" --empty-root "$(command -v bwrap)" "$RUNNER_TEMP/cloud-env-download" "$RUNNER_TEMP/evorch-cloud-env" >> "$GITHUB_ENV"
       # The Claude Agent SDK backend tests (ADR 0048) run the pinned bridge bundle, a
       # Nix output (the bundle is trusted only from the Nix store). They never skip: a
       # runtime shard without the bundle fails with how to build it.
@@ -826,6 +836,8 @@ jobs:
           CARGO_TARGET_DIR: target/ci-shared
           # The real-ffmpeg tests of the runtime group (tools_shell video_sandbox) must run, not skip.
           EVORCH_REQUIRE_FFMPEG: ${{ matrix.group == 'runtime' && '1' || '' }}
+          # The cloud end-to-end tests must use the installed environment bundle (ADR 0056).
+          EVORCH_REQUIRE_CLOUD_ENV_BUNDLE: ${{ matrix.group == 'runtime' && '1' || '' }}
           EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.dir }}
           EVORCH_CLAUDE_AGENT_SDK_MCP_OBSERVED_BUNDLE: ${{ steps.sdk-bridge.outputs.mcp_observed_dir }}
         run: scripts/run-test-group.sh run "${{ matrix.group }}" "${{ matrix.shard }}/${{ matrix.shards }}" remaining "$EVORCH_TEST_INVENTORY_DIR"
