@@ -411,6 +411,7 @@ async fn non_handoff(wire: Wire) {
     let successor = predecessor.successor_tools.lock().unwrap().clone();
     let old_wire_catalog = super::nullable_oracle::predecessor(old_tools(&successor));
     assert_transition(wire, &requests, 3, &old_wire_catalog, &successor);
+    assert!(before[history].as_array().unwrap().len() < after[history].as_array().unwrap().len());
     for name in [START, REPORT] {
         assert!(successor.iter().any(|tool| tool.name == name), "{name}");
     }

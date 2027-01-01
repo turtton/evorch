@@ -316,6 +316,7 @@ async fn non_handoff(wire: Wire) {
     // (with the old call) is an unchanged prefix.
     let old_wire_catalog = super::nullable_oracle::predecessor(old_catalog);
     assert_transition(wire, &requests, 3, &old_wire_catalog, &successor);
+    assert!(before[history].as_array().unwrap().len() < after[history].as_array().unwrap().len());
     // The instructions of the build that sent the history stay although the successor's catalog
     // says otherwise.
     for request in &requests {
