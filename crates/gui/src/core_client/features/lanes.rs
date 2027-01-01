@@ -24,6 +24,7 @@ mod close;
 mod details;
 pub(in crate::core_client) mod grants;
 mod move_lane;
+mod record_issues;
 
 pub use crate::panes::lane_widgets::CloseChoice;
 pub use board::{
@@ -59,7 +60,10 @@ use workbench_protocol::{
         ExecutionEvent, ExecutionQuery, ExecutionReply, LanesCommand, LanesEvent, LanesQuery,
         LanesReply, LanesResult, QuestionsEvent,
         execution::{RunDetailsQuery, RunScope},
-        lanes::{LaneDetail, LaneSummary, ListLanes, ResumeLaneDeliveries, UnreadableLanes},
+        lanes::{
+            LaneDetail, LaneSummary, ListLaneRecordIssues, ListLanes, ResumeLaneDeliveries,
+            UnreadableLanes,
+        },
         pull_requests::PullRequestsEvent,
     },
     queries::{PageRequest, Query, QueryReply},
@@ -83,6 +87,11 @@ enum Pending {
         card: bool,
     },
     Detached {
+        thread: ThreadId,
+        append: bool,
+    },
+    /// A page of the records of `thread` that have a problem (see [`record_issues`]).
+    RecordIssues {
         thread: ThreadId,
         append: bool,
     },
@@ -398,6 +407,8 @@ pub struct LanesFeature {
     detached_more_requested: bool,
     /// How many of the detached lanes held the fold shows.
     detached_window: ListWindow,
+    /// The records of the selected thread that have a problem.
+    record_issues: record_issues::RecordIssues,
     /// Why the last read of each list failed.
     list_failure: Option<String>,
     detached_failure: Option<String>,
@@ -544,6 +555,7 @@ impl LanesFeature {
                     | Pending::BoardAttention { .. }
                     | Pending::BoardTree { .. }
                     | Pending::HeldDetail { .. }
+                    | Pending::RecordIssues { .. }
             );
             if forgotten {
                 sent_at.remove(tag);
@@ -580,6 +592,7 @@ impl LanesFeature {
         self.status.clear();
         self.list_stale = self.thread.is_some();
         self.detached_stale = self.thread.is_some();
+        self.record_issues = record_issues::RecordIssues::unread(self.thread.is_some());
         self.publish_grants();
     }
 
@@ -771,6 +784,7 @@ impl LanesFeature {
     fn refresh_after_command(&mut self) {
         self.list_stale = true;
         self.detached_stale = true;
+        self.record_issues.stale = true;
         self.details.refresh_all();
         self.lead_root.invalidate();
     }
@@ -1063,6 +1077,7 @@ impl LanesFeature {
             return;
         };
         self.read_managed(ctx);
+        self.read_record_issues(ctx);
         if self.detached_stale || self.detached_more_requested {
             let append = self.detached_more_requested && !self.detached_stale;
             if !append {
@@ -1091,6 +1106,46 @@ impl LanesFeature {
             });
             ctx.query(tag, roots_query(lead, cursor));
         }
+    }
+
+    fn record_issues_in_flight(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::RecordIssues { .. }))
+    }
+
+    /// A read of the records is asked for or on its way.
+    fn record_issues_reading(&self) -> bool {
+        self.record_issues.stale
+            || self.record_issues.more_requested
+            || self.record_issues_in_flight()
+    }
+
+    /// Sends the next read of the records of the selected thread, one at a time.
+    fn read_record_issues(&mut self, ctx: &mut FeatureContext<'_>) {
+        let Some(thread) = self.thread.clone() else {
+            return;
+        };
+        if self.record_issues_in_flight() {
+            return;
+        }
+        let Some((cursor, append)) = self.record_issues.due() else {
+            return;
+        };
+        let tag = self.tag(Pending::RecordIssues {
+            thread: thread.clone(),
+            append,
+        });
+        ctx.query(
+            tag,
+            Query::Lanes(LanesQuery::ListLaneRecordIssues(ListLaneRecordIssues {
+                thread,
+                page: PageRequest {
+                    cursor,
+                    limit: record_issues::PAGE_LIMIT,
+                },
+            })),
+        );
     }
 
     /// Draws the open confirmation and runs its answer.
@@ -1540,6 +1595,11 @@ impl LanesFeature {
                     self.detached_failure = Some(error.message);
                 }
             }
+            (Pending::RecordIssues { thread, .. }, FeatureReply::Query(Err(error))) => {
+                if self.thread.as_ref() == Some(&thread) {
+                    self.record_issues.fail(error.message);
+                }
+            }
             (Pending::Management { lane }, FeatureReply::Query(Err(error))) => {
                 // The reattach waits for this state: without it nothing is sent.
                 if let Some(flow) = self.reattach.take_if(|flow| flow.lane == lane) {
@@ -1618,6 +1678,14 @@ impl LanesFeature {
                 if self.detached_pages < self.detached_target_pages && self.detached_next.is_some()
                 {
                     self.detached_more_requested = true;
+                }
+            }
+            (
+                Pending::RecordIssues { thread, append },
+                FeatureReply::Query(Ok(QueryReply::Lanes(LanesReply::LaneRecordIssues(page)))),
+            ) => {
+                if self.thread.as_ref() == Some(&thread) {
+                    self.record_issues.answer(append, page);
                 }
             }
             (
@@ -1700,6 +1768,7 @@ impl Feature for LanesFeature {
         self.detached_more_requested = false;
         self.list_stale = self.thread.is_some();
         self.detached_stale = self.thread.is_some();
+        self.record_issues = record_issues::RecordIssues::unread(self.thread.is_some());
         self.directory.clear();
         self.missing.clear();
         self.unreadable.clear();
@@ -1778,6 +1847,10 @@ impl Feature for LanesFeature {
                 || self.detached.iter().any(|l| l.lane_id == lane.lane_id));
         if ours {
             self.list_stale = true;
+        }
+        // The records also cover the lane the thread itself is.
+        if ours || self.thread.as_ref() == Some(&lane.thread_id) {
+            self.record_issues.stale = true;
         }
         // A detached lane has no lead: it is told apart only by asking the core again.
         if self.thread.is_some() && (ours || lane.lead_thread_id.is_none()) {
