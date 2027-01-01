@@ -245,6 +245,50 @@ fn instruction_recorded_until_twenty_pending() {
     );
 }
 
+// Given: twenty instructions waiting for an intake that never claimed them
+// When: the binding moves to another conversation, which is a new generation, and the lead
+//       instructs about a candidate of it
+// Then: the old rows are dropped by the observation and the new generation's first instruction
+//       is recorded
+#[test]
+fn new_generation_drops_pending_inbox_and_starts_its_own_instruction_limit() {
+    let f = Fixture::new();
+    let old = f.delivered("a", 1, LEAD_RUN);
+    for number in 0..GITHUB_PENDING_INSTRUCTIONS_MAX {
+        assert_eq!(
+            f.instruct("a", &old, &format!("step {number}")),
+            GithubReplyRecorded::Recorded
+        );
+    }
+    let mut renewed = bound("a", Some(LEAD));
+    renewed.identity.as_mut().unwrap().intake_thread = Some("intake-new".into());
+    renewed.config_fp = "moved".into();
+
+    f.observe(&[renewed, bound("b", Some(LEAD))]);
+
+    assert_eq!(f.inbox("a", "pending"), 0);
+    let mut proposal = f.proposal("a", 2);
+    proposal.intake_thread = "intake-new".into();
+    let GithubProposeOutcome::Queued {
+        candidate_id: new, ..
+    } = f.propose_as(proposal)
+    else {
+        panic!("the new generation takes a proposal");
+    };
+    let mut claim = f.claim("a");
+    claim.intake_thread = "intake-new".into();
+    assert!(matches!(
+        f.reserve_as(claim).result,
+        GithubCandidateReserve::Reserved(c) if c.candidate_id == new
+    ));
+    f.accept(&new, "a", LEAD_RUN);
+    assert_eq!(
+        f.instruct("a", &new, "first of the new generation"),
+        GithubReplyRecorded::Recorded
+    );
+    assert_eq!(f.inbox("a", "pending"), 1);
+}
+
 // Given: a delivered candidate
 // When: a reply names another run, thread, intake run or generation than the candidate's
 // Then: every one is refused and nothing is queued

@@ -247,6 +247,11 @@ pub(crate) fn observe(
         // What was read for an earlier generation is never delivered to the next one.
         if before.is_none_or(|stored| stored.generation != after.generation) {
             changed |= github_notices::drop_binding(&tx, &after.binding_key)? > 0;
+            changed |= github_notices::drop_other_generation_inbox(
+                &tx,
+                &after.binding_key,
+                after.generation,
+            )? > 0;
         }
         if let Some(repos) = &seen.repos {
             changed |= github_notices::drop_unlisted_repos(&tx, &after.binding_key, repos)? > 0;

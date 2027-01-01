@@ -1041,6 +1041,20 @@ pub(crate) fn drop_binding(conn: &Connection, key: &str) -> Result<usize, Storag
     Ok(notices + scans)
 }
 
+/// A new generation: what waits for an earlier one is dropped with it, so it does not count
+/// against the new one's instructions.
+pub(crate) fn drop_other_generation_inbox(
+    conn: &Connection,
+    key: &str,
+    generation: u64,
+) -> Result<usize, StorageError> {
+    Ok(conn.execute(
+        "DELETE FROM github_intake_inbox \
+         WHERE binding_key = ?1 AND state = 'pending' AND generation IS NOT ?2",
+        params![key, generation],
+    )?)
+}
+
 /// Drops what was read for the repositories a usable binding no longer lists.
 pub(crate) fn drop_unlisted_repos(
     conn: &Connection,
