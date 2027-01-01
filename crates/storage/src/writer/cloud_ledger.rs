@@ -5,10 +5,11 @@ use crate::StorageError;
 use crate::cloud_ledger::{
     CloudBindingRead, CloudDispatchRead, CloudIncarnationState, CloudOwnership, CloudRestore,
     DestroyOutcomeRefusal, DestroyOutcomeTag, DestroyRecord, DestroyRefusal, DispatchRefusal,
-    EnvEnd, EnvEndRefusal, Epoch, Incarnation, IncarnationRefusal, LedgerCorrupt, NewCloudDestroy,
-    NewCloudDispatch, NewCloudStart, NewEnvEnd, OutcomeRefusal, RestoreMark, RestoreTimeUnreadable,
-    StartKey, StartOutcomeTag, StartRecord, StartRefusal, StartState, ThreadCloudIncarnations,
-    WaiverProvenance, WaiverRecord, WaiverRefusal, WaiverTarget, WakeAbsentRefusal,
+    EnvEnd, EnvEndRefusal, EnvUse, EnvUseRead, EnvUseRefusal, Epoch, Incarnation,
+    IncarnationRefusal, LedgerCorrupt, NewCloudDestroy, NewCloudDispatch, NewCloudStart, NewEnvEnd,
+    NewEnvUse, OutcomeRefusal, RestoreMark, RestoreTimeUnreadable, StartKey, StartOutcomeTag,
+    StartRecord, StartRefusal, StartState, ThreadCloudIncarnations, WaiverProvenance, WaiverRecord,
+    WaiverRefusal, WaiverTarget, WakeAbsentRefusal,
 };
 use crate::repo::{cloud_dispatch, cloud_environments, cloud_ledger};
 
@@ -154,6 +155,28 @@ impl StorageHandle {
         self.lane_job(true, move |conn| {
             cloud_ledger::destroy::record_wake_absent(conn, &key, epoch, at_ns)
         })
+    }
+
+    /// Saves the last use and the current hold of an incarnation in its one use record. The
+    /// stored time never moves back. The commit is durable before this returns.
+    ///
+    /// # Errors
+    /// An SQL failure, a hold that could not be read again or a closed writer.
+    pub fn record_cloud_env_use(
+        &self,
+        new: NewEnvUse,
+    ) -> Result<Result<EnvUse, EnvUseRefusal>, StorageError> {
+        self.lane_job(true, move |conn| {
+            cloud_ledger::uses::record_env_use(conn, &new)
+        })
+    }
+
+    /// Every use record, each decoded on its own.
+    ///
+    /// # Errors
+    /// An SQL failure or a closed writer. A row that does not decode is not an error.
+    pub fn cloud_env_uses(&self) -> Result<Vec<EnvUseRead>, StorageError> {
+        self.lane_job(false, cloud_ledger::uses::all_env_uses)
     }
 
     /// The destroy and end records and the names of the ledger, as of one moment.

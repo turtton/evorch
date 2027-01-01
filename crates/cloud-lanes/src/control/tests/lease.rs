@@ -119,7 +119,8 @@ async fn a_lease_is_granted_only_on_an_owned_awake_environment() {
     fixture.own(5).await;
     fixture.plant(
         "cloud_destroy_ops",
-        "INSERT INTO cloud_destroy_ops VALUES \
+        "INSERT INTO cloud_destroy_ops(op_id,form,provider,env_name,thread_id,incarnation,\
+         origin,surface,client_id,epoch,recorded_at_ns) VALUES \
          (41,'lane','local','BAD','thread-5',1,'lane_close',NULL,NULL,1,1)",
     );
     fixture.bind(6, ProviderTag::Fly);

@@ -107,7 +107,8 @@ async fn a_broken_row_stops_only_its_lane() {
     );
     fixture.plant(
         "cloud_destroy_ops",
-        "INSERT INTO cloud_destroy_ops VALUES \
+        "INSERT INTO cloud_destroy_ops(op_id,form,provider,env_name,thread_id,incarnation,\
+         origin,surface,client_id,epoch,recorded_at_ns) VALUES \
          (41,'lane','local','BAD','thread-4',1,'lane_close',NULL,NULL,1,1), \
          (42,'lane','local','WORSE',x'00',1,'lane_close',NULL,NULL,1,1)",
     );

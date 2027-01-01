@@ -1,4 +1,4 @@
-//! SQL and row decoding of the cloud destroy and end records (`v126.sql`).
+//! SQL and row decoding of the cloud destroy and end records (`v126.sql`, `v133.sql`).
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -18,15 +18,16 @@ use crate::cloud_ledger::{
 use crate::repo::cloud_environments;
 
 pub(super) const DESTROY_COLUMNS: &str = "op_id, form, provider, env_name, thread_id, \
-    incarnation, origin, surface, client_id, epoch, recorded_at_ns";
+    incarnation, origin, surface, client_id, epoch, recorded_at_ns, host_cause";
 pub(super) const DESTROY_OUTCOME_COLUMNS: &str = "op_id, outcome, at_ns";
 const END_COLUMNS: &str = "provider, env_name, thread_id, incarnation, cause, epoch, at_ns";
 /// The tables that hold the name of an environment.
-const NAMED_TABLES: [&str; 4] = [
+const NAMED_TABLES: [&str; 5] = [
     "cloud_incarnations",
     "cloud_start_ops",
     "cloud_destroy_ops",
     "cloud_env_ends",
+    "cloud_env_uses",
 ];
 
 impl DestroyOutcomeTag {
@@ -109,6 +110,9 @@ pub(crate) fn record_destroy(
             (found.provider, found.env_name, binding.destroy.is_some())
         }
         DestroyTarget::Orphan { provider, env_name } => {
+            if destroy.origin == DestroyOrigin::Idle {
+                return Ok(Err(DestroyRefusal::InvalidOrigin));
+            }
             if !env_name_is_valid(env_name) {
                 return Ok(Err(DestroyRefusal::InvalidName));
             }
@@ -122,10 +126,14 @@ pub(crate) fn record_destroy(
             (*provider, env_name.clone(), false)
         }
     };
-    if destroy.origin == DestroyOrigin::LaneClose {
-        if !close_requested {
-            return Ok(Err(DestroyRefusal::NotRequested));
-        }
+    if destroy.origin == DestroyOrigin::LaneClose && !close_requested {
+        return Ok(Err(DestroyRefusal::NotRequested));
+    }
+    // The host's own destroy of an environment, for either cause, is recorded once.
+    if matches!(
+        destroy.origin,
+        DestroyOrigin::LaneClose | DestroyOrigin::Idle
+    ) {
         let existing = tx
             .query_row(
                 &format!(
@@ -164,10 +172,12 @@ pub(crate) fn record_destroy(
         } => ("lane", Some(thread_id.as_str()), Some(*incarnation)),
         DestroyTarget::Orphan { .. } => ("orphan", None, None),
     };
-    let (origin, surface, client_id) = match &record.origin {
-        DestroyOrigin::LaneClose => ("lane_close", None, None),
+    let (origin, host_cause, surface, client_id) = match &record.origin {
+        DestroyOrigin::LaneClose => ("lane_close", None, None, None),
+        DestroyOrigin::Idle => ("lane_close", Some("idle"), None, None),
         DestroyOrigin::Human(by) => (
             "human",
+            None,
             Some(by.surface.as_str()),
             Some(by.client_id.as_str()),
         ),
@@ -175,7 +185,7 @@ pub(crate) fn record_destroy(
     tx.execute(
         &format!(
             "INSERT INTO cloud_destroy_ops({DESTROY_COLUMNS}) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"
         ),
         params![
             record.op_id,
@@ -189,6 +199,7 @@ pub(crate) fn record_destroy(
             client_id,
             record.epoch.0,
             record.recorded_at_ns,
+            host_cause,
         ],
     )?;
     tx.commit()?;
@@ -471,11 +482,19 @@ pub(super) fn read_destroy(row: &Row<'_>) -> rusqlite::Result<DestroyRead> {
         }
         _ => None,
     };
-    let origin = match text(row, 6)? {
-        Some("lane_close") if is_null(row, 7)? && is_null(row, 8)? => {
-            Some(DestroyOrigin::LaneClose)
-        }
-        Some("human") => text(row, 7)?
+    // Whether the host destroys because of idleness; `None` for any value no build writes.
+    let idle = if is_null(row, 11)? {
+        Some(false)
+    } else {
+        (text(row, 11)? == Some("idle")).then_some(true)
+    };
+    let origin = match (text(row, 6)?, idle) {
+        (Some("lane_close"), Some(idle)) if is_null(row, 7)? && is_null(row, 8)? => Some(if idle {
+            DestroyOrigin::Idle
+        } else {
+            DestroyOrigin::LaneClose
+        }),
+        (Some("human"), Some(false)) => text(row, 7)?
             .and_then(WaiverSurface::parse)
             .zip(text(row, 8)?.filter(|client| client_id_is_valid(client)))
             .map(|(surface, client_id)| {
@@ -488,7 +507,7 @@ pub(super) fn read_destroy(row: &Row<'_>) -> rusqlite::Result<DestroyRead> {
     };
     // Only a human destroys an orphan.
     let pair = target.zip(origin).filter(|(target, origin)| {
-        matches!(target, DestroyTarget::Lane { .. }) || *origin != DestroyOrigin::LaneClose
+        matches!(target, DestroyTarget::Lane { .. }) || matches!(origin, DestroyOrigin::Human(_))
     });
     let decoded = (op_id, provider, env_name, pair, id(row, 9)?, int(row, 10)?);
     Ok(match decoded {

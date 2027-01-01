@@ -12,7 +12,8 @@ use crate::cloud_ledger::{
 };
 use crate::repo::cloud_environments::NewCloudBinding;
 use crate::repo::cloud_ledger::destroy::{
-    ownership, record_destroy, record_destroy_outcome, record_env_end, record_wake_absent,
+    ownership, read_destroy, record_destroy, record_destroy_outcome, record_env_end,
+    record_wake_absent,
 };
 use crate::repo::cloud_ledger::state::{incarnation_state, thread_incarnations};
 
@@ -121,7 +122,7 @@ fn owned(db: &Database) -> CloudOwnership {
 }
 
 /// Changes stored rows into ones no build can write.
-fn corrupt(conn: &Connection, table: &str, sql: &str) {
+pub(super) fn corrupt(conn: &Connection, table: &str, sql: &str) {
     let triggers: Vec<(String, String)> = conn
         .prepare(
             "SELECT name, sql FROM sqlite_master \
@@ -149,11 +150,15 @@ fn plant_destroy(db: &Database, values: &str) {
     plant(&db.conn, "cloud_destroy_ops", &destroy_insert(values));
 }
 
+/// Every column a v126 destroy row has; `host_cause` stays NULL.
+const DESTROY_INSERT_COLUMNS: &str = "op_id, form, provider, env_name, thread_id, \
+    incarnation, origin, surface, client_id, epoch, recorded_at_ns";
+
 fn destroy_insert(values: &str) -> String {
-    format!("INSERT INTO cloud_destroy_ops VALUES ({values})")
+    format!("INSERT INTO cloud_destroy_ops({DESTROY_INSERT_COLUMNS}) VALUES ({values})")
 }
 
-fn refused_with(conn: &Connection, sql: &str, expected: &str) {
+pub(super) fn refused_with(conn: &Connection, sql: &str, expected: &str) {
     let error = conn
         .execute(sql, [])
         .expect_err(&format!("accepted: {sql}"))
@@ -201,11 +206,17 @@ fn destroy_and_end_rows_are_never_changed_removed_or_replaced() {
     );
     for (sql, expected) in [
         (
-            format!("INSERT OR REPLACE INTO cloud_destroy_ops VALUES ({same_op})"),
+            format!(
+                "INSERT OR REPLACE INTO cloud_destroy_ops({DESTROY_INSERT_COLUMNS}) \
+                 VALUES ({same_op})"
+            ),
             "cloud destroy refused",
         ),
         (
-            format!("INSERT OR REPLACE INTO cloud_destroy_ops VALUES ({same_name})"),
+            format!(
+                "INSERT OR REPLACE INTO cloud_destroy_ops({DESTROY_INSERT_COLUMNS}) \
+                 VALUES ({same_name})"
+            ),
             "cloud destroy refused",
         ),
         (
@@ -1359,4 +1370,255 @@ fn an_earlier_orphan_destroy_says_nothing_about_a_later_incarnation() {
     assert_eq!(state(&db, 1), State::Closing);
     destroy(&db, lane_target(1), DestroyOrigin::LaneClose).unwrap();
     assert_eq!(state(&db, 1), State::DestroyRecorded);
+}
+
+// U3b-4a-ii S2
+// Given: two bound lanes
+// When: the host records the idle destroy and the close's destroy of each, in either order
+// Then: the idle destroy needs no close, and the second of the host's two is already recorded
+#[test]
+fn the_hosts_idle_and_close_destroys_of_an_environment_are_one_record() {
+    let (_f, db) = ready(2);
+    assert_eq!(
+        destroy(&db, lane_target(1), DestroyOrigin::LaneClose),
+        Err(DestroyRefusal::NotRequested)
+    );
+    let idle = destroy(&db, lane_target(1), DestroyOrigin::Idle).unwrap();
+    assert_eq!(idle.origin, DestroyOrigin::Idle);
+    assert_eq!(owned(&db).destroys, [DestroyRead::Readable(idle.clone())]);
+    let stored: (String, String) = db
+        .conn
+        .query_row(
+            "SELECT origin, host_cause FROM cloud_destroy_ops",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored, ("lane_close".into(), "idle".into()));
+    close_of(&db, 1);
+    for origin in [DestroyOrigin::LaneClose, DestroyOrigin::Idle] {
+        assert_eq!(
+            destroy(&db, lane_target(1), origin),
+            Err(DestroyRefusal::AlreadyRecorded(idle.clone()))
+        );
+    }
+
+    close_of(&db, 2);
+    let closed = destroy(&db, lane_target(2), DestroyOrigin::LaneClose).unwrap();
+    assert_eq!(
+        destroy(&db, lane_target(2), DestroyOrigin::Idle),
+        Err(DestroyRefusal::AlreadyRecorded(closed))
+    );
+    assert_eq!(count(&db.conn, "cloud_destroy_ops"), 2);
+}
+
+/// An insert of every column a destroy row has.
+fn cause_insert(values: &str) -> String {
+    format!("INSERT INTO cloud_destroy_ops({DESTROY_INSERT_COLUMNS}, host_cause) VALUES ({values})")
+}
+
+// U3b-4a-ii S2
+// Given: a bound lane
+// When: an idle destroy is asked for an orphan, at an old epoch or for an unbound thread, and
+// rows with a cause that no build writes are inserted
+// Then: each is refused and nothing is written, and a stored cause cannot be changed
+#[test]
+fn an_idle_destroy_is_refused_where_it_does_not_apply() {
+    let (_f, db) = ready(1);
+    let at = epoch(&db).0;
+    let now = Epoch(at);
+    for (target, at_epoch, refusal) in [
+        (
+            orphan(ProviderTag::Fly, "free"),
+            now,
+            DestroyRefusal::InvalidOrigin,
+        ),
+        (lane_target(1), Epoch(at + 1), DestroyRefusal::StaleEpoch),
+        (lane_target(9), now, DestroyRefusal::NoBinding),
+    ] {
+        let idle = destroy_of(target, DestroyOrigin::Idle, at_epoch);
+        assert_eq!(record_destroy(&db.conn, &idle).unwrap(), Err(refusal));
+    }
+    let lane = "'lane','fly','env-1','thread-1',1";
+    let tail = format!("NULL,NULL,{at},1");
+    for values in [
+        format!("1,{lane},'lane_close',{tail},'other'"),
+        format!("1,{lane},'lane_close',{tail},'IDLE'"),
+        format!("1,{lane},'lane_close',{tail},x'69646c65'"),
+        format!("1,{lane},'lane_close',{tail},7"),
+        format!("1,{lane},'human','cli','c',{at},1,'idle'"),
+        format!("1,'orphan','fly','free',NULL,NULL,'human','cli','c',{at},1,'idle'"),
+        format!("1,'orphan','fly','free',NULL,NULL,'lane_close',{tail},'idle'"),
+    ] {
+        refused_with(&db.conn, &cause_insert(&values), "cloud destroy refused");
+    }
+    assert_eq!(count(&db.conn, "cloud_destroy_ops"), 0);
+
+    // The same template with the one cause a build writes is accepted, once.
+    let first = format!("1,{lane},'lane_close',{tail},'idle'");
+    db.conn.execute(&cause_insert(&first), []).unwrap();
+    let second = format!("2,{lane},'lane_close',{tail},'idle'");
+    refused_with(&db.conn, &cause_insert(&second), "cloud destroy refused");
+    for sql in [
+        "UPDATE cloud_destroy_ops SET host_cause=NULL",
+        "UPDATE OR REPLACE cloud_destroy_ops SET host_cause=NULL",
+    ] {
+        refused_with(&db.conn, sql, "are immutable");
+    }
+}
+
+// U3b-4a-ii S3
+// Given: rows with every combination of form, origin, provenance and cause, including values
+// no build writes
+// When: the records are read
+// Then: only the combinations a build writes are readable, each as its origin, and every
+// other row keeps the columns that name it
+#[test]
+fn a_destroy_origin_decodes_only_from_the_combinations_a_build_writes() {
+    #[derive(Clone, Copy, Debug)]
+    enum Expected {
+        LaneClose,
+        Idle,
+        Human,
+        Unreadable,
+    }
+    use Expected::{Human, Idle, LaneClose, Unreadable};
+    let (_f, db) = ready(1);
+    // (is a lane row, origin, surface, client_id, host_cause, expected)
+    let cases = [
+        (true, "'lane_close'", "NULL", "NULL", "NULL", LaneClose),
+        (true, "'lane_close'", "NULL", "NULL", "'idle'", Idle),
+        (false, "'lane_close'", "NULL", "NULL", "NULL", Unreadable),
+        (false, "'lane_close'", "NULL", "NULL", "'idle'", Unreadable),
+        (true, "'lane_close'", "'cli'", "NULL", "NULL", Unreadable),
+        (true, "'lane_close'", "NULL", "'c'", "NULL", Unreadable),
+        (true, "'lane_close'", "'cli'", "'c'", "'idle'", Unreadable),
+        (true, "'human'", "'cli'", "'c'", "NULL", Human),
+        (false, "'human'", "'cli'", "'c'", "NULL", Human),
+        (true, "'human'", "'phone'", "'c'", "NULL", Unreadable),
+        (true, "'human'", "'cli'", "''", "NULL", Unreadable),
+        (true, "'human'", "NULL", "'c'", "NULL", Unreadable),
+        (true, "'human'", "'cli'", "'c'", "'idle'", Unreadable),
+        (false, "'human'", "'cli'", "'c'", "'idle'", Unreadable),
+        (true, "'human'", "'cli'", "'c'", "'other'", Unreadable),
+        (true, "'human'", "'cli'", "'c'", "x'00'", Unreadable),
+        (
+            true,
+            "'lane_close'",
+            "NULL",
+            "NULL",
+            "x'69646c65'",
+            Unreadable,
+        ),
+        (
+            true,
+            "'lane_close'",
+            "NULL",
+            "NULL",
+            "CAST(x'ff' AS TEXT)",
+            Unreadable,
+        ),
+        (true, "'lane_close'", "NULL", "NULL", "'IDLE'", Unreadable),
+        (true, "'lane_close'", "NULL", "NULL", "'other'", Unreadable),
+        (true, "'lane_close'", "NULL", "NULL", "''", Unreadable),
+    ];
+    let inserts: String = (1..)
+        .zip(&cases)
+        .map(|(op, (lane, origin, surface, client, cause, _))| {
+            let target = if *lane {
+                format!("'lane','fly','env-{op}','thread-1',1")
+            } else {
+                format!("'orphan','fly','env-{op}',NULL,NULL")
+            };
+            cause_insert(&format!(
+                "{op},{target},{origin},{surface},{client},1,1,{cause}"
+            )) + ";"
+        })
+        .collect();
+    plant(&db.conn, "cloud_destroy_ops", &inserts);
+
+    let reads = owned(&db).destroys;
+    assert_eq!(reads.len(), cases.len());
+    for (op, case) in (1..).zip(cases) {
+        let (lane, .., expected) = case;
+        let read = reads
+            .iter()
+            .find(|read| match read {
+                DestroyRead::Readable(record) => record.op_id == op,
+                DestroyRead::Unreadable { op_id, .. } => *op_id == Some(op),
+            })
+            .unwrap();
+        match (expected, read) {
+            (LaneClose, DestroyRead::Readable(record)) => {
+                assert_eq!(record.origin, DestroyOrigin::LaneClose, "{case:?}");
+            }
+            (Idle, DestroyRead::Readable(record)) => {
+                assert_eq!(record.origin, DestroyOrigin::Idle, "{case:?}");
+            }
+            (Human, DestroyRead::Readable(record)) => {
+                assert!(matches!(record.origin, DestroyOrigin::Human(_)), "{case:?}");
+            }
+            (Unreadable, DestroyRead::Unreadable { .. }) => assert_eq!(
+                read,
+                &DestroyRead::Unreadable {
+                    op_id: Some(op),
+                    thread_id: lane.then(|| thread(1)),
+                    provider: Some(ProviderTag::Fly),
+                    env_name: Some(format!("env-{op}")),
+                },
+                "{case:?}"
+            ),
+            _ => panic!("{case:?}: {read:?}"),
+        }
+    }
+
+    // TEXT affinity stores an inserted integer as text, so the decoder is fed one directly.
+    let projected = |cause: &str| {
+        db.conn
+            .query_row(
+                &format!(
+                    "SELECT 1,'lane','fly','env-1','thread-1',1,'lane_close',\
+                     NULL,NULL,1,1,{cause}"
+                ),
+                [],
+                read_destroy,
+            )
+            .unwrap()
+    };
+    assert!(matches!(
+        projected("'idle'"),
+        DestroyRead::Readable(record) if record.origin == DestroyOrigin::Idle
+    ));
+    assert_eq!(
+        projected("7"),
+        DestroyRead::Unreadable {
+            op_id: Some(1),
+            thread_id: Some(thread(1)),
+            provider: Some(ProviderTag::Fly),
+            env_name: Some("env-1".into()),
+        }
+    );
+}
+
+// U3b-4a-ii S4
+// Given: two live lanes
+// When: an idle destroy is recorded for each and one is confirmed
+// Then: both readers report it like any destroy of the incarnation
+#[test]
+fn an_idle_destroy_moves_the_state_like_any_destroy_of_the_incarnation() {
+    let (_f, db) = ready(2);
+    assert_eq!(state(&db, 1), State::Live);
+    let one = destroy(&db, lane_target(1), DestroyOrigin::Idle)
+        .unwrap()
+        .op_id;
+    assert_eq!(state(&db, 1), State::DestroyRecorded);
+    assert_eq!(state(&db, 2), State::Live);
+    answer(&db, one, DestroyOutcomeTag::Confirmed).unwrap();
+    assert_eq!(state(&db, 1), State::DestroyConfirmed);
+
+    let two = destroy(&db, lane_target(2), DestroyOrigin::Idle)
+        .unwrap()
+        .op_id;
+    answer(&db, two, DestroyOutcomeTag::NotConfirmed).unwrap();
+    assert_eq!(state(&db, 2), State::DestroyRecorded);
 }

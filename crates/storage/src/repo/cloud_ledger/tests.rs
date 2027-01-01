@@ -1,6 +1,7 @@
 //! PR-A acceptance tests of the cloud lane records (A3 to A11 and A17).
 
 mod destroy;
+mod uses;
 
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Value,
