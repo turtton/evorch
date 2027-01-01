@@ -131,7 +131,8 @@ pub enum AutoSleepOffReason {
 /// Something that limits what may be done, to be shown while it is there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Condition {
-    /// A destroy, destroy outcome or end row that cannot be read, with the columns that can.
+    /// A destroy, destroy outcome, end or use row that cannot be read, with the columns that
+    /// can.
     UnreadableOwnershipRow {
         table: &'static str,
         thread_id: Option<String>,
@@ -210,4 +211,43 @@ pub enum Condition {
         env: EnvKey,
         reason: AutoSleepOffReason,
     },
+    /// The use record of the environment cannot be read or names another environment: it is
+    /// left as it is and the environment is not destroyed for being unused.
+    UseRecordUnreadable {
+        thread: ThreadKey,
+        incarnation: u32,
+        env: EnvKey,
+    },
+    /// The storage failed to save the use record; it is tried again from time to time.
+    UseRecordPending {
+        thread: ThreadKey,
+        incarnation: u32,
+        env: EnvKey,
+        pending_for: Duration,
+    },
+    /// The storage failed the record of the destroy of an unused environment, which the lane
+    /// keeps; a reconcile tries again.
+    IdleDestroyUnrecorded {
+        thread: ThreadKey,
+        incarnation: u32,
+        env: EnvKey,
+    },
+    /// The destroy of an unused environment is recorded and was not sent. It is never sent by
+    /// itself; a person may dispose of the environment.
+    IdleDestroyWithheld {
+        thread: ThreadKey,
+        incarnation: u32,
+        env: EnvKey,
+        op_id: u64,
+        cause: Withheld,
+    },
+}
+
+/// Why a recorded destroy of an unused environment was not sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withheld {
+    /// A gate was noted to hold while the destroy was recorded.
+    Hold,
+    /// The actor was stopped while the destroy was recorded.
+    Stopped,
 }
