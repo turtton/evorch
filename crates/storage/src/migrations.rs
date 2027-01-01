@@ -668,3 +668,6 @@ mod v130_tests;
 #[cfg(test)]
 #[path = "migrations/v131_tests.rs"]
 mod v131_tests;
+#[cfg(test)]
+#[path = "migrations/v132_tests.rs"]
+mod v132_tests;

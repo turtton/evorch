@@ -93,6 +93,8 @@ fn write(
     new: &NewEnvUse,
 ) -> Result<Result<EnvUse, EnvUseRefusal>, StorageError> {
     let tx = immediate(conn)?;
+    #[cfg(test)]
+    observed::record(&tx)?;
     match latest_epoch(&tx)? {
         None => return Ok(Err(EnvUseRefusal::NoRestore)),
         Some(latest) if latest != new.epoch => return Ok(Err(EnvUseRefusal::StaleEpoch)),
@@ -247,4 +249,29 @@ fn read_use(row: &Row<'_>) -> rusqlite::Result<EnvUseRead> {
             },
         },
     )
+}
+
+/// The `synchronous` value inside each write transaction of this thread, for tests.
+#[cfg(test)]
+pub(super) mod observed {
+    use std::cell::RefCell;
+
+    use rusqlite::Connection;
+
+    use crate::StorageError;
+
+    thread_local! {
+        static SYNCHRONOUS: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(conn: &Connection) -> Result<(), StorageError> {
+        let value = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        SYNCHRONOUS.with_borrow_mut(|seen| seen.push(value));
+        Ok(())
+    }
+
+    /// Takes what was seen since the last call.
+    pub(in super::super) fn take() -> Vec<i64> {
+        SYNCHRONOUS.take()
+    }
 }
