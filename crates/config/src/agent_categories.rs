@@ -102,6 +102,10 @@ macro_rules! define_categories {
     };
 }
 
+/// The guidance of [`CategoryId::Visual`] for a tool catalog that does not offer
+/// `multimodal_looker`.
+pub const VISUAL_GUIDANCE_WITHOUT_LOOKER: &str = "UI layout, styling, design, mockups to show the user (returns artifact_id values for present), or screenshot-driven visual work.";
+
 // Order is part of the model-facing tool schema and must remain stable.
 define_categories! {
     Quick {

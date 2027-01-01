@@ -20,7 +20,7 @@ const MODELS: [&str; 5] = [
 const OMITTED: &str =
     "[Image omitted: the current model cannot view images. It is saved at /w/shot.png.]";
 
-fn models_dev_cache() -> tempfile::TempDir {
+pub(super) fn models_dev_cache() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

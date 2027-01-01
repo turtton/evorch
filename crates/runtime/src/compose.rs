@@ -25,6 +25,7 @@ mod health;
 mod hosted_search;
 use health::RunHealth;
 mod image_generation;
+mod image_targets;
 mod images;
 mod initial_selection;
 mod output_limits;
@@ -2738,6 +2739,15 @@ impl AgentModel for RoutedModel {
         self.output_limit_state().publish(catalog);
     }
 
+    fn hidden_image_targets(&self, run_id: Option<&str>) -> Option<FrozenImageTargets> {
+        let catalog = self.output_limit_state().loaded_catalog_for(run_id);
+        Some(self.hidden_image_targets_with(catalog.as_deref()))
+    }
+
+    fn image_target_refusal(&self, role: Role, category: Option<&str>) -> Option<String> {
+        self.current_image_target_refusal(role, category)
+    }
+
     fn output_limit_catalogs(&self) -> Option<OutputLimitCatalogs> {
         Some(self.output_limit_state())
     }
@@ -3701,6 +3711,7 @@ mod live;
 mod resident_launch;
 mod structured;
 mod verification;
+pub use image_targets::FrozenImageTargets;
 pub use live::{SwitchableModel, UnconfiguredModel};
 pub use output_limits::OutputLimitCatalogs;
 pub use reasoning_pins::ReasoningPins;

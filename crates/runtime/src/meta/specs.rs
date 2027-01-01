@@ -1,8 +1,9 @@
-use config::agent_categories::CategoryId;
+use config::agent_categories::{CategoryId, PublicCategory, VISUAL_GUIDANCE_WITHOUT_LOOKER};
 use providers::ToolSpec;
 use serde_json::{Value, json};
 
 use super::MetaOp;
+use crate::compose::FrozenImageTargets;
 
 pub(crate) fn tool_spec(name: &str) -> ToolSpec {
     MetaOp::from_name(name)
@@ -390,9 +391,19 @@ pub(super) fn answer_subagent_question(name: &str) -> ToolSpec {
 }
 
 fn delegate_target_schema() -> Value {
-    let branches: Vec<_> = config::agent_roles::delegate_spellings().map(|spelling| {
+    delegate_target_schema_for(&FrozenImageTargets::default())
+}
+
+/// The `target` schema of a run that is not offered the targets `hidden` names.
+fn delegate_target_schema_for(hidden: &FrozenImageTargets) -> Value {
+    let offered = config::agent_roles::delegate_spellings()
+        .filter(|spelling| !(hidden.multimodal_looker && spelling.role == "multimodal_looker"));
+    let branches: Vec<_> = offered.map(|spelling| {
         let role = spelling.name;
-        let categories: Vec<_> = spelling.public_categories().collect();
+        let categories: Vec<_> = spelling
+            .public_categories()
+            .filter(|category| !(hidden.worker_visual && category.id == CategoryId::Visual))
+            .collect();
         let guidance = match spelling.role {
             "explorer" => "Read-only local code investigation.".to_owned(),
             "worker" => "Implement, fix, run commands or commit; choose a category by how the work is explored (breadth, one focused line of inquiry, the path of a settled fix inside one module, or routine work), as the category descriptions say; omit it to implement a settled non-routine fix or an approved plan, unless the module-fix trial applies. module-fix is a limited trial and the only exception to that rule: choose it only when all hold: the current role profile is the approved trial profile, the task was registered while the trial's registration is open, it was assigned to the module-fix group, and the fix fits the module-fix description; otherwise choose as if module-fix were not offered, and assign nothing new to it once registration closes or the trial stops.".to_owned(),
@@ -412,7 +423,7 @@ fn delegate_target_schema() -> Value {
         if !categories.is_empty() {
             let names: Vec<_> = categories.iter().map(|category| category.id.as_str()).collect();
             let criteria = categories.iter()
-                .map(|category| format!("{}: {}", category.id.as_str(), category.guidance))
+                .map(|category| format!("{}: {}", category.id.as_str(), category_guidance(category, hidden)))
                 .collect::<Vec<_>>().join(" ");
             branch["properties"]["category"] = json!({
                 "type": "string", "enum": names,
@@ -422,6 +433,14 @@ fn delegate_target_schema() -> Value {
         branch
     }).collect();
     json!({"description": "Select a role, then a category only if that role's branch offers one. Omission uses that role's base binding, without automatic task classification.", "anyOf": branches})
+}
+
+fn category_guidance(category: &PublicCategory, hidden: &FrozenImageTargets) -> &'static str {
+    if hidden.multimodal_looker && category.id == CategoryId::Visual {
+        VISUAL_GUIDANCE_WITHOUT_LOOKER
+    } else {
+        category.guidance
+    }
 }
 
 fn run_id() -> Value {
@@ -739,3 +758,5 @@ mod tests {
 
 #[cfg(test)]
 mod contracts;
+#[cfg(test)]
+mod image_targets;

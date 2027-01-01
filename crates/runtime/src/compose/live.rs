@@ -625,6 +625,14 @@ impl AgentModel for SwitchableModel {
         self.current().publish_model_catalog(catalog);
     }
 
+    fn hidden_image_targets(&self, run_id: Option<&str>) -> Option<super::FrozenImageTargets> {
+        self.current().hidden_image_targets(run_id)
+    }
+
+    fn image_target_refusal(&self, role: Role, category: Option<&str>) -> Option<String> {
+        self.current().image_target_refusal(role, category)
+    }
+
     fn output_limit_catalogs(&self) -> Option<super::OutputLimitCatalogs> {
         self.current().output_limit_catalogs()
     }
