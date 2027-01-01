@@ -203,11 +203,10 @@ impl RestartCoordinator {
         let state = self.0.state.lock().unwrap();
         (
             state.clean_stop.clone(),
-            state.capture_started
-                || matches!(
-                    state.phase,
-                    RestartPhase::ShuttingDown | RestartPhase::FailedClosed
-                ),
+            matches!(
+                state.phase,
+                RestartPhase::ShuttingDown | RestartPhase::FailedClosed
+            ),
         )
     }
 
@@ -254,13 +253,11 @@ impl RestartCoordinator {
             .clone();
         let (operation, prior, watchdog) = loop {
             let mut state = self.0.state.lock().unwrap();
-            if state.capture_started
-                || matches!(
-                    state.phase,
-                    RestartPhase::ShuttingDown | RestartPhase::FailedClosed
-                )
-            {
-                return Err("planned capture or another shutdown already owns exit".into());
+            if matches!(
+                state.phase,
+                RestartPhase::ShuttingDown | RestartPhase::FailedClosed
+            ) {
+                return Err("another shutdown already owns exit".into());
             }
             // An owned cancellation runs outside this mutex (#886). Once runtime
             // has moved its generation, closing admission makes it retire the

@@ -841,7 +841,7 @@ jobs:
           EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.dir }}
           EVORCH_CLAUDE_AGENT_SDK_MCP_OBSERVED_BUNDLE: ${{ steps.sdk-bridge.outputs.mcp_observed_dir }}
         run: scripts/run-test-group.sh run "${{ matrix.group }}" "${{ matrix.shard }}/${{ matrix.shards }}" remaining "$EVORCH_TEST_INVENTORY_DIR"
-      # The real ten-second planned-shutdown expiry cells (release test binaries,
+      # The real 85-second shutdown watchdog expiry cells (release test binaries,
       # ignored tests) run in the release-expiry job, not in a shard.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && matrix.group == 'runtime'
@@ -1385,7 +1385,7 @@ jobs:
           export EVORCH_B3_EVIDENCE_DIR="$RUNNER_TEMP/core-browser-sigkill"
           # The three Chromium cells run one at a time (#940, #1115).
           scripts/guard-cargo.sh run -p evorch-core --test core_browser_sigkill -E 'test(=chromium_p) | test(=chromium_stopped_p) | test(=chromium_navigating_p) | test(=classify_control_t) | test(=harness_timeout_control_t) | test(=harness_panic_control_t)' --run-ignored only --test-threads 1 --success-output immediate --no-tests fail
-      # The real Chromium navigation then ten-second expiry cells (D-3a2 B3-08b,
+      # The real Chromium navigation then 85-second expiry cells (D-3a2 B3-08b,
       # release test binary) run in the release-expiry job.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
@@ -1560,7 +1560,7 @@ jobs:
           export EVORCH_RENDERER_EXE="$PWD/target/ci-shared/debug/evorch-renderer"
           export EVORCH_B3_EVIDENCE_DIR="$RUNNER_TEMP/core-browser-sigkill"
           scripts/guard-cargo.sh run -p evorch-core --test core_browser_sigkill -E 'test(=cef_p) | test(=cef_stopped_p) | test(=cef_navigating_p) | test(=renderer_launch_failure_p) | test(=cef_init_failure_p)' --run-ignored only --success-output immediate --no-tests fail
-      # The real CEF navigation then ten-second expiry cells (D-3a2 B3-08b,
+      # The real CEF navigation then 85-second expiry cells (D-3a2 B3-08b,
       # release test binary) run in the release-expiry job.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
@@ -1709,7 +1709,7 @@ jobs:
           | (package(=core-launcher) & kind(lib) & test(/^handoff::diagnostics::/))'
           --success-output immediate --no-tests fail
       # ADR 0054 step 3d: the clean-stop cells of the planned-shutdown watchdog composition; every
-      # other cell needs a planned restart and stays Linux-only.
+      # other cell (the expiry with an old planned record) needs Linux pidfds.
       - name: Clean-stop watchdog cells on macOS
         run: >-
           cargo nextest run --locked $LIFECYCLE_SELECTION
@@ -2281,9 +2281,9 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo nextest run --locked --no-tests fail -p evorch --lib --bins --tests
 
-  # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):
-  # six ignored tests of two RELEASE test binaries of evorch-core, `core_expiry`
-  # (two worker cells) and `core_browser_expiry` (two real Chromium and two real
+  # The real 85-second shutdown watchdog expiry cells (B3-07, D-3a2 B3-08b):
+  # five ignored tests of two RELEASE test binaries of evorch-core, `core_expiry`
+  # (one worker cell) and `core_browser_expiry` (two real Chromium and two real
   # CEF cells). No debug inventory run selects them; this is their only run, once
   # per event, and every cell is part of the `ci` gate. They are not product-ELF
   # checks (5a-V T3): a release test binary is built with the product's helper
@@ -2291,7 +2291,7 @@ jobs:
   #
   # One job builds the release workspace once (it used to be built in three jobs)
   # while the product artifact job runs, then waits for the product, installs it
-  # and runs the six cells from the one prepared metadata: nothing compiles
+  # and runs the five cells from the one prepared metadata: nothing compiles
   # after the install (scripts/guard-cargo.sh). The CEF distribution reaches
   # only what needs it: setup-cef does not export its environment, its paths go to
   # the build of the CEF helper and renderer and to the CEF cells' step, so the
@@ -2411,18 +2411,18 @@ jobs:
       # Each group runs its cells with `--run-ignored only --test-threads 1
       # --no-tests fail` and needs the death evidence of every cell; nextest's
       # runner timeout (.config/nextest.toml) owns hang detection.
-      - name: Real planned-shutdown expiry (release test binary)
+      - name: Real shutdown watchdog expiry (release test binary)
         timeout-minutes: 40
         env:
           CARGO_TARGET_DIR: target/ci-shared
         run: scripts/release-expiry.sh run "$RUNNER_TEMP/release-expiry" core "$RUNNER_TEMP/release-expiry-evidence"
-      - name: Real Chromium navigation then ten-second expiry (release test binary)
+      - name: Real Chromium navigation then 85-second expiry (release test binary)
         timeout-minutes: 40
         env:
           CARGO_TARGET_DIR: target/ci-shared
           CHROME: ${{ steps.chrome.outputs.path }}
         run: scripts/release-expiry.sh run "$RUNNER_TEMP/release-expiry" chromium "$RUNNER_TEMP/release-expiry-evidence"
-      - name: Real CEF navigation then ten-second expiry (release test binary)
+      - name: Real CEF navigation then 85-second expiry (release test binary)
         timeout-minutes: 40
         env:
           CARGO_TARGET_DIR: target/ci-shared

@@ -1,6 +1,9 @@
-# B3-07 real ten-second expiry and exit 74 (Linux, release only)
+# B3-07 real 85-second expiry and exit 74 (Linux, release only)
 
-Separate `harness = false` leaf. Every cell is an **ignored** test (the debug
+Updated 2027-01-01 (todo 43 B-expiry): the planned finalization and its 10 s deadline are
+deleted, so this leaf now expires on the ordinary 85 s shutdown watchdog.
+
+Separate `harness = false` leaf. Its cell is an **ignored** test (the debug
 inventory never runs it); CI runs it once per event, in a **release** build, in the
 `release-expiry` job of `.github/workflows/ci.yml` (`scripts/release-expiry.sh`, which
 runs `scripts/guard-cargo.sh run --run-ignored only` over metadata prepared with
@@ -11,71 +14,55 @@ refuses to run when built with debug assertions.
 ## What it is, and is not
 
 Evidence class: **T**. The artifact is the release *test* binary. It links the
-same product parts the core links: `run_with_runtime` and the real ten-second
-watchdog thread, the real `LifecycleDriver`, the real planned-restart finalization
-and storage drain, `OwnedSession::spawn_owned` and the process guard. It is **not
-the product ELF** and not P/P\*. The same check on the sealed product ELF is the
-5a-V public train's T3 (real restart) and stays an open publication condition. No
-product hook, no shortened clock, no feature-gated build is used.
+same product parts the core links: `run_with_runtime` and the real watchdog
+thread, the real `LifecycleDriver` and signal reader,
+`OwnedSession::spawn_owned` and the process guard. It is **not
+the product ELF** and not P/P\*. No product hook, no shortened clock, no
+feature-gated build is used.
 
 The worker is `composition.rs` of `planned_shutdown_watchdog_composition`, included
-by path (only an owned-child fixture and a stdin gate were added there). The
-controller reuses the B3-06 `kill_observer` unchanged: pidfd pins, `/proc`
-re-validation, reachability from validated rows, a subreaper for cleanup.
+by path. It boots cold, starts the owned-child fixture, then holds the host mutex
+and runs the lifecycle loop, which blocks on that mutex. The controller reuses the
+B3-06 `kill_observer` unchanged: pidfd pins, `/proc` re-validation, reachability
+from validated rows, a subreaper for cleanup.
 
-## Cells
+## Cell
 
 | Cell | Stall | Sequence | Observed |
 |---|---|---|---|
-| `expiry_capture_first` | stopped-join (stage 11) | irreversible capture; 11 s with no signal; SIGTERM | worker, root and grandchild alive for the 11 s; then exit 74 at >= 10 s after the send |
-| `expiry_signal_first` | flush | SIGTERM pending **before** capture; 11 s at a gate; gate released (capture) | alive during the 11 s; exit 74 at >= 10 s after the release |
+| `expiry_after_signal` | held host mutex | SIGTERM after the stall is armed | worker, root, grandchild and guard still alive 80 s after the send; exit 74 at >= 85 s |
 
-In every cell the worker owns a root plus a same-PGID grandchild through the typed
-owner API (`OwnedSession::spawn_owned`, ChildKind::Other, no ledger, so cleanup
-never reaches them). After exit 74 the root, the grandchild **and the guard** must
-be dead by their pidfds. Only then does the controller clean up. The exit status
-must be 74 with no signal, and stderr must carry the fixed diagnostic.
+The worker owns a root plus a same-PGID grandchild through the typed owner API
+(`OwnedSession::spawn_owned`, ChildKind::Other, no ledger, so cleanup never
+reaches them). After exit 74 the root, the grandchild **and the guard** must be
+dead by their pidfds. Only then does the controller clean up. The exit status must
+be 74 with no signal, and stderr must carry the fixed ordinary diagnostic.
 
-Why stopped-join for the capture-first cell: at flush the product's own storage drain has a 10 s
-deadline, so a capture-only window of 11 s would end in the product's error
-(exit 1), not in the watchdog. Stage 11 has no drain deadline. The pending-signal
-cell cannot use stopped-join because the already-pending signal lets the
-lifecycle finish first; flush is safe there because the watchdog arms at capture,
-before the drain starts, and an expired watchdog wins on every exit path.
-
-## Time
+## Bounds
 
 Success comes from events (pidfd readiness, stdout events, the READY connection).
-The clock is used in exactly two places, both deliberate:
+Both clock bounds start at one instant, taken just before SIGTERM is sent:
 
-* A **lower bound**: the process must not die earlier than 10.000 s after the
-  moment just before the signal (or gate release) that completed the arming
-  condition. That is causal (the watchdog arms after it), so it needs no
-  tolerance.
-* A **negative has no event**. "Not fired" is shown by staying alive for an 11 s
-  window (> 10 s). This is the documented exception to the no-sleep rule.
+* **One failure budget**: exit 74 is observed within `EXPIRY + BACKSTOP` = 115 s of
+  that instant. The budget includes the check at 80 s that the worker and every
+  pinned member are still alive and unchanged, so a member that died early cannot
+  pass as reaped by the watchdog.
+* **A causal lower bound**: the process must not die earlier than 85 s after the
+  same instant (the watchdog arms after it), so it needs no tolerance.
 
-There is no upper bound on speed. Failure backstops only: READY 60 s, 74 not
-observed 30 s after the signal, cell 180 s, cleanup 30 s. Cleanup uses retained
-pidfds and a subreaper, never an unbounded `waitid`.
+There is no upper bound on speed. Other failure backstops: READY 60 s, cell 240 s,
+cleanup 30 s. Cleanup uses retained pidfds and a subreaper, never an unbounded
+`waitid`.
 
 ## Not covered, and why
 
 * **A repeated signal must not renew the deadline** (mutation W4). Not reachable
-  here: once the watchdog is armed, nothing re-reads the inbox in a stalled cleanup
-  (the lifecycle reader is stopped before the stage-11 stall, and the flush stall
-  ends the lifecycle's reading). A first attempt (a second SIGTERM, then a delayed
-  lifecycle read) raced the stall's own event and was removed. A `Deadline::arm`
-  that renews therefore PASSES this leaf. **Parent-approved substitute: this leaf
-  does not reach the deadline-update path, so W4 is covered by the unit tests**
+  here: a stalled lifecycle reads nothing after the watchdog is armed. It is
+  covered by the unit tests
   `restart::shutdown_watchdog_tests::deadline_is_armed_once_then_only_ever_shortened`
-  (a later or equal candidate must keep the armed deadline) and
-  `...::capture_and_signal_are_order_independent_and_a_duplicate_does_not_extend`
-  (a duplicate signal/capture must keep `PLANNED + 700`). With W4 applied both
-  FAIL (the baseline runs 18/18 PASS); recorded in the PR.
-* **Other incarnation** (an exec'd successor does not inherit the capture): the
-  `planned_shutdown_watchdog_composition::product_exec` cell that covered it was
-  removed by todo 43 with the product planned restart. Not duplicated here.
+  (a later or equal candidate keeps the armed deadline) and
+  `...::teardown_arms_the_ordinary_budget_without_a_signal_and_never_extends_or_forges`
+  (a repeat or a later signal never renews it).
 * **Per-root reaping at expiry.** The 11 roots (8 ChildKinds, StdioSession, PTY,
   js-worker) are each proven reaped after core SIGKILL by `core_sigkill` (B3-06).
   This leaf exercises one representative guard-owned root (ChildKind::Other via
@@ -92,9 +79,9 @@ pidfds and a subreaper, never an unbounded `waitid`.
 
 ## Runner timeout
 
-`.config/nextest.toml` gives only this binary a 240 s slow-timeout (default 180 s):
-a cell's failure backstops end at 180 s and its controller cleanup takes up to
-30 s more, which the runner must not cut short.
+`.config/nextest.toml` gives only this binary a 300 s slow-timeout (default 180 s):
+the cell watchdog ends at 240 s and its controller cleanup takes up to 30 s more,
+which the runner must not cut short.
 
 ## Running locally
 
@@ -107,9 +94,6 @@ consecutive passes.
 
 ## Mutations (disposable checkout; code is not committed)
 
-Applied to `lifecycle/shutdown_watchdog{,/state}.rs` and `process-guard`. Results
-are in the PR. A mutation that does not reach the path is not evidence:
-arming the 10 s planned deadline from a signal alone (no capture) is caught by
-`restart::shutdown_watchdog_tests` (a signal alone carries the ordinary 85 s
-deadline and the ordinary diagnostic). The watcher observes the inbox before any
-capture since the ordinary deadline exists.
+Applied to `lifecycle/shutdown_watchdog{,/state}.rs` and `process-guard` before
+todo 43 B-expiry, against the earlier cells; results are in those PRs. A mutation
+that does not reach the path is not evidence.

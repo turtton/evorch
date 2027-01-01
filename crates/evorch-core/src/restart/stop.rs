@@ -24,15 +24,6 @@ impl RestartCoordinator {
             drop(state);
             return delivery.deliver_during_shutdown();
         }
-        // The irreversible boundary is published under this very mutex.
-        // FailedClosed still admits terminal-only Stop, never cancel/replay.
-        if state.capture_started {
-            return if state.phase == RestartPhase::FailedClosed {
-                delivery.deliver()
-            } else {
-                Err(RuntimeError::RestartBusy)
-            };
-        }
         // Our own cancellation may be waiting for a writer ACK under runtime's
         // quiesce mutex: answer before delivery or any runtime observation.
         if state.owned_cancel().is_some() {

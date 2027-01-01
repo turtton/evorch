@@ -1,5 +1,5 @@
 //! External controller. Success is decided by stdout events and pidfds; the
-//! only clock uses are (a) the causal lower bound of the real ten-second
+//! only clock uses are (a) the causal lower bound of the real 85-second
 //! watchdog and (b) the observation window that proves a negative, which
 //! cannot be an event. Every wait is bounded and cleanup never waits without
 //! a bound.
@@ -29,13 +29,13 @@ const NAVIGATED: Duration = Duration::from_secs(100);
 const BLOCKED: Duration = Duration::from_secs(60);
 const EXIT: Duration = Duration::from_secs(30);
 const BACKSTOP: Duration = Duration::from_secs(30);
-const CELL: Duration = Duration::from_secs(300);
+const CELL: Duration = Duration::from_secs(360);
 const CLEANUP: Duration = Duration::from_secs(30);
 const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(5);
 /// The product constant under test.
-const EXPIRY: Duration = Duration::from_secs(10);
-/// A negative has no event: stay observably alive longer than the watchdog.
-const WINDOW: Duration = Duration::from_secs(11);
+const EXPIRY: Duration = Duration::from_secs(85);
+/// How long before `EXPIRY` the worker and the pinned members must still be alive.
+const ALIVE_MARGIN: Duration = Duration::from_secs(5);
 /// Same observable as B3-08: only the page's script produces it.
 const PAGE_RSS_KIB: u64 = 300 * 1024;
 
@@ -173,7 +173,7 @@ async fn run(cell: &str) -> io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("--watchdog-child")
-        .env("EVORCH_WATCHDOG_CASE", "expiry_capture_first")
+        .env("EVORCH_WATCHDOG_CASE", "expiry_after_signal")
         .env("EVORCH_WATCHDOG_ROOT", &worker_root)
         .env("EVORCH_WATCHDOG_SOCKETS", &sockets)
         .env("EVORCH_PROCESS_GUARD_BUNDLE", &bundle)
@@ -264,8 +264,8 @@ async fn run(cell: &str) -> io::Result<()> {
             )?;
             requests = json!(served);
         }
-        // 2. Irreversible capture is published after the navigation (the
-        //    worker prints BLOCKED once the stage-11 stall is entered).
+        // 2. The stall is armed after the navigation (the worker prints BLOCKED
+        //    once it holds the host mutex).
         event(&mut lines, "BLOCKED", BLOCKED).await?;
         tree.refresh()?;
         let root_pid = find_target_root(engine, &tree, renderer.as_deref(), &home)?;
@@ -342,7 +342,6 @@ async fn run(cell: &str) -> io::Result<()> {
                 "unreachable_marked": marked.iter().map(procs::describe_pin).collect::<Vec<_>>(),
             }),
         )?;
-        // 3. Capture alone, after a finished navigation, must not fire.
         let tree_ref = &tree;
         let paused_ref = &paused;
         let alive = |what: &'static str| async move {
@@ -362,21 +361,31 @@ async fn run(cell: &str) -> io::Result<()> {
             }
             Ok::<_, io::Error>(())
         };
+        alive("before the signal").await?;
+        // 3. One failure budget from the send; both waits below share it.
+        let sent = Instant::now();
+        let deadline = sent + EXPIRY + BACKSTOP;
+        tree.owner.signal(Signal::TERM)?;
+        // Every pinned member must still be there shortly before the watchdog
+        // is due, so a death before 74 cannot pass as reaping.
+        let until_check = (sent + EXPIRY - ALIVE_MARGIN).saturating_duration_since(Instant::now());
         check(
-            tokio::time::timeout(WINDOW, tree.owner.exited())
+            tokio::time::timeout(until_check, tree.owner.exited())
                 .await
                 .is_err(),
-            "capture alone fired the watchdog",
+            "worker ended before the ordinary deadline",
         )?;
-        alive("after the capture-only window").await?;
-        // 4. The explicit shutdown signal completes the arming condition.
-        let sent = Instant::now();
-        tree.owner.signal(Signal::TERM)?;
-        bounded(BACKSTOP, "exit 74 not observed", tree.owner.exited()).await?;
+        alive("shortly before the deadline").await?;
+        bounded(
+            deadline.saturating_duration_since(Instant::now()),
+            "exit 74 not observed",
+            tree.owner.exited(),
+        )
+        .await?;
         let elapsed = sent.elapsed();
         check(
             elapsed >= EXPIRY,
-            format!("worker ended {elapsed:?} after the signal, before ten real seconds"),
+            format!("worker ended {elapsed:?} after the signal, before 85 real seconds"),
         )?;
         let status = bounded(EXIT, "worker reap", async { child.wait().await }).await?;
         let text = bounded(EXIT, "worker stderr", async {
@@ -389,10 +398,10 @@ async fn run(cell: &str) -> io::Result<()> {
             format!("expected exit 74, got {status}: {text}"),
         )?;
         check(
-            text.contains("planned shutdown exceeded 10s"),
+            text.contains("shutdown exceeded 85s") && !text.contains("planned shutdown"),
             format!("missing fixed diagnostic: {text}"),
         )?;
-        // 5. Death by pidfd only, before any cleanup: the guard reaps the
+        // 4. Death by pidfd only, before any cleanup: the guard reaps the
         //    owned group; escaped processes are observed, not guaranteed.
         tree.expect_dead(&members, EXIT).await?;
         for pin in &marked {

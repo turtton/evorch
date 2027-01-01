@@ -9,8 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(super) const DORMANT: u64 = 0;
 pub(super) const COMPLETED: u64 = u64::MAX - 1;
 pub(super) const EXPIRED: u64 = u64::MAX;
-/// Irreversible planned capture plus a real signal, in either order.
-pub(super) const PLANNED_BUDGET_NS: u64 = 10_000_000_000;
 /// Ordinary shutdown: first real signal or the product's teardown start.
 /// It is the existing 75 s clean-stop seal budget (which includes the 45 s
 /// natural wait) plus 10 s for the exit work after the seal. The 10 s is an
@@ -20,13 +18,11 @@ pub(super) const NORMAL_BUDGET_NS: u64 = 85_000_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Normal,
-    Planned,
 }
 impl Kind {
     fn budget(self) -> u64 {
         match self {
             Self::Normal => NORMAL_BUDGET_NS,
-            Self::Planned => PLANNED_BUDGET_NS,
         }
     }
 }
@@ -34,13 +30,10 @@ impl Kind {
 pub(super) fn deadline_of(state: u64) -> u64 {
     state >> 1
 }
-/// The kind of an armed state word.
-pub(super) fn kind_of(state: u64) -> Kind {
-    if state & 1 == 1 {
-        Kind::Planned
-    } else {
-        Kind::Normal
-    }
+/// The kind of an armed state word. There is one kind, so the low bit of the
+/// word is reserved and always zero.
+pub(super) fn kind_of(_state: u64) -> Kind {
+    Kind::Normal
 }
 fn pack(deadline: u64, kind: Kind) -> Option<u64> {
     deadline

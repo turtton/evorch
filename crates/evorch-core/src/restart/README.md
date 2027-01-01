@@ -2,6 +2,8 @@
 
 Amended 2026-12-31 (todo 43, PR #2335): the Linux product no longer offers or accepts a planned restart: its restart leaf answers status only, as on aarch64-darwin; a planned-handoff entry is refused before any I/O without a cold fallback; the Linux `--describe-handoff` reports handoff format 3, so an older core's preflight refuses this build before capture or exec; and a planned adoption grants no tool-schema cache boundary (the AGENTS.md rule was removed). Clean stop, Update and cold recovery, the seal (2), the snapshot (5), the restart format, the schema and the protocol are unchanged; the remaining planned code is removed by later units. Sections and test names below that describe the product planned restart and its real-exec tests are historical.
 
+Amended 2027-01-01 (todo 43 B-expiry): the planned finalization is removed (stages 9–12, the successor bootstrap and the capture-armed 10 s watchdog deadline). The OS watchdog has only the 85 s ordinary deadline. The preparation side (`request_planned`, restart targets, adoption and the exec primitives) remains until a later unit. The storage-drain and reap contracts shared with the clean stop are now checked by `restart::tests::clean_stop_drain` (T1–T7, T4b). Sections and test names below that describe finalization, M2, D-3b or a planned deadline are historical.
+
 ADR 0045 removed the process-owner registry, permits, handoff holds, worker and
 owner-blocked retry loop. Historical measurement notes below record the earlier
 implementation; their owner-specific assertions are not current contracts or
@@ -57,13 +59,8 @@ change and is superseded by this summary (#883, #899, #1060, #1143, #1163,
   the new build, confirm `status=ready`, then use the v5 CLI/GUI. See
   `docs/dev/single-core-integration.md`.
 
-Current planned exec preserves capture/digests, transaction CAS, storage drain,
-Stop/lifecycle latches, signal/control drain, archive/collector joins and the
-inherited core lifetime FD. `TransactionChecked` reads the committed transaction;
-`RestartTransactionGuard` arms/readbacks and invalidates that same transaction.
-`WorkersStopped` joins archive and scratch cleanup, not an owner heartbeat.
-Failed exec restores FD flags, the signal reader and scratch cleanup; it never
-reopens business admission. Normal Stop/shutdown does not delete thread scratch.
+The planned exec path that ran after a capture (finalization) is removed.
+Normal Stop/shutdown does not delete thread scratch.
 
 Only owner-free handoff format 2 is supported. Old handoffs are rejected before
 adoption; an old-to-new update requires stopping the old core and cold starting.
@@ -244,7 +241,8 @@ admission on timeout. `evorch core restart request --interrupt-on-timeout` opts
 into up to 30 extra seconds from the original deadline at the safe-point stage.
 Only calls proved not dispatched may be settled this way, once with their
 original call ID. Dispatched tools are not stopped by this policy. Expiry before
-capture reopens admission; expiry after capture fails closed.
+capture reopens admission; expiry after capture failed closed (the capture was
+part of the removed finalization, todo 43 B-expiry).
 
 ### PR3b ③b: Linux product stop and cold startup
 
@@ -282,9 +280,9 @@ API replaces it. See [owned API and remaining-spawn audit](../../../sandbox/src/
 
 - The approved product-core caller inventory remains **14**; LSP/quota test
   callers and the 13 synthetic API paths are not counted as product evidence.
-- The real typed GuardLost restart fixture in `tests/finalization/m2.rs`
-  verifies that unconfirmed reap stops at StopRequested, before worker join or
-  storage drain. Its isolated controller holds living pidfds and reaps the family;
+- The real typed GuardLost fixture in `tests/clean_stop_drain/guard_lost.rs`
+  verifies that an unconfirmed reap leaves a clean stop unsealed. Its isolated
+  controller holds living pidfds and reaps the family;
   it does not mix real process I/O with a virtual clock.
 - FD hygiene for the product-exec test reaper now lives in
   `shared-test-support/product_exec/process.rs`; the existing inherited-FD
@@ -296,8 +294,8 @@ API replaces it. See [owned API and remaining-spawn audit](../../../sandbox/src/
 B3-06–08 still own real-caller SIGKILL, release test-binary expiry, real Chromium/
 CEF and combined evidence; B3-09 owns performance/final audit. Product ELF expiry
 belongs to the 5a-V T3 gate (not the B3-07 test binary). Private preflight and bwrap
-`--die-with-parent` remain unchanged. A's real 10s watchdog and exit 74 tail do
-not call a ledger or guard and are not extended.
+`--die-with-parent` remain unchanged. A's watchdog and exit 74 tail do not call
+a ledger or guard and are not extended.
 
 ## Standalone contract
 
@@ -452,6 +450,16 @@ separately, not implied by this scaffold.
 
 # M2 production composition evidence (4b-D-2c-3)
 
+Historical: the finalization this evidence describes was removed on 2027-01-01
+(todo 43 B-expiry). The contracts it shared with the clean stop (queue capacity
+and backpressure, the final snapshot after the flush ACK, the bridge-worker and
+subscriber joins before the seal decision, independent SQL readback, an unknown
+ACK, a join failure, a failed final write, oversize and secret rejections, the
+final service event with its usage and metrics, and reap, ledger-worker and
+service failures) are checked on the real clean stop by
+`restart::tests::clean_stop_drain` (T1–T7, T4b). The D-3a2-A watchdog
+subsection below is current.
+
 Restart is still an internal coordinator, not a public capability. M2 stage 12
 (raw exec) and internal product successor dispatch are now connected (D-3b); public restart commands and CLI continuity remain deferred to 5a/5b.
 
@@ -535,26 +543,21 @@ events observe progress only and grant no production authority.
 
 ### D-3a2-A: Linux core watchdog (not the complete D-3a2 guarantee)
 
-D-3a's stage-5 drain deadline does not bound shutdown or runtime destruction.
-The independent OS watchdog adds one absolute deadline per process. Its kind
-and its deadline are one atomic word, so the diagnostic always belongs to the
-deadline that won:
+Stage deadlines do not bound shutdown or runtime destruction. The independent
+OS watchdog adds one absolute deadline per process, held in one atomic word:
 
 | Condition | Deadline | Diagnostic |
 |---|---|---|
-| Ordinary shutdown: the first observed real SIGINT/SIGTERM, or the product starting to tear down, whichever is first | **85 s** from that moment | `shutdown exceeded 85s; writer acknowledgements and cleanup cannot be confirmed` |
-| Planned: this incarnation's irreversible capture **and** a real signal, in either order | **10 s** from the second of the two | `planned shutdown exceeded 10s` |
-| Both apply | The **earlier absolute** deadline. A later event only shortens: a capture with 2 s left in the 85 s never extends it to 10 s, and a repeated signal, accept, join or runtime drop never renews it. | that of the winner |
+| Shutdown: the first observed real SIGINT/SIGTERM, or the product starting to tear down, whichever is first | **85 s** from that moment; a repeated signal, accept, join or runtime drop never renews or extends it | `shutdown exceeded 85s; writer acknowledgements and cleanup cannot be confirmed` |
 
 The 85 s is the existing 75 s seal budget (which contains the 45 s natural
-wait) plus 10 s for the exit work after it. The 10 s is an allowance, not a
+wait) plus 10 s for the exit work after it. That 10 s is an allowance, not a
 measurement; a manager with a shorter stop limit still ends the process first.
 The 45/75 s budgets themselves are unchanged. The clock starts at the first
 observed signal, so a signal that arrives during a long cold boot or while a
 stop waits for an owned cancellation (below) has already used part of the 85 s
 when the stop is accepted: the budget left after acceptance is shorter, not
-renewed. Capture alone, request acceptance or successor origin alone never arm
-the 10 s.
+renewed.
 
 Teardown starts (and so the 85 s runs without any signal) at: an accepted
 clean stop (the exit owner is settled, outside the coordinator mutex; a refused
@@ -588,11 +591,10 @@ before, so the boot guard keeps its own exit codes) the watcher itself sees a
 pending signal even while the lifecycle task is stuck. Until a signal is seen it
 waits on the control fd, the inbox and the remaining time; after that it parks
 with the remaining time as its timeout (an unconsumed signalfd stays readable,
-so it is not polled again) and `unpark` from the capture or `notify` from a
-reader hook or the clock wakes it onto a shortened deadline. Both ordinary and
-stopped-reader consuming paths observe pending signals before reading; a
-stopped executor/reader or host lock cannot stop the OS watcher. Capture
-publication performs no fd I/O.
+so it is not polled again) and a `notify` from a reader hook or the clock wakes
+it. Both ordinary and stopped-reader consuming paths observe pending signals
+before reading; a stopped executor/reader or host lock cannot stop the OS
+watcher.
 
 Expiry atomically wins against normal completion and calls **_exit(74)** without
 Drop. It performs no DB/owner/generation/scratch/TX mutation, logger, formatting,
@@ -677,6 +679,9 @@ When a restart preparation is cancelled, look up its operation ID in
 record is emitted once after reopen or failed-closed is decided. It lists the
 attempt, stage, reason, bounded run/thread causes and their remedies when known.
 The admin operation outcome still uses the existing Cancelled/Failed values.
+
+The rest of this section and D-3b below are historical (removed by todo 43
+B-expiry).
 
 `tests/finalization/later/last/composition.rs` reuses the real stages 9–11
 subprocess/lifecycle fixture. Its tracing observer holds independently owned

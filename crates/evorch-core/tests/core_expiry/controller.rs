@@ -1,6 +1,7 @@
 //! External controller. Success is decided by pidfd/stdout events; the only
-//! clock use is (a) the causal lower bound of the real ten-second watchdog and
-//! (b) the observation windows that prove a negative, which cannot be an event.
+//! clock use is (a) the causal lower bound of the real 85-second watchdog and
+//! (b) one failure budget from the signal, which also bounds the check that
+//! every pinned member is still alive shortly before that deadline.
 use super::observer::{ProcessTree, bounded};
 use rustix::process::Signal;
 use serde_json::{Value, json};
@@ -8,7 +9,7 @@ use std::{
     io, os::unix::process::ExitStatusExt, path::Path, process::Stdio, time::Duration, time::Instant,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     net::UnixListener,
     process::Command,
     sync::mpsc,
@@ -18,12 +19,12 @@ use tokio::{
 const READY: Duration = Duration::from_secs(60);
 const EXIT: Duration = Duration::from_secs(30);
 const BACKSTOP: Duration = Duration::from_secs(30);
-const CELL: Duration = Duration::from_secs(180);
+const CELL: Duration = Duration::from_secs(240);
 const CLEANUP: Duration = Duration::from_secs(30);
 /// The product constant under test.
-const EXPIRY: Duration = Duration::from_secs(10);
-/// A negative has no event: stay observably alive longer than the watchdog.
-const WINDOW: Duration = Duration::from_secs(11);
+const EXPIRY: Duration = Duration::from_secs(85);
+/// How long before `EXPIRY` the worker and its members must still be alive.
+const ALIVE_MARGIN: Duration = Duration::from_secs(5);
 
 fn check(ok: bool, what: impl Into<String>) -> io::Result<()> {
     if ok {
@@ -157,12 +158,11 @@ async fn run(cell: &str) -> io::Result<()> {
         .env("XDG_STATE_HOME", root.path().join("state"))
         .env("XDG_CACHE_HOME", root.path().join("cache"))
         .env("TOKIO_WORKER_THREADS", "2")
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let mut tree = ProcessTree::new(child.id().unwrap() as i32)?;
-    let mut stdin = child.stdin.take().unwrap();
     let (tx, mut lines) = mpsc::unbounded_channel();
     let stdout = child.stdout.take().unwrap();
     tokio::spawn(async move {
@@ -180,12 +180,7 @@ async fn run(cell: &str) -> io::Result<()> {
         text
     });
     let result = async {
-        let first_event = if cell == "expiry_signal_first" {
-            "PREEXEC"
-        } else {
-            "BLOCKED"
-        };
-        event(&mut lines, first_event).await?;
+        event(&mut lines, "BLOCKED").await?;
         let (root_pid, _peer_hold) = peer_ready(&listener).await?;
         tree.refresh()?;
         let target = tree.require(root_pid)?.identity.clone();
@@ -216,34 +211,31 @@ async fn run(cell: &str) -> io::Result<()> {
             Ok(())
         };
         alive(&tree)?;
-        let anchor = match cell {
-            "expiry_capture_first" => {
-                // Irreversible capture is published (BLOCKED follows it), no
-                // explicit shutdown signal yet.
-                negative_window(&tree, "capture alone fired the watchdog").await?;
-                alive(&tree)?;
-                let sent = Instant::now();
-                tree.owner.signal(Signal::TERM)?;
-                sent
-            }
-            "expiry_signal_first" => {
-                // Signal is pending before any capture exists.
-                tree.owner.signal(Signal::TERM)?;
-                negative_window(&tree, "signal alone fired the watchdog").await?;
-                alive(&tree)?;
-                let released = Instant::now();
-                stdin.write_all(b"exec\n").await?;
-                stdin.flush().await?;
-                released
-            }
-            _ => unreachable!(),
-        };
-        bounded(BACKSTOP, "exit 74 not observed", tree.owner.exited()).await?;
+        // One failure budget from the send; both waits below share it.
+        let sent = Instant::now();
+        let deadline = sent + EXPIRY + BACKSTOP;
+        tree.owner.signal(Signal::TERM)?;
+        // Every member must still be there shortly before the watchdog is due,
+        // so a death before 74 cannot pass as reaping.
+        let until_check = (sent + EXPIRY - ALIVE_MARGIN).saturating_duration_since(Instant::now());
+        check(
+            tokio::time::timeout(until_check, tree.owner.exited())
+                .await
+                .is_err(),
+            "worker ended before the ordinary deadline",
+        )?;
+        alive(&tree)?;
+        bounded(
+            deadline.saturating_duration_since(Instant::now()),
+            "exit 74 not observed",
+            tree.owner.exited(),
+        )
+        .await?;
         let dead_at = Instant::now();
-        let elapsed = dead_at - anchor;
+        let elapsed = dead_at - sent;
         check(
             elapsed >= EXPIRY,
-            format!("worker ended {elapsed:?} after the anchor, before ten real seconds"),
+            format!("worker ended {elapsed:?} after the signal, before 85 real seconds"),
         )?;
         let status = child.wait().await?;
         let text = stderr_text(stderr).await;
@@ -252,7 +244,7 @@ async fn run(cell: &str) -> io::Result<()> {
             format!("expected exit 74, got {status}: {text}"),
         )?;
         check(
-            text.contains("planned shutdown exceeded 10s"),
+            text.contains("shutdown exceeded 85s") && !text.contains("planned shutdown"),
             format!("missing fixed diagnostic: {text}"),
         )?;
         // Owned children are reaped by the guard after the worker's _exit; the
@@ -285,14 +277,4 @@ async fn stderr_text(task: tokio::task::JoinHandle<String>) -> String {
     })
     .await
     .unwrap_or_default()
-}
-
-/// Timing out is the pass: the worker must stay alive for the whole window.
-async fn negative_window(tree: &ProcessTree, what: &str) -> io::Result<()> {
-    check(
-        tokio::time::timeout(WINDOW, tree.owner.exited())
-            .await
-            .is_err(),
-        what,
-    )
 }

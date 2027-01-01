@@ -22,10 +22,6 @@ pub use diagnostic::{
 use diagnostic::{FailureCause, classify_failure};
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod clean_stop;
-mod finalization;
-#[cfg(target_os = "linux")]
-pub use finalization::FinalizationEnvironment;
-pub use finalization::FinalizationTarget;
 mod force;
 use force::ForcePhase;
 pub use force::{PreparationPolicy, SNAPSHOT_FORMAT_VERSION};
@@ -124,15 +120,9 @@ struct State {
     pauses: Vec<ProducerPause>,
     sealed: Option<SealedRestart>,
     recipes: Option<std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>>,
-    finalization:
-        Option<Arc<tokio::sync::Mutex<workbench_host::bootstrap::planned_exit::PlannedExit>>>,
     #[cfg(target_os = "linux")]
     recipe_source: Option<Arc<public::RecipeSourceProof>>,
-    capture_started: bool,
     force: ForcePhase,
-    finalization_id: Option<RestartId>,
-    finalization_done: bool,
-    completed_stage: Option<workbench_host::bootstrap::planned_exit::ExitStage>,
     worker: Option<tokio::task::AbortHandle>,
     learning_pause: Option<runtime::learning_suspend::LearningPause>,
     suspension: Option<Arc<runtime::learning_suspend::LearningSuspension>>,
@@ -197,8 +187,7 @@ struct Inner {
     #[cfg(test)]
     hooks: tests::CancelWindowHooks,
 }
-/// A revocable observation, NOT the consumable capture capability. Keeping any
-/// number of waiters alive cannot delay the coordinator's capture boundary.
+/// A revocable observation of one seal. Waiters never own the sealed value.
 pub struct SealedObservation {
     owner: std::sync::Weak<Inner>,
     id: RestartId,
@@ -276,14 +265,9 @@ impl RestartCoordinator {
                 pauses: vec![],
                 sealed: None,
                 recipes: None,
-                finalization: None,
                 #[cfg(target_os = "linux")]
                 recipe_source: None,
-                capture_started: false,
                 force: ForcePhase::default(),
-                finalization_id: None,
-                finalization_done: false,
-                completed_stage: None,
                 worker: None,
                 learning_pause: None,
                 suspension: None,
@@ -319,10 +303,8 @@ impl RestartCoordinator {
         observer: crate::lifecycle::shutdown_watchdog::Observer,
     ) -> std::io::Result<()> {
         let mut state = self.0.state.lock().unwrap();
-        if state.shutdown_watchdog.is_some() || state.capture_started {
-            return Err(std::io::Error::other(
-                "watchdog must be installed once, before capture",
-            ));
+        if state.shutdown_watchdog.is_some() {
+            return Err(std::io::Error::other("watchdog must be installed once"));
         }
         observer.installed_publisher();
         state.shutdown_watchdog = Some(observer);
@@ -952,7 +934,6 @@ impl RestartCoordinator {
         let mut state = self.0.state.lock().unwrap();
         if state.id != Some(id)
             || revision.is_some_and(|revision| revision != state.revision)
-            || state.capture_started
             || matches!(
                 state.phase,
                 RestartPhase::FailedClosed | RestartPhase::ShuttingDown
@@ -1063,9 +1044,7 @@ impl RestartCoordinator {
     /// Only operator shutdown calls the destructive host drain; this just closes admission.
     pub fn transition_to_shutdown(&self) {
         let mut state = self.0.state.lock().unwrap();
-        if !state.capture_started {
-            Self::abort_worker(&mut state);
-        }
+        Self::abort_worker(&mut state);
         #[cfg(target_os = "linux")]
         state.cancel_resolution();
         state.id = None;

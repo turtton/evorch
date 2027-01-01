@@ -14,7 +14,7 @@ use workbench_protocol::{
     },
     wire::Revision,
 };
-#[path = "../../src/restart/tests/finalization/guard_lost.rs"]
+#[path = "../../src/restart/tests/clean_stop_drain/guard_lost.rs"]
 mod guard_lost;
 
 pub(super) struct Build {

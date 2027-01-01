@@ -122,10 +122,10 @@ impl UndisposedAdmission for LiveUndisposedAdmission {
             })
     }
 }
-/// V owns BootstrappedHost, transaction creation and the exec environment. This port
-/// must create/read back a Preparing tx and invoke the existing start_finalization;
-/// never implement another capture boundary or restart clock. It receives only #710's
-/// capture-checked target. A failed/unknown result must not retry the effect.
+/// Port for what follows a sealed, reprobed preparation. The product composition
+/// installs no planned finalization, so only test fixtures implement it. An
+/// implementation receives only #710's capture-checked target and must not retry
+/// the effect after a failed or unknown result.
 pub trait FinalizationOwner: Send + Sync + 'static {
     fn finalize(
         &self,
