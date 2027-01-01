@@ -21,7 +21,6 @@ pub struct SessionEnd<'a> {
     pub transport: Option<&'a TransportError>,
     pub session: Duration,
     pub orderly: bool,
-    pub planned_restart: bool,
     pub reconnect_requested: bool,
     pub resync: bool,
     /// The loss counts as unexpected: automatic recovery follows.
@@ -54,7 +53,6 @@ impl Episode {
                 session_ms,
                 losses,
                 orderly = end.orderly,
-                planned_restart = end.planned_restart,
                 ended_by = ?end.ended_by,
                 ended_epoch = end.ended_epoch,
                 "lost the connection to the core"
@@ -65,7 +63,6 @@ impl Episode {
                 transport = ?transport,
                 session_ms,
                 orderly = end.orderly,
-                planned_restart = end.planned_restart,
                 reconnect_requested = end.reconnect_requested,
                 resync = end.resync,
                 ended_by = ?end.ended_by,
@@ -132,7 +129,6 @@ mod tests {
             transport: Some(transport),
             session,
             orderly: false,
-            planned_restart: false,
             reconnect_requested: false,
             resync: false,
             abnormal: true,

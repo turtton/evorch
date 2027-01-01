@@ -1,21 +1,18 @@
-//! Real macOS tests of the exec-boundary primitives (ADR 0054 step 1, "Tests": exec boundary,
-//! build identity, signals and watchdog, physical-adopt deadline).
+//! Real macOS tests of the primitives (ADR 0054 step 1, "Tests"): build identity, signals and
+//! the restart receipt.
 //!
 //! Each scenario must start in a single-threaded process, which a libtest test never is. The
 //! test therefore runs this test binary again with `EVORCH_DARWIN_ROLE` set; a Mach-O
 //! constructor (`__mod_init_func`) runs the role before libtest's `main` exists and `_exit`s with
-//! its result. An exec successor re-enters the same constructor. The test waits for the child's
-//! end of file and exit status (no sleeps or timeouts; nextest bounds a hang).
+//! its result. The test waits for the child's end of file and exit status (no sleeps or
+//! timeouts; nextest bounds a hang).
 #![cfg(target_os = "macos")]
 
-use core_instance::platform::darwin::{deadline, exec, image, lock, process, signals, ticket};
+use core_instance::platform::darwin::{image, signals};
 use std::{
-    collections::BTreeSet,
-    ffi::{OsStr, OsString},
-    fs::{self, File, OpenOptions},
+    fs,
     io::ErrorKind,
-    os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
-    path::PathBuf,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     process::{Command, Stdio},
     sync::{Arc, Barrier},
 };
@@ -59,32 +56,14 @@ fn io<T>(result: std::io::Result<T>, what: &str) -> Result<T, String> {
 
 fn run_role(role: &str) -> RoleResult {
     match role {
-        "predecessor" => predecessor(),
-        "successor" => successor(),
         "image" => pinned_image(),
         "watchdog-first" => watchdog_first(),
         "reader-once" => reader_once(),
         "reader-flood" => reader_flood(),
         "observer-held" => observer_held(),
-        "deadline" => deadline_expires(),
-        "deadline-disarm" => deadline_disarm(),
-        "deadline-late-alarm" => deadline_late_alarm(),
-        "deadline-blocked-spawn" => deadline_blocked_spawn(),
         "inherited-ignore" => inherited_ignore(),
         other => Err(format!("unknown role {other}")),
     }
-}
-
-fn env_fd(name: &str) -> Result<RawFd, String> {
-    std::env::var(name)
-        .map_err(|_| format!("{name} is missing"))?
-        .parse()
-        .map_err(|_| format!("{name} is not a descriptor"))
-}
-
-fn fd_flags(fd: RawFd) -> libc::c_int {
-    // SAFETY: only reads the descriptor flags.
-    unsafe { libc::fcntl(fd, libc::F_GETFD) }
 }
 
 fn send_self(signal: libc::c_int) -> RoleResult {
@@ -116,203 +95,6 @@ fn wait_readable(fd: RawFd) -> RoleResult {
     }
 }
 
-// ---------------------------------------------------------------- exec boundary
-
-fn successor_env(extra: &[(&str, String)]) -> Vec<OsString> {
-    let mut env: Vec<OsString> = std::env::vars_os()
-        .filter(|(key, _)| {
-            key != ROLE
-                && !extra
-                    .iter()
-                    .any(|(name, _)| OsStr::new(name) == key.as_os_str())
-        })
-        .map(|(key, value)| {
-            let mut entry = key;
-            entry.push("=");
-            entry.push(value);
-            entry
-        })
-        .collect();
-    env.push(format!("{ROLE}=successor").into());
-    env.extend(
-        extra
-            .iter()
-            .map(|(k, v)| OsString::from(format!("{k}={v}"))),
-    );
-    env
-}
-
-fn predecessor() -> RoleResult {
-    io(signals::block_at_entry(), "block at entry")?;
-    let lock_path = PathBuf::from(std::env::var_os("EVORCH_LOCK_PATH").ok_or("no lock path")?);
-    let lifetime = io(
-        OpenOptions::new().read(true).write(true).open(&lock_path),
-        "open lock",
-    )?;
-    io(lock::hold_exclusive(&lifetime), "lock")?;
-
-    // A stray descriptor without FD_CLOEXEC and a pipe made without atomic CLOEXEC.
-    let stray = io(File::open("/dev/null"), "open stray")?.into_raw_fd();
-    // SAFETY: clears FD_CLOEXEC on the stray descriptor this role owns.
-    ensure(
-        unsafe { libc::fcntl(stray, libc::F_SETFD, 0) } == 0,
-        "clear stray",
-    )?;
-    let mut plain = [-1; 2];
-    // SAFETY: a plain pipe, deliberately without CLOEXEC.
-    ensure(unsafe { libc::pipe(plain.as_mut_ptr()) } == 0, "plain pipe")?;
-
-    ensure(
-        ticket::write(&vec![b'x'; ticket::TICKET_LIMIT + 1]).is_err(),
-        "a ticket above the limit was written",
-    )?;
-    let ticket_fd = io(ticket::write(&vec![b'x'; ticket::TICKET_LIMIT]), "ticket")?;
-    let inherit = [lifetime.as_raw_fd(), ticket_fd.as_raw_fd()];
-    let mask = signals::inbox_mask();
-    let defaults = signals::inbox_mask();
-
-    // An open standard stream with FD_CLOEXEC is still inherited: SETEXEC needs the flag clear.
-    // SAFETY: sets the flag on this role's own standard input.
-    ensure(
-        unsafe { libc::fcntl(0, libc::F_SETFD, libc::FD_CLOEXEC) } == 0,
-        "mark stdin close-on-exec",
-    )?;
-
-    // A failed SETEXEC (missing target) restores the flags, and the signal reader starts again.
-    let reader = io(signals::SignalReader::start(), "reader")?;
-    io(reader.stop(), "stop reader")?;
-    let missing = lock_path.with_file_name("missing-successor");
-    let error = exec::set_exec(
-        &missing,
-        &[missing.clone().into()],
-        &[],
-        &inherit,
-        &mask,
-        &defaults,
-    );
-    ensure(
-        error.kind() == ErrorKind::NotFound,
-        format!("missing target: {error}"),
-    )?;
-    for fd in [0].into_iter().chain(inherit) {
-        ensure(
-            fd_flags(fd) & libc::FD_CLOEXEC != 0,
-            format!("FD_CLOEXEC of {fd} was not restored"),
-        )?;
-    }
-    let reader = io(signals::SignalReader::start(), "restart reader")?;
-    io(reader.stop(), "stop reader again")?;
-
-    // A shutdown signal sent while blocked before the exec.
-    send_self(libc::SIGTERM)?;
-
-    let program = io(std::env::current_exe(), "current exe")?;
-    // SAFETY: getpid has no preconditions.
-    let pid = unsafe { libc::getpid() };
-    let env = successor_env(&[
-        ("EVORCH_LOCK_FD", inherit[0].to_string()),
-        ("EVORCH_TICKET_FD", inherit[1].to_string()),
-        (
-            "EVORCH_STRAY_FDS",
-            format!("{stray},{},{}", plain[0], plain[1]),
-        ),
-        ("EVORCH_PREDECESSOR_PID", pid.to_string()),
-        (
-            "EVORCH_PREDECESSOR_START",
-            io(process::start_time(pid as u32), "start time")?
-                .ok_or("no start time")?
-                .to_string(),
-        ),
-    ]);
-    let error = exec::set_exec(
-        &program,
-        &[program.clone().into()],
-        &env,
-        &inherit,
-        &mask,
-        &defaults,
-    );
-    Err(format!("exec failed: {error}"))
-}
-
-fn successor() -> RoleResult {
-    ensure(
-        io(process::thread_count(), "threads")? == 1,
-        "more than one thread at entry",
-    )?;
-    for signal in [libc::SIGINT, libc::SIGTERM, signals::STOP_SIGNAL] {
-        ensure(
-            io(signals::is_blocked(signal), "mask")?,
-            format!("signal {signal} is not blocked after the exec"),
-        )?;
-    }
-    let pid: libc::pid_t = std::env::var("EVORCH_PREDECESSOR_PID")
-        .map_err(|_| "no pid")?
-        .parse()
-        .map_err(|_| "bad pid")?;
-    // SAFETY: getpid has no preconditions.
-    ensure(unsafe { libc::getpid() } == pid, "the exec changed the pid")?;
-    let start = std::env::var("EVORCH_PREDECESSOR_START").map_err(|_| "no start time")?;
-    ensure(
-        io(process::start_time(pid as u32), "start time")?.map(|t| t.to_string()) == Some(start),
-        "the exec changed the start time",
-    )?;
-
-    let lock_fd = env_fd("EVORCH_LOCK_FD")?;
-    let ticket_fd = env_fd("EVORCH_TICKET_FD")?;
-    let listed: BTreeSet<RawFd> = io(process::descriptors(), "descriptors")?
-        .into_iter()
-        .map(|(fd, _)| fd)
-        .collect();
-    let expected: BTreeSet<RawFd> = [0, 1, 2, lock_fd, ticket_fd].into();
-    ensure(
-        listed == expected,
-        format!(
-            "inherited {listed:?}, expected {expected:?} (stray {})",
-            std::env::var("EVORCH_STRAY_FDS").unwrap_or_default()
-        ),
-    )?;
-    io(signals::block_at_entry(), "block at entry")?;
-    let mut observer = io(signals::SignalObserver::at_entry(), "observer")?;
-
-    // SAFETY: the two descriptors were passed by the predecessor and are owned here.
-    let lifetime = unsafe { File::from_raw_fd(lock_fd) };
-    let ticket_fd = unsafe { OwnedFd::from_raw_fd(ticket_fd) };
-    // Another description is refused before the inherited one locks again, so the lock was
-    // held across the exec, not taken afresh by the relock.
-    let lock_path = std::env::var_os("EVORCH_LOCK_PATH").ok_or("no lock path")?;
-    let other = io(File::open(&lock_path), "open lock again")?;
-    let refused = lock::hold_exclusive(&other).expect_err("a second description took the lock");
-    ensure(
-        refused.kind() == ErrorKind::WouldBlock,
-        format!("second description: {refused}"),
-    )?;
-    io(
-        lock::hold_exclusive(&lifetime),
-        "the inherited description holds the lock",
-    )?;
-
-    let read = io(ticket::read(ticket_fd), "read ticket")?;
-    ensure(read == vec![b'x'; ticket::TICKET_LIMIT], "ticket content")?;
-
-    // The SIGTERM pending across the exec is taken exactly once by the successor's inbox.
-    let mut reader = io(signals::SignalReader::start(), "reader")?;
-    ensure(
-        io(reader.recv(), "recv")? == Some(libc::SIGTERM),
-        "no SIGTERM after the exec",
-    )?;
-    let (latched, consumed) = io(reader.stop(), "stop")?;
-    ensure(latched.is_empty(), format!("latched {latched:?}"))?;
-    ensure(consumed.of(libc::SIGTERM) == 1, "SIGTERM consumed once")?;
-    let left = io(observer.unconsumed(&consumed), "final check")?;
-    ensure(
-        left.is_empty(),
-        format!("unconsumed after the inbox: {left:?}"),
-    )?;
-    println!("successor ok");
-    Ok(())
-}
-
 fn role_command(role: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
@@ -337,17 +119,6 @@ fn assert_role(command: Command) -> String {
     let (code, stdout, stderr) = run(command);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     stdout
-}
-
-#[test]
-fn the_exec_boundary_passes_exactly_the_lock_and_the_ticket_and_a_pending_sigterm() {
-    let dir = tempfile::tempdir().unwrap();
-    let lock_path = dir.path().join("lifetime.lock");
-    fs::write(&lock_path, b"").unwrap();
-    let mut command = role_command("predecessor");
-    command.env("EVORCH_LOCK_PATH", &lock_path);
-    let stdout = assert_role(command);
-    assert_eq!(stdout, "successor ok\n");
 }
 
 // ---------------------------------------------------------------- build identity
@@ -656,107 +427,6 @@ fn the_observer_sees_signals_before_registration_and_while_the_lifecycle_is_held
     assert_role(role_command("observer-held"));
 }
 
-// ---------------------------------------------------------------- physical-adopt deadline
-
-const DEADLINE_EXIT: i32 = 74;
-
-fn deadline_expires() -> RoleResult {
-    let now = io(deadline::monotonic_now_ns(), "clock")?;
-    let _armed = io(deadline::arm(now, DEADLINE_EXIT), "arm")?;
-    // Never completes adoption: only the deadline ends this process.
-    loop {
-        // SAFETY: waits for a signal.
-        unsafe { libc::pause() };
-    }
-}
-
-/// A kernel timer cannot run on virtual time, so this asserts the exit code the deadline
-/// produces, not how long it took; the deadline is already due when it is armed.
-#[test]
-fn the_physical_adopt_deadline_ends_a_process_that_never_adopts() {
-    let (code, stdout, stderr) = run(role_command("deadline"));
-    assert_eq!(
-        code,
-        Some(DEADLINE_EXIT),
-        "stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-}
-
-fn deadline_disarm() -> RoleResult {
-    let now = io(deadline::monotonic_now_ns(), "clock")?;
-    let armed = io(deadline::arm(now + 3_600_000_000_000, DEADLINE_EXIT), "arm")?;
-    io(armed.disarm(), "disarm")?;
-    // SAFETY: reads this process's real-time timer.
-    let mut current: libc::itimerval = unsafe { std::mem::zeroed() };
-    ensure(
-        unsafe { libc::getitimer(libc::ITIMER_REAL, &mut current) } == 0,
-        "getitimer",
-    )?;
-    ensure(
-        current.it_value.tv_sec == 0 && current.it_value.tv_usec == 0,
-        "the timer is still armed",
-    )
-}
-
-#[test]
-fn a_disarmed_deadline_leaves_no_timer() {
-    assert_role(role_command("deadline-disarm"));
-}
-
-fn alarm_blocked_here() -> bool {
-    // SAFETY: only reads the calling thread's mask.
-    let mut current: libc::sigset_t = unsafe { std::mem::zeroed() };
-    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut current) };
-    unsafe { libc::sigismember(&current, libc::SIGALRM) == 1 }
-}
-
-/// The last `SIGALRM` of a timer callback already running when the timer was cancelled.
-fn deadline_late_alarm() -> RoleResult {
-    let now = io(deadline::monotonic_now_ns(), "clock")?;
-    let armed = io(deadline::arm(now + 3_600_000_000_000, DEADLINE_EXIT), "arm")?;
-    io(armed.disarm(), "disarm")?;
-    ensure(!alarm_blocked_here(), "SIGALRM is blocked")?;
-    // Delivered to this thread before kill returns: the default action would end the process.
-    send_self(libc::SIGALRM)?;
-    ensure(!pending_here(libc::SIGALRM), "SIGALRM was not delivered")
-}
-
-#[test]
-fn a_late_alarm_after_the_disarm_does_not_end_the_process() {
-    assert_role(role_command("deadline-late-alarm"));
-}
-
-/// The watchdog's monitor is created with `SIGALRM` blocked; an alarm due meanwhile stays
-/// pending and still ends the process through the entry thread once it is unblocked.
-fn deadline_blocked_spawn() -> RoleResult {
-    let now = io(deadline::monotonic_now_ns(), "clock")?;
-    let _armed = io(deadline::arm(now + 3_600_000_000_000, DEADLINE_EXIT), "arm")?;
-    let inside = io(
-        deadline::with_alarm_blocked(|| -> RoleResult {
-            let monitor = std::thread::spawn(alarm_blocked_here);
-            ensure(
-                monitor.join().map_err(|_| "monitor panicked")?,
-                "the monitor started with SIGALRM unblocked",
-            )?;
-            send_self(libc::SIGALRM)?;
-            ensure(pending_here(libc::SIGALRM), "the alarm was not held")
-        }),
-        "blocked spawn",
-    )?;
-    inside?;
-    Err("the held alarm did not end the process after the unblock".into())
-}
-
-#[test]
-fn a_monitor_starts_with_the_alarm_blocked_and_a_held_alarm_still_ends_the_process() {
-    let (code, stdout, stderr) = run(role_command("deadline-blocked-spawn"));
-    assert_eq!(
-        code,
-        Some(DEADLINE_EXIT),
-        "stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-}
-
 // ---------------------------------------------------------------- inherited dispositions
 
 fn disposition(signal: libc::c_int) -> libc::sighandler_t {
@@ -812,4 +482,32 @@ fn an_inherited_ignored_disposition_is_reset_at_entry() {
         });
     }
     assert_role(command);
+}
+
+// ---------------------------------------------------------------- restart receipt
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn a_restart_receipt_is_written_through_the_verified_directory_and_read_back() {
+    use core_instance::{
+        ConfigIdentity,
+        handoff::{boot::BootFailure, receipt::RestartBootReceipt},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigIdentity::new(&dir.path().join("config")).unwrap();
+    assert_eq!(config.read_restart_receipt().unwrap(), None);
+    let mut receipt = RestartBootReceipt::restarting(&config, "restart".into(), 1, 2).unwrap();
+    config.write_restart_receipt(&receipt).unwrap();
+    assert_eq!(
+        config.read_restart_receipt().unwrap().as_ref(),
+        Some(&receipt)
+    );
+    receipt.failed(BootFailure::Terminate, None).unwrap();
+    config.write_restart_receipt(&receipt).unwrap();
+    assert_eq!(config.read_restart_receipt().unwrap(), Some(receipt));
+    let mode = std::fs::metadata(config.restart_receipt_path()).unwrap();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&mode.permissions()) & 0o7777,
+        0o600
+    );
 }

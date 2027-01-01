@@ -127,6 +127,32 @@ impl Fixture {
         )
         .unwrap()
     }
+    /// Starts the lane and sends it one supplement of its lead, so that the instruction has its
+    /// ledger entry; the notice's ID.
+    fn instruction(&self) -> String {
+        use crate::lane_instructions::*;
+        crate::repo::lanes::start_run(self.c(), "lane", 0, "lane-root", 2).unwrap();
+        crate::repo::lane_instructions::apply(
+            self.c(),
+            &LaneInstructionRequest {
+                operation_id: "supplement".into(),
+                lane_id: "lane".into(),
+                expected_management_revision: 1,
+                expected_brief_revision: 1,
+                action: LaneInstructionAction::Supplement {
+                    message: "keep going".into(),
+                },
+            },
+            &LaneInstructionActor {
+                thread_id: "lead".into(),
+                root_run_id: "lead-root".into(),
+            },
+            3,
+        )
+        .unwrap()
+        .notification_id
+        .unwrap()
+    }
     /// A withdrawal told to "lead" by the change that made `revision`.
     fn withdrawal_notice(revision: u64) -> LaneNotification {
         LaneNotification {
@@ -200,6 +226,125 @@ impl Fixture {
         values.join("\n")
     }
 }
+// Given: a pending instruction and answer to the lane, one of them unreadable or not matching
+//        its row
+// When: a person changes the policy, or detaches the lane
+// Then: both are refused as unreadable records and nothing changes
+#[test]
+fn a_policy_change_or_detach_refuses_a_lane_notice_it_cannot_carry() {
+    let f = Fixture::new(LanePolicy::Attached);
+    f.question();
+    let answer = f.notice(
+        LaneNotificationKind::Answer {
+            question_id: "question-q-0".into(),
+            routing_revision: 1,
+        },
+        "thread",
+    );
+    let instruction = f.instruction();
+    let rowid = |id: &str| -> i64 {
+        f.c()
+            .query_row(
+                "SELECT rowid FROM lane_notifications WHERE notification_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let (answer, instruction) = (rowid(&answer), rowid(&instruction));
+    let not_json = "payload='not json'";
+    let added = "payload=json_set(payload,'$.added',1)";
+    let revision = "management_revision=7";
+    for (row, damage) in [
+        (instruction, not_json),
+        (instruction, added),
+        (instruction, revision),
+        (answer, not_json),
+        (answer, added),
+        (answer, revision),
+        (answer, "notification_id=X'01'"),
+    ] {
+        let kept: (String, String, u64) = f
+            .c()
+            .query_row(
+                "SELECT notification_id,payload,management_revision FROM lane_notifications WHERE rowid=?1",
+                [row],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        f.c()
+            .execute(
+                &format!("UPDATE lane_notifications SET {damage} WHERE rowid=?1"),
+                [row],
+            )
+            .unwrap();
+        for action in [
+            LaneManagementAction::SetPolicy {
+                policy: ManagedLanePolicy::Summary,
+            },
+            LaneManagementAction::Detach,
+        ] {
+            let before = f.dump();
+            let refused = apply(
+                f.c(),
+                &f.request("change", 1, action),
+                &LaneManagementActor::User,
+                None,
+                10,
+            );
+            assert!(
+                matches!(
+                    refused,
+                    Err(StorageError::LaneManagement(
+                        LaneManagementError::LaneRecordsUnreadable
+                    ))
+                ),
+                "{damage}: {refused:?}"
+            );
+            assert_eq!(f.dump(), before, "{damage}");
+        }
+        f.c()
+            .execute(
+                "UPDATE lane_notifications SET notification_id=?2,payload=?3,management_revision=?4 WHERE rowid=?1",
+                params![row, kept.0, kept.1, kept.2],
+            )
+            .unwrap();
+    }
+    // With the rows as written, the same change goes through.
+    f.apply("detach", 1, LaneManagementAction::Detach);
+}
+
+// Given: a pending Ready of the lead whose payload does not decode
+// When: the lane is detached
+// Then: the notice is retired without being read
+#[test]
+fn a_detach_retires_a_damaged_lead_notice_without_reading_it() {
+    let f = Fixture::new(LanePolicy::Attached);
+    let ready = f.notice(
+        LaneNotificationKind::Ready {
+            revision: None,
+            request_revision: 0,
+        },
+        "lead",
+    );
+    f.c()
+        .execute(
+            "UPDATE lane_notifications SET payload=X'00' WHERE notification_id=?1",
+            [&ready],
+        )
+        .unwrap();
+    f.apply("detach", 1, LaneManagementAction::Detach);
+    let row: (String, Vec<u8>) = f
+        .c()
+        .query_row(
+            "SELECT state,payload FROM lane_notifications WHERE notification_id=?1",
+            [&ready],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row, ("obsolete".to_owned(), vec![0]));
+}
+
 fn rollback(step: u8) {
     let f = Fixture::new(LanePolicy::Attached);
     f.question();

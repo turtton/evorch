@@ -542,6 +542,279 @@ async fn answered_forwarded_child(
     (lane, lead, child, q, answered)
 }
 
+/// A lane with two children whose questions it forwarded, unanswered, and the lane host
+/// installed so that a drive delivers the answer notices.
+struct ForwardedPair {
+    lane: crate::lanes::LaneOpened,
+    lead: RunId,
+    children: [RunId; 2],
+    questions: [event_bus::UserQuestion; 2],
+}
+impl ForwardedPair {
+    async fn new(f: &mut Fixture, name: &str) -> Self {
+        let (lead, old) = f.lead().await;
+        let lane = f.lane(lead, name).await;
+        let mut children = Vec::new();
+        let mut questions = Vec::new();
+        for n in 0..2 {
+            let child = f
+                .runtime
+                .spawn_reserved_child(
+                    lane.root_run_id,
+                    f.runtime.reserve_run_id(),
+                    Role::Worker,
+                    "original child",
+                    RunConfig::default(),
+                )
+                .unwrap();
+            f.runtime.wait(child).await.unwrap();
+            f.phase(lane.root_run_id, AgentRunPhase::Waiting).await;
+            let q = f
+                .runtime
+                .request_user_question(child, "scope?".into(), vec![], false)
+                .unwrap();
+            f.runtime
+                .forward_lane_question(lane.root_run_id, &q.id, &format!("forward-{n}"))
+                .unwrap();
+            children.push(child);
+            questions.push(f.runtime.user_question(&q.id).unwrap().unwrap());
+        }
+        *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(Arc::new(Hosts {
+            targets: HashMap::from([(
+                lane.thread_id.clone(),
+                LaneDeliveryTarget {
+                    root_run_id: lane.root_run_id,
+                    ..old.target.clone()
+                },
+            )]),
+            hold_lead: AtomicBool::new(true),
+            restores: Mutex::new(HashMap::new()),
+        }));
+        Self {
+            lane,
+            lead,
+            children: children.try_into().unwrap(),
+            questions: questions.try_into().unwrap(),
+        }
+    }
+    /// The lead answers question `n`; the answered question.
+    fn answer(&self, f: &Fixture, n: usize) -> event_bus::UserQuestion {
+        let q = &self.questions[n];
+        f.runtime
+            .resolve_lane_question(
+                self.lead,
+                SingleLaneAnswer {
+                    question_id: q.id.clone(),
+                    management_revision: q.management_revision.unwrap(),
+                    routing_revision: q.routing_revision,
+                    operation_id: format!("answer-{n}"),
+                    answer: Some(format!("task decision {n}")),
+                },
+            )
+            .unwrap()
+    }
+    /// The ID of the notice of the answer to question `n`.
+    fn notice(&self, f: &Fixture, n: usize) -> String {
+        rusqlite::Connection::open(&f.config.db_path)
+            .unwrap()
+            .query_row(
+                "SELECT notification_id FROM lane_notifications WHERE event_kind='answer' AND json_extract(payload,'$.kind.question_id')=?1",
+                [&self.questions[n].id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+    async fn drive(&self, f: &Fixture) -> LaneDeliveryOutcome {
+        f.runtime
+            .drive_lane_deliveries(&self.lane.thread_id)
+            .await
+            .unwrap()
+    }
+    /// Whether the saved history of child `n`, once it has stopped, holds the answer.
+    async fn continued(&self, f: &Fixture, n: usize, answered: &event_bus::UserQuestion) -> bool {
+        let child = self.children[n];
+        f.runtime.wait(child).await.unwrap();
+        let record = f
+            .runtime
+            .shared
+            .run_store
+            .get()
+            .unwrap()
+            .restore_record(child)
+            .unwrap()
+            .unwrap();
+        let messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
+        AgentRuntime::answer_is_in_history(&messages, answered)
+    }
+    async fn close(&self, f: &Fixture) {
+        for run in [self.lane.root_run_id, self.lead] {
+            f.runtime.cancel(run).unwrap();
+            f.runtime.wait(run).await.unwrap();
+        }
+    }
+}
+
+fn set_provenance(f: &Fixture, notice: &str, provenance: &str) {
+    let changed = rusqlite::Connection::open(&f.config.db_path)
+        .unwrap()
+        .execute(
+            "UPDATE host_input_receipts SET provenance_json=?2 WHERE prompt_id=?1",
+            rusqlite::params![format!("lane-notification:{notice}"), provenance],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+#[tokio::test]
+async fn a_damaged_receipt_of_one_answer_does_not_stop_the_other_childs_continuation() {
+    super::integration::MANUAL_SOURCES
+        .scope((), async {
+            let mut f = Fixture::new();
+            let pair = ForwardedPair::new(&mut f, "damaged-receipt").await;
+            let answered = [pair.answer(&f, 0), pair.answer(&f, 1)];
+            let path = f.config.db_path.clone();
+            let [first, second] = pair.children;
+            let inject: Box<dyn FnOnce()> = Box::new(move || {
+                rusqlite::Connection::open(path)
+                    .unwrap()
+                    .execute_batch(&format!(
+                        "CREATE TRIGGER inject_snapshot_failure BEFORE UPDATE ON run_context_provenance \
+                         WHEN NEW.run_id IN ('{first}','{second}') BEGIN SELECT RAISE(ABORT, 'injected snapshot failure'); END;"
+                    ))
+                    .unwrap();
+            });
+            let outcome = AFTER_RECEIPT
+                .scope(std::cell::RefCell::new(Some(inject)), pair.drive(&f))
+                .await;
+            assert_eq!(
+                outcome,
+                LaneDeliveryOutcome::Nacked(LaneDeliveryNack::StorageFailed)
+            );
+            assert_eq!(f.receipts(), 2);
+            f.sql("DROP TRIGGER inject_snapshot_failure;");
+            set_provenance(&f, &pair.notice(&f, 1), "not json");
+
+            assert_eq!(pair.drive(&f).await, LaneDeliveryOutcome::Empty);
+
+            assert!(pair.continued(&f, 0, &answered[0]).await);
+            assert!(!pair.continued(&f, 1, &answered[1]).await);
+            pair.close(&f).await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_receipt_under_another_id_does_not_continue_a_child() {
+    super::integration::MANUAL_SOURCES
+        .scope((), async {
+            let mut f = Fixture::new();
+            let pair = ForwardedPair::new(&mut f, "other-id").await;
+            let first = pair.answer(&f, 0);
+            assert_eq!(
+                pair.drive(&f).await,
+                LaneDeliveryOutcome::Delivered { notifications: 1 }
+            );
+            assert!(pair.continued(&f, 0, &first).await);
+            let second = pair.answer(&f, 1);
+            // The receipt of the first answer claims to be the one of the second.
+            let claims_second =
+                serde_json::to_string(&storage::HostInputProvenance::LaneNotification {
+                    notification_id: pair.notice(&f, 1),
+                    destination_thread_id: pair.lane.thread_id.clone(),
+                })
+                .unwrap();
+            set_provenance(&f, &pair.notice(&f, 0), &claims_second);
+
+            f.runtime
+                .resume_forwarded_lane_answers(pair.lane.root_run_id, &pair.lane.thread_id)
+                .await
+                .unwrap();
+
+            assert!(!pair.continued(&f, 1, &second).await);
+            pair.close(&f).await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_damaged_receipt_of_a_report_does_not_block_the_leads_delivery() {
+    super::integration::MANUAL_SOURCES
+        .scope((), async {
+            let mut f = Fixture::new();
+            let (lead, _) = f.lead().await;
+            let lane = f.lane(lead, "report-receipt").await;
+            f.finish(lead).await;
+            f.report(&lane, Some(1), LaneStatus::Ready);
+            assert_eq!(
+                f.drive().await,
+                LaneDeliveryOutcome::Delivered { notifications: 1 }
+            );
+            f.runtime.wait(lead).await.unwrap();
+            f.sql("UPDATE host_input_receipts SET provenance_json='not json'");
+            f.report(&lane, Some(2), LaneStatus::Ready);
+
+            assert_eq!(
+                f.drive().await,
+                LaneDeliveryOutcome::Delivered { notifications: 1 }
+            );
+            f.runtime.wait(lead).await.unwrap();
+            let acked: i64 = rusqlite::Connection::open(&f.config.db_path)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM lane_notifications WHERE event_kind='ready' AND state='acked'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(acked, 2);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_answer_naming_another_answers_id_does_not_continue_a_child() {
+    super::integration::MANUAL_SOURCES
+        .scope((), async {
+            let mut f = Fixture::new();
+            let pair = ForwardedPair::new(&mut f, "named-id").await;
+            let first = pair.answer(&f, 0);
+            assert_eq!(
+                pair.drive(&f).await,
+                LaneDeliveryOutcome::Delivered { notifications: 1 }
+            );
+            assert!(pair.continued(&f, 0, &first).await);
+            let second = pair.answer(&f, 1);
+            let (received, damaged) = (pair.notice(&f, 0), pair.notice(&f, 1));
+            f.sql(&format!(
+                "UPDATE lane_notifications SET payload=json_set(payload,'$.notification_id','{received}') WHERE notification_id='{damaged}'"
+            ));
+
+            assert_eq!(pair.drive(&f).await, LaneDeliveryOutcome::Empty);
+
+            assert!(!pair.continued(&f, 1, &second).await);
+            let state: String = rusqlite::Connection::open(&f.config.db_path)
+                .unwrap()
+                .query_row(
+                    "SELECT state FROM lane_notifications WHERE notification_id=?1",
+                    [&damaged],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(state, "obsolete");
+            let db = storage::Database::open_read_only(&f.config.db_path).unwrap();
+            let listed = db
+                .read_snapshot(|db| db.lane_record_issues("delivery-lead"))
+                .unwrap();
+            assert!(
+                listed.iter().any(|row| row.problem
+                    == storage::lane_delivery::LaneNoticeProblem::Mismatch),
+                "{listed:?}"
+            );
+            pair.close(&f).await;
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn answer_read_failure_after_receipt_keeps_ack_pending_and_retries_child_continuation() {
     let mut f = Fixture::new();

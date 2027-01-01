@@ -1,5 +1,6 @@
 //! Minimal libtest-compatible selection for the physical-bootstrap custom harnesses.
-//! Listing never starts an instance; every selected case still uses its own real exec.
+//! Listing never starts an instance; every selected case still uses its own real
+//! predecessor and successor processes.
 use std::ffi::OsString;
 
 pub fn select<'a>(cases: &[&'a str], args: &[OsString]) -> Option<Vec<&'a str>> {

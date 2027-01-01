@@ -636,6 +636,38 @@ fn the_oldest_queued_instruction_skips_received_acknowledged_and_withdrawn_ones(
     assert_eq!(oldest_queued(f.c(), "lane").unwrap(), None);
 }
 
+// Given: a lane's oldest instruction whose receipt ID another notice holds, and which the
+//        tombstone fence then keeps
+// When: the oldest queued one is read, which decides whether a finished root may be woken
+// Then: it is still that instruction, although delivery passes it over or withdraws it
+#[test]
+fn the_oldest_queued_instruction_still_counts_a_fenced_or_held_one() {
+    let f = Fixture::started();
+    for (at, id) in [(10, "s1"), (11, "s2")] {
+        apply(f.c(), &request(id, 1, 1, supplement(id)), &lead(), at).unwrap();
+    }
+    let oldest = || {
+        oldest_queued(f.c(), "lane")
+            .unwrap()
+            .map(|r| r.instruction_seq)
+    };
+    let first =
+        "SELECT notification_id FROM lane_instructions WHERE lane_id='lane' AND instruction_seq=1";
+    f.c()
+        .execute_batch(&format!(
+            "UPDATE lane_notifications SET receipt_prompt_id='lane-notification:'||({first}) WHERE notification_id=(SELECT notification_id FROM lane_instructions WHERE lane_id='lane' AND instruction_seq=2)"
+        ))
+        .unwrap();
+    assert_eq!(oldest(), Some(1));
+    f.c()
+        .execute_batch(&format!(
+            "UPDATE lane_notifications SET destination_thread_id='thread-x' WHERE notification_id=({first});
+             INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('thread-x','family',20);"
+        ))
+        .unwrap();
+    assert_eq!(oldest(), Some(1));
+}
+
 #[test]
 fn a_report_is_bound_to_the_brief_revision_the_lane_has_received() {
     let f = Fixture::started();

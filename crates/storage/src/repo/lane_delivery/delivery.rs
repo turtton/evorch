@@ -1,5 +1,29 @@
 //! Destination single flight, lease fencing and durable receipt/ACK repair.
 use super::*;
+/// An unreceived pending lane notice, named `$n`, whose state this build may update: the
+/// tombstone conditions are those under which the fence trigger allows an update. A row whose
+/// receipt ID another row holds is included.
+macro_rules! queued_head {
+    ($n:literal) => {
+        concat!(
+            $n,
+            ".source_kind='lane' AND ",
+            $n,
+            ".state='pending' AND ",
+            $n,
+            ".receipt_prompt_id IS NULL AND (",
+            $n,
+            ".event_kind IN ('answer','instruction') OR ",
+            $n,
+            ".source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) AND ",
+            $n,
+            ".destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND NOT EXISTS(SELECT 1 FROM lanes x WHERE x.lane_id=",
+            $n,
+            ".lane_id AND x.thread_id IN (SELECT thread_id FROM thread_tombstones))"
+        )
+    };
+}
+pub(crate) use queued_head;
 pub(crate) const LIVE_NOTICE: &str = "n.source_kind='lane' AND (n.event_kind IN ('answer','instruction') OR n.source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) AND n.destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND EXISTS(SELECT 1 FROM lanes l WHERE l.lane_id=n.lane_id AND l.management_revision=n.management_revision AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones))";
 /// The receipt side of a delivery proof, over a notice `n` and a `host_input_receipts` row `r`
 /// joined on the notice's receipt: the receipt belongs to this notice, was delivered, names
@@ -24,7 +48,8 @@ pub(crate) fn receipt_proof_sql(receipt_prefix: &str, provenance_kind: &str) -> 
     )
 }
 /// Durable inbox of notices still live for the destination: not obsolete, not fenced by a
-/// tombstone or a newer management revision (`LIVE_NOTICE`). Acknowledged notices are
+/// tombstone or a newer management revision (`LIVE_NOTICE`), and matching their stored row
+/// (`classify_lane_row`), so that a notice's ID is its row's. Acknowledged notices are
 /// included; receipt scans (`resume_forwarded_lane_answers`) rely on seeing them.
 pub(crate) fn inbox(
     conn: &Connection,
@@ -56,42 +81,42 @@ fn page(
     } else {
         ""
     };
-    let query = format!(
-        "SELECT n.notification_id,n.payload FROM lane_notifications n WHERE n.destination_thread_id=?1 AND n.notification_id>?2 AND n.state!='obsolete' AND {LIVE_NOTICE}{settled} ORDER BY n.notification_id LIMIT 20"
-    );
-    let mut statement = conn.prepare(&query)?;
+    // Read-only: a row this build cannot read or match is left out instead of failing the
+    // whole listing (claims set pending ones aside). No SQL limit: rows left out must not
+    // end the page early.
+    let mut statement = conn.prepare(&format!(
+        "SELECT {LANE_ROW_COLUMNS},i.notification_id IS NOT NULL,i.lane_id,i.instruction_seq,t.thread_id
+         FROM lane_notifications n
+         LEFT JOIN lane_instructions i ON i.notification_id=n.notification_id
+         LEFT JOIN lanes t ON t.lane_id=i.lane_id
+         WHERE n.destination_thread_id=?1 AND n.notification_id>?2 AND n.state!='obsolete' AND {LIVE_NOTICE}{settled} ORDER BY n.notification_id"
+    ))?;
+    let mut rows = statement.query(params![destination, after])?;
     let mut result = Vec::new();
-    let mut cursor = after.to_owned();
-    loop {
-        let rows = statement
-            .query_map(params![destination, cursor], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let Some((last, _)) = rows.last() else {
-            return Ok(result);
+    let mut skipped = 0usize;
+    while result.len() < LANE_DELIVERY_PAGE_MAX {
+        let Some(row) = rows.next()? else {
+            break;
         };
-        cursor = last.clone();
-        for (notification_id, value) in rows {
-            // Read-only: a row from an older build that no longer decodes is left
-            // out instead of failing the whole listing (claims set pending ones aside).
-            let Ok(notice) = parse::<LaneNotification>(&value) else {
-                tracing::warn!(
-                    destination_thread_id = %destination,
-                    notification_id = %notification_id,
-                    "undecodable lane notification skipped in inbox page"
-                );
-                continue;
-            };
-            if json(&(&result, &notice))?.len() > LANE_DELIVERY_PAGE_BYTES - 512 {
-                return Ok(result);
-            }
-            result.push(notice);
+        let columns = LaneRowColumns::read(row, 0)?;
+        let ledger = LaneLedgerLink::read(row, 7)?;
+        let Ok(notice) = read_lane_row(&columns, ledger.as_ref()) else {
+            skipped += 1;
+            continue;
+        };
+        if json(&(&result, &notice))?.len() > LANE_DELIVERY_PAGE_BYTES - 512 {
+            break;
         }
-        if !result.is_empty() {
-            return Ok(result);
-        }
+        result.push(notice);
     }
+    if skipped != 0 {
+        tracing::warn!(
+            destination_thread_id = %destination,
+            skipped,
+            "unreadable lane notifications skipped in inbox page"
+        );
+    }
+    Ok(result)
 }
 pub(crate) fn destination(
     conn: &Connection,
@@ -220,72 +245,27 @@ pub(crate) fn claim<N: OutboxNotice>(
         ),
         [&request.destination_thread_id],
     )?;
-    let mut quarantined = 0usize;
-    let mut notifications;
-    loop {
-        let mut statement = tx.prepare(N::ELIGIBLE_QUERY)?;
-        let values = statement
-            .query_map(
-                params![request.destination_thread_id, request.allow_non_waking],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(statement);
-        notifications = Vec::new();
-        let mut extra_bytes = 0;
-        let mut undecodable = Vec::new();
-        for (value, notification_id) in values {
-            let notice: N = match parse(&value) {
-                Ok(notice) => notice,
-                // A row written by an older build can no longer be decoded. It must
-                // not block the destination's decodable notices: set it aside below.
-                Err(StorageError::Serialization(_)) if N::QUARANTINE_UNDECODABLE => {
-                    undecodable.push(notification_id);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            if !undecodable.is_empty() {
-                // The page is re-selected once the bad rows are obsolete.
-                continue;
-            }
-            extra_bytes += notice.presentation_reservation(&tx, &request.destination_thread_id)?;
-            // This tuple serialization charges at least the escaped reference lines
-            // (including their newlines). PR notices reserve no extra bytes.
-            if json(&(&notifications, &notice))?.len() + extra_bytes
-                > LANE_DELIVERY_PAGE_BYTES - LANE_DELIVERY_HEADER_RESERVE_BYTES
-            {
-                break;
-            }
-            notifications.push(notice);
-        }
-        if undecodable.is_empty() {
+    let Candidates { rows, settled } = N::candidates(
+        &tx,
+        &request.destination_thread_id,
+        request.allow_non_waking,
+    )?;
+    let mut notifications = Vec::new();
+    let mut extra_bytes = 0;
+    for (value, _) in rows {
+        let notice: N = parse(&value)?;
+        extra_bytes += notice.presentation_reservation(&tx, &request.destination_thread_id)?;
+        // This tuple serialization charges at least the escaped reference lines
+        // (including their newlines). PR notices reserve no extra bytes.
+        if json(&(&notifications, &notice))?.len() + extra_bytes
+            > LANE_DELIVERY_PAGE_BYTES - LANE_DELIVERY_HEADER_RESERVE_BYTES
+        {
             break;
         }
-        // Same destination epoch/lease fence as the rest of this claim (checked
-        // above, same transaction). Only an unreceived pending row may be retired;
-        // anything else cannot be set aside, so surface a failure.
-        for notification_id in undecodable {
-            let changed = tx.execute(
-                "UPDATE lane_notifications SET state='obsolete' WHERE notification_id=?1 AND destination_thread_id=?2 AND source_kind='lane' AND state='pending' AND receipt_prompt_id IS NULL",
-                params![notification_id, request.destination_thread_id],
-            )?;
-            if changed != 1 {
-                return Err(StorageError::Serialization(format!(
-                    "undecodable lane notification {notification_id} cannot be set aside"
-                )));
-            }
-            quarantined += 1;
-            // Ids and destination only: the payload may hold stored user data.
-            tracing::warn!(
-                destination_thread_id = %request.destination_thread_id,
-                notification_id = %notification_id,
-                "undecodable lane notification set aside as obsolete"
-            );
-        }
+        notifications.push(notice);
     }
     if notifications.is_empty() {
-        if repaired != 0 || quarantined != 0 {
+        if repaired != 0 || settled != 0 {
             tx.commit()?;
         }
         return Ok(LaneClaimResult::Empty);
@@ -453,6 +433,9 @@ pub(crate) fn pending_destinations(
     conn: &Connection,
     after: &str,
 ) -> Result<Vec<String>, StorageError> {
+    // No SQL limit: destinations that cannot be read must not use up the page, which the
+    // caller reads as the end of the scan when it is empty.
+    const PAGE: usize = 20;
     let mut statement = conn.prepare(&format!(
         "SELECT thread_id FROM (
            SELECT n.destination_thread_id AS thread_id FROM lane_notifications n
@@ -467,11 +450,27 @@ pub(crate) fn pending_destinations(
              AND d.thread_id NOT IN (SELECT thread_id FROM thread_tombstones)
              AND CASE WHEN json_valid(c.config_json)
                THEN json_array_length(c.config_json,'$.spawn_credits.lane_presentations')>0 ELSE 0 END
-         ) WHERE thread_id>?1 ORDER BY thread_id LIMIT 20"
+         ) WHERE thread_id>?1 ORDER BY thread_id"
     ))?;
-    Ok(statement
-        .query_map([after], |r| r.get(0))?
-        .collect::<Result<_, _>>()?)
+    let mut rows = statement.query([after])?;
+    let mut destinations = Vec::new();
+    let mut unreadable = 0usize;
+    while destinations.len() < PAGE {
+        let Some(row) = rows.next()? else {
+            break;
+        };
+        match column(row, 0)? {
+            Some(thread_id) => destinations.push(thread_id),
+            None => unreadable += 1,
+        }
+    }
+    if unreadable != 0 {
+        tracing::warn!(
+            unreadable,
+            "unreadable lane delivery destinations skipped in scan"
+        );
+    }
+    Ok(destinations)
 }
 pub(crate) fn receipt_ids<N: OutboxNotice>(
     conn: &Connection,
@@ -486,10 +485,132 @@ pub(crate) fn receipt_ids<N: OutboxNotice>(
     Ok(ids)
 }
 
+/// Retires one row a claim settles. Only its state changes; a row that can no longer be
+/// updated fails the whole claim.
+fn set_aside(conn: &Connection, rowid: i64) -> Result<(), StorageError> {
+    let changed = conn.execute(
+        concat!(
+            "UPDATE lane_notifications SET state='obsolete' WHERE rowid=?1 AND ",
+            queued_head!("lane_notifications")
+        ),
+        [rowid],
+    )?;
+    if changed != 1 {
+        return Err(conflict("notice_not_set_aside"));
+    }
+    Ok(())
+}
+
+/// Settles the head of the instruction queue of the lane whose thread `destination` is. From
+/// its oldest queued instruction in ledger order, withdraws each one this build cannot read,
+/// know or match, each of an earlier management revision, and each whose receipt ID another
+/// notice holds, at most one page. Returns how many were withdrawn, and the row of the first
+/// one that passes, the only instruction this claim may deliver.
+fn withdraw_unusable_instructions(
+    conn: &Connection,
+    destination: &str,
+) -> Result<(usize, Option<i64>), StorageError> {
+    // One row past the page: it is only judged, and delivered if it passes.
+    let mut statement = conn.prepare(&format!(
+        "SELECT n.rowid,{LANE_ROW_COLUMNS},1,i.lane_id,i.instruction_seq,l.thread_id,l.management_revision,
+           EXISTS(SELECT 1 FROM lane_notifications o WHERE o.receipt_prompt_id='{prefix}'||n.notification_id)
+         FROM lanes l JOIN lane_instructions i ON i.lane_id=l.lane_id
+         JOIN lane_notifications n ON n.notification_id=i.notification_id
+         WHERE l.thread_id=?1 AND {head} ORDER BY i.instruction_seq LIMIT {limit}",
+        prefix = LaneNotification::RECEIPT_PREFIX,
+        head = queued_head!("n"),
+        limit = LANE_DELIVERY_PAGE_MAX + 1,
+    ))?;
+    let mut rows = statement.query([destination])?;
+    let mut unusable = Vec::new();
+    let mut head = None;
+    while let Some(row) = rows.next()? {
+        let rowid: i64 = row.get(0)?;
+        let columns = LaneRowColumns::read(row, 1)?;
+        let ledger = LaneLedgerLink::read(row, 8)?;
+        let lane_revision: Option<u64> = column(row, 12)?;
+        let taken: bool = row.get(13)?;
+        let problem = classify_lane_row(&columns, ledger.as_ref()).or_else(|| {
+            if lane_revision.is_some_and(|now| columns.management_revision != Some(now)) {
+                Some(LaneNoticeProblem::StaleRevision)
+            } else {
+                taken.then_some(LaneNoticeProblem::ReceiptConflict)
+            }
+        });
+        let Some(problem) = problem else {
+            head = Some(rowid);
+            break;
+        };
+        if unusable.len() == LANE_DELIVERY_PAGE_MAX {
+            break;
+        }
+        unusable.push((rowid, problem));
+    }
+    drop(rows);
+    drop(statement);
+    for (rowid, problem) in &unusable {
+        set_aside(conn, *rowid)?;
+        // Fixed values only: the stored row may hold user data.
+        tracing::warn!(
+            destination_thread_id = %destination,
+            rowid,
+            problem = ?problem,
+            "queued lane instruction withdrawn"
+        );
+    }
+    Ok((unusable.len(), head))
+}
+
+/// Retires every unreceived notice addressed to `destination` that no ledger entry holds and
+/// this build cannot read, know or match, whatever its revision or kind and whether or not it
+/// could be delivered. There is no limit: one left behind would fail the selection.
+fn set_aside_unreadable_notices(
+    conn: &Connection,
+    destination: &str,
+) -> Result<usize, StorageError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT n.rowid,{LANE_ROW_COLUMNS} FROM lane_notifications n
+         LEFT JOIN lane_instructions i ON i.notification_id=n.notification_id
+         WHERE n.destination_thread_id=?1 AND {head} AND i.notification_id IS NULL
+           AND NOT EXISTS(SELECT 1 FROM lane_notifications o WHERE o.receipt_prompt_id='{prefix}'||n.notification_id)
+         ORDER BY n.rowid",
+        head = queued_head!("n"),
+        prefix = LaneNotification::RECEIPT_PREFIX,
+    ))?;
+    let mut rows = statement.query([destination])?;
+    let mut unreadable = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let Some(problem) = classify_lane_row(&LaneRowColumns::read(row, 1)?, None) {
+            unreadable.push((row.get::<_, i64>(0)?, problem));
+        }
+    }
+    drop(rows);
+    drop(statement);
+    for (rowid, problem) in &unreadable {
+        set_aside(conn, *rowid)?;
+        tracing::warn!(
+            destination_thread_id = %destination,
+            rowid,
+            problem = ?problem,
+            "lane notification set aside as obsolete"
+        );
+    }
+    Ok(unreadable.len())
+}
+
+/// The rows one claim may deliver, as (payload, notification ID), and how many rows its source
+/// withdrew or retired first, which is committed even when nothing is claimed.
+pub(crate) struct Candidates {
+    rows: Vec<(String, String)>,
+    settled: usize,
+}
+fn candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String)> {
+    Ok((row.get(0)?, row.get(1)?))
+}
+
 /// One source per claim: the concrete notice type fixes all SQL selection and
 /// receipt identity. Destination lease, fencing, snapshot adoption and ACK are shared.
 pub(crate) trait OutboxNotice: Serialize + DeserializeOwned + Sized {
-    const QUARANTINE_UNDECODABLE: bool = false;
     const CLAIM_MAX: usize = LANE_DELIVERY_PAGE_MAX;
     const REPAIR_RECEIPT_FENCE: &'static str = "1";
     const LIVE_NOTICE: &'static str;
@@ -497,6 +618,18 @@ pub(crate) trait OutboxNotice: Serialize + DeserializeOwned + Sized {
     const RECEIPT_PREFIX: &'static str;
     const PROVENANCE_KIND: &'static str;
     fn notification_id(&self) -> &str;
+    /// Selects the rows of one claim, inside its transaction and after every fence.
+    fn candidates(
+        conn: &Connection,
+        destination: &str,
+        allow_non_waking: bool,
+    ) -> Result<Candidates, StorageError> {
+        let mut statement = conn.prepare(Self::ELIGIBLE_QUERY)?;
+        let rows = statement
+            .query_map(params![destination, allow_non_waking], candidate)?
+            .collect::<Result<_, _>>()?;
+        Ok(Candidates { rows, settled: 0 })
+    }
     fn presentation_reservation(
         &self,
         _conn: &Connection,
@@ -521,7 +654,6 @@ pub(crate) trait OutboxNotice: Serialize + DeserializeOwned + Sized {
     ) -> Result<(), StorageError>;
 }
 impl OutboxNotice for LaneNotification {
-    const QUARANTINE_UNDECODABLE: bool = true;
     const LIVE_NOTICE: &'static str = LIVE_NOTICE;
     const RECEIPT_PREFIX: &'static str = "lane-notification:";
     const PROVENANCE_KIND: &'static str = "lane_notification";
@@ -530,8 +662,10 @@ impl OutboxNotice for LaneNotification {
            JOIN lanes l ON l.lane_id=n.lane_id
            LEFT JOIN lane_instructions i ON i.notification_id=n.notification_id
            WHERE n.destination_thread_id=?1 AND n.state='pending' AND n.source_kind='lane' AND (n.event_kind IN ('answer','instruction') OR n.source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) AND n.destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND EXISTS(SELECT 1 FROM lanes l WHERE l.lane_id=n.lane_id AND l.management_revision=n.management_revision AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones))
+             AND n.receipt_prompt_id IS NULL
+             AND NOT EXISTS(SELECT 1 FROM lane_notifications o WHERE o.receipt_prompt_id='lane-notification:'||n.notification_id)
              AND (n.event_kind='answer' OR COALESCE(json_extract(l.wake_guard_json,'$.suppressed'),0)=0)
-             AND (n.event_kind<>'instruction' OR i.instruction_seq=(SELECT MIN(p.instruction_seq) FROM lane_instructions p JOIN lane_notifications pn ON pn.notification_id=p.notification_id WHERE p.lane_id=n.lane_id AND pn.state='pending'))
+             AND (i.notification_id IS NULL OR n.rowid=?3)
          )
          SELECT payload,notification_id FROM eligible
          WHERE ?2 OR EXISTS(SELECT 1 FROM eligible WHERE event_kind IN ('question','ready','failed','answer','nudge','instruction'))
@@ -539,6 +673,24 @@ impl OutboxNotice for LaneNotification {
                   seq, notification_id LIMIT 20";
     fn notification_id(&self) -> &str {
         &self.notification_id
+    }
+    /// Settles the instruction queue and the unreadable rows of the destination, then selects
+    /// once: `ELIGIBLE_QUERY` takes a ledger row only as the head just judged (`?3`).
+    fn candidates(
+        conn: &Connection,
+        destination: &str,
+        allow_non_waking: bool,
+    ) -> Result<Candidates, StorageError> {
+        let (withdrawn, head) = withdraw_unusable_instructions(conn, destination)?;
+        let retired = set_aside_unreadable_notices(conn, destination)?;
+        let mut statement = conn.prepare(Self::ELIGIBLE_QUERY)?;
+        let rows = statement
+            .query_map(params![destination, allow_non_waking, head], candidate)?
+            .collect::<Result<_, _>>()?;
+        Ok(Candidates {
+            rows,
+            settled: withdrawn + retired,
+        })
     }
     fn presentation_reservation(
         &self,

@@ -1,7 +1,11 @@
 //! Contract tests use injected integer clocks and completed single-writer calls.
 //! SQL connections below are fixture/fault injection only, never parallel writers.
-use event_bus::{AnswerOrigin, UserQuestion};
+use event_bus::{
+    AnswerOrigin, UserQuestion,
+    lane::{LaneNotification, LaneNotificationKind},
+};
 use rusqlite::Connection;
+use std::collections::BTreeMap;
 #[path = "support/single_question.rs"]
 mod single_question;
 use single_question::{
@@ -21,6 +25,8 @@ mod legacy_notice;
 mod recovery;
 #[path = "lane_delivery/rollback.rs"]
 mod rollback;
+#[path = "lane_delivery/unreadable_neighbours.rs"]
+mod unreadable_neighbours;
 #[path = "lane_delivery/waking_batch.rs"]
 mod waking_batch;
 #[path = "lane_delivery/withdrawn_notice.rs"]
@@ -177,6 +183,179 @@ impl Fixture {
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
             .unwrap()
     }
+    /// A [`Database`] that writes nothing.
+    fn reader(&self) -> Database {
+        Database::open_read_only(&self.config.db_path).unwrap()
+    }
+    /// Every column of every row of `table`. Values are kept as SQLite holds them, so that a
+    /// column that does not decode still compares.
+    fn rows(&self, table: &str) -> Table {
+        let sql = self.sql();
+        let mut statement = sql
+            .prepare(&format!("SELECT rowid,* FROM {table}"))
+            .unwrap();
+        let names: Vec<String> = statement
+            .column_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut rows = statement.query([]).unwrap();
+        let mut all = Table::new();
+        while let Some(row) = rows.next().unwrap() {
+            let columns = (1..names.len())
+                .map(|i| (names[i].clone(), format!("{:?}", row.get_ref(i).unwrap())))
+                .collect();
+            all.insert(row.get(0).unwrap(), columns);
+        }
+        all
+    }
+    fn notices(&self) -> Table {
+        self.rows("lane_notifications")
+    }
+    fn rowid(&self, notification_id: &str) -> i64 {
+        self.sql()
+            .query_row(
+                "SELECT rowid FROM lane_notifications WHERE notification_id=?1",
+                [notification_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+    fn state_of(&self, rowid: i64) -> String {
+        self.sql()
+            .query_row(
+                "SELECT state FROM lane_notifications WHERE rowid=?1",
+                [rowid],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+    /// The notice is `obsolete` now and every other column is as `before` holds it.
+    fn assert_only_retired(&self, before: &Table, rowid: i64) {
+        assert_eq!(self.state_of(rowid), "obsolete", "row {rowid}");
+        let (mut was, mut now) = (before[&rowid].clone(), self.notices()[&rowid].clone());
+        was.remove("state");
+        now.remove("state");
+        assert_eq!(now, was, "row {rowid}");
+    }
+    /// No column of the notice changed.
+    fn assert_unchanged(&self, before: &Table, rowid: i64) {
+        assert_eq!(self.notices()[&rowid], before[&rowid], "row {rowid}");
+    }
+}
+type Table = BTreeMap<i64, BTreeMap<String, String>>;
+/// The claim of lane `n`'s own thread by its run `run-n`.
+fn thread_request(n: u32, epoch: u64, now: i64) -> LaneClaimRequest {
+    LaneClaimRequest {
+        destination_thread_id: format!("thread-{n}"),
+        expected_destination_epoch: epoch,
+        owner: LaneDeliveryOwner {
+            root_run_id: format!("run-{n}"),
+            generation: 1,
+        },
+        token: format!("lane-{n}-claim-{now}"),
+        ..request(now)
+    }
+}
+fn ids(claim: &LaneDeliveryClaim) -> Vec<&str> {
+    claim
+        .notifications
+        .iter()
+        .map(|n| n.notification_id.as_str())
+        .collect()
+}
+/// A person's change of lane `n` to the Summary policy, which restamps its pending notices.
+fn summarize(f: &Fixture, n: u32) {
+    use storage::lane_management::*;
+    f.h()
+        .apply_lane_management_transition(
+            LaneManagementRequest {
+                operation_id: format!("summarize-{n}"),
+                lane_id: format!("lane-{n}"),
+                expected_management_revision: 1,
+                action: LaneManagementAction::SetPolicy {
+                    policy: ManagedLanePolicy::Summary,
+                },
+            },
+            LaneManagementActor::User,
+            None,
+            40,
+        )
+        .unwrap();
+}
+/// The lease token of `thread`'s destination.
+fn lease_of(f: &Fixture, thread: &str) -> Option<String> {
+    f.sql()
+        .query_row(
+            "SELECT lease_token FROM lane_delivery_destinations WHERE thread_id=?1",
+            [thread],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+/// A notice no product path makes yet, or not on its own.
+fn enqueue(f: &Fixture, n: u32, source: &str, destination: &str, kind: LaneNotificationKind) {
+    f.h()
+        .enqueue_lane_notice_for_test(LaneNotification {
+            notification_id: String::new(),
+            lane_id: format!("lane-{n}"),
+            management_revision: 1,
+            source_thread_id: source.into(),
+            destination_thread_id: destination.into(),
+            kind,
+            report_seq: None,
+            created_at_ns: 5,
+        })
+        .unwrap();
+}
+/// Fault injection: sets columns of one stored notice.
+fn damage(f: &Fixture, id: &str, assignment: &str) {
+    let changed = f
+        .sql()
+        .execute(
+            &format!("UPDATE lane_notifications SET {assignment} WHERE notification_id=?1"),
+            [id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "{assignment}");
+}
+/// Fault injection: rewrites the payload as the writer would have encoded the changed notice,
+/// so that only the changed field differs.
+fn rewrite(f: &Fixture, id: &str, change: impl FnOnce(&mut LaneNotification)) {
+    let payload: String = f
+        .sql()
+        .query_row(
+            "SELECT payload FROM lane_notifications WHERE notification_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut notice: LaneNotification = serde_json::from_str(&payload).unwrap();
+    change(&mut notice);
+    let changed = f
+        .sql()
+        .execute(
+            "UPDATE lane_notifications SET payload=?2 WHERE notification_id=?1",
+            rusqlite::params![id, serde_json::to_string(&notice).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+/// Fault injection: no public call writes a tombstone alone (retention confirms and reclaims a
+/// whole thread family), so the row is inserted as the other lane tests do.
+fn tombstone(f: &Fixture, thread: &str) {
+    f.sql()
+        .execute(
+            "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES (?1,?1,50)",
+            [thread],
+        )
+        .unwrap();
+}
+/// The problems the lane list names to `thread`.
+fn issues(f: &Fixture, thread: &str) -> Vec<LaneRecordIssueRow> {
+    let db = f.reader();
+    db.read_snapshot(|db| db.lane_record_issues(thread))
+        .unwrap()
 }
 fn question(n: u32, q: u32) -> UserQuestion {
     UserQuestion::new_single(
