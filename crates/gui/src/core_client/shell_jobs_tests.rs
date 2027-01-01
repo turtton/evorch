@@ -717,7 +717,7 @@ fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
 }
 // Given: every preset's status colours / When: a row is selected
 // Then: each status and the row text stay readable on the selected row's fill, which is
-// not the theme's selection fill (the accent in Graphite, the warning colour in High Contrast).
+// not the theme's selection fill (the accent in Graphite, a dark amber in High Contrast).
 #[test]
 fn status_stays_readable_on_the_selected_row_in_every_theme() {
     use crate::theme::style::{ThemePreset, visuals_for};

@@ -64,19 +64,18 @@ pub fn visuals_for(preset: ThemePreset) -> Visuals {
     visuals.text_edit_bg_color = Some(p.INPUT);
     visuals.selection.bg_fill = match preset {
         ThemePreset::Graphite => p.ACCENT,
-        ThemePreset::HighContrast => p.WARNING_FG,
+        ThemePreset::HighContrast => HIGH_CONTRAST_SELECTION,
         ThemePreset::TokyoNight | ThemePreset::CatppuccinMocha => p.SELECTED_ROW,
     };
+    // Also painted without the fill: the outline of a focused text field, a selected icon button.
     visuals.selection.stroke = Stroke::new(
         1.0,
         match preset {
-            ThemePreset::Graphite => p.ACCENT_FG,
-            ThemePreset::HighContrast | ThemePreset::TokyoNight | ThemePreset::CatppuccinMocha => {
-                p.ACCENT
-            }
+            ThemePreset::Graphite | ThemePreset::HighContrast => p.ACCENT_FG,
+            ThemePreset::TokyoNight | ThemePreset::CatppuccinMocha => p.ACCENT,
         },
     );
-    visuals.hyperlink_color = p.ACCENT;
+    visuals.hyperlink_color = p.LINK;
     visuals.error_fg_color = p.ERROR_FG;
     visuals.warn_fg_color = p.WARNING_FG;
     visuals.weak_text_color = Some(p.TEXT_MUTED);
@@ -270,33 +269,65 @@ pub(crate) mod tests {
         assert!(field < INTERACT_MIN_HEIGHT, "{field}");
     }
 
-    // Given: the presets whose selection draws text over the selection fill
-    // Then: that text reads at 4.5:1; High Contrast keeps its accent-coloured selection text
-    // (its own contrast is a known colour issue outside this check)
+    // Given: every preset
+    // Then: selected text reads at 4.5:1 on the selection fill; in Graphite and High Contrast its
+    // colour also reads without the fill (a field's focus outline, a selected icon button), and
+    // High Contrast keeps a highlight of its own that shows at 3:1 on every ground
     #[test]
     fn selected_text_contrasts_with_the_selection_fill() {
-        for preset in [
-            ThemePreset::Graphite,
-            ThemePreset::TokyoNight,
-            ThemePreset::CatppuccinMocha,
-        ] {
-            let visuals = visuals_for(preset);
-            assert!(
-                contrast_ratio(visuals.selection.stroke.color, visuals.selection.bg_fill) >= 4.5,
-                "{preset:?}"
-            );
+        for preset in ThemePreset::ALL {
+            let selection = visuals_for(preset).selection;
+            let ratio = contrast_ratio(selection.stroke.color, selection.bg_fill);
+            assert!(ratio >= 4.5, "{preset:?}: {ratio}");
         }
-        assert_eq!(
-            visuals_for(ThemePreset::Graphite).selection.stroke.color,
-            Palette::graphite().ACCENT_FG
-        );
-        assert_eq!(
-            visuals_for(ThemePreset::HighContrast)
-                .selection
-                .stroke
-                .color,
-            Palette::graphite().ACCENT
-        );
+        let graphite = visuals_for(ThemePreset::Graphite).selection;
+        let high_contrast = visuals_for(ThemePreset::HighContrast).selection;
+        assert_ne!(high_contrast.bg_fill, graphite.bg_fill);
+        for (ground, fill) in grounds(&ThemePreset::HighContrast.palette()) {
+            for (preset, selection) in [("Graphite", &graphite), ("High Contrast", &high_contrast)]
+            {
+                let ratio = contrast_ratio(selection.stroke.color, fill);
+                assert!(
+                    ratio >= 4.5,
+                    "{preset} without the fill on {ground}: {ratio}"
+                );
+            }
+            let ratio = contrast_ratio(high_contrast.bg_fill, fill);
+            assert!(ratio >= 3.0, "High Contrast highlight on {ground}: {ratio}");
+        }
+    }
+
+    // Given: every preset
+    // Then: link text reaches WCAG AA (4.5:1) on every ground and semantic surface
+    #[test]
+    fn links_reach_aa_on_every_ground_in_every_preset() {
+        for preset in ThemePreset::ALL {
+            let p = preset.palette();
+            let link = visuals_for(preset).hyperlink_color;
+            for (ground, fill) in grounds(&p).into_iter().chain([
+                ("ERROR_SURFACE", p.ERROR_SURFACE),
+                ("WARNING_SURFACE", p.WARNING_SURFACE),
+                ("QUESTION_SURFACE", p.QUESTION_SURFACE),
+                ("UNREAD_SURFACE", p.UNREAD_SURFACE),
+                ("EXTERNAL_WORKING_SURFACE", p.EXTERNAL_WORKING_SURFACE),
+            ]) {
+                let ratio = contrast_ratio(link, fill);
+                assert!(ratio >= 4.5, "{preset:?} link on {ground}: {ratio}");
+            }
+        }
+    }
+
+    fn grounds(p: &Palette) -> [(&'static str, Color32); 8] {
+        [
+            ("CANVAS", p.CANVAS),
+            ("SURFACE", p.SURFACE),
+            ("SURFACE_RAISED", p.SURFACE_RAISED),
+            ("OVERLAY", p.OVERLAY),
+            ("INPUT", p.INPUT),
+            ("HOVER_ROW", p.HOVER_ROW),
+            ("ACTIVE_ROW", p.ACTIVE_ROW),
+            ("SELECTED_ROW", p.SELECTED_ROW),
+        ]
     }
 
     // Given: Tokyo Night and Graphite
@@ -530,8 +561,8 @@ pub(crate) mod tests {
     // When: its visuals are read the way egui draws widgets, text, links and selections
     // Then: each text colour stays readable on the fills it is drawn over (a button's fill and
     // weak fill, a static label's panel), and the full style carries those same visuals.
-    // Body text is held to 4.5:1. The 3:1 used for muted text and for Graphite's link is a
-    // floor that detects a regression of the current colours, not WCAG AA for body text.
+    // Body text is held to 4.5:1. The 3:1 used for muted text is a floor that
+    // detects a regression of the current colours, not WCAG AA for body text.
     #[test]
     fn every_preset_keeps_its_text_readable_on_the_fills_it_is_drawn_over() {
         for preset in ThemePreset::ALL {
@@ -555,12 +586,8 @@ pub(crate) mod tests {
                     );
                 }
             }
-            let link_least = match preset {
-                ThemePreset::TokyoNight | ThemePreset::CatppuccinMocha => 4.5,
-                ThemePreset::Graphite | ThemePreset::HighContrast => 3.0,
-            };
             for (what, color, least) in [
-                ("hyperlink", v.hyperlink_color, link_least),
+                ("hyperlink", v.hyperlink_color, 4.5),
                 ("error", v.error_fg_color, 4.5),
                 ("warning", v.warn_fg_color, 4.5),
                 (
