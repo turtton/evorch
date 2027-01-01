@@ -151,6 +151,15 @@ if [[ -n ${NIX_BARRIER:-} ]]; then
 fi
 [[ -n ${NIX_HOOK:-} ]] && "$NIX_HOOK"
 [[ ${NIX_FAIL:-} == 1 ]] && { echo 'simulated: nix build failed' >&2; exit 1; }
+if [[ " $* " == *'#evorch'* ]]; then
+  [[ ${NIX_EVORCH_FAIL:-} != 1 ]] || { echo 'simulated: #evorch nix build failed' >&2; exit 1; }
+  case ${NIX_EVORCH_OUT:-one} in
+    one) echo /nix/store/abcdefghijklmnopqrstuvwxyz0123456789abcd-evorch ;;
+    two) printf '%s\n' /nix/store/abcdefghijklmnopqrstuvwxyz0123456789abcd-evorch /nix/store/0123456789abcdfghijklmnpqrsvwxyz-other ;;
+    zero) ;;
+  esac
+  exit 0
+fi
 case ${NIX_OUT:-one} in
   one) echo /nix/store/0123456789abcdfghijklmnpqrsvwxyz-evorch ;;
   two) printf '%s\n' /nix/store/0123456789abcdfghijklmnpqrsvwxyz-evorch /nix/store/0123456789abcdfghijklmnpqrsvwxyz-other ;;
@@ -213,7 +222,7 @@ fx_reset() {
   mkdir -p "$FX_STATE" "$FX_WORK/msgs"
   : >"$FX_CALLS"
   export FAKE_NOW=$FX_NOW
-  unset GH_FAIL GH_VERIFIED GH_REASON GH_SIG_HEADER GH_MSG_MODE NIX_OUT NIX_FAIL NIX_HOOK NIX_BARRIER \
+  unset GH_FAIL GH_VERIFIED GH_REASON GH_SIG_HEADER GH_MSG_MODE NIX_OUT NIX_FAIL NIX_EVORCH_OUT NIX_EVORCH_FAIL NIX_HOOK NIX_BARRIER \
     GIT_WRAP_PUSH_LOSE GIT_WRAP_LSREMOTE_FAIL GIT_WRAP_LSREMOTE_FAIL_AFTER_PUSH
   "$FX_REAL_GIT" init -q --bare -b main "$FX_BARE"
   cat >"$FX_BARE/hooks/pre-receive" <<'EOF'

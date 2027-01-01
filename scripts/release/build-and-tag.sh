@@ -1,23 +1,28 @@
 #!/usr/bin/env bash
 # Build one commit of main with Nix on this host and publish the signed tag run/<SHA>.
 #
-# Usage: scripts/release/build-and-tag.sh [--rev REV]      (REV defaults to origin/main)
+# Usage: scripts/release/build-and-tag.sh [--rev REV] [--print-evorch]
+#        (REV defaults to origin/main; --print-evorch builds and prints #evorch after
+#        the tag step succeeds, including when the tag already exists)
 #
-# The build is linked at ./result in the repository root (a nix GC root). Nothing is
-# built, and the link is not touched, when the run tag already exists.
+# The #default build is linked at ./result in the repository root (a nix GC root).
+# When the run tag already exists, nothing is built by default and the link is not
+# touched; --print-evorch still builds #evorch without changing the link.
 #
 # Run it from a terminal of the host, by the person who owns the signing key: it
 # needs the nix daemon, the signing key, an authenticated `gh` and the network. Not
 # from a sandbox or an agent. Needs git, nix, gh and jq.
 #
-# stdout: `sha <S>`, `out <store path>` (only when the tag was created) and
-#         `created run/<S>` or `exists run/<S>`.
+# stdout: `sha <S>`, `out <store path>` (only when the tag was created), and
+#         `created run/<S>` or `exists run/<S>`; with --print-evorch, one additional
+#         `evorch <store path>` line.
 # exit:   0 the tag is on the remote and accepted (created: the accepted object is the
 #         one signed by this run); 1 refused, inconsistent state or failure (nothing
 #         is written, except the local object this run created and deletes again; a
 #         tag that failed verification after the push stays on the remote, F2; a
-#         tag replaced right after the push is left as it is, F7); 2 bad arguments,
-#         environment or query failure.
+#         tag replaced right after the push is left as it is, F7). A #evorch build
+#         failure also exits 1 after the tag step has succeeded; the accepted tag is
+#         left in place. 2 bad arguments, environment or query failure.
 
 set -uo pipefail
 
@@ -26,6 +31,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/lib.sh"
 
 rev=refs/remotes/origin/main
+print_evorch=false
 while (($# > 0)); do
   case $1 in
     --rev)
@@ -33,8 +39,12 @@ while (($# > 0)); do
       rev=$2
       shift 2
       ;;
+    --print-evorch)
+      print_evorch=true
+      shift
+      ;;
     *)
-      rel_err "unknown argument: $1 (usage: build-and-tag.sh [--rev REV])"
+      rel_err "unknown argument: $1 (usage: build-and-tag.sh [--rev REV] [--print-evorch])"
       exit 2
       ;;
   esac
@@ -50,6 +60,18 @@ if ! rel_on_main "$s"; then
   exit 1
 fi
 name="run/$s"
+evorch_out=
+
+build_evorch() {
+  if ! evorch_out=$(nix build --no-link --print-out-paths "github:turtton/evorch/$s#evorch"); then
+    rel_err "#evorch build failed after the tag step succeeded for $name; the accepted tag is left in place"
+    return 1
+  fi
+  if [[ $evorch_out == *$'\n'* || ! $evorch_out =~ ^/nix/store/[^[:space:]]+$ ]]; then
+    rel_err "#evorch build did not print exactly one store path after the tag step succeeded for $name; the accepted tag is left in place"
+    return 1
+  fi
+}
 
 # What is already there. 10: nothing, build; 0: accepted (exists); 1, 2: stop.
 check_existing() {
@@ -87,7 +109,13 @@ check_existing() {
 check_existing; rc=$?
 case $rc in
   0)
+    if [[ $print_evorch == true ]]; then
+      build_evorch || exit 1
+    fi
     printf 'sha %s\nexists %s\n' "$s" "$name"
+    if [[ $print_evorch == true ]]; then
+      printf 'evorch %s\n' "$evorch_out"
+    fi
     exit 0
     ;;
   10) ;;
@@ -116,7 +144,13 @@ case $rc in
     check_existing; rc=$?
     case $rc in
       0)
+        if [[ $print_evorch == true ]]; then
+          build_evorch || exit 1
+        fi
         printf 'sha %s\nexists %s\n' "$s" "$name"
+        if [[ $print_evorch == true ]]; then
+          printf 'evorch %s\n' "$evorch_out"
+        fi
         exit 0
         ;;
       10) exit 1 ;;
@@ -138,4 +172,10 @@ if [[ $accepted != "$own" ]]; then
   rel_fix F7 "the remote tag $name is not the object this run signed ($own); nothing was changed"
   exit 1
 fi
+if [[ $print_evorch == true ]]; then
+  build_evorch || exit 1
+fi
 printf 'sha %s\nout %s\ncreated %s\n' "$s" "$out" "$name"
+if [[ $print_evorch == true ]]; then
+  printf 'evorch %s\n' "$evorch_out"
+fi
