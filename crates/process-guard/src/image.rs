@@ -31,6 +31,8 @@ fn valid_recipe(b: &Bundle) -> bool {
     let (mut packages, mut bins) = (BTreeSet::new(), BTreeSet::new());
     // Only the GUI distribution recipe below carries a feature selection.
     let mut features = None;
+    // Only the cloud environment recipe below selects a compilation target.
+    let mut target = None;
     while let Some(flag) = args.next() {
         match flag {
             "--locked" if !locked => locked = true,
@@ -40,6 +42,12 @@ fn valid_recipe(b: &Bundle) -> bool {
                     return false;
                 };
                 features = Some(value);
+            }
+            "--target" if target.is_none() => {
+                let Some(value) = args.next() else {
+                    return false;
+                };
+                target = Some(value);
             }
             "-p" | "--bin" => {
                 let Some(value) = args.next() else {
@@ -64,6 +72,7 @@ fn valid_recipe(b: &Bundle) -> bool {
     let set = |v: &[&'static str]| v.iter().copied().collect::<BTreeSet<_>>();
     if b.purpose != "distribution" {
         return features.is_none()
+            && target.is_none()
             && packages == set(&["process-guard"])
             && bins == set(&["evorch-process-guard"]);
     }
@@ -77,6 +86,18 @@ fn valid_recipe(b: &Bundle) -> bool {
         .collect::<BTreeSet<_>>();
     if roles.len() != b.callers.len() {
         return false;
+    }
+    // The in-environment executor of a cloud lane (ADR 0056): the one recipe that selects a
+    // target, a static musl build with its own guard helper. The caller is `evorch-tool-executor`.
+    // A reader built for another target refuses this bundle by its `target` (GuardImage::open).
+    const ENV_TARGET: &str = "x86_64-unknown-linux-musl";
+    if let Some(target) = target {
+        return target == ENV_TARGET
+            && b.target == ENV_TARGET
+            && features.is_none()
+            && packages == set(&["process-guard", "remote-exec"])
+            && bins == set(&["evorch-process-guard", "evorch-tool-executor"])
+            && roles == set(&["executor"]);
     }
     // The GUI/CEF product (`evorch-gui-cef`): the one recipe that selects a feature. The GUI binds
     // itself to the guard bundle installed beside it (libexec/evorch-gui-cef); the renderer and
@@ -330,4 +351,106 @@ pub fn verify_running_identity(dev: u64, ino: u64) -> io::Result<()> {
         return Err(invalid("guard running inode identity mismatch"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENV_TARGET: &str = "x86_64-unknown-linux-musl";
+    const ENV_ARGS: &str = "build --locked --release --target x86_64-unknown-linux-musl \
+        -p process-guard -p remote-exec --bin evorch-process-guard --bin evorch-tool-executor";
+
+    fn accepted(purpose: &str, target: &str, roles: &[&str], args: &str) -> bool {
+        valid_recipe(&Bundle {
+            schema_version: 1,
+            kind: "evorch-guard-bundle".into(),
+            purpose: purpose.into(),
+            target: target.into(),
+            source_sha: "0".repeat(40),
+            guard_abi: ABI,
+            guard_compat_id: COMPAT_ID.into(),
+            helper: HelperReceipt {
+                package: "process-guard".into(),
+                bin: "evorch-process-guard".into(),
+                file: "evorch-process-guard".into(),
+                size_bytes: 1,
+                sha256: "0".repeat(64),
+                profile: "release".into(),
+                features: Vec::new(),
+                build_args: args.split_whitespace().map(String::from).collect(),
+            },
+            callers: roles
+                .iter()
+                .map(|role| CallerReceipt {
+                    role: (*role).into(),
+                    file: format!("{role}-elf"),
+                    size_bytes: 1,
+                    sha256: "0".repeat(64),
+                })
+                .collect(),
+        })
+    }
+
+    /// The environment recipe is one exact combination; changing any single part refuses it.
+    #[test]
+    fn environment_recipe_accepts_only_the_exact_static_executor() {
+        let env = |args: &str| accepted("distribution", ENV_TARGET, &["executor"], args);
+        assert!(env(ENV_ARGS));
+        for (from, to) in [
+            (ENV_TARGET, "x86_64-unknown-linux-gnu"),
+            (ENV_TARGET, "aarch64-unknown-linux-musl"),
+            ("--target x86_64-unknown-linux-musl ", ""),
+            ("--locked ", ""),
+            ("--release ", ""),
+            ("-p remote-exec ", ""),
+            ("-p remote-exec", "-p remote-exec -p evorch-core"),
+            ("-p remote-exec", "-p evorch-core"),
+            ("--bin evorch-process-guard ", ""),
+            (
+                "--bin evorch-tool-executor",
+                "--bin evorch-tool-executor --bin evorch-core",
+            ),
+            ("--bin evorch-tool-executor", "--bin evorch-core"),
+            ("--release", "--release --features browser-cef/cef"),
+            ("--release", "--release --target x86_64-unknown-linux-musl"),
+        ] {
+            let args = ENV_ARGS.replacen(from, to, 1);
+            assert_ne!(args, ENV_ARGS, "{from}");
+            assert!(!env(&args), "{from} -> {to}");
+        }
+        // `--target` without a value.
+        assert!(!env(&format!(
+            "{} --target",
+            ENV_ARGS.replacen("--target x86_64-unknown-linux-musl ", "", 1)
+        )));
+        for roles in [
+            &[][..],
+            &["core"],
+            &["executor", "core"],
+            &["executor", "executor"],
+        ] {
+            assert!(
+                !accepted("distribution", ENV_TARGET, roles, ENV_ARGS),
+                "{roles:?}"
+            );
+        }
+        assert!(!accepted(
+            "distribution",
+            "x86_64-unknown-linux-gnu",
+            &["executor"],
+            ENV_ARGS
+        ));
+        let guard_only = "build --locked --release -p process-guard --bin evorch-process-guard";
+        for purpose in ["development", "test-helper"] {
+            assert!(accepted(purpose, ENV_TARGET, &["executor"], guard_only));
+            assert!(!accepted(
+                purpose,
+                ENV_TARGET,
+                &["executor"],
+                &format!("{guard_only} --target {ENV_TARGET}")
+            ));
+            assert!(!accepted(purpose, ENV_TARGET, &["executor"], ENV_ARGS));
+        }
+    }
 }
