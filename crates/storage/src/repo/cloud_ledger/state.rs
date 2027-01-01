@@ -28,6 +28,12 @@ pub(crate) mod scanning_all;
 
 /// A destroy that names neither a readable environment nor a thread. The text is the WHERE of
 /// the index `cloud_destroy_ops_unattributed`, which serves the query only while they agree.
+///
+/// A thread ID fails closed only when it is not text (NULL or a blob). A text one, invalid
+/// UTF-8 included, belongs to the thread whose ID it equals byte for byte. Known limitation: a
+/// corrupted copy of a thread's own ID that is still text is not detected. Such a row is
+/// neither that thread's nor unattributed, though a destroy still counts for an environment it
+/// readably names.
 pub(super) const UNATTRIBUTED_NAMELESS: &str = "(typeof(env_name) <> 'text' \
     OR length(CAST(env_name AS BLOB)) NOT BETWEEN 1 AND 63 \
     OR length(CAST(env_name AS BLOB)) <> length(env_name) \

@@ -534,6 +534,44 @@ fn a_nameless_destroy_of_an_unshowable_thread_id_is_of_that_thread_only() {
     );
 }
 
+// T9, invalid UTF-8
+// Given: two lanes, and rows whose thread ID is text that is not valid UTF-8
+// When: an incarnation row and then a destroy without a readable name carry such an ID
+// Then: they are of no thread, unlike NULL or a blob: nothing is unattributed and the lanes
+// stay live
+#[test]
+fn a_text_thread_id_that_is_not_utf8_is_of_no_thread() {
+    const NOT_UTF8: &str = "CAST(x'ff' AS TEXT)";
+    let (f, db) = ready(2);
+    let before = [listed(&db, &thread(1)), listed(&db, &thread(2))];
+    let at = epoch(&db).0;
+
+    plant(
+        &db.conn,
+        "cloud_incarnations",
+        &format!("INSERT INTO cloud_incarnations VALUES ({NOT_UTF8},1,'fly','env-x',{at},1)"),
+    );
+    for (lane, before) in (1..).zip(&before) {
+        assert!(!before.unattributed_rows);
+        assert_eq!(&listed(&db, &thread(lane)), before);
+        assert_eq!(&through_writer(&f, &thread(lane)), before);
+        // The intended difference from reading every row.
+        assert!(scanned(&db, &thread(lane)).unattributed_rows);
+    }
+
+    plant_destroy(
+        &db,
+        &format!("101,'lane','fly',X'00',{NOT_UTF8},1,'human','cli','c',{at},1"),
+    );
+    for (lane, before) in (1..).zip(&before) {
+        assert_eq!(state_at(&db, &thread(lane), 1), State::Live);
+        assert_eq!(&listed(&db, &thread(lane)), before);
+        assert_eq!(&through_writer(&f, &thread(lane)), before);
+        // The intended difference from reading every row.
+        assert_eq!(states(&scanned(&db, &thread(lane))), [State::Unknown]);
+    }
+}
+
 // T9, L6 (2)
 // Given: lanes with a recorded destroy, a confirmed one and none
 // When: a destroy without a readable name has a blob as its thread ID
