@@ -13,7 +13,7 @@ use storage::cloud_ledger::{
     DestroyOrigin, DestroyOutcomeTag, DestroyRefusal, DestroyTarget, NewCloudDestroy,
 };
 
-use super::{Actor, Answer, DisposeOutcome, HaltCause, Reply, blocking, not_running, now_ns};
+use super::{Actor, Answer, DisposeOutcome, HaltCause, Reply, blocking, not_running};
 use crate::cap::{EnvKey, ThreadKey};
 use crate::control::ownership::{EndedBy, Ownership};
 use crate::control::{AutoDestroyScope, Condition, Unrecorded};
@@ -134,7 +134,7 @@ impl Actor {
             },
             origin: DestroyOrigin::LaneClose,
             epoch: self.epoch,
-            at_ns: now_ns(),
+            at_ns: self.now_ns(),
         };
         let recorded = blocking(&self.store, move |store| {
             store.record_cloud_destroy(destroy)
@@ -167,6 +167,7 @@ impl Actor {
                 if let Some(entry) = self.owned.incarnations.get_mut(&key) {
                     entry.state = entry.state.with(Ownership::Quarantined);
                 }
+                self.untrack(&key);
                 self.conditions.push(Condition::WriteRefused {
                     thread: key.0,
                     incarnation: key.1,
@@ -211,7 +212,7 @@ impl Actor {
     /// Records what a destroy did and only then tells the cap. Only a verified absence frees
     /// the slot here; after every other result a list does.
     pub(super) async fn write_destroy(&mut self, held: HeldDestroy) {
-        let (op_id, result, at_ns) = (held.op_id, held.result, now_ns());
+        let (op_id, result, at_ns) = (held.op_id, held.result, self.now_ns());
         let recorded = blocking(&self.store, move |store| {
             store.record_cloud_destroy_outcome(op_id, result, at_ns)
         })

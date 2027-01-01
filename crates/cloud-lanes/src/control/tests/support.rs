@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::Poll;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use cloud::local::{LocalOptions, LocalProvider};
@@ -23,19 +24,22 @@ use storage::cloud_ledger::{
     StartKindTag, StartOutcomeTag, StartRecord,
 };
 use storage::{Storage, StorageConfig, StorageHandle};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::cap::{
     CapLimits, EnvKey, Limit, LimitsUnavailable, ObligationId, OpId, OpRef, ProjectKey, RunKey,
     StartKind, StartState, ThreadKey,
 };
-use crate::control::OpResult;
 use crate::control::actor::{
-    CloudControl, ControlDeps, ControlRefusal, ControlSnapshot, Disposal, NameSource, Observation,
-    OpenOutcome, SessionRetire, WakeStep,
+    CloudControl, ControlDeps, ControlRefusal, ControlSnapshot, Disposal, IdleEvents, NameSource,
+    Observation, OpenOutcome, SessionRetire, SyncPoints, WakeStep,
 };
+use crate::control::clock::{BoxFuture, Clock};
+use crate::control::gate::{CallId, GateProbe, GateRead, HeldState};
+use crate::control::lease::{LeaseBook, UseLease};
 use crate::control::ownership::Ownership;
+use crate::control::{Condition, OpResult};
 use crate::ledger::{HumanSurface, HumanWaiver};
 
 pub const PROJECT: &str = "/work/project";
@@ -267,6 +271,11 @@ impl NameSource for Names {
 pub struct Retired(Mutex<Vec<(String, u32)>>);
 
 impl Retired {
+    /// Closes the sessions of the first incarnation of the lane behind the actor's back.
+    pub fn close_for_test(&self, lane: u32) {
+        self.close(&id(lane), 1);
+    }
+
     pub fn calls(&self) -> Vec<(String, u32)> {
         self.0.lock().unwrap().clone()
     }
@@ -284,6 +293,183 @@ impl SessionRetire for Retired {
             .iter()
             .any(|(closed, through)| closed == env.as_str() && *through >= incarnation)
     }
+}
+
+pub const fn secs(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
+
+/// The wall clock of a fixture when it starts.
+pub const EPOCH_NS: i64 = 1_800_000_000_000_000_000;
+
+/// A clock that moves only when a scenario moves it.
+#[derive(Clone)]
+pub struct FakeClock(Arc<watch::Sender<(i64, Duration)>>);
+
+impl Default for FakeClock {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new((EPOCH_NS, Duration::ZERO))))
+    }
+}
+
+impl FakeClock {
+    pub fn advance(&self, by: Duration) {
+        let nanos = i64::try_from(by.as_nanos()).unwrap();
+        self.0.send_modify(|(wall, mono)| {
+            *wall += nanos;
+            *mono += by;
+        });
+    }
+
+    /// Moves the monotonic time to `at`, which must not lie behind it.
+    pub fn advance_to(&self, at: Duration) {
+        let now = self.instant();
+        self.advance(at.checked_sub(now).expect("the clock does not go back"));
+    }
+
+    /// Moves the wall clock alone, as a correction of it would.
+    pub fn set_wall(&self, ns: i64) {
+        self.0.send_modify(|(wall, _)| *wall = ns);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now_ns(&self) -> i64 {
+        self.0.borrow().0
+    }
+
+    fn instant(&self) -> Duration {
+        self.0.borrow().1
+    }
+
+    fn wait_until(&self, at: Duration) -> BoxFuture<'static, ()> {
+        let mut time = self.0.subscribe();
+        Box::pin(async move {
+            if time.wait_for(|(_, mono)| *mono >= at).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+}
+
+struct GateHold {
+    entered: oneshot::Sender<()>,
+    answer: oneshot::Receiver<GateRead>,
+    dropped: oneshot::Sender<()>,
+}
+
+/// A read of a gate that waits for its answer.
+pub struct HeldRead {
+    pub entered: oneshot::Receiver<()>,
+    /// Dropped unused, the read never answers.
+    pub answer: oneshot::Sender<GateRead>,
+    /// Sent when the read was given up on.
+    pub dropped: oneshot::Receiver<()>,
+}
+
+#[derive(Default)]
+struct Gates {
+    answers: BTreeMap<String, GateRead>,
+    holds: BTreeMap<String, GateHold>,
+    reads: Vec<String>,
+}
+
+/// The gates of the environments: free unless a scenario says otherwise.
+#[derive(Default)]
+pub struct FakeGate(Mutex<Gates>);
+
+impl FakeGate {
+    /// What every read of the environment of the lane answers from now on.
+    pub fn set(&self, lane: u32, read: GateRead) {
+        self.0.lock().unwrap().answers.insert(name(lane), read);
+    }
+
+    /// Holds the next read of the environment of the lane.
+    pub fn hold(&self, lane: u32) -> HeldRead {
+        let (entered, was_entered) = oneshot::channel();
+        let (answer, answered) = oneshot::channel();
+        let (dropped, was_dropped) = oneshot::channel();
+        let hold = GateHold {
+            entered,
+            answer: answered,
+            dropped,
+        };
+        self.0.lock().unwrap().holds.insert(name(lane), hold);
+        HeldRead {
+            entered: was_entered,
+            answer,
+            dropped: was_dropped,
+        }
+    }
+
+    /// How many reads of the environment of the lane were asked for.
+    pub fn reads(&self, lane: u32) -> usize {
+        let gates = self.0.lock().unwrap();
+        gates.reads.iter().filter(|env| **env == name(lane)).count()
+    }
+}
+
+impl GateProbe for FakeGate {
+    fn read(&self, env: &EnvironmentId, _: u32) -> BoxFuture<'static, GateRead> {
+        let mut gates = self.0.lock().unwrap();
+        gates.reads.push(env.as_str().to_owned());
+        let Some(hold) = gates.holds.remove(env.as_str()) else {
+            let read = gates.answers.get(env.as_str()).cloned();
+            return Box::pin(std::future::ready(read.unwrap_or(GateRead::Free)));
+        };
+        Box::pin(async move {
+            let mut flag = DropFlag(Some(hold.dropped));
+            let _ = hold.entered.send(());
+            let Ok(read) = hold.answer.await else {
+                return std::future::pending().await;
+            };
+            flag.0 = None;
+            read
+        })
+    }
+}
+
+pub fn held_by(call: &str, state: HeldState) -> GateRead {
+    GateRead::Held {
+        holder: CallId(call.to_owned()),
+        state,
+    }
+}
+
+pub async fn lease(control: &CloudControl, lane: u32) -> Result<UseLease, ControlRefusal> {
+    control.lease(thread(lane), 1).await
+}
+
+/// A fixture whose lanes own awake environments, and an actor that has listed them.
+pub async fn owning(lanes: &[u32]) -> (Fixture, CloudControl) {
+    let fixture = Fixture::new();
+    for lane in lanes {
+        fixture.own(*lane).await;
+    }
+    let control = fixture.open().await;
+    (fixture, control)
+}
+
+/// The conditions about the gate and the auto sleep of the lane.
+pub async fn about(control: &CloudControl, lane: u32) -> Vec<Condition> {
+    let conditions = control.snapshot().await.unwrap().conditions;
+    conditions
+        .into_iter()
+        .filter(|condition| match condition {
+            Condition::GateHeld { thread: of, .. }
+            | Condition::ExecutionRecordAnomaly { thread: of, .. }
+            | Condition::GateReadRetrying { thread: of, .. }
+            | Condition::AutoSleepOff { thread: of, .. } => of.0 == thread(lane),
+            _ => false,
+        })
+        .collect()
+}
+
+/// Returns once everything that was due before this call is handled: the actor takes up a
+/// request only when no answer, timer or note waits.
+pub async fn quiet(control: &CloudControl) -> IdleEvents {
+    control.snapshot().await.unwrap();
+    control.events()
 }
 
 /// Where a held call stops.
@@ -335,6 +521,7 @@ pub struct FaultProvider {
     injected: Mutex<Vec<(Op, When, CloudError)>>,
     holds: Mutex<BTreeMap<&'static str, Hold>>,
     asleep_creates: AtomicBool,
+    shown: Mutex<BTreeMap<String, EnvState>>,
 }
 
 impl FaultProvider {
@@ -346,6 +533,15 @@ impl FaultProvider {
     /// Makes every create leave its environment asleep.
     pub fn create_asleep(&self) {
         self.asleep_creates.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes every list show the environment of the lane in `state`, or as it is again.
+    pub fn list_as(&self, lane: u32, state: Option<EnvState>) {
+        let mut shown = self.shown.lock().unwrap();
+        match state {
+            Some(state) => shown.insert(name(lane), state),
+            None => shown.remove(&name(lane)),
+        };
     }
 
     pub fn count(&self, op: Op) -> usize {
@@ -477,7 +673,18 @@ impl CloudProvider for FaultProvider {
     }
 
     async fn list(&self) -> Result<Vec<EnvironmentInfo>, CloudError> {
-        self.run(Op::List, self.inner.list()).await
+        let list = async {
+            let mut listed = self.inner.list().await?;
+            let shown = self.shown.lock().unwrap();
+            for info in &mut listed {
+                if let Some(state) = shown.get(info.id.as_str()) {
+                    info.state = *state;
+                }
+            }
+            drop(shown);
+            Ok(listed)
+        };
+        self.run(Op::List, list).await
     }
 
     async fn usage(&self, query: &UsageQuery) -> Result<UsageReport, CloudError> {
@@ -516,6 +723,11 @@ pub struct Fixture {
     pub retired: Arc<Retired>,
     pub limits: Limits,
     pub names: Names,
+    pub clock: FakeClock,
+    /// The book of the process the actors are spawned in.
+    pub leases: Arc<LeaseBook>,
+    pub gate: Arc<FakeGate>,
+    pub sync: SyncPoints,
     /// The epoch the fixture writes its records under.
     epoch: Epoch,
 }
@@ -540,8 +752,11 @@ impl Fixture {
             injected: Mutex::default(),
             holds: Mutex::default(),
             asleep_creates: AtomicBool::new(false),
+            shown: Mutex::default(),
         });
         let epoch = store.begin_cloud_restore(1).unwrap().unwrap().mark.epoch;
+        let clock = FakeClock::default();
+        let leases = Arc::new(LeaseBook::new(Arc::new(clock.clone())));
         Self {
             dir,
             storage: Some(storage),
@@ -551,6 +766,10 @@ impl Fixture {
             retired: Arc::default(),
             limits: Limits::default(),
             names: Names::default(),
+            clock,
+            leases,
+            gate: Arc::default(),
+            sync: SyncPoints::default(),
             epoch,
         }
     }
@@ -569,9 +788,10 @@ impl Fixture {
     }
 
     /// The actors spawned from now on are those of a new process: no session was closed in
-    /// it.
+    /// it and its book is empty.
     pub fn new_process(&mut self) {
         self.retired = Arc::default();
+        self.leases = Arc::new(LeaseBook::new(Arc::new(self.clock.clone())));
     }
 
     pub fn bind(&self, lane: u32, provider: ProviderTag) {
@@ -666,6 +886,9 @@ impl Fixture {
             retire: self.retired.clone(),
             names: Box::new(self.names.clone()),
             mailbox,
+            leases: self.leases.clone(),
+            gate: self.gate.clone(),
+            sync: self.sync.clone(),
         })
     }
 

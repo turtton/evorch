@@ -13,7 +13,7 @@ use storage::cloud_ledger::{
 
 use super::{
     Actor, Answer, ControlRefusal, HaltCause, Held, Reply, Write, Written, blocking, cap_refusal,
-    now_ns, provider_tag,
+    provider_tag,
 };
 use crate::cap::{
     Admission, Attribution, EnvKey, Event, OpId, OpRef, ProjectKey, Request, ReservationId,
@@ -161,31 +161,63 @@ pub(super) fn refusal_of(state: Ownership) -> Option<ControlRefusal> {
     })
 }
 
+/// Why a lane lets nothing be sent. An unreadable binding is told apart from the other
+/// quarantines: it is what an environment that is left alone is shown with.
+pub(super) enum BindingRefusal {
+    Unreadable,
+    Refused(ControlRefusal),
+}
+
+impl BindingRefusal {
+    /// How a request is answered.
+    pub(super) const fn refusal(self) -> ControlRefusal {
+        match self {
+            Self::Unreadable => ControlRefusal::Quarantined,
+            Self::Refused(refusal) => refusal,
+        }
+    }
+}
+
+impl From<ControlRefusal> for BindingRefusal {
+    fn from(refusal: ControlRefusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
 impl Actor {
     /// The binding of a lane this actor may send something for.
     pub(super) async fn lane_binding(
         &mut self,
         thread: &ThreadKey,
     ) -> Result<CloudBinding, ControlRefusal> {
+        let binding = self.read_lane_binding(thread).await;
+        binding.map_err(BindingRefusal::refusal)
+    }
+
+    /// As [`lane_binding`](Self::lane_binding), telling an unreadable binding apart.
+    pub(super) async fn read_lane_binding(
+        &mut self,
+        thread: &ThreadKey,
+    ) -> Result<CloudBinding, BindingRefusal> {
         let thread_id = thread.0.clone();
         let binding = blocking(&self.store, move |store| store.cloud_binding(thread_id)).await;
         let binding = match binding {
-            Ok(None) => return Err(ControlRefusal::NotCloud),
+            Ok(None) => return Err(ControlRefusal::NotCloud.into()),
             Ok(Some(CloudBindingRead::Unreadable { .. })) => {
-                return Err(ControlRefusal::Quarantined);
+                return Err(BindingRefusal::Unreadable);
             }
             Ok(Some(CloudBindingRead::Bound(binding))) => binding,
-            Err(error) => return Err(self.storage_failed(&error).await),
+            Err(error) => return Err(self.storage_failed(&error).await.into()),
         };
         if binding.provider != provider_tag(self.kind) {
-            return Err(ControlRefusal::OtherProvider);
+            return Err(ControlRefusal::OtherProvider.into());
         }
         if binding.destroy.is_some() {
             self.retire_closed(vec![thread.clone()]);
-            return Err(ControlRefusal::Closed);
+            return Err(ControlRefusal::Closed.into());
         }
         if self.owned.quarantined_threads.contains(thread) {
-            return Err(ControlRefusal::Quarantined);
+            return Err(ControlRefusal::Quarantined.into());
         }
         Ok(binding)
     }
@@ -330,7 +362,7 @@ impl Actor {
                 StartKind::Wake => StartKindTag::Wake,
             },
             epoch: self.epoch,
-            at_ns: now_ns(),
+            at_ns: self.now_ns(),
         };
         let recorded = blocking(&self.store, move |store| store.record_cloud_start(new)).await;
         let record = match recorded {
@@ -376,7 +408,7 @@ impl Actor {
 
     async fn first_incarnation(&mut self, start: &mut Start) -> Result<u32, ControlRefusal> {
         let (thread_id, name) = (start.thread.0.clone(), start.env.name.as_str().to_owned());
-        let (epoch, at_ns) = (self.epoch, now_ns());
+        let (epoch, at_ns) = (self.epoch, self.now_ns());
         let recorded = blocking(&self.store, move |store| {
             store.record_first_cloud_incarnation(thread_id, name, epoch, at_ns)
         })
@@ -445,6 +477,8 @@ impl Actor {
     fn send(&mut self, flight: Flight) {
         let env = flight.start.env.clone();
         self.changed.insert(env.clone(), self.seq);
+        let key = (flight.start.thread.clone(), flight.op.incarnation);
+        self.set_power(&key, None);
         let provider = Arc::clone(&self.provider);
         let creating = flight.op.kind == StartKind::Create;
         let call = async move {

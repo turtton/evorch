@@ -11,13 +11,17 @@
 //! environment of a lane it sees closed, and the environment a person disposes of after
 //! looking at a list.
 //!
+//! It also puts the environment of an open lane to sleep once it was unused for a while; see
+//! [`CloudControl::lease`] for how it is kept awake.
+//!
 //! # Caller contract
 //! Two actors of one database must not run at once: the storage fences only the writes of an
 //! earlier restore epoch. Await [`CloudControl::stop`] before spawning the next one.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use cloud::{CloudError, CloudProvider, EnvState, EnvironmentId, EnvironmentInfo, EnvironmentName};
 use config::CloudProviderKind;
@@ -30,6 +34,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{self, JoinError, JoinSet};
 
 use super::classify::{create_result, destroy_result, sleep_result, wake_result};
+use super::gate::{GateFailure, GateProbe, GateRead};
+use super::lease::{Key, LeaseBook, UseLease};
 use super::observe::{Classes, ListContext, class_of, plan_list};
 use super::ownership::{EndedBy, Ownership, OwnershipTable, derive};
 use super::{Condition, NoOpCause, OpResult};
@@ -41,16 +47,22 @@ use crate::ledger::{HumanWaiver, LedgerIssue, apply_restore, plan_restore, recor
 
 mod destroy;
 mod dispose;
+mod idle;
 mod start;
+mod testing;
 
 #[cfg(test)]
 pub(super) use destroy::DESTROY_OP;
 use destroy::{AutoDestroy, CloseSeen, DestroyFlight, HeldDestroy};
 pub use dispose::{Disposal, DisposeOutcome, Observation, ObservationId, Observed};
+use idle::{Probing, Tracked};
 #[cfg(test)]
 pub(super) use start::START_OP;
-use start::{Flight, Start, StartReply, refusal_of};
+use start::{BindingRefusal, Flight, Start, StartReply, refusal_of};
 pub use start::{OpenOutcome, WakeStep};
+use testing::Noted;
+#[cfg(test)]
+pub(super) use testing::{IdleEvents, SyncPoints};
 
 /// Ends the sessions that reach one environment.
 pub trait SessionRetire: Send + Sync {
@@ -119,6 +131,12 @@ pub struct ControlDeps {
     pub names: Box<dyn NameSource + Send>,
     /// The number of requests that may wait for the actor.
     pub mailbox: usize,
+    /// The leases and gates of the process, which one actor after another works on. Its clock
+    /// is the clock of the actor.
+    pub leases: Arc<LeaseBook>,
+    pub gate: Arc<dyn GateProbe>,
+    #[cfg(test)]
+    pub(crate) sync: SyncPoints,
 }
 
 /// Why the actor does nothing any more.
@@ -175,6 +193,8 @@ pub enum ControlRefusal {
     NotDisposable,
     /// This process closed the sessions of the environment: it starts nothing on it.
     SessionsClosed,
+    /// The environment is not known to be awake, so no lease is granted on it.
+    NotAwake,
 }
 
 /// What the actor holds, as of one moment.
@@ -223,6 +243,11 @@ enum Message {
     Snapshot {
         reply: Reply<ControlSnapshot>,
     },
+    Lease {
+        thread_id: String,
+        incarnation: u32,
+        reply: Reply<UseLease>,
+    },
 }
 
 /// The handle of one actor. A request is refused with [`ControlRefusal::Busy`] when the
@@ -236,6 +261,8 @@ pub struct CloudControl {
     /// How many destroys were answered and handled.
     #[cfg(test)]
     destroys_done: watch::Receiver<u64>,
+    #[cfg(test)]
+    events: watch::Receiver<IdleEvents>,
 }
 
 impl CloudControl {
@@ -247,6 +274,8 @@ impl CloudControl {
         let (finished, done) = watch::channel(false);
         #[cfg(test)]
         let (destroyed, destroys_done) = watch::channel(0);
+        #[cfg(test)]
+        let (noted, events) = watch::channel(IdleEvents::default());
         let kind = deps.provider.kind();
         let mut nonce = [0; 16];
         // The standard library panics on the same failure when it seeds a hash map.
@@ -285,6 +314,16 @@ impl CloudControl {
             ambiguous: false,
             nonce: u128::from_le_bytes(nonce),
             observation: None,
+            leases: deps.leases,
+            prober: deps.gate,
+            idle: BTreeMap::new(),
+            probes: BTreeMap::new(),
+            restored: Duration::ZERO,
+            power_changes: 0,
+            #[cfg(test)]
+            sync: deps.sync,
+            #[cfg(test)]
+            events: noted,
             #[cfg(test)]
             destroys_done: destroyed,
         };
@@ -295,6 +334,8 @@ impl CloudControl {
             done,
             #[cfg(test)]
             destroys_done,
+            #[cfg(test)]
+            events,
         }
     }
 
@@ -364,6 +405,26 @@ impl CloudControl {
         .await
     }
 
+    /// Marks the environment of an incarnation as in use until the lease is dropped: it is
+    /// not put to sleep by itself meanwhile, and counts as used up to the drop. A person can
+    /// still put it to sleep or dispose of it. It wakes nothing.
+    ///
+    /// # Errors
+    /// No lease was granted: the environment is not the lane's, something goes on with it, or
+    /// it is not known to be awake ([`ControlRefusal::NotAwake`]).
+    pub async fn lease(
+        &self,
+        thread_id: String,
+        incarnation: u32,
+    ) -> Result<UseLease, ControlRefusal> {
+        self.call(|reply| Message::Lease {
+            thread_id,
+            incarnation,
+            reply,
+        })
+        .await
+    }
+
     /// # Errors
     /// The mailbox is full or the actor is stopped.
     pub async fn snapshot(&self) -> Result<ControlSnapshot, ControlRefusal> {
@@ -386,6 +447,21 @@ impl CloudControl {
             .wait_for(|done| *done >= count)
             .await
             .expect("the actor is gone");
+    }
+
+    /// Waits until what the actor has done satisfies `done`, and returns it.
+    #[cfg(test)]
+    pub(super) async fn events_when(&self, done: impl Fn(&IdleEvents) -> bool) -> IdleEvents {
+        let mut events = self.events.clone();
+        *events
+            .wait_for(|events| done(events))
+            .await
+            .expect("the actor is gone")
+    }
+
+    #[cfg(test)]
+    pub(super) fn events(&self) -> IdleEvents {
+        *self.events.borrow()
     }
 
     /// Whether the actor ran to its end, rather than panicking on the way.
@@ -416,13 +492,15 @@ enum Answer {
     Sleep(Result<(), CloudError>),
     Destroy(Result<(), CloudError>),
     List(Result<Vec<EnvironmentInfo>, CloudError>),
+    Gate(GateRead),
 }
 
 struct Sleep {
     thread: ThreadKey,
     incarnation: u32,
     env: EnvKey,
-    reply: Reply<OpResult>,
+    /// `None` when the actor put an unused environment to sleep by itself.
+    reply: Option<Reply<OpResult>>,
 }
 
 struct ListFlight {
@@ -511,6 +589,19 @@ struct Actor {
     nonce: u128,
     /// Of the last applied list.
     observation: Option<Observation>,
+    leases: Arc<LeaseBook>,
+    prober: Arc<dyn GateProbe>,
+    /// The environments that may be put to sleep.
+    idle: BTreeMap<Key, Tracked>,
+    probes: BTreeMap<task::Id, Probing>,
+    /// When the ledger was restored, by the monotonic clock.
+    restored: Duration,
+    /// Numbers the changes of power states.
+    power_changes: u64,
+    #[cfg(test)]
+    sync: SyncPoints,
+    #[cfg(test)]
+    events: watch::Sender<IdleEvents>,
     #[cfg(test)]
     destroys_done: watch::Sender<u64>,
 }
@@ -525,13 +616,33 @@ impl Actor {
         self.restore().await;
         self.advance().await;
         loop {
+            let deadline = self.next_deadline();
+            let clock = Arc::clone(self.leases.clock());
+            let timer = async move {
+                match deadline {
+                    Some(at) => clock.wait_until(at).await,
+                    None => future::pending().await,
+                }
+            };
+            let leases = Arc::clone(&self.leases);
             tokio::select! {
                 biased;
                 // Also when every handle is gone.
                 _ = async { stop.wait_for(|stop| *stop).await.is_ok() } => break,
-                Some(joined) = self.tasks.join_next_with_id() => self.joined(joined).await,
+                Some(joined) = self.tasks.join_next_with_id() => {
+                    self.noted(Noted::Step);
+                    self.joined(joined).await;
+                }
+                () = timer => {
+                    self.noted(Noted::Step);
+                    self.settle().await;
+                    self.tick();
+                }
+                // A drop or a note may have moved the next deadline.
+                () = leases.notified() => self.noted(Noted::Step),
                 request = requests.recv() => match request {
                     Some(request) => {
+                        self.noted(Noted::Step);
                         // What was given up on while idle must not stand before it.
                         self.settle().await;
                         self.handle(request).await;
@@ -549,8 +660,19 @@ impl Actor {
         finished.send_replace(true);
     }
 
+    fn now_ns(&self) -> i64 {
+        self.leases.clock().now_ns()
+    }
+
+    // `&mut` for the same reason as `record`.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn noted(&mut self, what: Noted) {
+        #[cfg(test)]
+        self.events.send_modify(|events| events.note(what));
+    }
+
     async fn restore(&mut self) {
-        let at_ns = now_ns();
+        let at_ns = self.now_ns();
         let restore = blocking(&self.store, move |store| store.begin_cloud_restore(at_ns)).await;
         let restore = match restore {
             Ok(Ok(restore)) => restore,
@@ -597,6 +719,7 @@ impl Actor {
         for (thread, incarnation) in over {
             self.close_sessions(thread, incarnation);
         }
+        self.track_restored();
         self.send_list(None);
     }
 
@@ -625,6 +748,15 @@ impl Actor {
             } => self.dispose(by, disposal, reply).await,
             Message::Snapshot { reply } => {
                 let _ = reply.send(Ok(self.snapshot()));
+            }
+            Message::Lease {
+                thread_id,
+                incarnation,
+                reply,
+            } => {
+                let checked = self.lease_check(thread_id, incarnation).await;
+                // Released again at once when nobody waits for it any more.
+                let _ = reply.send(checked.map(|key| self.leases.grant(key)));
             }
         }
     }
@@ -660,6 +792,12 @@ impl Actor {
                 _ => None,
             };
             self.slept(sleep, answer).await;
+        } else if let Some(probe) = self.probes.remove(&task) {
+            let read = match answer {
+                Some(Answer::Gate(read)) => read,
+                _ => GateRead::Failed(GateFailure::Other),
+            };
+            self.probed(probe, read).await;
         }
     }
 
@@ -667,7 +805,7 @@ impl Actor {
         let (thread, incarnation, env) = match self.sleep_target(thread_id).await {
             Ok(target) => target,
             Err(refusal) => {
-                let _ = reply.send(Err(refusal));
+                let _ = reply.send(Err(refusal.refusal()));
                 return;
             }
         };
@@ -676,7 +814,16 @@ impl Actor {
             let _ = reply.send(Err(ControlRefusal::Stopped));
             return;
         }
+        self.send_sleep((thread, incarnation), env, Some(reply));
+    }
+
+    fn send_sleep(&mut self, key: Key, env: EnvKey, reply: Option<Reply<OpResult>>) {
+        if reply.is_none() {
+            self.noted(Noted::AutoSleep);
+        }
         self.changed.insert(env.clone(), self.seq);
+        self.set_power(&key, None);
+        let (thread, incarnation) = key;
         let provider = Arc::clone(&self.provider);
         let id = EnvironmentId::new(env.name.as_str());
         let task = self
@@ -697,25 +844,29 @@ impl Actor {
     async fn sleep_target(
         &mut self,
         thread_id: String,
-    ) -> Result<(ThreadKey, u32, EnvKey), ControlRefusal> {
+    ) -> Result<(ThreadKey, u32, EnvKey), BindingRefusal> {
         self.open_gate()?;
         let thread = ThreadKey(thread_id);
-        self.lane_binding(&thread).await?;
+        #[cfg(test)]
+        if let Some(error) = self.sync.sleep_binding().await {
+            return Err(self.storage_failed(&error).await.into());
+        }
+        self.read_lane_binding(&thread).await?;
         let (incarnation, entry) = self.latest(&thread).ok_or(ControlRefusal::NotOpened)?;
         // Before busy: an ended lane stays ended while its destroy is in flight.
         if matches!(entry.state, Ownership::Ended(_)) {
-            return Err(ControlRefusal::Ended);
+            return Err(ControlRefusal::Ended.into());
         }
         let queued = || self.waiting.values().any(|start| start.env == entry.env);
         if self.busy().contains(&entry.env) || queued() {
-            return Err(ControlRefusal::Busy);
+            return Err(ControlRefusal::Busy.into());
         }
         match refusal_of(entry.state) {
             None => {
                 let env = entry.env.clone();
                 Ok((thread, incarnation, env))
             }
-            Some(refusal) => Err(refusal),
+            Some(refusal) => Err(refusal.into()),
         }
     }
 
@@ -725,7 +876,10 @@ impl Actor {
         });
         self.changed.insert(sleep.env.clone(), self.seq);
         match result {
-            OpResult::Effect { .. } => self.apply(vec![not_running(&sleep.env)]),
+            OpResult::Effect { state } => {
+                self.set_power(&(sleep.thread, sleep.incarnation), Some(state));
+                self.apply(vec![not_running(&sleep.env)]);
+            }
             OpResult::NoOp(NoOpCause::Absent) => {
                 let held = Held {
                     thread: sleep.thread,
@@ -737,9 +891,13 @@ impl Actor {
                 self.write(held, &mut events).await;
                 self.apply(events);
             }
+            // The state stays unknown until a list or a wake shows it.
             OpResult::NoOp(_) | OpResult::Unknown => {}
         }
-        let _ = sleep.reply.send(Ok(result));
+        if let Some(reply) = sleep.reply {
+            let _ = reply.send(Ok(result));
+        }
+        self.noted(Noted::Slept);
     }
 
     async fn waive(
@@ -748,7 +906,7 @@ impl Actor {
         id: ObligationId,
     ) -> Result<WaiveReport, ControlRefusal> {
         self.open_gate()?;
-        let (at_ns, target) = (now_ns(), id.clone());
+        let (at_ns, target) = (self.now_ns(), id.clone());
         let recorded = blocking(&self.store, move |store| {
             record_waiver(store, &by, &target, at_ns)
         })
@@ -873,6 +1031,7 @@ impl Actor {
         );
         self.unattributed = plan.unattributed;
         let mut events = plan.events;
+        let gone: Vec<EnvKey> = plan.ended.iter().map(|ended| ended.env.clone()).collect();
         // One batch for the whole list, ends included: a waiting request must not be granted
         // a slot on a part of it.
         for ended in plan.ended {
@@ -891,6 +1050,7 @@ impl Actor {
         }
         self.apply(events);
         self.gate = Gate::Open;
+        self.powered_by_list(&plan.observed, &gone);
         self.observe(seq, plan.observed);
     }
 
@@ -927,7 +1087,7 @@ impl Actor {
 
     // `&mut` although nothing changes: the actor is `Send` and not `Sync`.
     async fn record(&mut self, held: &Held) -> Result<Recorded, StorageError> {
-        let (epoch, at_ns) = (self.epoch, now_ns());
+        let (epoch, at_ns) = (self.epoch, self.now_ns());
         let key = |op: &OpRef| StartKey {
             thread_id: op.thread.0.clone(),
             incarnation: op.incarnation,
@@ -1002,7 +1162,8 @@ impl Actor {
                     op,
                     evidence: result.evidence(),
                 });
-                let Some(entry) = self.owned.incarnations.get_mut(&(thread, incarnation)) else {
+                let key = (thread, incarnation);
+                let Some(entry) = self.owned.incarnations.get_mut(&key) else {
                     return;
                 };
                 if created {
@@ -1019,6 +1180,9 @@ impl Actor {
                         key: RunKey::Env(env),
                         attribution,
                     });
+                }
+                if let OpResult::Effect { state } = result {
+                    self.used(&key, state);
                 }
                 return;
             }
@@ -1039,6 +1203,7 @@ impl Actor {
         {
             entry.state = entry.state.with(Ownership::Quarantined);
         }
+        self.untrack(&(held.thread.clone(), held.incarnation));
         self.conditions.push(Condition::WriteRefused {
             thread: held.thread,
             incarnation: held.incarnation,
@@ -1056,6 +1221,7 @@ impl Actor {
             if matches!(evidence, Ownership::Ended(_)) {
                 self.withdraw(thread, ControlRefusal::Ended);
             }
+            self.untrack(&key);
             self.close_sessions(key.0, incarnation);
         }
     }
@@ -1182,8 +1348,11 @@ impl Actor {
             flight.abandon();
         }
         for sleep in std::mem::take(&mut self.sleeps).into_values() {
-            let _ = sleep.reply.send(Ok(OpResult::Unknown));
+            if let Some(reply) = sleep.reply {
+                let _ = reply.send(Ok(OpResult::Unknown));
+            }
         }
+        self.abandon_probes();
         for flight in std::mem::take(&mut self.starts).into_values() {
             flight.abandon();
         }
@@ -1253,6 +1422,7 @@ impl Actor {
         }));
         conditions.extend(self.destroy_conditions());
         conditions.extend(self.closed_session_conditions());
+        conditions.extend(self.idle_conditions());
         ControlSnapshot {
             gate: self.gate,
             cap: self.book.snapshot(),
@@ -1343,6 +1513,7 @@ impl Actor {
             self.sleeps.len()
                 + self.starts.len()
                 + self.destroys.len()
+                + self.probes.len()
                 + usize::from(self.list.is_some())
         );
     }
@@ -1399,12 +1570,4 @@ fn provider_tag(kind: CloudProviderKind) -> ProviderTag {
         CloudProviderKind::Fly => ProviderTag::Fly,
         CloudProviderKind::Local => ProviderTag::Local,
     }
-}
-
-fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_nanos()).ok())
-        .unwrap_or_default()
 }
