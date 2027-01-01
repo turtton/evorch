@@ -403,3 +403,60 @@ async fn masked_child() -> bool {
     );
     true
 }
+
+/// A signal reader that failed delivered no real signal, so the watcher cannot
+/// start the budget itself: the signal stop must start it before it returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_signal_reader_starts_the_ordinary_budget_and_ends_unsealed() {
+    if masked_child().await {
+        return;
+    }
+    let (dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let sockets = tempfile::tempdir_in("/tmp").unwrap();
+    let config = ConfigIdentity::new(dir.path()).unwrap();
+    let launch = LaunchGuard::acquire(&config).unwrap();
+    let instance = Arc::new(Instance::acquire(&launch, sockets.path()).unwrap());
+    drop(launch);
+    let mask = crate::signal_test_entry::mask().clone();
+    let signals = OperatorSignals::new(&mask).unwrap();
+    let driver = LifecycleDriver::new(&host);
+    let exit = ProductExitContext::new(
+        instance,
+        mask,
+        signals,
+        driver.control_drain(),
+        ProductOptions::new(dir.path().to_path_buf(), false),
+    );
+    let observer = TestClock::default().observer();
+    let core = driver.restart.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let stop = tokio::task::block_in_place(|| {
+        let _entered = runtime.enter();
+        let mut loop_host = crate::lifecycle::loop_host::LoopHost::Owned {
+            host: &mut host,
+            context: &exit,
+        };
+        crate::lifecycle::start_signal_stop(&mut loop_host, &core, 0, Some(&observer))
+    });
+    // Before any await: the budget was started by the call, not by the teardown.
+    assert_eq!(
+        test_clock::parts(test_clock::deadline(&observer)),
+        (test_clock::NORMAL_NS, NORMAL_KIND)
+    );
+    let result = stop.unwrap().finished().await;
+    assert!(
+        matches!(
+            &result,
+            crate::restart::clean_stop::CleanStopProgress::Unsealed { id: None, reason }
+                if reason.contains("signal reader stopped without a confirmed receipt")
+        ),
+        "{result:?}"
+    );
+    assert!(
+        storage::Database::open_read_only(&host.storage_config().db_path)
+            .unwrap()
+            .restart_transactions()
+            .unwrap()
+            .is_empty()
+    );
+}

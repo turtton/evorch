@@ -1985,3 +1985,101 @@ async fn a_product_cold_start_beside_old_planned_captures_adopts_the_seal_and_fe
     );
     cold.shutdown().await.unwrap();
 }
+
+async fn stop_during_accepted_clean_stop(direct: bool) {
+    let model = Arc::new(Model::default());
+    let (_dir, mut host) = boot_composition(model.clone(), true).await;
+    let core = RestartCoordinator::new(&host);
+    let handler = host
+        .host
+        .lock()
+        .unwrap()
+        .service()
+        .restart_stop_handler()
+        .unwrap();
+    let target = chat(&host, "target").await;
+    let parked = chat(&host, "parked").await;
+    let calls = model.0.load(std::sync::atomic::Ordering::SeqCst);
+    // The held permit keeps the clean stop between its interrupt and its capture.
+    let held = core.0.gate.enter_admin_audit().unwrap();
+    let meta = metadata(&host);
+    let operation = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
+        .unwrap();
+    operation
+        .subscribe()
+        .wait_for(|progress| matches!(progress, CleanStopProgress::Interrupted))
+        .await
+        .unwrap();
+    assert_eq!(core.snapshot().phase, RestartPhase::ShuttingDown);
+    assert_eq!(core.0.gate.phase(), HostRestartPhase::ShuttingDown);
+    let result = if direct {
+        host.runtime.stop(target, StopScope::SelfOnly)
+    } else {
+        handler.stop(target, StopScope::SelfOnly)
+    };
+    result.unwrap();
+    assert_eq!(
+        host.runtime.wait(target).await.unwrap(),
+        event_bus::AgentRunPhase::Stopped
+    );
+    drop(held);
+    let sealed = operation.finished().await;
+    assert!(
+        matches!(sealed, CleanStopProgress::Sealed { .. }),
+        "{sealed:?}"
+    );
+    let db = storage::Database::open_read_only(&host.storage_config().db_path).unwrap();
+    let payload = |run: RunId| -> serde_json::Value {
+        serde_json::from_str(&db.resume_intent(&run.to_string()).unwrap().unwrap().payload).unwrap()
+    };
+    assert_eq!(payload(target)["stop_reason"], "operator_stopped");
+    assert_eq!(payload(parked)["active"], true);
+    assert!(payload(parked)["stop_reason"].is_null());
+    assert_eq!(model.0.load(std::sync::atomic::Ordering::SeqCst), calls);
+}
+
+#[tokio::test]
+async fn a_host_stop_during_an_accepted_clean_stop_is_delivered_before_capture() {
+    stop_during_accepted_clean_stop(false).await;
+}
+
+#[tokio::test]
+async fn a_direct_stop_during_an_accepted_clean_stop_is_delivered_before_capture() {
+    stop_during_accepted_clean_stop(true).await;
+}
+
+#[tokio::test]
+async fn duplicate_clean_stop_requests_share_one_sealed_result() {
+    let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let core = RestartCoordinator::new(&host);
+    let run = chat(&host, "duplicate").await;
+    let meta = metadata(&host);
+    let stop = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Signal, 1, meta.clone())
+        .unwrap();
+    let duplicate = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta.clone())
+        .unwrap();
+    let result = stop.finished().await;
+    assert!(
+        matches!(result, CleanStopProgress::Sealed { .. }),
+        "{result:?}"
+    );
+    assert_eq!(duplicate.finished().await, result);
+    assert!(
+        host.runtime
+            .send_message(run, "after clean stop".into())
+            .is_err()
+    );
+    assert_eq!(core.0.gate.phase(), HostRestartPhase::ShuttingDown);
+    let sealed: Vec<_> = storage::Database::open_read_only(&host.storage_config().db_path)
+        .unwrap()
+        .restart_transactions()
+        .unwrap()
+        .into_iter()
+        .filter(|tx| tx.phase == storage::recovery::restart::RestartPhase::Sealed)
+        .map(|tx| tx.metadata.restart_id)
+        .collect();
+    assert_eq!(sealed, [meta.restart_id]);
+}
