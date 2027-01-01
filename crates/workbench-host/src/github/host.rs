@@ -183,9 +183,13 @@ mod enabled {
         runtime.declare_github_delivery(Arc::new(sink));
     }
 
-    /// Starts the poll task of `host` over `gh`.
+    /// Starts the poll task of `host` over `gh`. False when the host already holds one.
     #[cfg(test)]
-    pub(crate) fn start_poller(host: &Arc<GithubHost>, gh: crate::github::gh::GhClient) {
+    pub(crate) fn start_poller(host: &Arc<GithubHost>, gh: crate::github::gh::GhClient) -> bool {
+        let mut polling = host.poller.lock().unwrap_or_else(PoisonError::into_inner);
+        if polling.is_some() {
+            return false;
+        }
         let poller = crate::github::poll::Poller::new(host.clone(), gh);
         let (stop, mut stopped) = watch::channel(false);
         let task = tokio::spawn(async move {
@@ -194,7 +198,8 @@ mod enabled {
                 () = poller.run() => {}
             }
         });
-        *host.poller.lock().unwrap_or_else(PoisonError::into_inner) = Some(Polling { stop, task });
+        *polling = Some(Polling { stop, task });
+        true
     }
 
     /// Stops the poll task and waits for it. A call in flight is dropped and its round is not

@@ -244,6 +244,9 @@ pub(super) struct Poller {
     gh_unavailable: bool,
     unobservable: bool,
     commit_failed: bool,
+    /// Told each time the loop goes to sleep, and until when.
+    #[cfg(test)]
+    pub(super) sleeping: Option<tokio::sync::mpsc::UnboundedSender<Instant>>,
 }
 
 impl Poller {
@@ -257,6 +260,8 @@ impl Poller {
             gh_unavailable: false,
             unobservable: false,
             commit_failed: false,
+            #[cfg(test)]
+            sleeping: None,
         }
     }
 
@@ -264,6 +269,10 @@ impl Poller {
     pub(super) async fn run(mut self) {
         loop {
             if let Step::Sleep(until) = self.step().await {
+                #[cfg(test)]
+                if let Some(sleeping) = &self.sleeping {
+                    let _ = sleeping.send(until);
+                }
                 tokio::select! {
                     () = tokio::time::sleep_until(until) => {}
                     () = self.host.wake.notified() => {}

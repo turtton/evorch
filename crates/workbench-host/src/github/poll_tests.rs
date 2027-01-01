@@ -21,8 +21,9 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::{
-    DISCUSSIONS_BASELINE_QUERY, DISCUSSIONS_PAGE_QUERY, ISSUES_BASELINE_QUERY, ISSUES_PAGE_QUERY,
-    PULL_REQUESTS_BASELINE_QUERY, PULL_REQUESTS_PAGE_QUERY, Poller, Step, VIEWER_QUERY,
+    DISCUSSIONS_BASELINE_QUERY, DISCUSSIONS_PAGE_QUERY, IDLE_WAIT, ISSUES_BASELINE_QUERY,
+    ISSUES_PAGE_QUERY, PULL_REQUESTS_BASELINE_QUERY, PULL_REQUESTS_PAGE_QUERY, Poller, Step,
+    VIEWER_QUERY,
 };
 use crate::github::delivery::GithubDeliverySinkImpl;
 use crate::github::gh::{GH_MAX_CONCURRENT, GhClient};
@@ -735,6 +736,39 @@ async fn room_bounds_first_and_cursor_stops_at_page_end() {
     assert_eq!(core.cursors("app")[1], "octo/app issue c100");
 }
 
+// Given: more than two pages of new issues, none of which takes room
+// When: rounds read them
+// Then: a round stops after two pages and the next one goes on from there
+#[tokio::test(start_paused = true)]
+async fn a_target_is_read_at_most_two_pages_a_round() {
+    let mut core = Core::new("ignore = [\"mallory\"]\n");
+    core.round().await;
+    core.github.add_by(
+        ISSUES,
+        1..=120,
+        json!({"__typename": "User", "login": "mallory"}),
+    );
+    let afters = |asked: Vec<Asked>| -> Vec<Option<String>> {
+        asked
+            .into_iter()
+            .filter(|asked| asked.label == ISSUES)
+            .map(|asked| asked.after)
+            .collect()
+    };
+    core.github.take();
+
+    core.round().await;
+
+    assert_eq!(afters(core.github.take()), [None, Some("c50".into())]);
+    assert_eq!(
+        (core.pending(), core.cursors("app")[1].as_str()),
+        (0, "octo/app issue c100")
+    );
+    core.round().await;
+    assert_eq!(afters(core.github.take()), [Some("c100".into())]);
+    assert_eq!(core.cursors("app")[1], "octo/app issue c120");
+}
+
 // Given: the issues at the head, with a backlog that fills the store, and one new pull request
 // When: room comes free again
 // Then: the head has moved on, so the pull request is read first
@@ -968,29 +1002,57 @@ async fn polling_holds_at_most_one_permit() {
 }
 
 // Given: no binding to poll
-// When: the loop runs for ten minutes of virtual time, then is nudged
-// Then: it observes once a minute and once for the nudge
+// When: the virtual time is moved to each deadline of the loop in turn, then it is nudged
+// Then: it observes once a minute, never before, and once for the nudge
 #[tokio::test(start_paused = true)]
 async fn idle_loop_waits_without_spinning() {
+    // Timers have millisecond ticks, so a deadline is passed by one.
+    const TICK: Duration = Duration::from_millis(1);
     let core = Core::new("");
     core.harness.write_config("version = 3\n");
     let observations = &core.host.hooks.observations;
     let before = observations.load(Ordering::SeqCst);
-    host::start_poller(&core.host, core.gh.clone());
+    let made = || observations.load(Ordering::SeqCst) - before;
+    let (sleeping, mut slept) = mpsc::unbounded_channel();
+    let mut poller = core.poller;
+    poller.sleeping = Some(sleeping);
+    let start = Instant::now();
+    let task = tokio::spawn(poller.run());
 
-    tokio::time::sleep(Duration::from_secs(599)).await;
-    assert_eq!(observations.load(Ordering::SeqCst) - before, 10);
+    let mut until = slept.recv().await.unwrap();
+    assert_eq!((made(), until), (1, start + IDLE_WAIT));
+    for observed in 2..=10 {
+        tokio::time::advance(until - Instant::now() - TICK).await;
+        assert_eq!(made(), observed - 1);
+        tokio::time::advance(TICK * 2).await;
+        let next = slept.recv().await.unwrap();
+        assert_eq!(Instant::now(), until + TICK);
+        assert_eq!((made(), next), (observed, Instant::now() + IDLE_WAIT));
+        until = next;
+    }
 
-    let (seen, mut observed) = mpsc::unbounded_channel();
-    *core.host.hooks.before_lock.lock().unwrap() = Some(Box::new(move || {
-        let _ = seen.send(());
-    }));
     let now = Instant::now();
     core.host.wake.notify_one();
-    observed.recv().await.unwrap();
+    let next = slept.recv().await.unwrap();
     assert_eq!(Instant::now(), now, "the nudge did not wait for a timer");
-    host::stop_poller(&core.host).await;
+    assert_eq!((made(), next), (11, now + IDLE_WAIT));
+    task.abort();
     assert!(core.github.labels().is_empty());
+}
+
+// Given: a started poll task
+// When: it is started again
+// Then: no second task is made until the first is stopped
+#[tokio::test]
+async fn starting_twice_keeps_one_poll_task() {
+    let core = Core::new("");
+
+    assert!(host::start_poller(&core.host, core.gh.clone()));
+    assert!(!host::start_poller(&core.host, core.gh.clone()));
+
+    host::stop_poller(&core.host).await;
+    assert!(host::start_poller(&core.host, core.gh.clone()));
+    host::stop_poller(&core.host).await;
 }
 
 // Given: a poll task with a call in flight
