@@ -106,6 +106,17 @@ pub(super) struct Harness {
 impl Harness {
     /// A core whose configuration directory holds no `config.toml`.
     pub(super) fn new() -> Self {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let model = Arc::new(Model(requests.clone()));
+        Self::with(Arc::new(Stub("github_read")), model, requests)
+    }
+
+    /// [`Self::new`] with `read` as its `github_read` and `model` answering.
+    pub(super) fn with(
+        read: Arc<dyn tools::Tool>,
+        model: Arc<dyn AgentModel>,
+        requests: Arc<AtomicUsize>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
         std::fs::create_dir_all(dir.path().join("project")).unwrap();
@@ -123,8 +134,9 @@ impl Harness {
         {
             let _ = executor.register(Arc::new(Stub(name)));
         }
-        let requests = Arc::new(AtomicUsize::new(0));
-        let runtime = AgentRuntime::new(bus, Arc::new(executor), Arc::new(Model(requests.clone())))
+        // Replaces the stub of the same name.
+        executor.register(read).unwrap();
+        let runtime = AgentRuntime::new(bus, Arc::new(executor), model)
             .with_run_store(RunStore::open(&storage_config, storage.handle()).unwrap());
         let sidebar = dir.path().join("config/sidebar.json");
         let service = CommandService::new(runtime.clone(), tokio::runtime::Handle::current())

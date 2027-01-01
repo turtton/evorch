@@ -434,7 +434,7 @@ fn envelope(
 
 /// JSON escapes for `<` and `>`: valid wherever they can occur (only inside strings), and
 /// no tag or marker can be spelled afterwards.
-pub(super) fn escape_angle_brackets(json: &str) -> String {
+pub(crate) fn escape_angle_brackets(json: &str) -> String {
     json.replace('<', "\\u003c").replace('>', "\\u003e")
 }
 

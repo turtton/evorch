@@ -376,12 +376,9 @@ pub(super) fn checked_key(key: &PullRequestKey) -> Result<PullRequestKey, FetchE
 
 /// A `gh` process with the environment every `gh` call here runs in: non-interactive, no
 /// pager or colour, and no variable that could point it at another host. `stdout_limit`
-/// bounds what is read; the stderr limit is [`GH_STDERR_LIMIT`].
-pub(super) fn gh_process_spec(
-    program: &str,
-    args: Vec<String>,
-    stdout_limit: usize,
-) -> ProcessSpec {
+/// bounds what is read; the stderr limit is [`GH_STDERR_LIMIT`]. The GitHub intake's host
+/// client uses it too.
+pub fn gh_process_spec(program: &str, args: Vec<String>, stdout_limit: usize) -> ProcessSpec {
     ProcessSpec {
         program: program.to_owned(),
         args,
@@ -465,8 +462,10 @@ impl PullRequestSource for GhSource {
     }
 }
 
-/// What a failed `gh` run means, from its exit code and (bounded, redacted) stderr.
-pub(super) fn classify_failure(output: &ProcessOutput) -> FetchError {
+/// What a failed `gh` run means, from its exit code and (bounded, redacted) stderr. The
+/// GitHub intake's host client uses it too.
+#[must_use]
+pub fn classify_failure(output: &ProcessOutput) -> FetchError {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let lower = stderr.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
