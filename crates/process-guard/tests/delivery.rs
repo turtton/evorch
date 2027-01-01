@@ -484,3 +484,76 @@ fn gui_actual_elf_layout_binds_only_the_gui_role() {
     replace_json(&path, |j| j["callers"][0]["sha256"] = "0".repeat(64).into());
     assert!(!run("gui"), "mismatched running caller must fail");
 }
+
+/// `--target` belongs to the cloud environment recipe alone, and that bundle is for a musl reader:
+/// this host's guard refuses it, as does every other recipe that names a target.
+#[test]
+fn host_reader_refuses_the_environment_recipe_and_targets_elsewhere() {
+    const ENV_TARGET: &str = "x86_64-unknown-linux-musl";
+    let add_target = |path: &Path, target: &str| {
+        replace_json(path, |j| {
+            let args = j["helper"]["build_args"].as_array_mut().unwrap();
+            args.extend(["--target".into(), target.into()]);
+        });
+    };
+    let environment = |dir: &Path| {
+        let path = distribution_bundle(
+            dir,
+            &["process-guard", "remote-exec"],
+            &["evorch-process-guard", "evorch-tool-executor"],
+            &["executor"],
+        );
+        add_target(&path, ENV_TARGET);
+        path
+    };
+    // The manifest naming this host's target.
+    let temp = tempfile::tempdir().unwrap();
+    assert!(GuardImage::open(&environment(temp.path()), None).is_err());
+    // The manifest as the environment build writes it.
+    let temp = tempfile::tempdir().unwrap();
+    let path = environment(temp.path());
+    replace_json(&path, |j| j["target"] = ENV_TARGET.into());
+    assert!(GuardImage::open(&path, None).is_err());
+
+    for (packages, bins, roles) in [
+        (
+            &["evorch-core", "process-guard"][..],
+            &["evorch-core", "evorch-process-guard"][..],
+            &["core"][..],
+        ),
+        (&PRODUCT_PACKAGES, &PRODUCT_BINS, &["core", "offline"]),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = distribution_bundle(temp.path(), packages, bins, roles);
+        assert!(GuardImage::open(&path, None).is_ok());
+        add_target(&path, process_guard::TARGET);
+        assert!(GuardImage::open(&path, None).is_err(), "{roles:?}");
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = distribution_bundle_with_features(
+        temp.path(),
+        &GUI_PACKAGES,
+        &GUI_BINS,
+        &["gui"],
+        &["browser-cef/cef"],
+    );
+    assert!(GuardImage::open(&path, None).is_ok());
+    add_target(&path, process_guard::TARGET);
+    assert!(GuardImage::open(&path, None).is_err());
+    // The guard-only recipes of a development or test bundle.
+    for purpose in ["test-helper", "development"] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = copy_bundle(temp.path());
+        replace_json(&path, |j| {
+            j["purpose"] = purpose.into();
+            if purpose == "development" {
+                j["callers"] = serde_json::json!(
+                    [{"role":"core","file":"core-elf","size_bytes":1,"sha256":"0".repeat(64)}]
+                );
+            }
+        });
+        assert!(GuardImage::open(&path, None).is_ok(), "{purpose}");
+        add_target(&path, process_guard::TARGET);
+        assert!(GuardImage::open(&path, None).is_err(), "{purpose}");
+    }
+}

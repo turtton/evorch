@@ -7,8 +7,11 @@
 //! and environment. Every wait is for the run, for the model or for a process of the
 //! environment to open a FIFO.
 //!
-//! It needs `EVORCH_PROCESS_GUARD_BUNDLE`, and fails without it. The executor is the one of
-//! `EVORCH_TOOL_EXECUTOR_EXE`; without that variable it is built here.
+//! With `EVORCH_CLOUD_ENV_BUNDLE` (scripts/cloud-env-bundle.sh) the environment is given the
+//! distributed bundle and nothing else: the static executor, its guard helper and manifest.
+//! CI sets `EVORCH_REQUIRE_CLOUD_ENV_BUNDLE`, which refuses any other source. Without either,
+//! it needs `EVORCH_PROCESS_GUARD_BUNDLE` and fails without it, and the executor is the one of
+//! `EVORCH_TOOL_EXECUTOR_EXE` or is built here.
 
 #![cfg(target_os = "linux")]
 
@@ -25,7 +28,7 @@ use cloud::{CloudProvider, CreateSpec, EnvironmentId, EnvironmentName};
 use event_bus::{AgentRunPhase, EventBus, EventKind, EventReceiver, LifecycleEvent};
 use providers::{ContentBlock, FinishReason, Message, ToolResultContent};
 use remote_exec::connect::ConnectOptions;
-use remote_exec::install::ExecutorBundle;
+use remote_exec::install::{BUNDLE_DIR_ENV, ExecutorBundle};
 use remote_exec::layout;
 use remote_exec::ledger::Ledger;
 use remote_exec::protocol::{MAX_CONTENT, State, WireResult};
@@ -82,28 +85,53 @@ fn executor_exe() -> PathBuf {
         .expect("cargo names the executable it built")
 }
 
+/// The distributed bundle as it is, which is the environment recipe's.
+fn distributed_bundle(dir: &Path) -> ExecutorBundle {
+    let manifest = fs::read(dir.join(layout::GUARD_MANIFEST_FILE)).unwrap();
+    let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+    assert_eq!(manifest["target"], "x86_64-unknown-linux-musl");
+    assert_eq!(manifest["purpose"], "distribution");
+    let [caller] = &manifest["callers"].as_array().unwrap()[..] else {
+        panic!("the environment bundle names one caller");
+    };
+    assert_eq!(caller["role"], "executor");
+    ExecutorBundle::load(dir).unwrap()
+}
+
 /// The executor with the guard helper and manifest of this test run.
-fn bundle() -> Arc<ExecutorBundle> {
+fn local_bundle() -> ExecutorBundle {
+    let manifest_path =
+        PathBuf::from(std::env::var_os("EVORCH_PROCESS_GUARD_BUNDLE").expect(
+            "EVORCH_PROCESS_GUARD_BUNDLE: run scripts/guard-artifact.sh prepare --profile release --out DIR",
+        ));
+    let manifest = fs::read(&manifest_path).unwrap();
+    let parsed: Value = serde_json::from_slice(&manifest).unwrap();
+    let helper = manifest_path
+        .parent()
+        .unwrap()
+        .join(parsed["helper"]["file"].as_str().unwrap());
+    ExecutorBundle::from_parts(
+        fs::read(executor_exe()).unwrap(),
+        fs::read(helper).unwrap(),
+        manifest,
+    )
+    .unwrap()
+}
+
+/// The bundle the environments are given, made once. It reads files and may run cargo: call it
+/// on a blocking thread.
+fn test_bundle() -> Arc<ExecutorBundle> {
     static BUNDLE: OnceLock<Arc<ExecutorBundle>> = OnceLock::new();
     Arc::clone(BUNDLE.get_or_init(|| {
-        let manifest_path =
-            PathBuf::from(std::env::var_os("EVORCH_PROCESS_GUARD_BUNDLE").expect(
-                "EVORCH_PROCESS_GUARD_BUNDLE: run scripts/guard-artifact.sh prepare --profile release --out DIR",
-            ));
-        let manifest = fs::read(&manifest_path).unwrap();
-        let parsed: Value = serde_json::from_slice(&manifest).unwrap();
-        let helper = manifest_path
-            .parent()
-            .unwrap()
-            .join(parsed["helper"]["file"].as_str().unwrap());
-        Arc::new(
-            ExecutorBundle::from_parts(
-                fs::read(executor_exe()).unwrap(),
-                fs::read(helper).unwrap(),
-                manifest,
-            )
-            .unwrap(),
-        )
+        if let Some(dir) = std::env::var_os(BUNDLE_DIR_ENV) {
+            return Arc::new(distributed_bundle(Path::new(&dir)));
+        }
+        assert!(
+            std::env::var_os("EVORCH_REQUIRE_CLOUD_ENV_BUNDLE")
+                .is_none_or(|value| value.is_empty()),
+            "{BUNDLE_DIR_ENV} is required: scripts/cloud-env-bundle.sh install"
+        );
+        Arc::new(local_bundle())
     }))
 }
 
@@ -171,6 +199,7 @@ struct World {
     database: PathBuf,
     provider: Arc<LocalProvider>,
     env: EnvironmentId,
+    bundle: Arc<ExecutorBundle>,
 }
 
 /// One core: a runtime with a session pool of its own.
@@ -194,12 +223,14 @@ impl World {
             name: EnvironmentName::new("env-e2e").unwrap(),
         };
         let env = provider.create(&spec).await.unwrap().id;
+        let bundle = tokio::task::spawn_blocking(test_bundle).await.unwrap();
         let world = Self {
             host: base.join("host"),
             database: base.join("cloud.db"),
             dir,
             provider,
             env,
+            bundle,
         };
         for (root, body) in [
             (world.host.clone(), "host body\n"),
@@ -252,7 +283,7 @@ impl World {
         });
         let pool = SessionPool::new(
             PoolConfig {
-                bundle: bundle(),
+                bundle: Arc::clone(&self.bundle),
                 connect: ConnectOptions::default(),
             },
             Arc::new(Unobserved),
@@ -428,7 +459,7 @@ async fn environment_tools_run_in_the_checkout_and_both_sides_record_them() {
     let (run, history) = run_to_done(&world, &core).await;
 
     // The pool installed the bundle itself and published it as ready.
-    let installed = world.root().join(layout::BIN_DIR).join(bundle().bid());
+    let installed = world.root().join(layout::BIN_DIR).join(world.bundle.bid());
     assert!(installed.join(layout::READY_FILE).is_file());
     assert!(installed.join(layout::EXECUTOR_FILE).is_file());
 

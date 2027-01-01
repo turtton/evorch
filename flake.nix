@@ -292,11 +292,13 @@
         # scripts/product-artifact.sh seals through scripts/guard-artifact.sh in
         # the same scripts/ directory, and runs it directly, so the two sit in
         # one tree with their shebangs resolved (the Nix sandbox has no
-        # /usr/bin/env).
+        # /usr/bin/env). scripts/cloud-env-bundle.sh starts its sibling
+        # guard-artifact.sh the same way round, from this tree.
         productArtifactTools = pkgs.runCommand "evorch-product-artifact-tools" { } ''
           mkdir -p $out/scripts
           cp ${./scripts/product-artifact.sh} $out/scripts/product-artifact.sh
           cp ${./scripts/guard-artifact.sh} $out/scripts/guard-artifact.sh
+          cp ${./scripts/cloud-env-bundle.sh} $out/scripts/cloud-env-bundle.sh
           chmod 0755 $out/scripts/*.sh
           patchShebangs $out/scripts
           chmod 0555 $out/scripts/*.sh
@@ -652,6 +654,7 @@
               test -f "$out/bin/$program"
               test -x "$out/bin/$program"
             done
+            ${cloudEnvInstallCheck}
             ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               for program in evorch evorch-offline evorch-js-worker; do
                 env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS \
@@ -685,7 +688,7 @@
           nativeInstallCheckInputs = webUiInstallCheckInputs;
           meta.mainProgram = "evorch";
           meta.license = productLicense;
-        });
+        } // cloudEnvShipped);
         evorch-core = craneLib.buildPackage (commonArgs // bundledSdkEnv // {
           pname = "evorch-core";
           inherit cargoArtifacts;
@@ -708,10 +711,80 @@
             ${guardInstallCheck "$out/bin/guard-bundle.json"}
             ${webUiCarriesCheck "$out/bin/evorch-core"}
             ${bundledSdkCheck "$out/bin/evorch-core"}
+            ${cloudEnvInstallCheck}
           '';
           meta.mainProgram = "evorch-core";
           meta.license = productLicense;
+        } // cloudEnvShipped);
+        # ADR 0056: what a cloud lane's environment runs, as it is distributed: the static musl
+        # tool executor, its own guard helper and the manifest that binds them, built by one
+        # cargo invocation with the musl std of the pinned toolchain and musl-gcc. x86_64-linux
+        # only; `evorch` and `evorch-core` carry it as libexec/evorch-cloud-env, and nothing of
+        # the product reads it yet.
+        cloudEnvSystem = system == "x86_64-linux";
+        cloudEnvTarget = "x86_64-unknown-linux-musl";
+        cloudEnvToolchain = fenixPkgs.combine [
+          rustToolchain
+          (fenixPkgs.targets.${cloudEnvTarget}.toolchainOf {
+            channel = rustToolchainSpec.channel;
+            sha256 = rustToolchainManifestHash;
+          }).rust-std
+        ];
+        cloudEnvCraneLib = productCraneLib.overrideToolchain (_p: cloudEnvToolchain);
+        cloudEnvArgs = "--target ${cloudEnvTarget} -p process-guard -p remote-exec --bin evorch-process-guard --bin evorch-tool-executor";
+        cloudEnvCommon = {
+          pname = "evorch-cloud-env";
+          inherit (commonArgs) version src strictDeps NIX_OUTPATH_USED_AS_RANDOM_SEED;
+          cargoExtraArgs = "--locked ${cloudEnvArgs}";
+          # No autoPatchelfHook and no wrapper: nothing in the output names the store.
+          nativeBuildInputs = [ pkgs.cmake pkgs.perl pkgs.git ];
+          dontUseCmakeConfigure = true;
+          CC_x86_64_unknown_linux_musl = "${pkgs.musl.dev}/bin/musl-gcc";
+        };
+        cloudEnvCargoArtifacts = cloudEnvCraneLib.buildDepsOnly (cloudEnvCommon // depsOnlyArgs // {
+          doCheck = false;
         });
+        evorch-cloud-env = cloudEnvCraneLib.buildPackage (cloudEnvCommon // {
+          cargoArtifacts = cloudEnvCargoArtifacts;
+          doCheck = false;
+          dontPatchELF = true;
+          stripDebugList = [ "." ];
+          allowedReferences = [ ];
+          postInstall = ''
+            mv $out/bin/evorch-tool-executor $out/bin/evorch-process-guard $out/
+            rmdir $out/bin
+          '';
+          # Sealed after strip (guardSealHook), with the modes an environment receives.
+          preFixup = guardSealHook (''
+            chmod 0555 "$out/evorch-tool-executor" "$out/evorch-process-guard"
+          '' + guardSealCommand {
+            dir = "$out";
+            args = cloudEnvArgs;
+            callers = [ ''executor:"$out/evorch-tool-executor"'' ];
+          });
+          doInstallCheck = true;
+          nativeInstallCheckInputs = [ pkgs.jq pkgs.binutils ];
+          installCheckPhase = ''
+            bash ${productArtifactTools}/scripts/cloud-env-bundle.sh verify "$out"
+            ${guardInstallCheck "$out/guard-bundle.json"}
+          '';
+          meta.platforms = [ "x86_64-linux" ];
+          meta.license = productLicense;
+        });
+        # Nothing is added on another system, not even an empty phase.
+        cloudEnvShipped = pkgs.lib.optionalAttrs cloudEnvSystem {
+          postInstall = ''
+            mkdir -p $out/libexec
+            ln -s ${evorch-cloud-env} $out/libexec/evorch-cloud-env
+          '';
+        };
+        cloudEnvInstallCheck = pkgs.lib.optionalString cloudEnvSystem ''
+          test "$(readlink -f "$out/libexec/evorch-cloud-env")" = "${evorch-cloud-env}"
+          for program in evorch-tool-executor evorch-process-guard; do
+            test -x "$out/libexec/evorch-cloud-env/$program"
+          done
+          test -f "$out/libexec/evorch-cloud-env/guard-bundle.json"
+        '';
         # CEF for the in-app HTML preview (ADR 0034 B), pinned to the build cef-rs
         # 154.5.0 binds. cef-dll-sys reads it through CEF_PATH instead of
         # downloading; x86_64-linux only because only that archive is hashed.
@@ -1173,6 +1246,10 @@
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # CI only: the attic client for the push step (see atticClient).
           attic-client = atticClient;
+        } // pkgs.lib.optionalAttrs cloudEnvSystem {
+          # ADR 0056: the cloud environment bundle, and its dependency build for attic.
+          inherit evorch-cloud-env;
+          evorch-cloud-env-deps = cloudEnvCargoArtifacts;
         } // pkgs.lib.optionalAttrs isCefSystem {
           inherit evorch-gui-cef evorch-with-cef cefDist;
           # The default package, named for the GUI it launches.
