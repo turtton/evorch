@@ -428,12 +428,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.99.0
-          targets: wasm32-unknown-unknown
+          # musl: the cloud environment bundle below (ADR 0056), with musl-gcc of musl-tools
+          # for its C dependencies.
+          targets: wasm32-unknown-unknown, x86_64-unknown-linux-musl
       - name: Install linker and Claude transport build dependencies
         timeout-minutes: 30
         uses: ./.github/actions/apt-install
         with:
-          packages: mold cmake clang libclang-dev ninja-build perl git binaryen brotli
+          packages: mold cmake clang libclang-dev ninja-build perl git binaryen brotli musl-tools
       # The CLI is the version of the `wasm-bindgen` crate in Cargo.lock (K7);
       # scripts/build-web-ui.sh refuses any other.
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
@@ -498,6 +500,24 @@ jobs:
             jq -r '.files[] | select(.path | endswith(".wasm.br")) | "wasm (brotli): \(.size) bytes"' "$RUNNER_TEMP/web-ui-dist/dist-manifest.json"
             jq -r '.digest' "$RUNNER_TEMP/web-ui-dist/dist-manifest.json"
           } >> "$GITHUB_STEP_SUMMARY"
+      # ADR 0056: the static musl tool executor and its own guard helper, built by one cargo
+      # invocation apart from the product's: another target, no compiler wrapper, no RUSTFLAGS.
+      - name: Build and seal the cloud environment bundle (ADR 0056)
+        timeout-minutes: 20
+        run: |
+          started=$SECONDS
+          scripts/cloud-env-bundle.sh build "$RUNNER_TEMP/evorch-cloud-env" > /dev/null
+          {
+            echo "### Cloud environment bundle"
+            echo
+            echo "build and seal: $((SECONDS - started)) s"
+            echo
+            echo '```'
+            stat -c '%s %n' "$RUNNER_TEMP/evorch-cloud-env/evorch-tool-executor" "$RUNNER_TEMP/evorch-cloud-env/evorch-process-guard"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Cloud environment bundle regression and mutation tests
+        run: scripts/tests/test_cloud_env_bundle.sh "$RUNNER_TEMP/evorch-cloud-env"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: web-ui-dist
@@ -514,6 +534,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           path: ${{ runner.temp }}/evorch-product
+      # The runtime test group runs its cloud end-to-end tests from this download alone.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cloud-env-bundle
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+          path: ${{ runner.temp }}/evorch-cloud-env
       # A pull request only restored the archive above: it neither decides nor saves.
       - name: Decide whether to save the sccache archive
         id: sccache-gate
