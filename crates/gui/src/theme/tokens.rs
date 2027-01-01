@@ -253,9 +253,9 @@ pub fn install_palette(p: Palette) {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = p;
     }
 }
-/// The selection fill of High Contrast, whose palette is Graphite's: its `WARNING_FG` at 54%, dark
-/// enough for `ACCENT_FG` on it to be read.
-pub const HIGH_CONTRAST_SELECTION: Color32 = Color32::from_rgb(0x8a, 0x64, 0x00);
+/// The selection fill of High Contrast, whose palette is Graphite's: its `WARNING_FG` at 58%, dark
+/// enough for `ACCENT_FG` on it to be read, light enough to show on `WARNING_SURFACE`.
+pub const HIGH_CONTRAST_SELECTION: Color32 = Color32::from_rgb(0x94, 0x6b, 0x00);
 
 pub const STATUS_STROKE: f32 = 1.0;
 
