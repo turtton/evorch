@@ -18,6 +18,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::layout;
 
+/// Where the distribution puts the environment bundle (ADR 0056), relative to the directory
+/// of the core's real ELF. Nothing of the product reads it yet.
+pub const SHIPPED_BUNDLE_DIR: &str = "../libexec/evorch-cloud-env";
+/// Names a bundle directory instead, for tests. Nothing of the product reads it yet.
+pub const BUNDLE_DIR_ENV: &str = "EVORCH_CLOUD_ENV_BUNDLE";
+
 const MAX_MANIFEST: usize = 64 * 1024;
 const MAX_EXECUTOR: u64 = 1024 * 1024 * 1024;
 const MAX_HELPER: u64 = 256 * 1024 * 1024;

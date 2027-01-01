@@ -1213,6 +1213,10 @@ jobs:
           ATTIC_PR_CACHE: ${{ vars.ATTIC_PR_CACHE }}
       - name: Build and smoke-test the evorch-core package in the Nix sandbox
         run: nix build -L .#evorch-core --out-link ./result-core
+      # The package carries the cloud environment bundle (ADR 0056); that bundle's
+      # dependency build is not in its closure, so it is named for the push below.
+      - name: Build the cloud environment bundle dependencies
+        run: nix build -L .#evorch-cloud-env-deps --out-link ./result-cloud-env-deps
       # Only main uploads; scripts/push-attic.sh runs the client at
       # ./result-attic/bin/attic of this runner.
       - name: Build patched attic client
@@ -1223,7 +1227,7 @@ jobs:
         timeout-minutes: 60
         run: |
           timeout 60 sudo tailscale ping -c 3 attic.taile2777.ts.net || true
-          scripts/push-attic.sh ./result-core
+          scripts/push-attic.sh ./result-core ./result-cloud-env-deps
 
   # The check name that stays: the verdict over the three jobs above.
   # scripts/nix-build-verdict.sh holds the truth table and its test.
