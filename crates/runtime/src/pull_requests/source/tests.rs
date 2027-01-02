@@ -954,6 +954,80 @@ async fn a_fetch_that_outlives_its_deadline_times_out() {
     assert!(error.is_transient());
 }
 
+// Given: a launch error after which a child may be left, and ordinary ones
+// Then: only the former is unconfirmed
+#[tokio::test]
+async fn launch_error_mapping() {
+    let aborted = tokio::spawn(std::future::pending::<()>());
+    aborted.abort();
+    let lost = std::io::Error::other(aborted.await.unwrap_err());
+    assert_eq!(reaped_launch_error(&lost), ReapedRun::Unconfirmed);
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        reaped_launch_error(&std::io::Error::other(
+            sandbox::owned::LaunchCleanupUnconfirmed
+        )),
+        ReapedRun::Unconfirmed
+    );
+    assert_eq!(
+        reaped_launch_error(&std::io::ErrorKind::NotFound.into()),
+        ReapedRun::LaunchFailed(ProcessError::NotFound)
+    );
+    assert!(matches!(
+        reaped_launch_error(&std::io::ErrorKind::PermissionDenied.into()),
+        ReapedRun::LaunchFailed(ProcessError::Spawn(_))
+    ));
+}
+
+// Given: a child whose end could not be confirmed, as a macOS group that stays occupied
+// Then: the run is neither exited nor killed
+#[test]
+fn ending_confirm_failure_is_unconfirmed() {
+    let failed = || Err(std::io::Error::other("the group was not confirmed empty"));
+    let pipes = || (b"out".to_vec(), false, Vec::new(), false);
+
+    assert_eq!(
+        ending(failed(), Ending::Normal(pipes())),
+        ReapedRun::Unconfirmed
+    );
+    assert_eq!(ending(failed(), Ending::Killed), ReapedRun::Unconfirmed);
+
+    let confirmed = || Ok(std::process::ExitStatus::default());
+    assert_eq!(
+        ending(confirmed(), Ending::Normal(pipes())),
+        ReapedRun::Exited(ProcessOutput {
+            exit_code: Some(0),
+            stdout: b"out".to_vec(),
+            ..ProcessOutput::default()
+        })
+    );
+    assert_eq!(ending(confirmed(), Ending::Killed), ReapedRun::Killed);
+}
+
+#[tokio::test]
+async fn default_run_reaped_maps_run() {
+    let runner = FakeProcessRunner::new();
+    runner.push_exit(1, "out", "err");
+    runner.push_error(ProcessError::NotFound);
+    let spec = || ProcessSpec {
+        program: "gh".into(),
+        args: Vec::new(),
+        env_remove: Vec::new(),
+        env_set: Vec::new(),
+        stdout_limit: 8,
+        stderr_limit: 8,
+    };
+
+    let ran = runner.run_reaped(spec(), Duration::ZERO).await;
+    let failed = runner.run_reaped(spec(), Duration::ZERO).await;
+
+    assert!(
+        matches!(&ran, ReapedRun::Exited(output) if output.exit_code == Some(1)),
+        "{ran:?}"
+    );
+    assert_eq!(failed, ReapedRun::LaunchFailed(ProcessError::NotFound));
+}
+
 #[cfg(unix)]
 mod processes {
     use std::io::Read;
@@ -1274,6 +1348,189 @@ mod processes {
             .unwrap_err();
 
         assert_eq!(error, FetchError::Timeout(DEADLINE));
+    }
+
+    // Given: a runner owned by the core's ledger and a program that waits to be told to finish
+    // When: it is run to its end with `run_reaped`
+    // Then: its output and exit code come back, and the ledger no longer holds the child it
+    //       registered as a pull request source
+    #[tokio::test]
+    async fn run_reaped_exits_normally() {
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        make_fifo(&go);
+        let program = script(
+            dir.path(),
+            "answer.sh",
+            &format!("read line < '{}'\necho done\nexit 3", go.display()),
+        );
+        let ledger = SpawnLedger::new();
+        let runner = TokioProcessRunner::with_ledger(ledger.clone());
+        let mut activity = ledger.watch_children();
+        let run = tokio::spawn(async move {
+            let deadline = Duration::from_secs(3600);
+            runner.run_reaped(spec(&program, &[], &[]), deadline).await
+        });
+        activity
+            .wait_for(|activity| activity.live == 1)
+            .await
+            .unwrap();
+        assert_eq!(ledger.children()[0].kind, ChildKind::PullRequestSource);
+
+        tokio::task::spawn_blocking(move || std::fs::write(go, "go\n"))
+            .await
+            .unwrap()
+            .unwrap();
+        let ReapedRun::Exited(output) = run.await.unwrap() else {
+            panic!("the program ran to its end");
+        };
+
+        assert_eq!(output.exit_code, Some(3));
+        assert_eq!(output.stdout, b"done\n");
+        activity
+            .wait_for(|activity| activity.live == 0)
+            .await
+            .unwrap();
+        assert_eq!(ledger.child_stats().reaped, 1);
+    }
+
+    // Given: a program whose background descendant holds a FIFO open and which never ends
+    // When: `run_reaped` passes its deadline
+    // Then: it answers `Killed` with the root's reap recorded, and the descendant is gone too
+    #[tokio::test(start_paused = true)]
+    async fn run_reaped_deadline_kills_and_reaps_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("alive");
+        make_fifo(&fifo);
+        // "ready" is said once the descendant exists, and only it keeps the FIFO open.
+        let program = script(
+            dir.path(),
+            "group.sh",
+            &format!(
+                "exec 3>'{}'\nsleep 3600 &\necho ready >&3\nexec 3>&-\nexec sleep 3600",
+                fifo.display()
+            ),
+        );
+        // The paused clock does not advance while a blocking task runs, so the deadline
+        // cannot pass before the program said it is ready.
+        let reader = tokio::task::spawn_blocking(move || {
+            let mut file = std::fs::File::open(fifo).unwrap();
+            let mut ready = [0_u8; 6];
+            file.read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"ready\n");
+            file
+        });
+        let ledger = SpawnLedger::new();
+        let runner = TokioProcessRunner::with_ledger(ledger.clone());
+        let mut activity = ledger.watch_children();
+        let run = tokio::spawn(async move {
+            let deadline = Duration::from_secs(30);
+            runner.run_reaped(spec(&program, &[], &[]), deadline).await
+        });
+        let mut reader = reader.await.unwrap();
+        // The program can speak before the launching thread has registered it.
+        activity
+            .wait_for(|activity| activity.live == 1)
+            .await
+            .unwrap();
+        assert_eq!(ledger.child_stats().registered, 1);
+        assert_eq!(ledger.children()[0].kind, ChildKind::PullRequestSource);
+
+        assert_eq!(run.await.unwrap(), ReapedRun::Killed);
+
+        activity
+            .wait_for(|activity| activity.live == 0)
+            .await
+            .unwrap();
+        assert_eq!(ledger.child_stats().reaped, 1);
+        let rest = tokio::task::spawn_blocking(move || {
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).unwrap();
+            rest
+        })
+        .await
+        .unwrap();
+        assert!(rest.is_empty());
+    }
+
+    // Given: a launch that is held back and a deadline that has already passed
+    // When: `run_reaped` runs
+    // Then: it does not answer until the launch has completed, then ends that child
+    #[tokio::test(start_paused = true)]
+    async fn run_reaped_waits_for_a_delayed_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(dir.path(), "hang.sh", "exec sleep 3600");
+        let ledger = SpawnLedger::new();
+        let gate = LaunchGate::default();
+        let runner = TokioProcessRunner {
+            ledger: Some(ledger.clone()),
+            launch_gate: Some(gate.clone()),
+        };
+        let mut activity = ledger.watch_children();
+        let mut run = tokio::spawn(async move {
+            runner
+                .run_reaped(spec(&program, &[], &[]), Duration::ZERO)
+                .await
+        });
+        gate.entered.notified().await;
+
+        // Virtual time: this elapses only once nothing else can run.
+        let early = tokio::time::timeout(Duration::from_secs(60), &mut run).await;
+        assert!(early.is_err(), "answered before the launch: {early:?}");
+        assert_eq!(ledger.child_stats().registered, 0);
+        gate.release.notify_one();
+
+        assert_eq!(run.await.unwrap(), ReapedRun::Killed);
+        assert_eq!(ledger.child_stats().registered, 1);
+        activity
+            .wait_for(|activity| activity.live == 0)
+            .await
+            .unwrap();
+        assert_eq!(ledger.child_stats().reaped, 1);
+    }
+
+    // Given: a program that prints more than is kept and then hangs
+    // Then: it is ended for its output, which is a finished run, and reaped
+    #[tokio::test]
+    async fn run_reaped_stdout_over_limit_is_exited_and_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(dir.path(), "loud.sh", "printf 0123456789\nexec sleep 3600");
+        let ledger = SpawnLedger::new();
+        let spec = ProcessSpec {
+            stdout_limit: 4,
+            ..spec(&program, &[], &[])
+        };
+
+        let run = TokioProcessRunner::with_ledger(ledger.clone())
+            .run_reaped(spec, Duration::from_secs(3600))
+            .await;
+
+        let ReapedRun::Exited(output) = run else {
+            panic!("expected an ended run, got {run:?}");
+        };
+        assert_eq!(output.stdout, b"0123");
+        assert!(output.stdout_truncated);
+        assert_eq!(output.exit_code, None, "it was killed");
+        ledger
+            .watch_children()
+            .wait_for(|activity| activity.live == 0)
+            .await
+            .unwrap();
+        assert_eq!(ledger.child_stats().reaped, 1);
+    }
+
+    #[tokio::test]
+    async fn run_reaped_missing_program_is_launch_failed() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let run = TokioProcessRunner::default()
+            .run_reaped(
+                spec(&dir.path().join("no-such-gh"), &[], &[]),
+                Duration::from_secs(3600),
+            )
+            .await;
+
+        assert_eq!(run, ReapedRun::LaunchFailed(ProcessError::NotFound));
     }
 }
 

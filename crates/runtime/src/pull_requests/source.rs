@@ -32,14 +32,14 @@
 //! `gh` exposes no check ID: the provider ID is built from the Actions job or run in
 //! `detailsUrl` when it is on github.com, and from the kind and name otherwise.
 
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use sandbox::SpawnLedger;
 use sandbox::ledger::ChildKind;
-use sandbox::owned::{OwnedChild, OwnedCommand};
+use sandbox::owned::{OwnedChild, OwnedCommand, launch_cleanup_unconfirmed};
 use serde::Deserialize;
 use storage::pull_requests::{
     CheckConclusion, CheckKind, CheckStatus, DiffTotals, DisplayBody, DisplayTitle,
@@ -152,6 +152,20 @@ pub enum ProcessError {
     Io(String),
 }
 
+/// What [`ProcessRunner::run_reaped`] came to. Every variant but `Unconfirmed` is returned
+/// only once the call's child is confirmed ended, or none was started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReapedRun {
+    /// The process ran to its end (or until its stdout passed the limit).
+    Exited(ProcessOutput),
+    /// The deadline passed, or the output or the exit could not be read, and the process was
+    /// ended.
+    Killed,
+    LaunchFailed(ProcessError),
+    /// Something of the call may still be running.
+    Unconfirmed,
+}
+
 /// Runs a [`ProcessSpec`]. Dropping the returned future ends the process.
 #[async_trait]
 pub trait ProcessRunner: Send + Sync {
@@ -160,6 +174,19 @@ pub trait ProcessRunner: Send + Sync {
     /// # Errors
     /// [`ProcessError`] when it cannot start or its output cannot be read.
     async fn run(&self, spec: ProcessSpec) -> Result<ProcessOutput, ProcessError>;
+
+    /// [`Self::run`] for a process whose request must be known to be over: it ends the process
+    /// at `deadline` and answers only once that end is confirmed. The caller must await the
+    /// future to its end; dropping it ends the child without confirming it.
+    ///
+    /// This default is for runners that start no process of their own: it ignores the
+    /// deadline and awaits `run`.
+    async fn run_reaped(&self, spec: ProcessSpec, _deadline: Duration) -> ReapedRun {
+        match self.run(spec).await {
+            Ok(output) => ReapedRun::Exited(output),
+            Err(error) => ReapedRun::LaunchFailed(error),
+        }
+    }
 }
 
 /// Runs real processes with `tokio`. The child has no stdin, and is killed when the future
@@ -172,6 +199,17 @@ pub trait ProcessRunner: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct TokioProcessRunner {
     ledger: Option<SpawnLedger>,
+    /// Holds the launch of [`ProcessRunner::run_reaped`], so a test can delay it.
+    #[cfg(test)]
+    launch_gate: Option<LaunchGate>,
+}
+
+/// `entered` is signalled when a launch arrives; it goes on once `release` is.
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+struct LaunchGate {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
 }
 
 impl TokioProcessRunner {
@@ -180,8 +218,68 @@ impl TokioProcessRunner {
     pub const fn with_ledger(ledger: SpawnLedger) -> Self {
         Self {
             ledger: Some(ledger),
+            #[cfg(test)]
+            launch_gate: None,
         }
     }
+}
+
+/// How long the group of an ended `gh` may take to be seen empty, once its root has exited.
+#[cfg(target_os = "macos")]
+const GROUP_CONFIRM: Duration = Duration::from_secs(10);
+
+/// Stdout and stderr, each with whether it was cut.
+type Pipes = (Vec<u8>, bool, Vec<u8>, bool);
+
+/// How a run ended, before that end is confirmed.
+enum Ending {
+    /// The output was read and the process was seen to exit by itself.
+    Normal(Pipes),
+    Killed,
+}
+
+/// What a run came to, given the confirmation of its child's end.
+fn ending(confirmed: std::io::Result<ExitStatus>, how: Ending) -> ReapedRun {
+    match (confirmed, how) {
+        (Err(_), _) => ReapedRun::Unconfirmed,
+        (Ok(status), Ending::Normal((stdout, stdout_truncated, stderr, stderr_truncated))) => {
+            ReapedRun::Exited(ProcessOutput {
+                exit_code: status.code(),
+                stdout,
+                stdout_truncated,
+                stderr,
+                stderr_truncated,
+            })
+        }
+        (Ok(_), Ending::Killed) => ReapedRun::Killed,
+    }
+}
+
+/// A failed launch of [`ProcessRunner::run_reaped`].
+fn reaped_launch_error(error: &std::io::Error) -> ReapedRun {
+    if launch_cleanup_unconfirmed(error) {
+        ReapedRun::Unconfirmed
+    } else {
+        ReapedRun::LaunchFailed(spawn_error(error))
+    }
+}
+
+/// The command of a spec. stdin is /dev/null and both output streams are piped, so the source
+/// depends on no inherited descriptor.
+fn owned_command(spec: &ProcessSpec) -> OwnedCommand {
+    let mut command = OwnedCommand::new(&spec.program);
+    command
+        .args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for name in &spec.env_remove {
+        command.env_remove(name);
+    }
+    for (name, value) in &spec.env_set {
+        command.env(name, value);
+    }
+    command
 }
 
 fn spawn_error(error: &std::io::Error) -> ProcessError {
@@ -222,26 +320,12 @@ async fn read_pipes(
 #[async_trait]
 impl ProcessRunner for TokioProcessRunner {
     async fn run(&self, spec: ProcessSpec) -> Result<ProcessOutput, ProcessError> {
-        // stdin is /dev/null and both output streams are piped, so the source
-        // depends on no inherited descriptor. With or without a ledger the guard
-        // owns the child; only a ledger registers it.
-        let mut command = OwnedCommand::new(&spec.program);
-        command
-            .args(&spec.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for name in &spec.env_remove {
-            command.env_remove(name);
-        }
-        for (name, value) in &spec.env_set {
-            command.env(name, value);
-        }
+        // With or without a ledger the guard owns the child; only a ledger registers it.
         let mut child = OwnedChild::spawn_blocking(
             self.ledger.clone(),
             ChildKind::PullRequestSource,
             None,
-            command,
+            owned_command(&spec),
         )
         .await
         .map_err(|error| spawn_error(&error))?;
@@ -264,6 +348,69 @@ impl ProcessRunner for TokioProcessRunner {
             stderr,
             stderr_truncated,
         })
+    }
+
+    /// `Exited` and `Killed` mean, on Linux, that the program (the root) was reaped and its
+    /// process group was sent SIGKILL; a descendant may be reaped later. On macOS the group
+    /// was confirmed empty before its launcher was reaped (ADR 0053 D4).
+    async fn run_reaped(&self, spec: ProcessSpec, deadline: Duration) -> ReapedRun {
+        let until = tokio::time::Instant::now() + deadline;
+        // Never raced against the deadline: a launch that is dropped still starts its child.
+        let launch = async {
+            #[cfg(test)]
+            if let Some(gate) = &self.launch_gate {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+            OwnedChild::spawn_blocking(
+                self.ledger.clone(),
+                ChildKind::PullRequestSource,
+                None,
+                owned_command(&spec),
+            )
+            .await
+        };
+        let mut child = match launch.await {
+            Ok(child) => child,
+            Err(error) => return reaped_launch_error(&error),
+        };
+        let mut stdout = child.take_stdout().expect("piped stdout");
+        let mut stderr = child.take_stderr().expect("piped stderr");
+        // The output read and then the program's own end: reaped here on Linux, only seen
+        // on macOS, where the reap belongs to the group's confirmation.
+        let normal = async {
+            let pipes = read_pipes(&mut stdout, &mut stderr, &spec, || {
+                let _ = child.kill();
+            })
+            .await
+            .ok()?;
+            #[cfg(not(target_os = "macos"))]
+            {
+                Some((pipes, child.wait().await.ok()?))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                child.exited().await.ok()?;
+                Some(pipes)
+            }
+        };
+        let seen = tokio::select! {
+            biased;
+            seen = normal => seen,
+            () = tokio::time::sleep_until(until) => None,
+        };
+        #[cfg(not(target_os = "macos"))]
+        {
+            match seen {
+                Some((pipes, status)) => ending(Ok(status), Ending::Normal(pipes)),
+                None => ending(child.kill_and_wait().await, Ending::Killed),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let confirmed = child.kill_and_confirm_group(GROUP_CONFIRM).await;
+            ending(confirmed, seen.map_or(Ending::Killed, Ending::Normal))
+        }
     }
 }
 
