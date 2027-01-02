@@ -250,7 +250,7 @@ command -v -- "$1" >/dev/null 2>&1 || die "$EX_USAGE" "command not found: $1"
 sandbox_hint() {
     log "The command was NOT run (this script never runs without limits)."
     log "Inside the evorch sandbox systemd-run is unavailable. Ask for approval to run this script with sandbox_access=unsandboxed"
-    log "(sandbox 外での実行の承認を求めてください), with a justification such as 'reproduce a flaky test under CPU/memory limits'."
+    log "with a justification such as 'reproduce a flaky test under CPU/memory limits'."
 }
 
 systemd_run=$(command -v systemd-run 2>/dev/null || true)

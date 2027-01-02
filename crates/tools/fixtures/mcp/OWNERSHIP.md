@@ -1,6 +1,6 @@
 # External MCP file ownership (T0 freeze)
 
-Worktree: /home/turtton/.ghr/github.com/turtton/evorch/.worktrees/project-mcp-servers
+Worktree: /path/to/evorch/.worktrees/project-mcp-servers
 Branch: feat/project-mcp-servers; base main at 6a1c41895bf44c9c76e76aac0c36843f7384379d.
 All paths are repo-relative. One file, one owner. Stage/commit/push only E, serially
 with explicit paths. Shared API/Cargo/module changes must be requested from E.
