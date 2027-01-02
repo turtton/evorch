@@ -49,6 +49,11 @@ impl RecordIssues {
         self.pages > 0
     }
 
+    /// Whether the listing is answered with no record and no further page.
+    pub(super) fn known_empty(&self) -> bool {
+        self.answered() && self.items.is_empty() && self.next.is_none()
+    }
+
     /// The cursor of the next read and whether its page follows the ones held, if a read is
     /// due. The caller sends it only when no read is in flight.
     pub(super) fn due(&mut self) -> Option<(Option<PageCursor>, bool)> {
