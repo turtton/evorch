@@ -172,8 +172,9 @@ impl Actor {
             return Err(ControlRefusal::Stale);
         }
         match class {
-            EnvClass::Foreign | EnvClass::RowOnly => Err(ControlRefusal::NotDisposable),
-            EnvClass::Orphan { .. } | EnvClass::Disposed => {
+            EnvClass::Foreign => Err(ControlRefusal::NotDisposable),
+            // No lane has a name that only a row holds, so it is destroyed as an orphan's is.
+            EnvClass::Orphan { .. } | EnvClass::Disposed | EnvClass::RowOnly => {
                 self.record_orphan_disposal(by, env).await
             }
             EnvClass::Lane {
