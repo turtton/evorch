@@ -1,6 +1,7 @@
 use rusqlite::{Connection, types::Value};
 
 use super::*;
+use crate::cloud_ledger::EnvironmentsUnknown;
 use crate::repo::cloud_ledger::state::scanning_all::{
     incarnation_state_scanning_all, thread_incarnations_scanning_all,
 };
@@ -180,6 +181,16 @@ fn an_existing_ledger_reads_the_same_after_the_indexes_are_added() {
             .cloud_thread_incarnations(thread_id.clone())
             .unwrap();
         assert_eq!(&read, expected);
+        let without_writer = storage
+            .handle()
+            .read_cloud_thread_incarnations(thread_id)
+            .unwrap();
+        assert_eq!(without_writer, read);
+        // The blob thread ID of the ledger may be any thread's.
+        assert_eq!(
+            without_writer.recovery_environments(),
+            Err(EnvironmentsUnknown::UnattributedRows)
+        );
     }
     storage.close();
 }
