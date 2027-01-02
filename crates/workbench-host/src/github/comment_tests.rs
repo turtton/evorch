@@ -73,6 +73,15 @@ fn item_url(path: &str, number: u32) -> String {
     format!("https://github.com/octo/app/{path}/{number}")
 }
 
+fn comment_url(path: &str, number: u32) -> String {
+    let anchor = if path == "discussions" {
+        "discussioncomment"
+    } else {
+        "issuecomment"
+    };
+    format!("{}#{anchor}-1", item_url(path, number))
+}
+
 /// The answer of a lookup about `octo/app`, whose item `author` wrote and `alice` asks about.
 fn found(field: &str, path: &str, number: u32, author: Value) -> Value {
     let mut repository = serde_json::Map::new();
@@ -130,7 +139,8 @@ impl ProcessRunner for GatedRunner {
         Ok(exited(0, &answer, ""))
     }
 
-    async fn run_reaped(&self, spec: ProcessSpec, _: Duration) -> ReapedRun {
+    async fn run_reaped(&self, spec: ProcessSpec, deadline: Duration) -> ReapedRun {
+        assert_eq!(deadline, Duration::from_secs(30));
         self.posts.lock().unwrap().push(spec.clone());
         if self.hold_post.load(Ordering::SeqCst) {
             self.arrived.notify_one();
@@ -141,7 +151,7 @@ impl ProcessRunner for GatedRunner {
         }
         let (_, item) = argument(&spec, "id").split_once('_').unwrap();
         let (path, number) = item.split_once('_').unwrap();
-        let url = format!("{}#issuecomment-1", item_url(path, number.parse().unwrap()));
+        let url = comment_url(path, number.parse().unwrap());
         ReapedRun::Exited(exited(0, &created(argument(&spec, "query"), &url), ""))
     }
 }
@@ -468,7 +478,7 @@ fn request(number: u32, body: &str) -> GithubCommentRequest {
 
 fn posted(path: &str, number: u32) -> GithubCommentAnswer {
     GithubCommentAnswer::Posted {
-        url: Some(format!("{}#issuecomment-1", item_url(path, number))),
+        url: Some(comment_url(path, number)),
     }
 }
 
@@ -846,6 +856,10 @@ async fn save_success_waits_for_held_permit() {
     }));
     let call = core.spawn_post();
     entered.await.unwrap();
+    assert!(matches!(
+        core.host.observe_lock.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ));
 
     let (reached, observing) = oneshot::channel();
     *core.host.hooks.before_lock.lock().unwrap() = Some(Box::new(move || {
@@ -963,9 +977,10 @@ async fn mutation_results_without_proof_are_unknown_and_block_other_binding() {
     signalled.exit_code = None;
     let cases = [
         (
-            "stderr",
+            "exit 1 with stderr",
             output(1, "", "your token has not been granted the required scopes"),
         ),
+        ("proof beside stderr", output(0, &proof, "a warning")),
         ("exit 1 with errors", output(1, &refused, "")),
         ("errors", output(0, &refused, "")),
         ("null errors", output(0, &null_errors.to_string(), "")),

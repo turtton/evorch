@@ -492,12 +492,12 @@ fn looked(stdout: &[u8], field: &str, number: u32, item_url: &str) -> Option<Loo
 }
 
 /// The URL of the new comment when the run proves that it was posted: a complete successful
-/// answer without errors that names a comment of the very item.
+/// answer without errors or stderr output that names a comment of the very item.
 fn posted_url(run: &ReapedRun, kind: &Kind, item_url: &str) -> Option<String> {
     let ReapedRun::Exited(output) = run else {
         return None;
     };
-    if output.exit_code != Some(0) || output.stdout_truncated {
+    if output.exit_code != Some(0) || output.stdout_truncated || !output.stderr.is_empty() {
         return None;
     }
     let answer: Value = serde_json::from_slice(&output.stdout).ok()?;
