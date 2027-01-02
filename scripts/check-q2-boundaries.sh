@@ -42,13 +42,6 @@ if [[ -f $control ]]; then
   grep -q 'reserve_graph(manifest_id, true)' "$control" || { echo 'VIOLATION: automatic reservation bypasses live fence'; exit 1; }
   grep -q 'reserve_graph(manifest_id, false)' "$control" || { echo 'VIOLATION: manual reservation bypasses live fence'; exit 1; }
 fi
-public=crates/evorch-core/src/restart/public/implementation.rs
-if [[ -f $public ]]; then
-  closure=$(awk '/self.graphs.admit/ { inside=1 } inside { print } inside && /\}\)\?;/ { exit }' "$public")
-  if ! grep -q validate_restart_preflight <<<"$closure" || grep -Eq 'preflight_restart_capture|prepare_restart_quiesce|with_database|Database::|std::fs|host.lock' <<<"$closure"; then
-    echo 'VIOLATION: restart admission must consume only the memory preflight'; exit 1
-  fi
-fi
 # The opaque proof validator itself must not reopen the request-time DB path.
 proof=crates/runtime/src/runtime/restart_transaction.rs
 if [[ -f $proof ]]; then

@@ -1,25 +1,15 @@
 use super::*;
-use crate::restart::{
-    RestartCoordinator, RestartId, RestartPhase,
-    public::{FinalizationOwner, LiveUndisposedAdmission, PublicRestartCoordinator},
-};
+use crate::restart::RestartCoordinator;
 use event_bus::{AgentRunPhase, EventKind, EventReceiver, LifecycleEvent};
 use runtime::{Role, RunConfig};
 use std::os::unix::fs::PermissionsExt;
-use workbench_host::admin::{AdminContinuation, AdminFacade};
 use workbench_host::{
     bootstrap::{BootstrapOptions, TestSeams},
     commands::{ChatInput, ComposerRole, HostCommand, HostEvent},
 };
-use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     envelope::{Provenance, Surface},
     ids::ClientId,
-    namespaces::lifecycle::{
-        AdminId, LifecycleCommand, LifecycleQuery, LifecycleReply,
-        restart::{RequestRestart, RestartBinding, RestartCommand, RestartQuery, RestartReply},
-    },
-    wire::InstanceEpoch,
 };
 
 use crate::restart::tests::restart_model as model;
@@ -149,19 +139,6 @@ impl runtime::AgentModel for RecoveryModel {
             });
         }
         Ok(response)
-    }
-}
-
-struct NoFinalization;
-impl FinalizationOwner for NoFinalization {
-    fn finalize(
-        &self,
-        _: RestartCoordinator,
-        _: RestartId,
-        _: Arc<core_launcher::handoff::CurrentElf>,
-        _: core_launcher::handoff::targets::CaptureCheckedTarget,
-    ) -> AdminContinuation {
-        panic!("refused inspection must not finalize")
     }
 }
 
@@ -386,73 +363,6 @@ impl Fixture {
     async fn rejected(&self, kind: &str) {
         let calls = self.calls();
         let binding_observation = self.source.bindings().unwrap().observed;
-        let error = self.source.collect().await.err().expect("must reject");
-        assert_eq!(error.code, ErrorCode::UnsupportedCapability);
-        assert!(
-            self.inventory()
-                .iter()
-                .any(|member| error.message.contains(&member.run.to_string())),
-            "{error:?}"
-        );
-        assert!(error.message.contains(kind), "{error:?}");
-        assert_eq!(self.calls(), calls, "collection must not invoke a provider");
-        assert!(!error.message.contains(self._dir.path().to_str().unwrap()));
-        let db = storage::Database::open(self.boot.storage_config()).unwrap();
-        assert!(db.restart_transactions().unwrap().is_empty());
-        // Exercise the real public inspection boundary, not just collection.
-        let core = RestartCoordinator::new(&self.boot);
-        let before = core.snapshot().revision;
-        let epoch = InstanceEpoch(1);
-        let targets = super::super::targets::build(
-            Arc::new(crate::restart::public::RestartSettings::new(
-                self._dir.path().canonicalize().unwrap(),
-            )),
-            Arc::new(core_launcher::handoff::CurrentElf::record().unwrap()),
-            &crate::handoff_description::describe().unwrap(),
-        );
-        let leaf = PublicRestartCoordinator::new(
-            core.clone(),
-            epoch,
-            targets,
-            Arc::new(HostRecipeSource::new(&self.boot)),
-            Arc::new(LiveUndisposedAdmission {
-                collector: self.boot.graph_collector().clone(),
-                core: core.clone(),
-                epoch,
-            }),
-            Arc::new(NoFinalization),
-        );
-        let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
-        let lease = workbench_authority::verify_unix_peer(&socket).unwrap();
-        let verified = lease.authority().connection().unwrap();
-        let LifecycleReply::Restart(RestartReply::Targets(targets)) = leaf
-            .query(&LifecycleQuery::Restart(RestartQuery::Targets), &verified)
-            .await
-            .unwrap()
-        else {
-            panic!("expected targets")
-        };
-        let intent = LifecycleCommand::Restart(RestartCommand::Request(RestartRequest::Planned(
-            RequestRestart {
-                binding: RestartBinding {
-                    target_id: AdminId::new("local").unwrap(),
-                    expected_core_epoch: epoch,
-                    target_revision: targets.revision,
-                    operation_id: AdminId::new("inspection").unwrap(),
-                    interrupt_on_timeout: false,
-                },
-                confirmed: true,
-            },
-        )));
-        let failure = leaf.inspect(&intent, &verified).await.err().unwrap();
-        assert_eq!(failure.code, error.code);
-        assert_eq!(failure.message, error.message);
-        assert_eq!(core.snapshot().phase, RestartPhase::Running);
-        assert_eq!(core.snapshot().revision, before);
-        assert!(core.snapshot().id.is_none());
-        assert!(db.restart_transactions().unwrap().is_empty());
-        assert_eq!(self.calls(), calls);
-        assert!(binding_observation.is_current());
         // Kept after the planned collection goes (todo 43 BI-5C): every caller holds one graph,
         // the one refused above. The clean stop collects it with no recipe, no provider call and
         // no binding change.
@@ -557,15 +467,8 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
             .stop(lead, runtime::StopScope::Subtree)
             .unwrap();
         f.boot.runtime.wait(lead).await.unwrap();
-        let waiting = f.source.collect().await.unwrap();
-        assert_eq!(
-            f.source.collect_clean_stop().await.unwrap(),
-            waiting.recipes
-        );
-        assert_eq!(
-            waiting.recipes[&lane.root_run_id].policy,
-            ResumePolicy::CoreOwned
-        );
+        let waiting = f.source.collect_clean_stop().await.unwrap();
+        assert_eq!(waiting[&lane.root_run_id].policy, ResumePolicy::CoreOwned);
         (lane.root_run_id, lane.thread_id)
     } else {
         (lead, "plain".into())
@@ -629,12 +532,10 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
             )
         })
         .collect();
-    let observed = f.source.collect().await.unwrap();
     let cold = f.source.collect_clean_stop().await.unwrap();
-    assert_eq!(cold, observed.recipes);
     if switch_choice {
         assert_eq!(
-            observed.recipes[&root]
+            cold[&root]
                 .descriptor
                 .as_ref()
                 .unwrap()
@@ -643,14 +544,10 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
             Some(&selection)
         );
     }
-    assert!(observed.bindings.is_current());
-    assert_eq!(observed.recipes.len(), 2);
-    f.boot
-        .runtime
-        .prepare_restart_quiesce(&observed.recipes)
-        .unwrap();
+    assert_eq!(cold.len(), 2);
+    f.boot.runtime.prepare_restart_quiesce(&cold).unwrap();
     for run in [root, child] {
-        let recipe = &observed.recipes[&run];
+        let recipe = &cold[&run];
         assert_eq!(recipe.policy, ResumePolicy::CoreOwned);
         assert_eq!(recipe.settings_reference, CORE_RECOVERY_SETTINGS_REFERENCE);
         let record = db.run_context(&run.to_string()).unwrap().unwrap();
@@ -666,10 +563,7 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
     assert_eq!(f.calls(), calls, "recipe evidence must not activate runs");
     // A normal child parks before executing its returned tool. Recovery uses
     // current binding/config authority, never the saved descriptor as authority.
-    f.boot
-        .runtime
-        .begin_planned_restart_quiesce(&observed.recipes)
-        .unwrap();
+    f.boot.runtime.begin_planned_restart_quiesce(&cold).unwrap();
     f.model
         .block_child
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -680,7 +574,7 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
     let records = f
         .boot
         .runtime
-        .capture_recovery_records(&fence, &observed.recipes)
+        .capture_recovery_records(&fence, &cold)
         .unwrap();
     let manifests = f
         .boot
@@ -811,27 +705,15 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
         runtime: restarted.clone(),
         host: f.boot.host.clone(),
         storage: recovery_config.clone(),
-        reader: f.source.reader.clone(),
-        writer: recovered_storage.handle(),
         archive: f.source.archive.clone(),
     };
-    let planned = source.collect().await;
     let cold = source.collect_clean_stop().await;
     let seen = format!(
-        "planned: {:?}; clean stop: {:?}",
-        planned
-            .as_ref()
-            .map(|o| o.recipes.keys().copied().collect::<Vec<_>>())
-            .map_err(|e| e.message.clone()),
-        cold.as_ref()
-            .map(|r| r.keys().copied().collect::<Vec<_>>())
-            .map_err(Clone::clone),
+        "clean stop: {:?}",
+        cold.as_ref().map(|r| r.keys().copied().collect::<Vec<_>>())
     );
-    let (Ok(recollected), Ok(cold)) = (planned, cold) else {
-        panic!("{seen}");
-    };
-    assert_eq!(cold, recollected.recipes, "{seen}");
-    assert_eq!(recollected.recipes[&root].lane, scope, "{seen}");
+    let Ok(cold) = cold else { panic!("{seen}") };
+    assert_eq!(cold[&root].lane, scope, "{seen}");
     assert!(
         [root, child].iter().all(|run| {
             cold.get(run).is_some_and(|recipe| {
@@ -848,9 +730,7 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
     }
     // The fixture retains a separate stopped-lead manifest for disposal;
     // check live-member preflight independently of that adopted-tx gate.
-    restarted
-        .preflight_restart_capture(&recollected.recipes)
-        .unwrap();
+    restarted.preflight_restart_capture(&cold).unwrap();
     f.model
         .block_parent
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -930,13 +810,8 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
 #[tokio::test]
 async fn no_runs_is_empty_but_unavailable_storage_is_not() {
     let mut f = Fixture::new().await;
-    assert!(f.source.collect().await.unwrap().recipes.is_empty());
     assert!(f.source.collect_clean_stop().await.unwrap().is_empty());
     f.source.storage.db_path = f._dir.path().join("does-not-exist");
-    assert_eq!(
-        f.source.collect().await.err().unwrap().code,
-        ErrorCode::Busy
-    );
     assert!(f.source.collect_clean_stop().await.is_err());
     assert!(!f.source.storage.db_path.exists());
     f.shutdown().await;
@@ -972,7 +847,6 @@ async fn missing_binding_never_defaults_to_core_owned() {
         service.bindings.chat_runs.insert("plain".into(), root);
         service.publish_lane_bindings();
     }
-    assert_eq!(f.source.collect().await.unwrap().recipes.len(), 1);
     let cold = f.source.collect_clean_stop().await.unwrap();
     assert_eq!(cold.len(), 1);
     assert!(cold.contains_key(&root));
@@ -1100,60 +974,6 @@ async fn lane_ledger_alone_rejects_a_plain_live_graph() {
 }
 
 #[tokio::test]
-async fn storage_read_completes_without_reacquiring_command_host_mutex() {
-    use std::{future::Future, task::Poll};
-    let mut f = Fixture::new().await;
-    let lead = f.chat().await;
-    f.lane(lead, event_bus::LanePolicy::Attached).await;
-    {
-        let barrier = queued_reader_barrier(f.source.reader.clone()).await;
-        barrier.entered.await.unwrap();
-        let collection = f.source.collect();
-        tokio::pin!(collection);
-        std::future::poll_fn(|context| {
-            assert!(collection.as_mut().poll(context).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        let host = f.boot.host.clone();
-        let (locked, ready) = std::sync::mpsc::channel();
-        let (release, finished) = std::sync::mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let guard = host.try_lock().expect("collection retained host mutex");
-            locked.send(()).unwrap();
-            finished.recv().unwrap();
-            drop(guard);
-        });
-        ready.recv().unwrap();
-        barrier.release.send(()).unwrap();
-        barrier.job.await.unwrap();
-        let result = collection.await;
-        release.send(()).unwrap();
-        holder.join().unwrap();
-        assert!(!result.unwrap().recipes.is_empty());
-    }
-    f.shutdown().await;
-}
-
-#[tokio::test]
-async fn collected_binding_observation_expires_even_when_the_binding_returns_to_the_same_root() {
-    let mut f = Fixture::new().await;
-    let root = f.chat().await;
-    let observed = f.source.collect().await.unwrap();
-    {
-        let mut host = f.boot.host.lock().unwrap();
-        let service = host.service_mut();
-        service.bindings.chat_runs.remove("plain");
-        service.publish_lane_bindings();
-        service.bindings.chat_runs.insert("plain".into(), root);
-        service.publish_lane_bindings();
-    }
-    assert!(!observed.bindings.is_current());
-    assert!(f.source.collect().await.unwrap().bindings.is_current());
-    f.shutdown().await;
-}
-
-#[tokio::test]
 async fn live_lane_and_internal_classifications_are_copied_and_rejected() {
     for (kind, config) in [
         (
@@ -1234,7 +1054,7 @@ async fn clean_stop_still_omits_goal_and_unbound_roots() {
         let collected = f.source.collect_clean_stop().await.unwrap();
         assert_eq!(collected.contains_key(&root), case == "control", "{case}");
         match case {
-            "control" => assert_eq!(f.source.collect().await.unwrap().recipes.len(), 1),
+            "control" => {}
             "unbound" => f.rejected("binding").await,
             _ => f.rejected("goal").await,
         }
@@ -1279,34 +1099,6 @@ async fn assert_archive_during_preparation(snapshot_in_progress: bool) {
         )
         .unwrap();
     f.waiting(child).await;
-    let observed = f.source.collect().await.unwrap();
-    let preflight = f
-        .boot
-        .runtime
-        .prepare_restart_quiesce(&observed.recipes)
-        .unwrap();
-    let core = RestartCoordinator::new(&f.boot);
-    let (release, pending) = tokio::sync::oneshot::channel();
-    f.boot
-        .restart_preparing_services()
-        .evaluations
-        .spawn(async { pending.await.unwrap() })
-        .unwrap();
-    let operation = AdminId::new("archive-during-preparation").unwrap();
-    let attempt = core
-        .request_with_source(
-            Some(observed.recipes),
-            std::time::Duration::from_secs(300),
-            Some(Arc::new(crate::restart::public::RecipeSourceProof {
-                source: Arc::new(HostRecipeSource::new(&f.boot)),
-                bindings: observed.bindings,
-                ledgers: observed.ledgers,
-                preflight: Arc::new(preflight),
-            })),
-            Some(operation.clone()),
-            None,
-        )
-        .unwrap();
     f.fail_archive_projection();
     f.archive("plain", true);
     let db = storage::Database::open(f.boot.storage_config()).unwrap();
@@ -1318,40 +1110,7 @@ async fn assert_archive_during_preparation(snapshot_in_progress: bool) {
             Err(runtime::RuntimeError::RestartObservationChanged)
         ));
     }
-    release.send(()).unwrap();
-    assert!(core.wait_sealed(attempt).await.is_err());
-    let diagnostic = core.operation_diagnostic(&operation).unwrap();
-    use crate::restart::{PreparationCauseReason, PreparationFailure, PreparationStage};
-    assert_eq!(diagnostic.attempt, attempt);
-    assert_eq!(diagnostic.stage, PreparationStage::RecipeObservation);
-    assert_eq!(
-        diagnostic.reason,
-        if snapshot_in_progress {
-            PreparationFailure::BindingChanged
-        } else {
-            PreparationFailure::RecipeUnavailable
-        }
-    );
-    assert_eq!(
-        core.preparation_diagnostic(attempt),
-        Some(diagnostic.clone())
-    );
-    assert_eq!((diagnostic.total, diagnostic.omitted), (1, 0));
-    let [cause] = diagnostic.causes.as_slice() else {
-        panic!("{diagnostic:?}")
-    };
-    assert_eq!(cause.run, child);
-    assert_eq!(cause.thread.as_deref(), Some("plain"));
-    let reason = cause.reason.unwrap();
-    assert_eq!(
-        reason,
-        PreparationCauseReason::ArchivedChildWithoutAuthority
-    );
-    assert!(reason.remediation().contains("unarchive"));
-    assert!(diagnostic.retryable);
-    assert_eq!(core.snapshot().phase, RestartPhase::Running);
     drop(pending);
-    drop(core);
     let reason = format!(
         "unfinished child {child} of archived thread plain has no current execution authority; unarchive the thread or wait for the child to finish"
     );
@@ -1360,236 +1119,11 @@ async fn assert_archive_during_preparation(snapshot_in_progress: bool) {
     f.shutdown().await;
 }
 
-fn request_observed(
-    f: &Fixture,
-    core: &RestartCoordinator,
-    observed: ObservedRecipes,
-    operation: &AdminId,
-) -> RestartId {
-    request_with_recipe_source(
-        f,
-        core,
-        observed,
-        operation,
-        Arc::new(HostRecipeSource::new(&f.boot)),
-    )
-}
-
-fn request_with_recipe_source(
-    f: &Fixture,
-    core: &RestartCoordinator,
-    observed: ObservedRecipes,
-    operation: &AdminId,
-    source: Arc<dyn RecipeSource>,
-) -> RestartId {
-    let preflight = f
-        .boot
-        .runtime
-        .prepare_restart_quiesce(&observed.recipes)
-        .unwrap();
-    core.request_with_source(
-        Some(observed.recipes),
-        std::time::Duration::from_secs(300),
-        Some(Arc::new(crate::restart::public::RecipeSourceProof {
-            source,
-            bindings: observed.bindings,
-            ledgers: observed.ledgers,
-            preflight: Arc::new(preflight),
-        })),
-        Some(operation.clone()),
-        None,
-    )
-    .unwrap()
-}
-
-#[tokio::test]
-async fn admitted_archive_after_preparing_is_cancelled_after_host_drain_before_capture() {
-    exercise_archive_cancellation(false).await;
-}
-
-#[tokio::test]
-async fn writer_failure_leaves_archive_cancellation_failed_closed_and_stop_available() {
-    exercise_archive_cancellation(true).await;
-}
-
-#[derive(Clone, Default)]
-struct DiagnosticOutput(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for DiagnosticOutput {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().write(buffer)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-async fn exercise_archive_cancellation(fail_writer: bool) {
-    use crate::restart::{PreparationFailure, PreparationStage};
-    use tracing_subscriber::layer::SubscriberExt;
-    use workbench_host::{areas::workspace::WorkspaceArea, bootstrap::restart::CommandAccess};
-    let output = DiagnosticOutput::default();
-    let sink = output.clone();
-    let _subscriber = tracing::subscriber::set_default(
-        tracing_subscriber::registry().with(crate::logging::file_layer(move || sink.clone())),
-    );
-    let mut f = Fixture::new().await;
-    let root = f.registered_chat().await;
-    let child = f
-        .boot
-        .runtime
-        .delegate_background_as_child(
-            root,
-            Role::Worker,
-            "unfinished child",
-            RunConfig {
-                interactive: true,
-                keep_alive: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    f.waiting(child).await;
-    let core = RestartCoordinator::new(&f.boot);
-    let gate = f.boot.host.lock().unwrap().service().restart_gate().clone();
-    let permit = gate.enter(CommandAccess::NewWork).unwrap();
-    let observed = f.source.collect().await.unwrap();
-    let operation = AdminId::new("accepted-before-preparing").unwrap();
-    let attempt = request_observed(&f, &core, observed, &operation);
-    let mut changed = core.subscribe();
-    while core.snapshot().phase != RestartPhase::Sealing {
-        changed.changed().await.unwrap();
-    }
-    assert!(gate.enter(CommandAccess::NewWork).is_err());
-    let area = WorkspaceArea::with_store(
-        workspace_state::SidebarStore::new(f._dir.path().join("sidebar.json")),
-        None,
-        vec![],
-        None,
-        |_| false,
-    )
-    .with_mirror(f.boot.storage_writer().clone());
-    f.fail_archive_projection();
-    assert_archive_applied(
-        area.command(
-            f.archive_command("plain", true),
-            &workbench_host::provenance::local_desktop(),
-        )
-        .unwrap(),
-    );
-
-    let barrier = queued_reader_barrier(f.source.reader.clone()).await;
-    barrier.entered.await.unwrap();
-    let mut gate_changes = gate.subscribe();
-    drop(permit);
-    while gate.phase() != runtime::quiesce::HostRestartPhase::Sealed {
-        gate_changes.changed().await.unwrap();
-    }
-    let mut sealed = Box::pin(core.wait_sealed(attempt));
-    std::future::poll_fn(|cx| {
-        use std::future::Future;
-        assert!(
-            sealed.as_mut().poll(cx).is_pending(),
-            "no proof before final validation"
-        );
-        std::task::Poll::Ready(())
-    })
-    .await;
-
-    let db = storage::Database::open_read_only(&f.boot.storage_config().db_path).unwrap();
-    let intent = db.resume_intent(&root.to_string()).unwrap().unwrap();
-    let intent: runtime::quiesce::ResumeIntent = serde_json::from_str(&intent.payload).unwrap();
-    assert!(
-        intent.checkpoint.is_some(),
-        "cancel must invalidate a parked intent"
-    );
-    if fail_writer {
-        rusqlite::Connection::open(&f.boot.storage_config().db_path)
-            .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER fail_restart_cancellation BEFORE UPDATE ON resume_intents \
-                 BEGIN SELECT RAISE(ABORT, 'cancellation fault'); END;",
-            )
-            .unwrap();
-    }
-    assert!(
-        !String::from_utf8_lossy(&output.0.lock().unwrap())
-            .contains("restart preparation terminated"),
-        "terminal diagnostics must wait for the ledger check and cancellation"
-    );
-    barrier.release.send(()).unwrap();
-    barrier.job.await.unwrap();
-    assert!(sealed.await.is_err());
-    let diagnostic = core.operation_diagnostic(&operation).unwrap();
-    assert_eq!(diagnostic.stage, PreparationStage::SealedLedgerValidation);
-    assert_eq!(diagnostic.reason, PreparationFailure::BindingChanged);
-    assert_eq!(diagnostic.retryable, !fail_writer);
-    assert_eq!(diagnostic.causes[0].run, child);
-    assert_eq!(diagnostic.causes[0].thread.as_deref(), Some("plain"));
-    assert_eq!(
-        diagnostic.causes[0].reason,
-        Some(PreparationCauseReason::ArchivedChildWithoutAuthority)
-    );
-    let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
-    let logged: Vec<_> = text
-        .lines()
-        .filter(|line| line.contains("restart preparation terminated"))
-        .collect();
-    assert_eq!(logged.len(), 1, "{text}");
-    let child = format!("{child}");
-    for expected in [
-        operation.as_str(),
-        attempt.public_id().as_str(),
-        "ArchivedChildWithoutAuthority",
-        &child,
-        "plain",
-        "unarchive the thread or wait for the child to finish before retrying",
-    ] {
-        assert!(
-            logged[0].contains(expected),
-            "missing {expected}: {logged:?}"
-        );
-    }
-    if fail_writer {
-        assert_eq!(core.snapshot().phase, RestartPhase::FailedClosed);
-        rusqlite::Connection::open(&f.boot.storage_config().db_path)
-            .unwrap()
-            .execute_batch("DROP TRIGGER fail_restart_cancellation")
-            .unwrap();
-    } else {
-        assert_eq!(core.snapshot().phase, RestartPhase::Running);
-    }
-    f.boot
-        .runtime
-        .stop(root, runtime::StopScope::Subtree)
-        .unwrap();
-    f.boot.runtime.wait(root).await.unwrap();
-    assert!(
-        storage::Database::open(f.boot.storage_config())
-            .unwrap()
-            .restart_transactions()
-            .unwrap()
-            .is_empty()
-    );
-    if fail_writer {
-        let error = f.boot.shutdown().await.unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<runtime::RuntimeError>(),
-            Some(runtime::RuntimeError::RestartStorage { .. })
-        ));
-    } else {
-        f.shutdown().await;
-    }
-}
-
 #[tokio::test]
 async fn failed_projection_of_an_unrelated_archive_does_not_block_restart() {
     let mut f = Fixture::new().await;
     let root = f.registered_chat().await;
     create_unrelated_family(&f);
-    let core = RestartCoordinator::new(&f.boot);
-    let observed = f.source.collect().await.unwrap();
     f.fail_archive_projection();
     f.archive("unrelated", true);
     let db = storage::Database::open(f.boot.storage_config()).unwrap();
@@ -1601,14 +1135,6 @@ async fn failed_projection_of_an_unrelated_archive_does_not_block_restart() {
             .unwrap()
             .contains_key(&root)
     );
-    let id = request_observed(
-        &f,
-        &core,
-        observed,
-        &AdminId::new("unrelated-archive").unwrap(),
-    );
-    core.wait_sealed(id).await.unwrap();
-    core.cancel(id).unwrap();
     f.shutdown().await;
 }
 
@@ -1757,125 +1283,6 @@ fn create_unrelated_family(f: &Fixture) {
         .unwrap();
 }
 
-type VerifiedPause = (
-    tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<()>,
-);
-
-struct AfterVerification {
-    source: HostRecipeSource,
-    pause: Mutex<Option<VerifiedPause>>,
-}
-
-impl RecipeSource for AfterVerification {
-    fn collect(&self) -> AdminIo<'_, ObservedRecipes> {
-        self.source.collect()
-    }
-    fn collect_for_preparation<'a>(
-        &'a self,
-        cause: &'a mut Option<PreparationCause>,
-    ) -> AdminIo<'a, ObservedRecipes> {
-        self.source.collect_for_preparation(cause)
-    }
-    fn verify_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, LedgerVerification> {
-        Box::pin(async move {
-            let verified = self.source.verify_ledgers(expected).await?;
-            let pause = self.pause.lock().unwrap().take();
-            if let Some((verified_ack, release)) = pause {
-                verified_ack.send(()).unwrap();
-                release.await.unwrap();
-            }
-            Ok(verified)
-        })
-    }
-    fn read_ledgers(&self, keys: RecipeLedgerKeys) -> AdminIo<'_, RecipeLedgers> {
-        self.source.read_ledgers(keys)
-    }
-}
-
-#[tokio::test]
-async fn deferred_retention_drains_admitted_archive_and_refuses_new_reclaim_before_planned_seal() {
-    use crate::restart::{PreparationFailure, PreparationStage};
-    let mut f = Fixture::new().await;
-    // Match cold product composition: lifecycle exists before workers start.
-    let core = RestartCoordinator::new(&f.boot);
-    let root = f.registered_chat().await;
-    f.boot.flush_retention_events_for_test().unwrap();
-    assert!(!f.boot.runtime.retention_run_protected(root));
-    let (decision, decided) = tokio::sync::oneshot::channel();
-    let (resume_tick, tick_resumed) = std::sync::mpsc::channel();
-    // Pause after the retention admission stamps have been checked. Checkpoint
-    // events from quiescing may themselves invalidate an earlier decision.
-    f.boot
-        .before_retention_archive_save_for_test(move || {
-            decision.send(()).unwrap();
-            tick_resumed.recv().unwrap();
-        })
-        .unwrap();
-    let producer = f.boot.restart_producers().last().unwrap().clone();
-    let (verified, verification) = tokio::sync::oneshot::channel();
-    let (resume_begin, begin_resumed) = tokio::sync::oneshot::channel();
-    let operation = AdminId::new("auto-archive-during-begin").unwrap();
-    let attempt = request_with_recipe_source(
-        &f,
-        &core,
-        f.source.collect().await.unwrap(),
-        &operation,
-        Arc::new(AfterVerification {
-            source: HostRecipeSource::new(&f.boot),
-            pause: Mutex::new(Some((verified, begin_resumed))),
-        }),
-    );
-    verification.await.unwrap();
-    let tick = f.boot.begin_retention_tick_for_test(i64::MAX / 2).unwrap();
-    tokio::pin!(decided);
-    let tick = tokio::task::spawn_blocking(move || tick.recv().unwrap());
-    tokio::pin!(tick);
-    tokio::select! {
-        signal = &mut decided => signal.unwrap(),
-        report = &mut tick => panic!("no archive decision was reached: {:?}", report.unwrap()),
-    }
-    let mut changes = producer.subscribe();
-    resume_begin.send(()).unwrap();
-    while producer.is_open() {
-        changes.changed().await.unwrap();
-    }
-    assert_eq!(producer.active(), 1);
-    // This is reclaim's first cycle. A paused producer must return before
-    // acquiring its (otherwise unowned) executor lease or writing anything.
-    let refused = f.boot.tick_reclaim_for_test().unwrap();
-    assert_eq!(refused.cycles, 1);
-    assert!(!refused.holds_lease, "{refused:?}");
-    let mut sealed = Box::pin(core.wait_sealed(attempt));
-    std::future::poll_fn(|cx| {
-        use std::future::Future;
-        assert!(sealed.as_mut().poll(cx).is_pending());
-        std::task::Poll::Ready(())
-    })
-    .await;
-    resume_tick.send(()).unwrap();
-    let report = tick.await.unwrap();
-    assert_eq!(report.published, 1, "{report:?}");
-    assert!(sealed.await.is_err());
-    assert_eq!(producer.active(), 0);
-    assert!(producer.is_open());
-    let db = storage::Database::open_read_only(&f.boot.storage_config().db_path).unwrap();
-    let archive = f.source.archive.as_ref().unwrap().observe(&db).unwrap();
-    assert!(archive["plain"].is_archived());
-    assert!(db.restart_transactions().unwrap().is_empty());
-    let diagnostic = core.operation_diagnostic(&operation).unwrap();
-    assert_eq!(diagnostic.stage, PreparationStage::SealedLedgerValidation);
-    assert_eq!(diagnostic.reason, PreparationFailure::BindingChanged);
-    assert!(diagnostic.retryable);
-    assert_eq!(diagnostic.causes[0].run, root);
-    assert_eq!(diagnostic.causes[0].thread.as_deref(), Some("plain"));
-    assert_eq!(
-        diagnostic.causes[0].reason,
-        Some(PreparationCauseReason::ThreadLedgerChanged)
-    );
-    f.shutdown().await;
-}
-
 #[tokio::test]
 async fn an_admitted_retention_archive_holds_its_producer_through_a_quiesce_and_reclaim_takes_no_lease()
  {
@@ -1960,38 +1367,6 @@ async fn one_special_child_rejects_the_whole_graph_without_partial_recipes() {
     f.shutdown().await;
 }
 
-// Keep the reader blocked until the caller explicitly releases it. Therefore a
-// first poll cannot complete based on an OS thread winning a scheduling race.
-struct ReaderBarrier {
-    job: AdminIo<'static, ()>,
-    entered: tokio::sync::oneshot::Receiver<()>,
-    release: std::sync::mpsc::Sender<()>,
-}
-async fn queued_reader_barrier(reader: Arc<AdminReader>) -> ReaderBarrier {
-    use std::task::Poll;
-    let (enter, entered) = tokio::sync::oneshot::channel();
-    let (release, released) = std::sync::mpsc::channel();
-    let mut job: AdminIo<'static, ()> = Box::pin(async move {
-        reader
-            .read(move || {
-                enter.send(()).unwrap();
-                released.recv().unwrap();
-                Ok(())
-            })
-            .await
-    });
-    std::future::poll_fn(|cx| {
-        assert!(job.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
-    ReaderBarrier {
-        job,
-        entered,
-        release,
-    }
-}
-
 fn lane_brief(policy: event_bus::LanePolicy) -> event_bus::LaneBrief {
     event_bus::LaneBrief {
         objective: "restart a GUI-unopened lane".into(),
@@ -2040,26 +1415,19 @@ async fn unopened_lanes_and_their_children_use_current_ledger_not_chat_bindings(
         );
         expected.extend([lane.root_run_id, child]);
     }
-    let observed = f.source.collect().await.unwrap();
+    let cold = f.source.collect_clean_stop().await.unwrap();
     assert_eq!(
-        observed
-            .recipes
-            .keys()
+        cold.keys()
             .copied()
             .collect::<std::collections::BTreeSet<_>>(),
         expected.iter().copied().collect()
     );
-    let cold = f.source.collect_clean_stop().await.unwrap();
-    assert_eq!(cold, observed.recipes);
     for run in expected {
-        let recipe = &observed.recipes[&run];
+        let recipe = &cold[&run];
         assert_eq!(recipe.lane.is_some(), run != lead);
         assert_eq!(recipe.descriptor.as_ref().unwrap().lane_scope, recipe.lane);
     }
-    f.boot
-        .runtime
-        .prepare_restart_quiesce(&observed.recipes)
-        .unwrap();
+    f.boot.runtime.prepare_restart_quiesce(&cold).unwrap();
     f.shutdown().await;
 }
 
@@ -2074,12 +1442,6 @@ async fn lane_ledger_scope_and_snapshot_refusals_keep_the_cause_run() {
         rusqlite::params![lead.to_string(), &lane.lane_id],
     )
     .unwrap();
-    let failure = f.source.collect().await.err().unwrap();
-    assert!(
-        failure.message.contains(&lane.root_run_id.to_string()),
-        "{failure:?}"
-    );
-    assert!(failure.message.contains("ledger mismatch"), "{failure:?}");
     let cold = f.source.collect_clean_stop().await.unwrap();
     assert!(!cold.contains_key(&lane.root_run_id));
     assert!(cold.contains_key(&lead));
@@ -2094,122 +1456,10 @@ async fn lane_ledger_scope_and_snapshot_refusals_keep_the_cause_run() {
         [lane.root_run_id.to_string()],
     )
     .unwrap();
-    let failure = f.source.collect().await.err().unwrap();
-    assert!(
-        failure.message.contains(&lane.root_run_id.to_string())
-            && failure.message.contains("snapshot"),
-        "{failure:?}"
-    );
     let cold = f.source.collect_clean_stop().await.unwrap();
     assert!(!cold.contains_key(&lane.root_run_id));
     assert!(cold.contains_key(&lead));
     f.shutdown().await;
-}
-
-#[tokio::test]
-async fn archive_commit_after_final_db_read_invalidates_the_memory_fence() {
-    let mut f = Fixture::new().await;
-    let run = f.chat().await;
-    let observed = f.source.collect().await.unwrap();
-    let LedgerVerification::Current(Some(stamp)) =
-        f.source.verify_ledgers(observed.ledgers).await.unwrap()
-    else {
-        panic!("expected current ledger stamp")
-    };
-    assert!(stamp.is_current());
-
-    // Use the same projection path as a workspace archive command, then wait
-    // for the writer ACK. Root, runtime proof and chat DB binding are unchanged.
-    let writer = f.boot.storage_writer();
-    let membership = writer
-        .sidebar_projection_snapshot(vec!["plain".into()])
-        .unwrap();
-    writer
-        .project_sidebar_threads(
-            vec![storage::threads::ThreadUpsert {
-                thread_id: "plain".into(),
-                root_run_id: Some(run.to_string()),
-                archived: Some(true),
-                archive_revision: 1,
-                ..Default::default()
-            }],
-            membership.fence,
-            false,
-        )
-        .unwrap();
-    assert!(!stamp.is_current());
-    f.shutdown().await;
-}
-
-#[tokio::test]
-async fn archive_round_trip_invalidates_commit_ledger_even_when_root_is_unchanged() {
-    let mut f = Fixture::new().await;
-    let run = f.registered_chat().await;
-    let observed = f.source.collect().await.unwrap();
-    for archived in [true, false] {
-        f.archive("plain", archived);
-    }
-    let LedgerVerification::Changed(actual) = f
-        .source
-        .verify_ledgers(observed.ledgers.clone())
-        .await
-        .unwrap()
-    else {
-        panic!("expected saved archive revision change")
-    };
-    let error = crate::restart::public::compare_ledgers(&observed.ledgers, &actual).unwrap_err();
-    assert_eq!(error.code, ErrorCode::Conflict);
-    assert!(error.message.contains("archive ledger changed"));
-    assert!(error.message.contains(&run.to_string()));
-    f.shutdown().await;
-}
-
-#[tokio::test]
-async fn lane_ledger_change_between_discovery_and_snapshot_validation_is_a_conflict() {
-    use std::{future::Future, task::Poll};
-    let mut f = Fixture::new().await;
-    let lead = f.chat().await;
-    let lane = f.lane(lead, event_bus::LanePolicy::Attached).await;
-    let first = queued_reader_barrier(f.source.reader.clone()).await;
-    first.entered.await.unwrap();
-    let collection = f.source.collect();
-    tokio::pin!(collection);
-    std::future::poll_fn(|cx| {
-        assert!(collection.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
-    // FIFO: both discovery and this barrier are enqueued behind the first
-    // blocked job. Discovery cannot finish before the second barrier exists.
-    let barrier = queued_reader_barrier(f.source.reader.clone()).await;
-    first.release.send(()).unwrap();
-    first.job.await.unwrap();
-    barrier.entered.await.unwrap();
-    rusqlite::Connection::open(&f.boot.storage_config().db_path)
-        .unwrap()
-        .execute(
-            "UPDATE lanes SET root_run_id=?1 WHERE lane_id=?2",
-            rusqlite::params![lead.to_string(), &lane.lane_id],
-        )
-        .unwrap();
-    barrier.release.send(()).unwrap();
-    barrier.job.await.unwrap();
-    let failure = collection.await.err().unwrap();
-    assert_eq!(failure.code, ErrorCode::Conflict);
-    assert!(
-        failure.message.contains(&lane.root_run_id.to_string()),
-        "{failure:?}"
-    );
-    rusqlite::Connection::open(&f.boot.storage_config().db_path)
-        .unwrap()
-        .execute(
-            "UPDATE lanes SET root_run_id=?1 WHERE lane_id=?2",
-            rusqlite::params![lane.root_run_id.to_string(), &lane.lane_id],
-        )
-        .unwrap();
-    // The pinned futures borrow f until this scope ends; explicit shutdown is
-    // performed below by stopping the runs and joining the bootstrap services.
-    f.boot.shutdown().await.unwrap();
 }
 
 // Given: a parent that has sent and a child held back before its first request because its
@@ -2253,21 +1503,15 @@ async fn a_child_held_by_a_quota_stop_is_collected_for_a_planned_restart() {
         waiting.changed().await.unwrap();
     }
     let calls = f.calls();
-    let observed = f.source.collect().await.unwrap();
+    let cold = f.source.collect_clean_stop().await.unwrap();
     assert_eq!(
-        observed
-            .recipes
-            .keys()
+        cold.keys()
             .copied()
             .collect::<std::collections::BTreeSet<_>>(),
         std::collections::BTreeSet::from([parent, child])
     );
     assert_eq!(f.calls(), calls, "collection sent nothing for the child");
     assert!(capacity.is_quota_waiting(&child.to_string()));
-    assert_eq!(
-        f.source.collect_clean_stop().await.unwrap(),
-        observed.recipes
-    );
     assert_eq!(f.calls(), calls);
     assert!(capacity.is_quota_waiting(&child.to_string()));
     f.shutdown().await;

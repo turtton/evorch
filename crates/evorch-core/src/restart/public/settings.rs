@@ -54,13 +54,4 @@ impl RestartSettings {
         }
         Ok((settings, snapshot.revision))
     }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn with_last<T>(
-        &self,
-        f: impl FnOnce(Option<&config::RestartConfig>, Revision) -> T,
-    ) -> T {
-        let snapshot = self.snapshot.lock().unwrap();
-        f(snapshot.settings.as_ref(), snapshot.revision)
-    }
 }

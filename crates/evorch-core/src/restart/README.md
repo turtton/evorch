@@ -8,6 +8,8 @@ Amended 2027-01-01 (todo 43 BI-3): the exec primitives, the inherited-descriptor
 
 Amended 2027-01-01 (todo 43 BI-4): the logical adoption (`adopt_restart_handoff`), the planned storage stage, the adopted host bootstrap and its post-Ready activation are compiled only for tests. `take_planned_exit`, `first_five`, the planned cleanup, the restart transaction guard, the bounded drain limits and `planned_probe_stats` are removed. Clean stop, Update, cold recovery and the readers of old records are unchanged. Sections below that describe these items, including the storage drain budget and the explicit shutdown ordering, are historical.
 
+Amended 2027-01-02 (todo 43 BI-6): the in-process planned-restart coordinator is removed (request, preparation, forced interruption, resolver reservation, planned diagnostics, the Linux public adapter and its target, ledger and shell parts). The coordinator keeps the runtime and host Stop boundary, the shutdown transition, clean stop and the management status. Update, cold recovery and the readers of old records are unchanged. The core-launcher target types remain until a later unit. Sections and test names below that describe these items are historical.
+
 ADR 0045 removed the process-owner registry, permits, handoff holds, worker and
 owner-blocked retry loop. Historical measurement notes below record the earlier
 implementation; their owner-specific assertions are not current contracts or

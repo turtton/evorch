@@ -222,8 +222,7 @@ async fn serve(
     let instance = Arc::new(Instance::acquire_default(&launch)?);
     timeline.mark("instance_lock");
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-    let options =
-        evorch_core::lifecycle::product_exit::ProductOptions::new(config_dir.clone(), web);
+    let options = evorch_core::lifecycle::product_exit::ProductOptions::new(config_dir.clone());
     let state_dir = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|p| p.join(".local/state")))
