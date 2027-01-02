@@ -12,14 +12,22 @@ use workbench_protocol::framing::encode_frame;
 use workbench_protocol::handshake::*;
 use workbench_protocol::ids::*;
 use workbench_protocol::limits::*;
+use workbench_protocol::management::{
+    ActionAvailability, ActionState, DenialReason, MemoryAction, MemoryState, MemoryStatus,
+};
 use workbench_protocol::namespaces::conversation::{
     CompactionLiveState, CompactionLiveView, CompactionPath,
+};
+use workbench_protocol::namespaces::diagnostics::ReadOutcome;
+use workbench_protocol::namespaces::memory::{
+    MAX_PREVIEW_BYTES, MemoryPage, MemoryReply, MemoryScope, MemorySummary,
 };
 use workbench_protocol::namespaces::{
     ConversationCommand, ConversationEvent, ConversationReply, ExecutionCommand, LifecycleReply,
     ProjectionQuery, ProjectionReply, QuestionsCommand, QuestionsEvent, QuestionsReply,
     WorkspaceEvent, WorkspaceQuery, WorkspaceReply,
 };
+use workbench_protocol::operation::{OperationState, OperationView};
 use workbench_protocol::queries::*;
 use workbench_protocol::validation::ValidationError;
 use workbench_protocol::views::*;
@@ -452,6 +460,105 @@ fn ids_reject_empty_oversized_and_control_characters_at_parse_time() {
     assert!(ThreadId::new("a".repeat(MAX_ID_BYTES)).is_ok());
     assert!(serde_json::from_value::<ThreadId>(json!("")).is_err());
     assert!(serde_json::from_value::<ThreadId>(json!(7)).is_err());
+}
+
+#[test]
+fn only_a_lesson_id_may_be_longer_than_other_ids() {
+    for length in [128, 129, 130, 132, 423, MAX_MEMORY_ID_BYTES] {
+        let id = "a".repeat(length);
+        assert!(MemoryId::new(&id).is_ok(), "{length}");
+        assert!(
+            serde_json::from_value::<MemoryId>(json!(id)).is_ok(),
+            "{length}"
+        );
+    }
+    for refused in [
+        "a".repeat(MAX_MEMORY_ID_BYTES + 1),
+        "a\nb".to_owned(),
+        String::new(),
+    ] {
+        assert!(MemoryId::new(&refused).is_err(), "{refused:?}");
+        assert!(serde_json::from_value::<MemoryId>(json!(refused)).is_err());
+    }
+    let long = "a".repeat(129);
+    assert!(ThreadId::new(&long).is_err());
+    assert!(ImprovementCandidateId::new(&long).is_err());
+    assert!(serde_json::from_value::<ImprovementCandidateId>(json!(long)).is_err());
+}
+
+fn lesson_summary(id: String, preview: String) -> MemorySummary {
+    let actions = [
+        MemoryAction::SetFavorite,
+        MemoryAction::ClearFavorite,
+        MemoryAction::Validate,
+        MemoryAction::Promote,
+        MemoryAction::Reject,
+    ]
+    .into_iter()
+    .map(|action| ActionAvailability {
+        action,
+        state: ActionState::Denied {
+            reason: DenialReason::FavoriteMustBeCleared,
+        },
+    })
+    .collect();
+    MemorySummary {
+        state: MemoryState {
+            id: MemoryId::new(id).unwrap(),
+            status: MemoryStatus::Candidate,
+            favorite: false,
+            revision: Revision(u64::MAX),
+            actions,
+        },
+        scope: MemoryScope::Project,
+        preview,
+    }
+}
+
+fn lesson_list(items: Vec<MemorySummary>, unreadable_lessons: u32) -> MemoryReply {
+    MemoryReply::List(Box::new(ReadOutcome {
+        operation: OperationView {
+            operation_id: OperationId::new("o".repeat(MAX_ID_BYTES)).unwrap(),
+            state: OperationState::Ready,
+            revision: Revision(u64::MAX),
+            result: None,
+        },
+        data: Some(MemoryPage {
+            items,
+            next_cursor: Some(PageCursor::new("c".repeat(MAX_ID_BYTES)).unwrap()),
+            snapshot_revision: Revision(u64::MAX),
+            unreadable_lessons,
+        }),
+    }))
+}
+
+#[test]
+fn a_lesson_list_carries_long_ids_and_says_what_it_left_out_only_when_it_did() {
+    let item = lesson_summary("a".repeat(MAX_MEMORY_ID_BYTES), "preview".into());
+    for (unreadable, sent) in [(0, false), (3, true)] {
+        let reply = lesson_list(vec![item.clone()], unreadable);
+        reply.validate(&WireLimits::default()).unwrap();
+        let wire = serde_json::to_value(&reply).unwrap();
+        assert_eq!(
+            wire["payload"]["data"].get("unreadable_lessons").is_some(),
+            sent,
+            "{wire}"
+        );
+        // An absent field reads back as zero.
+        assert_eq!(serde_json::from_value::<MemoryReply>(wire).unwrap(), reply);
+    }
+}
+
+#[test]
+fn the_largest_lesson_list_fits_the_default_frame() {
+    let item = lesson_summary(
+        "\"".repeat(MAX_MEMORY_ID_BYTES),
+        "\"".repeat(MAX_PREVIEW_BYTES),
+    );
+    let reply = lesson_list(vec![item; MAX_PAGE_SIZE as usize], u32::MAX);
+    reply.validate(&WireLimits::default()).unwrap();
+    let bytes = serde_json::to_vec(&reply).unwrap().len();
+    assert!(bytes < DEFAULT_FRAME_BYTES as usize, "{bytes}");
 }
 
 #[test]
