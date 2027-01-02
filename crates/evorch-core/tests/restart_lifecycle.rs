@@ -1,5 +1,7 @@
 //! Test-binary worker uses the production driver; there is no production restart entry.
 use core_instance::{ConfigIdentity, Instance, LaunchGuard};
+#[path = "../shared-test-support/host_quiesce.rs"]
+mod host_quiesce;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "../shared-test-support/signal_entry.rs"]
 mod signal_entry;
@@ -7,6 +9,8 @@ use evorch_core::{
     backend::HostBackend,
     lifecycle::{LifecycleDriver, OperatorSignals},
 };
+use host_quiesce::HostQuiesce;
+use runtime::quiesce::{HostRestartPhase, RestartAttempt, RestartAttemptState};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{io::Write, path::PathBuf, process::Stdio, sync::Arc};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -151,12 +155,15 @@ async fn restart_subprocess_worker() {
     listener.set_nonblocking(true).unwrap();
     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
     instance.publish(backend.hello().instance_epoch.0).unwrap();
-    let coordinator = driver.restart.clone();
+    let gate = host.host.lock().unwrap().service().restart_gate();
+    let task_gate = gate.clone();
+    let producers = host.restart_producers();
     let runtime = host.runtime.clone();
     let calls = model.clone();
     let commands = tokio::spawn(async move {
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        let mut attempt = None;
+        let mut held: Option<(HostQuiesce, runtime::quiesce::SealedRestart)> = None;
+        let mut previous: Option<RestartAttempt> = None;
         let mut run = None;
         let mut expected_calls = 0;
         while let Some(line) = lines.next_line().await.unwrap() {
@@ -166,16 +173,16 @@ async fn restart_subprocess_worker() {
                     // boundary until the runtime attempt exists, then queue the
                     // run whose provider admission cancellation must release.
                     let producer = runtime.producer_gate().try_enter().unwrap();
-                    let mut changes = coordinator.subscribe();
-                    let id = coordinator.request().unwrap();
-                    assert_eq!(id, coordinator.request().unwrap());
-                    loop {
-                        let phase = coordinator.snapshot().phase;
-                        if phase == evorch_core::restart::RestartPhase::WaitingSafePoint {
-                            break;
-                        }
-                        assert_ne!(phase, evorch_core::restart::RestartPhase::FailedClosed);
-                        changes.changed().await.unwrap();
+                    // The host gate generation stays 0, the one the shutdown
+                    // driver also uses; each runtime attempt is a new one.
+                    let quiesce =
+                        HostQuiesce::begin(&runtime, &task_gate, producers.clone(), 0).unwrap();
+                    if let Some(previous) = previous.as_ref() {
+                        assert!(quiesce.attempt.generation() > previous.generation());
+                        assert_eq!(
+                            runtime.restart_attempt_state(previous),
+                            RestartAttemptState::Superseded
+                        );
                     }
                     run = Some(runtime.delegate_background(
                         runtime::Role::Worker,
@@ -183,13 +190,22 @@ async fn restart_subprocess_worker() {
                         runtime::RunConfig::default(),
                     ));
                     drop(producer);
-                    coordinator.wait_sealed(id).await.unwrap();
-                    attempt = Some(id);
+                    quiesce.sealing().await.unwrap();
+                    let proof = quiesce.seal().await.unwrap();
                     assert_eq!(calls.0.load(Ordering::SeqCst), expected_calls);
+                    held = Some((quiesce, proof));
                     emit("sealed");
                 }
                 "cancel" => {
-                    coordinator.cancel(attempt.take().unwrap()).unwrap();
+                    let (quiesce, proof) = held.take().unwrap();
+                    let attempt = quiesce.attempt.clone();
+                    drop(proof);
+                    quiesce.cancel().unwrap();
+                    assert_eq!(
+                        runtime.restart_attempt_state(&attempt),
+                        RestartAttemptState::Cancelled
+                    );
+                    previous = Some(attempt);
                     assert_eq!(
                         runtime.wait(run.take().unwrap()).await.unwrap(),
                         event_bus::AgentRunPhase::Done
@@ -208,6 +224,11 @@ async fn restart_subprocess_worker() {
         .run(&host, backend, listener, true, signals)
         .await
         .unwrap();
+    assert_eq!(
+        gate.phase(),
+        HostRestartPhase::ShuttingDown,
+        "the signal must close the gate at generation 0"
+    );
     commands.abort();
     let _ = commands.await;
     host.shutdown().await.unwrap();
