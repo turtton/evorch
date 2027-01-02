@@ -772,24 +772,44 @@ impl Core {
         })
     }
 
+    /// The whole tree: its pages joined, as long as they are of one revision.
     async fn plan_tree(&self, thread: &ThreadId) -> Result<Stamped<PlanTreePage>, Fail> {
         let requested_at = iso(now_ms());
-        let reply = self
-            .ask(Query::Execution(ExecutionQuery::ReadConversationPlanTree(
-                PlanTreeQuery {
-                    thread: thread.clone(),
-                    cursor: None,
-                    limit: Some(100),
-                },
-            )))
-            .await?;
-        let QueryReply::Execution(ExecutionReply::ConversationPlanTree(tree)) = reply else {
-            return Err(Fail::Query("a reply of another kind".into()));
-        };
+        let mut whole: Option<PlanTreePage> = None;
+        let mut cursor = None;
+        loop {
+            let reply = self
+                .ask(Query::Execution(ExecutionQuery::ReadConversationPlanTree(
+                    PlanTreeQuery {
+                        thread: thread.clone(),
+                        cursor,
+                        limit: Some(100),
+                    },
+                )))
+                .await?;
+            let QueryReply::Execution(ExecutionReply::ConversationPlanTree(page)) = reply else {
+                return Err(Fail::Query("a reply of another kind".into()));
+            };
+            let page = *page;
+            cursor = page.next_cursor.clone();
+            match &mut whole {
+                None => whole = Some(page),
+                Some(whole) if whole.revision == page.revision => {
+                    whole.nodes.extend(page.nodes);
+                    whole.next_cursor = page.next_cursor;
+                }
+                Some(_) => {
+                    return Err(Fail::Query("the plan changed between its pages".into()));
+                }
+            }
+            if cursor.is_none() {
+                break;
+            }
+        }
         Ok(Stamped {
             requested_at,
             received_at: iso(now_ms()),
-            value: *tree,
+            value: whole.ok_or_else(|| Fail::Query("no page of the plan".into()))?,
         })
     }
 }
