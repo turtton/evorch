@@ -126,7 +126,19 @@ fn tell(
     };
     let sent = if lead.starts_with("fed-proxy-") {
         // A journal write for an ended relation does nothing and succeeds, so it is asked first.
-        match crate::repo::federation::peer_of_proxy(conn, lead)? {
+        let peer = match crate::repo::federation::peer_of_proxy(conn, lead) {
+            Ok(peer) => peer,
+            Err(error) if error.is_data_decode_error() => {
+                tracing::warn!(
+                    lane_id = %withdrawal.lane_id,
+                    %error,
+                    "the remote lead peer row is unreadable; the withdrawal notice could not be written"
+                );
+                return Ok(Err(NOT_WRITTEN));
+            }
+            Err(error) => return Err(error),
+        };
+        match peer {
             Some(peer)
                 if crate::repo::federation::is_active_for(conn, &peer, withdrawal.lane_id)? =>
             {
