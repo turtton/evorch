@@ -16,7 +16,7 @@ fn latest_schema() -> u32 {
     *storage::supported_schema_versions().unwrap().end()
 }
 
-const EXPECTED_TABLES: [&str; 200] = [
+const EXPECTED_TABLES: [&str; 201] = [
     "cloud_environments",
     "cloud_restores",
     "cloud_incarnations",
@@ -169,6 +169,7 @@ const EXPECTED_TABLES: [&str; 200] = [
     "github_candidate_receipts",
     "github_candidate_budget",
     "github_intake_inbox",
+    "github_comment_attempts",
     "run_ledger",
     "run_contexts",
     "task_queue_ledger",
@@ -1489,6 +1490,7 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     connection
         .execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v138.sql"),
                 include_str!("../../undo/undo_v137.sql"),
                 include_str!("../../undo/undo_v135.sql"),
                 include_str!("../../undo/undo_v134.sql"),
@@ -1689,6 +1691,7 @@ fn removing_team_ledger_preserves_run_task_and_shared_memory_data() {
     };
     let conn = Connection::open(&previous).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../../undo/undo_v138.sql"),
         include_str!("../../undo/undo_v137.sql"),
         include_str!("../../undo/undo_v135.sql"),
         include_str!("../../undo/undo_v134.sql"),

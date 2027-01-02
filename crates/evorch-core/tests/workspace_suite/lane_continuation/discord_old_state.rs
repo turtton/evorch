@@ -63,6 +63,7 @@ async fn a_core_over_what_an_earlier_discord_build_left_restores_its_threads_and
         // earlier layout. The new core then migrates it on its own start; the test calls no
         // migration.
         db.execute_batch(concat!(
+            include_str!("../../../../storage/undo/undo_v138.sql"),
             include_str!("../../../../storage/undo/undo_v137.sql"),
             include_str!("../../../../storage/undo/undo_v135.sql"),
             include_str!("../../../../storage/undo/undo_v134.sql"),

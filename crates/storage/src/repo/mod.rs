@@ -25,6 +25,7 @@ pub(crate) mod federation;
 pub(crate) mod federation_link;
 pub(crate) mod github_binding;
 pub(crate) mod github_candidates;
+pub(crate) mod github_comments;
 pub(crate) mod github_notices;
 pub(crate) mod host_chat_submission;
 pub(crate) mod host_input_receipt;
