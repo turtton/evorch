@@ -38,7 +38,7 @@ fn answered_on_sdk(f: &Fixture, run: RunId) {
 }
 
 /// `run` is served by the SDK backend, and its session is gone.
-fn session_gone(f: &Fixture, run: RunId) {
+pub(super) fn session_gone(f: &Fixture, run: RunId) {
     answered_on_sdk(f, run);
     f.model.sdk_runs.lock().unwrap().insert(run.to_string());
 }
