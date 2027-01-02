@@ -1,5 +1,6 @@
 //! Durable, host-independent lane delivery. The host supplies current authority,
 //! never a mailbox, receipt ledger, retry policy or a guessed sidebar root.
+mod blocked_reminders;
 mod federation;
 mod finished_wake;
 mod harness;
@@ -371,6 +372,7 @@ pub(crate) struct DeliveryRuntime {
     /// Consecutive failed attempts per destination thread (process-local, saturating at
     /// `STALL_THRESHOLD`); only a failing destination has an entry.
     stalls: Mutex<HashMap<String, u8>>,
+    blocked_reminders: blocked_reminders::BlockedReminderWakes,
     pub pending: Mutex<HashMap<RunId, PendingDelivery>>,
     pub version: watch::Sender<u64>,
     harness_resumes: watch::Sender<u64>,
@@ -391,6 +393,7 @@ impl Default for DeliveryRuntime {
             host: Mutex::new(None),
             flying: Mutex::new(HashSet::new()),
             stalls: Mutex::new(HashMap::new()),
+            blocked_reminders: Default::default(),
             pending: Mutex::new(HashMap::new()),
             version: watch::channel(0).0,
             harness_resumes: watch::channel(0).0,
@@ -1775,6 +1778,21 @@ impl AgentRuntime {
                 } else {
                     None
                 };
+                let reminder_wake = claim
+                    .reminder()
+                    .map(|reminder| self.reminder_wake_of(reminder, current.root_run_id))
+                    .transpose()?;
+                if reminder_wake
+                    .as_ref()
+                    .is_some_and(|wake| delivery.blocked_reminders.exhausted(wake))
+                {
+                    delivery
+                        .pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&target.root_run_id);
+                    return Err(LaneDeliveryNack::RestoreFailed);
+                }
                 let restored = self.restore_for_delivery_explained(
                     host,
                     thread,
@@ -1786,6 +1804,11 @@ impl AgentRuntime {
                     note.restore_refusal = refusal;
                     nack
                 });
+                if note.restore_refusal == Some(crate::sdk_finished::BLOCKED)
+                    && let Some(wake) = &reminder_wake
+                {
+                    self.note_blocked_reminder_wake(thread, wake);
+                }
                 if let Some(kind) = restored.err().and_then(failure_kind) {
                     // Only a classified failure of a source without a prepared episode
                     // is recorded, and only now: ordinary PR and nudge failures are not
