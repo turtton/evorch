@@ -292,40 +292,45 @@ fn a_row_that_arrives_while_queued_takes_the_words_from_the_queue() {
 //       the lock
 #[test]
 fn a_receipt_ahead_of_the_reply_keeps_the_words_in_the_queue_until_the_row() {
-    let mut sent = follow_up(false, WIDE);
-    sent.receipt("accepted", true);
-    assert_eq!(sent.frame(), [At::Queue]);
-    assert_eq!(sent.entries(), 1);
-    assert!(composer_locked(&sent.screen));
-    assert_eq!(composer_text(&sent.screen), "");
-    sent.reply();
-    assert_eq!(sent.frame(), [At::Queue]);
-    assert!(!composer_locked(&sent.screen));
-    sent.row(true);
-    assert_eq!(sent.frame(), [At::Row]);
-    assert_eq!(sent.entries(), 0);
+    for web in [false, true] {
+        let mut sent = follow_up(web, WIDE);
+        sent.receipt("accepted", true);
+        assert_eq!(sent.frame(), [At::Queue], "web {web}");
+        assert_eq!(sent.entries(), 1);
+        assert!(composer_locked(&sent.screen));
+        assert_eq!(composer_text(&sent.screen), "");
+        let edit = sent.screen.harness.get_by_label("Edit");
+        assert!(edit.accesskit_node().is_disabled(), "web {web}");
+        sent.reply();
+        assert_eq!(sent.frame(), [At::Queue], "web {web}");
+        assert!(!composer_locked(&sent.screen));
+        sent.row(true);
+        assert_eq!(sent.frame(), [At::Row], "web {web}");
+        assert_eq!(sent.entries(), 0);
+    }
 }
 
 #[test]
 fn a_row_ahead_of_the_reply_takes_the_words_from_the_locked_composer() {
-    for inline in [true, false] {
-        let mut sent = follow_up(false, WIDE);
+    for (web, inline) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut sent = follow_up(web, WIDE);
         sent.row(inline);
         let (waiting, answered) = if inline {
             (At::Row, At::Row)
         } else {
             (At::Composer, At::Bubble)
         };
-        assert_eq!(sent.frame(), [waiting], "inline: {inline}");
+        let case = format!("web {web}, inline {inline}");
+        assert_eq!(sent.frame(), [waiting], "{case}");
         assert_eq!(sent.entries(), 1);
         assert!(composer_locked(&sent.screen));
         sent.reply();
-        assert_eq!(sent.frame(), [answered], "inline: {inline}");
+        assert_eq!(sent.frame(), [answered], "{case}");
         assert!(!composer_locked(&sent.screen));
         if !inline {
             assert_eq!(sent.entries(), 1);
             sent.body_read();
-            assert_eq!(sent.frame(), [At::Row]);
+            assert_eq!(sent.frame(), [At::Row], "{case}");
         }
         assert_eq!(sent.entries(), 0);
     }
