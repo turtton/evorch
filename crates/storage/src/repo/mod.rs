@@ -33,6 +33,7 @@ pub(crate) mod lane_control;
 pub(crate) mod lane_delivery;
 pub(crate) mod lane_instructions;
 pub(crate) mod lane_management;
+pub(crate) mod lane_withdrawals;
 pub(crate) mod lanes;
 pub(crate) mod memory;
 pub mod message;

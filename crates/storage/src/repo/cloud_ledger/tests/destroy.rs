@@ -18,6 +18,7 @@ use crate::repo::cloud_ledger::destroy::{
 use crate::repo::cloud_ledger::state::{incarnation_state, thread_incarnations};
 
 mod indexed;
+mod recovery;
 
 const NEW_TABLES: [&str; 3] = [
     "cloud_destroy_ops",

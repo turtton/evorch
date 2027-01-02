@@ -643,13 +643,15 @@
           doInstallCheck = true;
           installCheckPhase = ''
             runHook preInstallCheck
-            # The existing parser returns 1 when printing usage, including --help.
+            # Top-level help is printed successfully, without starting a guarded child.
             helpStatus=0
             env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS "$out/bin/evorch" --help \
-              > evorch-help.txt 2>&1 || helpStatus=$?
+              > evorch-help.txt 2> evorch-help.err || helpStatus=$?
             cat evorch-help.txt
-            test "$helpStatus" -eq 1
+            cat evorch-help.err >&2
+            test "$helpStatus" -eq 0
             grep -q '^usage: evorch ' evorch-help.txt
+            test ! -s evorch-help.err
             for program in evorch evorch-offline evorch-js-worker; do
               test -f "$out/bin/$program"
               test -x "$out/bin/$program"

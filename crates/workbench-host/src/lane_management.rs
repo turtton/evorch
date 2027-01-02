@@ -78,6 +78,13 @@ impl HumanLaneManagement {
             .map_err(|e| failure(e.code))
     }
 }
+/// The count a person is shown: absent when nothing was withdrawn.
+fn withdrawn_count(count: Option<u64>) -> Option<u32> {
+    count
+        .filter(|count| *count > 0)
+        .map(|count| u32::try_from(count).unwrap_or(u32::MAX))
+}
+
 fn failure(code: &str) -> WorkbenchError {
     let kind = match code {
         "stale_management_revision"
@@ -422,7 +429,7 @@ impl CommandHost {
             changed: op.changed,
             replayed: op.replayed,
             projection_pending: op.projection_pending || outcome.refresh_pending,
-            withdrawn_instructions: None,
+            withdrawn_instructions: withdrawn_count(op.withdrawn_instructions),
         };
         if let Err(error) = self.projection().refresh_models() {
             tracing::warn!(?error.code, "lane projection refresh failed");
@@ -490,5 +497,21 @@ impl CommandHost {
             family_revision,
             lead_execution,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::withdrawn_count;
+
+    // Given: the withdrawal count of a management operation as storage returns it
+    // When: it is turned into the result a person reads
+    // Then: none and zero are left out, and a count too large for the wire saturates
+    #[test]
+    fn a_management_result_reports_only_a_positive_saturating_count() {
+        assert_eq!(withdrawn_count(None), None);
+        assert_eq!(withdrawn_count(Some(0)), None);
+        assert_eq!(withdrawn_count(Some(2)), Some(2));
+        assert_eq!(withdrawn_count(Some(u64::MAX)), Some(u32::MAX));
     }
 }

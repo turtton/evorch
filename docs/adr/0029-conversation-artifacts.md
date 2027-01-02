@@ -5,12 +5,6 @@
 Accepted (2026-10-09). Amended on 2026-10-18 and 2026-12-12 by [ADR 0034](0034-browser-engine-split.md); on
 2026-10-22 by [ADR 0038](0038-image-generation.md).
 
-- 2026-10-18 (ADR 0034): HTML preview and interaction moved to the CEF OSR pane, and snapshots are taken with CEF.
-- 2026-10-22 (ADR 0038): `render_artifact` accepts files under scratch, and images that an HTML file references by a
-  relative path are embedded at import.
-- 2026-12-12 (ADR 0034): an HTML card shows a larger clickable still image that becomes live in place when pressed.
-  The earlier statement that interactive HTML is not shown in the conversation is replaced by this revision.
-
 ## Context
 
 In UI discussions, the user and the agent agree on mockups by looking at images and HTML together. An agent must be
@@ -49,5 +43,4 @@ Tools are granted by the existing mechanism that gives extra tools by runtime-de
 - Mockups can be shown and agreed in the conversation.
 - Presentation rights stay with the conversation owner, so subagent results pass through the Orchestrator, which knows
   what the user saw.
-- HTML is mostly static snapshots, so interaction needs an external browser or the browser pane.
 - Artifact storage and its size management are new responsibilities.

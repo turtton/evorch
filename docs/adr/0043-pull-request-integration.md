@@ -14,12 +14,7 @@ For a thread that uses a PR, the CI results, head SHA, merge state, and review c
 - The automatic review of escalations (ADR 0033) cannot see PR, CI, or git state. Classifying automatic-review refusals showed that about 10% were refusals because the state could not be seen. In 33 cases, approval itself was accepted but refused as "state cannot be confirmed". For example, cleanup after `gh pr merge` depends on "the PR is merged and the head matches", which the reviewer could not check. (These counts were provided by the user's classification, and are not re-derived here.)
 - Some threads do not use PRs. Bringing PR-related instructions or fetching into every thread would add load and wrong review input.
 
-Existing parts used:
-- Internal notices: `AgentRuntime::deliver_notice` (used by ADR 0036's completion notice). It reaches running or waiting runs without user authority.
-- Delivery to finished runs: held messages, held until the receiver is registered again, with wakes limited per conversation. A run the operator stopped is not woken.
-- Review input: `ReviewContext` and `EvidenceStamp`. `ReviewContext` holds the real user's request, the delegation path, and approved project rules.
-- External input handling: SecretGuard, and an enclosure that marks untrusted text as data, not instructions.
-- Cache contract (ADR 0003 and AGENTS.md): on normal turns, the sent system, tools, and input prefix do not change.
+Existing parts used: internal notices (`AgentRuntime::deliver_notice`), held messages for finished runs, the review context (`ReviewContext`, `EvidenceStamp`), SecretGuard with a data enclosure for untrusted text, and the cache contract (ADR 0003, AGENTS.md).
 
 ## Decision
 
@@ -155,15 +150,12 @@ Only for a thread that has a PR linked does the harness fetch and track the PR's
 
 ### Settings
 
-- `[pull_requests] enabled = false` (opt-in).
-- Also settings: polling intervals, the log-excerpt limits, and whether facts are supplied to review. Names and defaults were fixed during implementation.
-- Auto fix is a per-PR toggle, plus the global switch described above.
+- `[pull_requests] enabled = false` (opt-in). Auto fix is a per-PR toggle, plus the global switch. The names and defaults of the other settings (polling, log-excerpt limits, facts supplied to review) are in the code.
 
 ### Staging (ordered)
 
-- **Phase 1:** linking (explicit and candidate offers), fetching, GUI display, and supplying facts to review.
-- **Phase 2:** CI-failure notices, manual send, and per-PR automatic notices (including waking finished runs). An older Phase 3 plan (automatic resumption under a global setting) was merged into Phase 2.
-  - The order is: title display → storage and outbox generalisation → (log source ∥ delivery) → coordinator (push matching, auto fix decisions, manual send, count limits and cooldown, global switch, link-time relaxation) → GUI (PR bar, CI-failure expansion, auto-fix toggle, harness cards, notifications).
+- **Phase 1:** linking, fetching, GUI display, and supplying facts to review.
+- **Phase 2:** CI-failure notices, manual send, and per-PR automatic notices, including waking finished runs. An older Phase 3 plan was merged into Phase 2.
 
 ### GUI
 
@@ -171,12 +163,11 @@ The status and actions are at the bottom of the screen. Three mock layouts were 
 
 - **PR bar:** directly above the conversation input (composer). Collapsed, it is one line. Expanded, it grows upward. Its maximum height is 40% of the conversation area. Narrow screens are not considered. It expands when CI fails. It shows the check list, head SHA, and merge state. Its action row has refresh and Unlink. (There is no "Link…" button; new links and relinks use the thread's context menu and candidate chips.) The "send to agent" action and the auto fix toggle are Phase 2, so they are hidden in Phase 1. The bar shows the PR number and title, and the branch goes into the detail view.
   - Since a PR belongs to a thread, the bar stays visible while a subagent's transcript is open.
-  - **PR card (tabs):** the bar stays, and its expanded content gets three tabs: Overview (default; the PR description rendered as Markdown), Checks, and Details (branch, head, local HEAD, fetch time). The repository, title, review state, diff totals, and any mismatch between status and local checkout always show outside the tabs. Tab content has a fixed height (about 120 pt, within the bar's 40%) and scrolls inside only. Narrow widths wrap. The selected tab is GUI-only state, and nothing is sent to the core. When CI turns to failing, Checks opens. This is distinct from option C (merging into a Diff tab), which was rejected.
+  - **PR card (tabs):** the expanded bar has three tabs: Overview (the PR description as Markdown), Checks, and Details. The repository, title, review state, diff totals, and any status mismatch stay outside the tabs. The selected tab is GUI-only state. When CI turns to failing, Checks opens.
 - **Thread list:** a PR badge on each row (#number and ✓ / ✗ / ● / merged).
 - **Candidate PR:** chips directly under the output of `gh pr create` (Link PR / Ignore). The manual "Link PR…" also goes into the thread name's context menu.
 - **Harness notices:** shown as cards tagged `harness` in the transcript, distinct from user messages and agent messages.
 - **Notifications:** CI failed, merged, and auto-fix limit reached.
-- **Theme:** the merged-state purple is Graphite `#a371f7` and Tokyo Night `#bb9af7`.
 - Pixel-level detail is left to implementation.
 
 Rejected layouts:
@@ -187,7 +178,6 @@ Behaviour fixed during implementation:
 - Fact adoption is decided by the newer and older `success_seq`.
 - Only the owner process of a thread fetches. A non-owner process only displays. GUI actions go through `chat_permit`.
 - When `gh` returns no checks (null), `checks_complete = false` is used, and this is never treated as success.
-- Failures are reported through a fetch-status change, and no PR-specific diagnostic is emitted.
 - Review information is the review decision only (no review bodies or counts). The PR description and the diff totals are kept separately from facts, for display only.
 - The review anchor is the lifecycle revision.
 - Web and upload reviews use only the snapshot.
@@ -246,7 +236,7 @@ This revision matches the PR-A implementation (merge commit `5dbddce4`). The ear
 
 ## External references
 
-Other tools were surveyed: Copilot CLI's `/pr fix ci` (started by the user), Cursor Cloud Agents (responds to failed Actions on its own PRs under conditions), Conductor's Checks view, Devin's CI Error Resolution template, Orca (links PRs to worktrees; an issue proposes starting an agent from CI failures, at the proposal stage with opt-in, cooldown, and filtering), and t3code (an issue only). Claude Desktop's auto fix is recorded as the behaviour the user described; no public source has been checked.
+Other tools were surveyed (Copilot CLI, Cursor Cloud Agents, Conductor, Devin, Orca, t3code). Claude Desktop's auto fix is recorded as the behaviour the user described; no public source has been checked.
 
 ## Validation and limits
 

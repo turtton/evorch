@@ -22,8 +22,6 @@ fallback. The 2026-08 re-evaluation found:
 - Floem is used only as a prototype for docking evaluation (mouse UX, dock and undock,
   multi-window, large transcripts).
 - GPUI + gpui-component is watched as a longer-term candidate.
-- The workspace model (split, tabs, panel, floating, window) is framework-independent and does
-  not change.
 
 ## Rejected alternatives
 

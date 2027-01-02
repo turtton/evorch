@@ -697,3 +697,189 @@ async fn expired_shell_then_retry(force: bool, poll_args: Option<PollArgs>) {
     core.cancel(retry).unwrap();
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_cancelled_quiesce_keeps_the_background_shell_history_and_one_launch() {
+    cancelled_quiesce_keeps_the_shell_history(None).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_quiesce_keeps_the_poll_wake_guidance_after_user_input() {
+    cancelled_quiesce_keeps_the_shell_history(Some(PollArgs::OmittedReturnOn)).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_quiesce_keeps_the_poll_wake_guidance_with_a_null_return_on() {
+    cancelled_quiesce_keeps_the_shell_history(Some(PollArgs::NullReturnOn)).await;
+}
+
+async fn cancelled_quiesce_keeps_the_shell_history(poll_args: Option<PollArgs>) {
+    use super::host_quiesce::HostQuiesce;
+    use std::io::Read;
+    let model = Arc::new(HeldShell {
+        poll_args,
+        ..Default::default()
+    });
+    let poll = poll_args.is_some();
+    let blocker_call = if poll { "held-poll" } else { "held-shell" };
+    let (dir, mut host) = boot_composition(model.clone(), true).await;
+    let root = dir.path().canonicalize().unwrap();
+    for file in ["entered", "held"] {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(root.join(file))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut events = host.runtime.event_bus().subscribe();
+    let run = host
+        .runtime
+        .delegate_chat(
+            "thread",
+            runtime::Role::Worker,
+            "hold shell".into(),
+            runtime::RunConfig {
+                project_root: Some(root.clone()),
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let entered = root.join("entered");
+    tokio::task::spawn_blocking(move || {
+        let mut input = String::new();
+        std::fs::File::open(entered)
+            .unwrap()
+            .read_to_string(&mut input)
+            .unwrap();
+        assert_eq!(input, "entered\n");
+    })
+    .await
+    .unwrap();
+    // This job already returned its continuing handle before the attempt.
+    loop {
+        if matches!(events.recv().await.unwrap().kind, event_bus::EventKind::Tool(event_bus::ToolEvent::ToolCompleted { call_id, .. }) if call_id == "held-shell")
+        {
+            break;
+        }
+    }
+    model.second_entered.notified().await;
+
+    let gate = host.host.lock().unwrap().service().restart_gate();
+    let first = HostQuiesce::begin(&host.runtime, &gate, host.restart_producers(), 1).unwrap();
+    let mut changed = host.runtime.subscribe_restart_state();
+    if poll {
+        model.second_release.notify_one();
+        loop {
+            if matches!(events.recv().await.unwrap().kind, event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { call_id, .. }) if call_id == blocker_call)
+            {
+                break;
+            }
+        }
+    }
+    let tool = loop {
+        let found = host
+            .runtime
+            .restart_blockers()
+            .into_iter()
+            .filter(|blocker| blocker.run == run)
+            .filter_map(|blocker| blocker.uninterruptible_tool)
+            .find(|tool| tool.call_id == blocker_call);
+        if let Some(tool) = found {
+            break tool;
+        }
+        changed.changed().await.unwrap();
+    };
+    assert_eq!((&*tool.call_id, &*tool.tool_name), (blocker_call, "shell"));
+    assert!(tool.reason().contains("all shell descendants"));
+    let handle = tool
+        .job_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .expect("the retained shell blocker identifies its job");
+
+    let first_attempt = first.attempt.clone();
+    first.cancel().unwrap();
+    assert_eq!(gate.phase(), HostRestartPhase::Open);
+    if poll {
+        assert!(handle.starts_with("job-"));
+        host.runtime
+            .send_user_input(run, format!("Stop shell {handle}"), None)
+            .unwrap();
+    } else {
+        // The job is still running in the background while this response is in
+        // flight, with no chance for a safe-point callback.
+        model.second_release.notify_one();
+    }
+    // The reopened loop resumed normally, not by replaying the shell call.
+    model.third_entered.notified().await;
+    model.third_release.notify_one();
+    model.fourth_entered.notified().await;
+    let next = HostQuiesce::begin(&host.runtime, &gate, host.restart_producers(), 2).unwrap();
+    assert!(next.attempt.generation() > first_attempt.generation());
+    model.fourth_release.notify_one();
+    next.sealing().await.unwrap();
+    let proof = next.seal().await.unwrap();
+    proof.validate(&host.runtime).unwrap();
+    let context = host.runtime.run_context_view(run).unwrap().unwrap();
+    let shell_results = context
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            providers::ContentBlock::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } if tool_call_id == "held-shell" => Some(content),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(shell_results.len(), 1);
+    assert_eq!(
+        context
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|b| matches!(b, providers::ContentBlock::ToolResult { tool_call_id, content, .. } if tool_call_id == "manual-stop" && content[0].text_or_image_note().contains("status: cancelled")))
+            .count(),
+        1
+    );
+    assert!(
+        !shell_results[0][0]
+            .text_or_image_note()
+            .contains("Interrupted by restart")
+    );
+    if poll {
+        let poll_results: Vec<_> = context
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                providers::ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } if tool_call_id == "held-poll" => Some(content[0].text_or_image_note()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(poll_results.len(), 1);
+        assert!(
+            poll_results[0].contains("A message arrived, so this wait ended.")
+                && poll_results[0].contains("action:poll with job_id:"),
+            "{}",
+            poll_results[0]
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("launches")).unwrap(),
+        "launch\n"
+    );
+    drop(proof);
+    next.cancel().unwrap();
+    host.shutdown().await.unwrap();
+}

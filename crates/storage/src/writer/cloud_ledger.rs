@@ -1,4 +1,10 @@
-//! The cloud lane records through the single writer (ADR 0056).
+//! The cloud lane records through the single writer (ADR 0056), and the one read of them that
+//! does not go through it.
+
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags};
 
 use super::StorageHandle;
 use crate::StorageError;
@@ -222,7 +228,8 @@ impl StorageHandle {
         })
     }
 
-    /// The states of the incarnations of one thread. It blocks on the writer thread.
+    /// The states of the incarnations of one thread. It blocks on the writer thread;
+    /// [`read_cloud_thread_incarnations`](Self::read_cloud_thread_incarnations) does not.
     ///
     /// # Errors
     /// An SQL failure or a closed writer. A row that does not decode is not an error.
@@ -233,6 +240,24 @@ impl StorageHandle {
         self.lane_job(false, move |conn| {
             cloud_ledger::state::thread_incarnations(conn, &thread_id)
         })
+    }
+
+    /// The states of the incarnations of one thread as last committed, derived as
+    /// [`cloud_thread_incarnations`](Self::cloud_thread_incarnations) derives them, on a
+    /// read-only connection opened for this call. It waits neither for the writer thread to
+    /// finish its work, nor for the writer's queue, nor for an async task, so a restore may
+    /// call it under its gates.
+    ///
+    /// # Errors
+    /// The database cannot be opened or read, a lock that a read needs is held by another
+    /// connection (it is not waited for), or an SQL failure. A row that does not decode is not
+    /// an error.
+    pub fn read_cloud_thread_incarnations(
+        &self,
+        thread_id: &str,
+    ) -> Result<ThreadCloudIncarnations, StorageError> {
+        let conn = read_now(&self.2.db_path)?;
+        cloud_ledger::state::thread_incarnations(&conn, thread_id)
     }
 
     /// Binds a lane thread to a cloud environment, which no product path does yet.
@@ -277,5 +302,54 @@ impl StorageHandle {
         self.lane_job(false, move |conn| {
             cloud_dispatch::dispatches_of_run(conn, &run_id)
         })
+    }
+}
+
+/// A read-only connection with no busy timeout; rusqlite sets one of 5 s on open.
+fn read_now(path: &Path) -> Result<Connection, StorageError> {
+    let conn = Connection::open_with_flags(
+        crate::db::checked_db_path(path)?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::ZERO)?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::read_now;
+    use crate::Storage;
+    use crate::repo::cloud_environments::tests::Fixture;
+
+    // T4
+    // Given: a database whose writer is closed
+    // When: another connection holds SQLite's exclusive lock
+    // Then: the read, which has no busy timeout, is an error rather than a wait
+    #[test]
+    fn a_read_of_a_locked_database_is_an_error_at_once() {
+        let f = Fixture::new();
+        let storage = Storage::open(f.config.clone()).unwrap();
+        let handle = storage.handle();
+        storage.close();
+        let timeout: i64 = read_now(&f.config.db_path)
+            .unwrap()
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, 0);
+        handle.read_cloud_thread_incarnations("thread-1").unwrap();
+
+        // A plain BEGIN EXCLUSIVE does not keep a reader out of a WAL database.
+        let holder = Connection::open(&f.config.db_path).unwrap();
+        holder
+            .pragma_update(None, "locking_mode", "EXCLUSIVE")
+            .unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE; COMMIT;").unwrap();
+        let error = handle
+            .read_cloud_thread_incarnations("thread-1")
+            .expect_err("the database is locked")
+            .to_string();
+        assert!(error.contains("locked"), "{error}");
     }
 }

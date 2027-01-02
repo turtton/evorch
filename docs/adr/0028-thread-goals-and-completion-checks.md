@@ -7,7 +7,7 @@ Accepted (2026-10-04).
 ## Context
 
 The existing goal supervisor assumed a PR, CI, reviewer approval, merge, and closeout. The dynamic workflow of
-[ADR 0001](0001-no-fixed-workflow.md) also needs goals for research, design, documentation, and local fixes
+The no-fixed-workflow policy (formerly ADR 0001; see [design-rationale](../dev/design-rationale.md)) also needs goals for research, design, documentation, and local fixes
 that produce no PR. A normal conversational run waits for input after each turn, so the end of a run cannot be
 the only trigger for continuation.
 
@@ -55,10 +55,10 @@ the only trigger for continuation.
 
 ### Conversation UI
 
-- A goal bar sits directly above the chat box, attached to it. It is one line with the goal text, the review toggle,
-  the checks pause or resume control, and a detail expansion. Buttons have icons, tooltips, and accessible names.
-- No permanent "working" label and no second Stop button. The detail shows the original request, the criteria,
-  evidence, review findings, and unfinished reasons, without mixing in goals from other threads.
+- A goal bar sits directly above the chat box, attached to it: one line with the goal text, the review toggle,
+  the checks pause or resume control, and a detail expansion. There is no permanent "working" label and no second
+  Stop button. The detail shows the original request, the criteria, evidence, review findings, and unfinished
+  reasons, without goals from other threads.
 - The review toggle shows whether review is enabled. It is distinct from a passed review.
 
 ### Persistence and existing mechanisms
@@ -72,8 +72,6 @@ the only trigger for continuation.
   scope.
 - When a Worker hands over to an Orchestrator, the goal, pause, cumulative budget, current ownership, and conversation
   continuity are kept. Child agents that remained under the old root stay counted in usage and in completion waits.
-- The general goal is separate from the old PR delivery supervisor. The old merge approvals and closeout remain as
-  history.
 - The goal tool schema is stable from run start. Self-checks and correction instructions are appended to the end of
   the history. The sent prefix, system prompt, and tools are not rewritten by goal state, which keeps the cache valid.
 

@@ -89,6 +89,14 @@ pub struct LaneManagementResult {
     pub family_topology_revision: u64,
     /// Projection is a separate durable step, not part of management success.
     pub projection_pending: bool,
+    /// The unreceived instructions this change withdrew; absent when there were none. Older
+    /// receipts have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn_instructions: Option<u64>,
+    /// The change wrote a notice of that withdrawal to a lead of this core, which has to be
+    /// scheduled. Not stored: a replay wrote nothing.
+    #[serde(skip)]
+    pub local_withdrawal_notice: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

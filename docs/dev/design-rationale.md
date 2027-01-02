@@ -13,24 +13,24 @@ history. Decisions are in the [ADRs](../adr/).
 - SQLite event sourcing 上に置くため、oh-my-pi の cap 100 非 durable mailbox と異なり、メッセージの durable 化・監査・再送制御が構造的に可能。
 - Project rules: an uncommitted `AGENTS.local.md` in the project root is read right after `AGENTS.md` (heading `## rules: AGENTS.local.md`) under the same trust gate, root-escape/symlink checks and injection budget; a missing file changes nothing (`crates/runtime/src/rules/api.rs`).
 
-関連: [ADR 0001](../adr/0001-no-fixed-workflow.md)、[ADR 0005](../adr/0005-headless-kernel-and-gui-separation.md)、[ADR 0022](../adr/0022-parent-child-tree-addressing-and-nested-delegation.md)、[ADR 0028](../adr/0028-thread-goals-and-completion-checks.md)、[ADR 0042](../adr/0042-event-driven-waits.md)
+関連: [ADR 0005](../adr/0005-headless-kernel-and-gui-separation.md)、[ADR 0022](../adr/0022-parent-child-tree-addressing-and-nested-delegation.md)、[ADR 0028](../adr/0028-thread-goals-and-completion-checks.md)、[ADR 0042](../adr/0042-event-driven-waits.md)
 
 ## Orchestration
 
-- workflow は固定しない。Agent の責任・認知モード・権限・実行ポリシーを固定し、Orchestrator が依頼に応じて動的に topology を構築する（[ADR 0001](../adr/0001-no-fixed-workflow.md)）。
+- workflow は固定しない。Agent の責任・認知モード・権限・実行ポリシーを固定し、Orchestrator が依頼に応じて動的に topology を構築する。Request types vary too much for one fixed flow (Explore → Plan → Execute → Review → Fix), so none is adopted.
 - 通常会話からの PR マージ（2026-10-03）: マージまで依頼された agent は、既存の sandbox と権限昇格審査を使ってマージを実行できる。GUI 専用承認を追加の必須条件にしない。
   - 認可の根拠は実ユーザーの依頼・追加指示・回答である。agent が書いた委譲指示や実行理由、project rules だけでマージ権限を増やしてはならない。
   - agent は依頼された PR の head に対する CI 成功を確認し、その SHA を `--match-head-commit` に指定してマージする。通常 shell の昇格 reviewer 自体が GitHub の CI や PR head を取得・保証する仕様ではない。
 - モデル shell に、プログラム名による拒否の一覧は置かない（2026-10-22）。モデル shell のコマンドは、ほかのコマンドと同じく sandbox と権限昇格の審査だけに従う。
 
-関連: [ADR 0001](../adr/0001-no-fixed-workflow.md)、[ADR 0002](../adr/0002-role-capability-boundaries.md)、[ADR 0022](../adr/0022-parent-child-tree-addressing-and-nested-delegation.md)、[ADR 0028](../adr/0028-thread-goals-and-completion-checks.md)、[ADR 0029](../adr/0029-conversation-artifacts.md)、[ADR 0031](../adr/0031-remove-isolated-workspaces.md)、[ADR 0036](../adr/0036-thread-replay-evaluation.md)
+関連: [ADR 0002](../adr/0002-role-capability-boundaries.md)、[ADR 0022](../adr/0022-parent-child-tree-addressing-and-nested-delegation.md)、[ADR 0028](../adr/0028-thread-goals-and-completion-checks.md)、[ADR 0029](../adr/0029-conversation-artifacts.md)、[ADR 0031](../adr/0031-remove-isolated-workspaces.md)、[ADR 0036](../adr/0036-thread-replay-evaluation.md)
 
 ## Provider routing
 
 - Provider は Agent Runtime と完全に分離する。Agent SDK を中心に据えず、Claude / OpenAI / ChatGPT Codex / GitHub Copilot 等を普通の Model Provider として扱う。pi と同様に Provider ≠ API Protocol とする。
 - provider attempt の観測イベントの失敗 payload には、診断情報（レスポンス本文・credential）を意図的に含めない（bus/storage に流れるため）。
 
-関連: [ADR 0003](../adr/0003-cache-first-context-engine.md)、[ADR 0004](../adr/0004-provider-routing-separation.md)、[ADR 0013](../adr/0013-model-catalog.md)、[ADR 0020](../adr/0020-canonical-message-normalization.md)、[ADR 0030](../adr/0030-role-model-chains.md)
+関連: [ADR 0003](../adr/0003-cache-first-context-engine.md)、[ADR 0013](../adr/0013-model-catalog.md)、[ADR 0030](../adr/0030-role-model-chains.md)
 
 ## Context engine
 
@@ -38,7 +38,7 @@ history. Decisions are in the [ADRs](../adr/).
 - Cache-aware wait: tool call 自体を cache TTL より長く block させない（Senpi の cache-aware wait を runtime primitive にする）。
 - Memory は、cache を壊さないため session 途中で stable prefix に挿入せず、次の task boundary から利用する（Relevant Memory Retrieval → Memory Snapshot → Stable Prefix）。
 
-関連: [ADR 0003](../adr/0003-cache-first-context-engine.md)、[ADR 0004](../adr/0004-provider-routing-separation.md)、[ADR 0030](../adr/0030-role-model-chains.md)、[ADR 0032](../adr/0032-project-allowed-directories.md)
+関連: [ADR 0003](../adr/0003-cache-first-context-engine.md)、[ADR 0030](../adr/0030-role-model-chains.md)、[ADR 0032](../adr/0032-project-allowed-directories.md)
 
 ## GUI workbench
 
@@ -50,7 +50,7 @@ history. Decisions are in the [ADRs](../adr/).
 - 既定レイアウトは t3code（pingdotgg/t3code、commit b883fc0 調査）を基準にし、egui_dock の自由配置機構は保持する。Agents の可視化は t3code の Agents tab が dashboard 止まりなので、独自に実装する。
 - agent が自分の会話の HTML artifact を CEF の offline ページで操作する `inspect_artifact` は、送り先を切り替える引数を `browser_*` に足さず専用 tool にした。公開先（visual Worker と会話の持ち主）と network 権限の有無が `browser_*` と異なり、URL を受け取らないことで artifact の外へ出られないことを tool の形で保証するためである。
 
-関連: [ADR 0005](../adr/0005-headless-kernel-and-gui-separation.md)、[ADR 0006](../adr/0006-self-improvement-and-diagnostics.md)、[ADR 0007](../adr/0007-gui-framework-egui-first.md)、[ADR 0028](../adr/0028-thread-goals-and-completion-checks.md)、[ADR 0029](../adr/0029-conversation-artifacts.md)、[ADR 0031](../adr/0031-remove-isolated-workspaces.md)、[ADR 0032](../adr/0032-project-allowed-directories.md)、[ADR 0034](../adr/0034-browser-engine-split.md)
+関連: [ADR 0005](../adr/0005-headless-kernel-and-gui-separation.md)、[ADR 0007](../adr/0007-gui-framework-egui-first.md)、[ADR 0028](../adr/0028-thread-goals-and-completion-checks.md)、[ADR 0029](../adr/0029-conversation-artifacts.md)、[ADR 0031](../adr/0031-remove-isolated-workspaces.md)、[ADR 0032](../adr/0032-project-allowed-directories.md)、[ADR 0034](../adr/0034-browser-engine-split.md)
 
 ## Tools and sandbox
 
@@ -61,7 +61,7 @@ history. Decisions are in the [ADRs](../adr/).
 - `ContentOrigin` は `ToolExecutor` の結果正規化層で tool が要求する capability から機械導出する（fail-closed、tool 自己申告は不可）。
 - NetworkGuard は loopback と RFC 1918 private IP を許可する（開発者の内部サービス到達のため）。
 
-関連: [ADR 0002](../adr/0002-role-capability-boundaries.md)、[ADR 0006](../adr/0006-self-improvement-and-diagnostics.md)、[ADR 0008](../adr/0008-threat-model-phased-adoption.md)、[ADR 0021](../adr/0021-bwrap-linux-sandbox.md)、[ADR 0031](../adr/0031-remove-isolated-workspaces.md)、[ADR 0032](../adr/0032-project-allowed-directories.md)、[ADR 0033](../adr/0033-file-tool-path-boundary.md)、[ADR 0051](../adr/0051-thread-read-only-directories.md)
+関連: [ADR 0002](../adr/0002-role-capability-boundaries.md)、[ADR 0008](../adr/0008-threat-model-phased-adoption.md)、[ADR 0021](../adr/0021-bwrap-linux-sandbox.md)、[ADR 0031](../adr/0031-remove-isolated-workspaces.md)、[ADR 0032](../adr/0032-project-allowed-directories.md)、[ADR 0033](../adr/0033-file-tool-path-boundary.md)、[ADR 0051](../adr/0051-thread-read-only-directories.md)
 
 ## Storage and memory
 
@@ -81,4 +81,13 @@ history. Decisions are in the [ADRs](../adr/).
 - 委譲直後の取り消しの繰り返し（`DelegationRetracted`）を診断にする理由: 有効だが意図と違う role/category は target 検証を通るため、この自己修正の繰り返しが唯一の痕跡になる。`delegate` の説明やスキーマが誤選択を誘っていないかを見る入口にする。
 - 外部エージェント向けの調査経路（`evorch inspect` と repo skill `harness-diagnosis`）は、evorch 内エージェントを対象外とする（sandbox のため）。
 
-関連: [ADR 0005](../adr/0005-headless-kernel-and-gui-separation.md)、[ADR 0006](../adr/0006-self-improvement-and-diagnostics.md)、[ADR 0011](../adr/0011-release-and-diagnostics-ops.md)、[ADR 0051](../adr/0051-thread-read-only-directories.md)
+関連: [ADR 0005](../adr/0005-headless-kernel-and-gui-separation.md)、[ADR 0011](../adr/0011-release-and-diagnostics-ops.md)、[ADR 0051](../adr/0051-thread-read-only-directories.md)
+
+## Rejected alternatives from the agent-experience evaluation
+
+Source: former ADR 0025 (2026-09-12), deleted. The rejections are kept here.
+
+- Silent compaction. Compaction must be reconstructable from storage, the CLI, or files.
+- Large parallelism without isolation. Parallelism stays within the capacity of the isolation mechanism.
+- Automatic execution of irreversible operations. Push, send, delete, and label changes keep an explicit request gate; the narrow automatic claim of unowned work does not extend to other operations.
+- Showing all information at once. Hiding unknown prices and low cache rates is kept.

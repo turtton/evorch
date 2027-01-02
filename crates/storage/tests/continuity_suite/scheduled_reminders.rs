@@ -1178,6 +1178,7 @@ fn a_reminder_pending_before_the_upgrade_is_delivered_once_unchanged() {
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     conn.execute_batch(concat!(
         include_str!("../../undo/undo_v138.sql"),
+        include_str!("../../undo/undo_v137.sql"),
         include_str!("../../undo/undo_v135.sql"),
         include_str!("../../undo/undo_v134.sql"),
         include_str!("../../undo/undo_v133.sql"),
