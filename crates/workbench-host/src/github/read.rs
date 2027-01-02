@@ -37,7 +37,7 @@ const COMMENT_MAX_CHARS: usize = 2_000;
 const COMMENT_MAX_BYTES: usize = 2_560;
 const CURSOR_MAX: usize = 256;
 /// `gh` reads of one binding in any rolling hour, within one process.
-const READS_PER_HOUR: usize = 120;
+pub(super) const READS_PER_HOUR: usize = 120;
 const HOUR: Duration = Duration::from_secs(3600);
 
 macro_rules! read_query {
@@ -96,11 +96,34 @@ pub(super) struct Shown {
     author_key: Option<String>,
 }
 
+/// When each `gh` read of the last hour started, per binding.
+#[derive(Default)]
+pub(super) struct HourWindow(Mutex<HashMap<String, VecDeque<Instant>>>);
+
+impl HourWindow {
+    /// Counts one read of `key`, unless its hour is full.
+    pub(super) fn count(&self, key: String) -> bool {
+        let now = Instant::now();
+        let mut windows = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let window = windows.entry(key).or_default();
+        while window
+            .front()
+            .is_some_and(|&start| now.duration_since(start) >= HOUR)
+        {
+            window.pop_front();
+        }
+        let room = window.len() < READS_PER_HOUR;
+        if room {
+            window.push_back(now);
+        }
+        room
+    }
+}
+
 pub(crate) struct GithubReadSink {
     pub(super) host: Arc<GithubHost>,
     gh: GhClient,
-    /// When each `gh` read of the last hour started, per binding.
-    windows: Mutex<HashMap<String, VecDeque<Instant>>>,
+    windows: HourWindow,
     /// Runs once between the second observation and the last check of the caller.
     #[cfg(test)]
     pub(super) after_observation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -114,30 +137,12 @@ impl GithubReadSink {
         Self {
             host,
             gh,
-            windows: Mutex::default(),
+            windows: HourWindow::default(),
             #[cfg(test)]
             after_observation: Mutex::default(),
             #[cfg(test)]
             before_proposal: Mutex::default(),
         }
-    }
-
-    /// Counts one read of `key`, unless its hour is full.
-    fn count(&self, key: String) -> bool {
-        let now = Instant::now();
-        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
-        let window = windows.entry(key).or_default();
-        while window
-            .front()
-            .is_some_and(|&start| now.duration_since(start) >= HOUR)
-        {
-            window.pop_front();
-        }
-        let room = window.len() < READS_PER_HOUR;
-        if room {
-            window.push_back(now);
-        }
-        room
     }
 
     /// One bounded `gh` read of an item under the binding `binding_of` finds, which is asked
@@ -161,7 +166,7 @@ impl GithubReadSink {
         let Some(permit) = self.gh.tool_permit().await else {
             return Err(GithubToolAnswer::RateLimited);
         };
-        if !self.count(key) {
+        if !self.windows.count(key) {
             return Err(GithubToolAnswer::RateLimited);
         }
         let mut strings = vec![
@@ -350,7 +355,7 @@ struct Item {
 }
 
 #[derive(Deserialize)]
-struct Author {
+pub(super) struct Author {
     #[serde(rename = "__typename")]
     typename: Option<String>,
     login: Option<String>,
@@ -378,7 +383,7 @@ struct Comment {
     created_at: Option<Value>,
 }
 
-fn key_of(author: Option<&Author>) -> Option<String> {
+pub(super) fn key_of(author: Option<&Author>) -> Option<String> {
     author.and_then(|author| author_key(author.typename.as_deref(), author.login.as_deref()))
 }
 

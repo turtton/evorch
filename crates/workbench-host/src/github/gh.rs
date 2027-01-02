@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use runtime::pull_requests::source::{classify_failure, gh_process_spec};
-use runtime::pull_requests::{FetchError, ProcessError, ProcessOutput, ProcessRunner};
+use runtime::pull_requests::{FetchError, ProcessError, ProcessOutput, ProcessRunner, ReapedRun};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -21,6 +21,9 @@ pub(crate) const POLL_DEADLINE: Duration = Duration::from_secs(30);
 pub(crate) const POLL_STDOUT_LIMIT: usize = 256 * 1024;
 pub(crate) const VIEWER_DEADLINE: Duration = Duration::from_secs(15);
 pub(crate) const VIEWER_STDOUT_LIMIT: usize = 16 * 1024;
+/// The lookup and the POST of a comment.
+pub(crate) const COMMENT_DEADLINE: Duration = Duration::from_secs(30);
+pub(crate) const COMMENT_STDOUT_LIMIT: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct GhClient {
@@ -96,6 +99,28 @@ impl GhClient {
         Err(tokio::task::spawn_blocking(move || failure_of(&output))
             .await
             .unwrap_or_else(|_| FetchError::Other("gh failed".into())))
+    }
+}
+
+impl GhClient {
+    /// One `gh api graphql` mutation, answered only once its child is confirmed ended or is
+    /// known not to be (see [`ProcessRunner::run_reaped`]). The permit is released then and no
+    /// earlier. The future must be awaited to its end.
+    pub(crate) async fn mutate(
+        &self,
+        permit: OwnedSemaphorePermit,
+        query: &str,
+        strings: &[(&str, &str)],
+        deadline: Duration,
+        stdout_limit: usize,
+    ) -> ReapedRun {
+        let _permit = permit;
+        let spec = gh_process_spec(
+            &self.program,
+            graphql_arguments(query, strings, &[]),
+            stdout_limit,
+        );
+        self.runner.run_reaped(spec, deadline).await
     }
 }
 

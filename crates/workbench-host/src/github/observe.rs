@@ -16,26 +16,18 @@ use storage::StorageError;
 use storage::github_binding::{
     GithubBindingIdentity, GithubBindingRow, GithubObserveOutcome, ObservedBinding, ObservedGithub,
 };
-use storage::github_notice::GithubRowDiagnostic;
 
 use super::designation;
 use super::host::GithubHost;
 
 /// What one committed observation saw.
 #[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct GithubObservation {
     pub(crate) settings: GithubSettings,
     /// Every stored binding after the commit, removed ones included.
     pub(crate) rows: Vec<GithubBindingRow>,
 }
-
-/// An observation and what its commit had to repair.
-type Committed = (
-    GithubObservation,
-    Vec<Option<String>>,
-    Vec<GithubRowDiagnostic>,
-);
 
 /// Why nothing was observed: nothing was committed either.
 #[derive(Debug)]
@@ -51,32 +43,41 @@ pub(super) fn written(project_root: &Path) -> String {
     project_root.to_string_lossy().into_owned()
 }
 
+/// A diagnostic to publish once no lock is held: publishing takes a runtime gate.
+pub(super) type Diagnostic = (&'static str, String);
+
 impl GithubHost {
     /// Reads the main file and commits what it says about the bindings. Observations commit
     /// in the order of their reads: one lock covers both.
     pub(crate) fn observe(&self) -> Result<GithubObservation, ObserveError> {
-        let outcome = self.read_and_commit();
-        // Published only here, after the lock is released: publishing takes a runtime gate.
-        match &outcome {
-            Ok((_, quarantined, diagnostics)) => {
-                for diagnostic in diagnostics {
-                    self.report(diagnostic.code, &diagnostic.detail());
-                }
-                for key in quarantined {
-                    self.report(
-                        "github_binding_row_quarantined",
-                        key.as_deref().unwrap_or("unreadable"),
-                    );
-                }
-            }
-            Err(ObserveError::StateUnreadable) => {
-                if !self.state_reported.swap(true, Ordering::SeqCst) {
-                    self.report("github_intake_state_unreadable", "counters");
-                }
-            }
-            Err(ObserveError::Unobservable(_) | ObserveError::Storage(_)) => {}
+        let (observation, diagnostics) = self.observe_then(Clone::clone)?;
+        self.publish(diagnostics);
+        Ok(observation)
+    }
+
+    /// [`Self::observe`] that runs `then` on what was committed before any other observation
+    /// can commit: a revocation is either seen by `then` or commits after it. The caller
+    /// publishes the diagnostics.
+    ///
+    /// `then` may call the storage writer through a job that takes no foreground admission. It
+    /// never calls the runtime or `gh`, and takes no other lock of the host.
+    pub(crate) fn observe_then<R>(
+        &self,
+        then: impl FnOnce(&GithubObservation) -> R,
+    ) -> Result<(R, Vec<Diagnostic>), ObserveError> {
+        let outcome = self.read_and_commit(then);
+        if let Err(ObserveError::StateUnreadable) = &outcome
+            && !self.state_reported.swap(true, Ordering::SeqCst)
+        {
+            self.report("github_intake_state_unreadable", "counters");
         }
-        outcome.map(|(observation, ..)| observation)
+        outcome
+    }
+
+    pub(super) fn publish(&self, diagnostics: Vec<Diagnostic>) {
+        for (code, detail) in diagnostics {
+            self.report(code, &detail);
+        }
     }
 
     /// [`Self::observe`] for a caller that only has to make it happen.
@@ -90,7 +91,10 @@ impl GithubHost {
         }
     }
 
-    fn read_and_commit(&self) -> Result<Committed, ObserveError> {
+    fn read_and_commit<R>(
+        &self,
+        then: impl FnOnce(&GithubObservation) -> R,
+    ) -> Result<(R, Vec<Diagnostic>), ObserveError> {
         #[cfg(test)]
         self.hooks.before_lock();
         let _observing = self
@@ -116,11 +120,17 @@ impl GithubHost {
                 quarantined,
                 changed: _,
                 diagnostics,
-            } => Ok((
-                GithubObservation { settings, rows },
-                quarantined,
-                diagnostics,
-            )),
+            } => {
+                let diagnostics = diagnostics
+                    .iter()
+                    .map(|diagnostic| (diagnostic.code, diagnostic.detail()))
+                    .chain(quarantined.into_iter().map(|key| {
+                        let key = key.unwrap_or_else(|| "unreadable".into());
+                        ("github_binding_row_quarantined", key)
+                    }))
+                    .collect();
+                Ok((then(&GithubObservation { settings, rows }), diagnostics))
+            }
             GithubObserveOutcome::StateUnreadable => Err(ObserveError::StateUnreadable),
         }
     }
