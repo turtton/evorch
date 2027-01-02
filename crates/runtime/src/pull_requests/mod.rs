@@ -44,7 +44,7 @@ pub use service::{
     DerivedThreadKind, HeadAttribution, InheritanceScheduling, PrNoticeDelivery, PullRequestError,
     PullRequestService, ServiceParts, SystemWallClock, WallClock,
 };
-pub use source::{GhSource, ProcessError, ProcessOutput, ProcessRunner, ProcessSpec};
+pub use source::{GhSource, ProcessError, ProcessOutput, ProcessRunner, ProcessSpec, ReapedRun};
 
 /// The facts of one successful fetch, as the source reports them.
 #[derive(Debug, Clone, PartialEq, Eq)]
