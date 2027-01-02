@@ -1428,6 +1428,11 @@ mod processes {
             runner.run_reaped(spec(&program, &[], &[]), deadline).await
         });
         let mut reader = reader.await.unwrap();
+        // The program can speak before the launching thread has registered it.
+        activity
+            .wait_for(|activity| activity.live == 1)
+            .await
+            .unwrap();
         assert_eq!(ledger.child_stats().registered, 1);
         assert_eq!(ledger.children()[0].kind, ChildKind::PullRequestSource);
 
