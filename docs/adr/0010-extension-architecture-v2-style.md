@@ -30,14 +30,14 @@ that pass through the same registry and transform API as external plugins.
 3. Subagent and session lifecycle events are a typed event bus exposed by the core. They are not
    left for extensions to implement, which avoids the pi/omo failure.
 4. The UI is a separate extension boundary: a UI region registry in the workspace model.
-   Not implemented — future plan (as of 2027-01).
+   Timing and start condition are tracked in #2399 (judgment date 2027-01-09); the isolation method needs its own ADR before implementation.
 5. Failures are not silent. Plugin load and transform failures go to the diagnostic bus and are
    shown as explicit errors.
 6. Types and runtime do not evolve separately. A test checks that each hook trait is implemented
    where it is called.
 7. Third-party dynamic plugins (WASM or another isolation method) come after v0.3. The design is
    plugin-based from v0.1 so that dynamic loading can be added later. The isolation method needs its
-   own ADR. Not implemented — future plan (as of 2027-01).
+   own ADR. Timing and start condition are tracked in #2399 (judgment date 2027-01-09); the isolation method needs its own ADR before implementation.
 
 ## Rejected alternatives
 
