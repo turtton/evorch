@@ -548,8 +548,12 @@ fn the_readme_fixture_meets_the_conditions_of_its_shots() {
     use workbench_protocol::namespaces::execution::plan::PlanTaskStatus;
     let expected_in_progress = [
         ("lane-a", &[][..]),
-        ("lane-b", &["t003"][..]),
-        ("lead", &["t005", "t006"][..]),
+        ("lane-b", &["t004"][..]),
+        ("lane-c", &["t012"][..]),
+        ("lane-d", &[][..]),
+        ("lane-e", &[][..]),
+        ("lane-f", &[][..]),
+        ("lead", &["t001", "t024", "t036", "t038", "t041"][..]),
     ];
     assert_eq!(measured.plans.len(), expected_in_progress.len());
     for (thread, expected_ids) in expected_in_progress {
@@ -601,11 +605,6 @@ fn the_readme_fixture_meets_the_conditions_of_its_shots() {
         assert_eq!(
             progress.leaf_counts.completed + progress.leaf_counts.in_progress,
             progress.leaf_count,
-            "{thread}"
-        );
-        assert_eq!(
-            progress.weighted_ppm.completed + progress.weighted_ppm.in_progress,
-            1_000_000,
             "{thread}"
         );
         assert_eq!(

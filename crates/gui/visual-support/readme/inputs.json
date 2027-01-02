@@ -1,42 +1,69 @@
 {
   "schema": 3,
   "structure": {
-    "read_at": "2026-12-19T15:30:00Z",
-    "source": "thread titles and lane objectives of the author's evorch project, translated into English; the lead and two of its open lanes are shown, each with at most three of its subagents (the lead's three most recent ones, the lanes' latest ones); three other threads of the project follow"
+    "read_at": "2027-01-02T05:24:00Z",
+    "source": "the lead thread of the author's evorch project and six of its lanes, each lane with at most two of its subagents and the lead with four of its latest ones; thread and lane titles are short English titles written for the screenshots from what each thread did; two other handover threads follow"
   },
   "project": "evorch",
   "threads": [
     {
       "key": "lead",
-      "title": "Handoff and release preparation (README, GUI check)",
+      "title": "Continue evorch development",
       "lanes": [
         "lane-a",
-        "lane-b"
+        "lane-b",
+        "lane-c",
+        "lane-d",
+        "lane-e",
+        "lane-f"
       ],
       "transcript": [
         {
           "role": "user",
-          "text": "I fixed the route myself. A missing fallback is plainly a defect, so please file an issue for it."
+          "text": "By the way, I heard the GitHub CLI added a listen command. Could we use it for the GitHub integration?"
         },
         {
           "role": "assistant",
-          "text": "Thanks for fixing the route. I asked the Evaluator to confirm that the simulator now uses the new first member before it reruns G1, and to stop and report if the first turn fails the same way again. A Worker will file the issue about the missing fallback."
+          "text": "We can, but not in place of polling. `gh event listen` is still a preview behind a waitlist and does not replay missed events, so it would only make reactions faster on top of polling. The GitHub lane will file an issue to evaluate it later."
         },
         {
           "role": "assistant",
-          "text": "Going with (A): the #1750 lane fixes only the four points raised in the plan review for PR2 and sends it to review again. If it is sent back once more, PR2 is put on hold."
+          "text": "The cloud lane opened PR #2376, the synchronous per-thread recovery read. It is a large change, so a second reviewer checks correctness and tests."
         }
       ]
     },
     {
       "key": "lane-a",
-      "title": "Finish the README for the first release",
-      "objective": "Replace the 5 placeholder Feature images in README.md with real screenshots and close the other README gaps that block the release."
+      "title": "Give each lane a cloud environment",
+      "objective": "Bind lanes to cloud environments: lifecycle, environment ledger, concurrency cap and restart recovery (ADR 0056, #2111)."
     },
     {
       "key": "lane-b",
-      "title": "Fix issue #1750 before the release",
-      "objective": "A core started with 0 providers must pick up a provider added afterwards without a restart, so first-run onboarding works."
+      "title": "Let evorch take in GitHub notices",
+      "objective": "Build the GitHub intake conversation: outbound polling, notices and replies, handed on to the lead."
+    },
+    {
+      "key": "lane-c",
+      "title": "Retire the core Restart feature",
+      "objective": "Remove the core Restart feature, keep Update, and make the close dialog the one place to stop the core."
+    },
+    {
+      "key": "lane-d",
+      "title": "Run tools inside cloud environments",
+      "closed": true,
+      "objective": "Remote tool execution: the in-environment executor, the stream protocol and the call ledger (ADR 0056, #2110)."
+    },
+    {
+      "key": "lane-e",
+      "title": "Make every theme readable",
+      "closed": true,
+      "objective": "Fix the contrast problems and small display glitches of the GUI themes."
+    },
+    {
+      "key": "lane-f",
+      "title": "Keep clicks when Lanes rows shift",
+      "closed": true,
+      "objective": "Fix lost clicks on the Lanes board when a loading row appears or disappears (#2381)."
     }
   ],
   "runs": [
@@ -54,265 +81,381 @@
     },
     {
       "key": "r004",
-      "name": "Re-evaluate deepseek-v4.1-flash",
+      "name": "Orchestrator"
+    },
+    {
+      "key": "r005",
+      "name": "Orchestrator"
+    },
+    {
+      "key": "r006",
+      "name": "Orchestrator"
+    },
+    {
+      "key": "r007",
+      "name": "Ship the tool executor binary",
       "transcript": [
         {
           "role": "user",
-          "text": "Rerun scenario G1 with deepseek-v4.1-flash as the first chain member and report whether the first turn succeeds. Stop and report if it fails the same way as before."
+          "text": "Implement the third PR of remote tool execution: build the executor as a static musl binary, distribute it with its guard bundle and test the distributed artifact. Follow the approved plan."
         },
         {
           "role": "assistant",
-          "text": "Reading the scenario setup and the route that now leads the chain."
-        },
-        {
-          "role": "tool",
-          "tool": "read",
-          "summary": "simulator scenario G1",
-          "text": "scenario G1: 12 steps, first member = deepseek-v4.1-flash"
+          "text": "Before implementing, I am measuring how much headroom CI has for one more build."
         },
         {
           "role": "tool",
           "tool": "shell",
-          "summary": "run the simulator for scenario G1",
-          "text": "turn 1 completed\nturn 2 completed\nturn 3 completed"
+          "summary": "build and verify the static executor",
+          "text": "build and verify passed in 2m 7s\nexecutor 15.3 MB, helper 1.07 MB"
         },
         {
           "role": "assistant",
-          "text": "The first turn completed on the new first member, and so did the next two. No fallback was needed. I am waiting for your decision on the remaining scenarios."
-        }
-      ]
-    },
-    {
-      "key": "r005",
-      "name": "Plan the #1750 fix (v3)",
-      "transcript": [
-        {
-          "role": "user",
-          "text": "Plan the fix so that a core started with no providers picks up the first provider without a restart. Keep it to the points raised in the last review."
-        },
-        {
-          "role": "assistant",
-          "text": "The plan has three steps: apply the provider on reload, keep the running agents untouched, and cover the first-run path with an end-to-end test."
-        },
-        {
-          "role": "tool",
-          "tool": "grep",
-          "summary": "reload path of the provider registry",
-          "text": "3 matches in the settings apply code"
-        },
-        {
-          "role": "assistant",
-          "text": "Plan v3 is ready. It drops the extra state flag from v2 and names the remaining design choice explicitly."
-        }
-      ]
-    },
-    {
-      "key": "r006",
-      "name": "Plan review for #1750 (v3)",
-      "transcript": [
-        {
-          "role": "user",
-          "text": "Review plan v3 for the first-provider fix against the requirements and the review checklist."
-        },
-        {
-          "role": "assistant",
-          "text": "I checked state ownership, restart behaviour and the hot path against the plan."
-        },
-        {
-          "role": "tool",
-          "tool": "read",
-          "summary": "plan v3 and the reload code it touches",
-          "text": "plan v3: 3 steps, 1 design choice"
-        },
-        {
-          "role": "assistant",
-          "text": "Conditional approval. Four points need to change before work starts; none of them changes the scope."
-        }
-      ]
-    },
-    {
-      "key": "r007",
-      "name": "Advise on the #1750 scope",
-      "transcript": [
-        {
-          "role": "user",
-          "text": "The plan was sent back twice. Advise how to cut the scope without losing the first-run fix."
-        },
-        {
-          "role": "assistant",
-          "text": "Keep only the four points raised in the review, drop the extra mechanism the plan added, and split the test work out. That is the smallest plan that still fixes first-run onboarding."
+          "text": "The local build and verification pass. Next are the mutation tests and shellcheck."
         }
       ]
     },
     {
       "key": "r008",
-      "name": "File the access-review false-positive issue",
+      "name": "Review the --print-evorch option",
       "transcript": [
         {
           "role": "user",
-          "text": "File an issue for the false positive in the access review. State the close condition, when it is done and who owns it."
-        },
-        {
-          "role": "assistant",
-          "text": "Collecting the failing example and the expected result first."
+          "text": "Review the pull request that adds --print-evorch to build-and-tag.sh against what the user approved."
         },
         {
           "role": "tool",
           "tool": "shell",
-          "summary": "create the issue with the close condition",
-          "text": "issue created"
+          "summary": "shellcheck and the script tests",
+          "text": "shellcheck: no warnings\ntests passed"
         },
         {
           "role": "assistant",
-          "text": "The issue is filed. It says when it can be closed, what it depends on and which lane owns it."
+          "text": "Approved with no required fixes. The path is printed for a new tag, an existing tag and a concurrent creation. I left one optional note."
         }
       ]
     },
     {
       "key": "r009",
-      "name": "Plan review for the README screenshots (v4)",
+      "name": "Research gh event listen",
       "transcript": [
         {
           "role": "user",
-          "text": "Review plan v4 for the README screenshots against the requirements."
+          "text": "Find out what gh event listen does and whether it can replace polling for GitHub notices."
         },
         {
           "role": "assistant",
-          "text": "Reading the plan against the five required shots and the anonymization rules."
-        },
-        {
-          "role": "tool",
-          "tool": "read",
-          "summary": "plan v4",
-          "text": "plan v4: 5 shots, 1 capture script"
-        },
-        {
-          "role": "assistant",
-          "text": "Conditional approval. Two conditions: list answers must follow the core's order, and the anonymization check must fit the existing test fixtures."
+          "text": "It streams the reviews, state changes and check results of one pull request. It is a preview behind a waitlist, so it cannot replace polling."
         }
       ]
     },
     {
       "key": "r010",
-      "name": "Plan the README screenshots (v5)",
+      "name": "Fix badge and chip contrast",
       "transcript": [
         {
           "role": "user",
-          "text": "Revise the screenshot plan with the two review conditions and keep the rest unchanged."
+          "text": "File one issue for the three contrast findings, then fix them: the provider badges, the picked Discord role and the 'Applies now' chip."
         },
         {
           "role": "assistant",
-          "text": "Applying only what the conditions need and naming each change in a table."
-        },
-        {
-          "role": "tool",
-          "tool": "shell",
-          "summary": "count the size of the revised plan",
-          "text": "63 KiB"
+          "text": "Filed as #2354. Next are screenshots of the real screens, before and after."
         },
         {
           "role": "assistant",
-          "text": "Plan v5 is ready for the review."
+          "text": "All three are fixed and the pull request is open with the screenshots for your check."
         }
       ]
     },
     {
       "key": "r011",
-      "name": "File the no-fallback issue",
+      "name": "Show the pending record commits",
       "transcript": [
         {
           "role": "user",
-          "text": "File an issue for the missing fallback in the evaluator chain. Say how it can be closed, when it is done and who owns it."
-        },
-        {
-          "role": "assistant",
-          "text": "Checking the chain first: the first member is unavailable, and nothing takes over."
+          "text": "Read only. Report the signed, unpushed record commits in the two worktrees and show their diffs."
         },
         {
           "role": "tool",
           "tool": "shell",
-          "summary": "create the issue with the close condition",
-          "text": "issue created"
+          "summary": "git log and diff in the two worktrees",
+          "text": "two signed commits in each worktree"
         },
         {
           "role": "assistant",
-          "text": "Filed. The close condition is a chain that falls back to its next member, checked by a scenario that fails the first member."
+          "text": "Each worktree has two commits: one with the documentation text and one with the trial-log rows."
         }
       ]
     },
     {
       "key": "r012",
-      "name": "Implement the README screenshots",
+      "name": "Review the GitHub replies",
       "transcript": [
         {
           "role": "user",
-          "text": "Implement the approved plan for the README screenshots and keep the change to the capture tooling and the docs."
+          "text": "Final review of PR #2371, replies and inbox of the GitHub intake. Review only the change on top of the previous pull request."
         },
         {
           "role": "assistant",
-          "text": "Starting with the tool that reads the running core and the fixture the screenshots are drawn from."
+          "text": "Request changes: inbox rows of an old generation stay after a generation change and can take the new generation's first instruction slot."
         },
         {
-          "role": "tool",
-          "tool": "edit",
-          "summary": "readme.rs: answer the settings queries from the fixture",
-          "text": "edited"
+          "role": "user",
+          "text": "Second round: the fix deletes those rows in the same transaction."
+        },
+        {
+          "role": "assistant",
+          "text": "Approved. The required fix is resolved and there are no new findings."
+        }
+      ]
+    },
+    {
+      "key": "r013",
+      "name": "Review the index migration",
+      "transcript": [
+        {
+          "role": "user",
+          "text": "Final review, round 1, of PR #2376: three new indexes and the per-thread derivation of recovery state."
+        },
+        {
+          "role": "assistant",
+          "text": "Approved. No required fixes in the migration or the derivation."
+        }
+      ]
+    },
+    {
+      "key": "r014",
+      "name": "Orchestrator"
+    },
+    {
+      "key": "r015",
+      "name": "Fix the lost lane click",
+      "transcript": [
+        {
+          "role": "user",
+          "text": "Fix the click that is lost on the Lanes board when a loading row appears or disappears between press and release."
         },
         {
           "role": "tool",
           "tool": "shell",
-          "summary": "cargo nextest run -p gui --test core_client_visual",
-          "text": "all scenario and fixture checks passed"
+          "summary": "run the new regression tests before the fix",
+          "text": "2 tests failed, as expected"
         },
         {
           "role": "assistant",
-          "text": "The scenarios build and the checks pass. Retaking the five pictures now."
+          "text": "Both tests fail without the fix: the automatic widget ids shift with the row."
+        },
+        {
+          "role": "tool",
+          "tool": "shell",
+          "summary": "cargo nextest run -p gui",
+          "text": "4154 passed, 28 skipped"
+        },
+        {
+          "role": "assistant",
+          "text": "The whole gui suite passes. The commit is signed and pushed; I am opening the pull request."
+        }
+      ]
+    },
+    {
+      "key": "r016",
+      "name": "Port the restart guarantees",
+      "transcript": [
+        {
+          "role": "user",
+          "text": "Implement the approved test-only plan: port the restart guarantees to the code that stays, and delete nothing."
+        },
+        {
+          "role": "assistant",
+          "text": "The plan adds 4 tests and makes additive edits in 2 files. No test or assertion is removed."
+        }
+      ]
+    },
+    {
+      "key": "r017",
+      "name": "Merge the GitHub replies",
+      "transcript": [
+        {
+          "role": "user",
+          "text": "Merge PR #2371 at the approved head once CI is green, record its review costs and clean up the worktree."
+        },
+        {
+          "role": "tool",
+          "tool": "shell",
+          "summary": "gh pr checks",
+          "text": "29 passed, 4 skipped"
+        },
+        {
+          "role": "assistant",
+          "text": "Merged. The worktree and the local branch are removed."
+        }
+      ]
+    },
+    {
+      "key": "r018",
+      "name": "Read one thread's recovery state",
+      "transcript": [
+        {
+          "role": "user",
+          "text": "Implement the second PR of the per-thread recovery read exactly as the approved plan says."
+        },
+        {
+          "role": "assistant",
+          "text": "All 103 focused tests pass. Next are clippy and the full storage and cloud-lanes suites."
+        },
+        {
+          "role": "tool",
+          "tool": "shell",
+          "summary": "cargo nextest run -p storage -p cloud-lanes",
+          "text": "2953 passed, 1 failed"
+        },
+        {
+          "role": "assistant",
+          "text": "One existing inventory test needs the new method listed. I asked the lane before changing it."
+        }
+      ]
+    },
+    {
+      "key": "r019",
+      "name": "Push the review cost record",
+      "transcript": [
+        {
+          "role": "user",
+          "text": "Push one prepared, signed commit to main. It adds the review costs of PR #2376 to the trial log."
+        },
+        {
+          "role": "assistant",
+          "text": "Checking the signature and that the commit only adds that row, then pushing."
+        }
+      ]
+    },
+    {
+      "key": "r020",
+      "name": "Review the last test-port plan",
+      "transcript": [
+        {
+          "role": "user",
+          "text": "Review the plan for the last test ports and the closed list of what the deletion step may remove."
+        },
+        {
+          "role": "assistant",
+          "text": "Checking each row of the list against the code that stays."
         }
       ]
     }
   ],
   "other_threads": [
     {
-      "title": "Take over lane, branch and worktree work from the previous session"
+      "title": "Pick up evorch work where it left off"
     },
     {
-      "title": "Can the last error during Claude SDK compaction be fixed?"
-    },
-    {
-      "title": "Resume work: take over lanes, PRs, branches, worktrees and temp files"
+      "title": "Carry on with the evorch roadmap"
     }
   ],
   "plan_titles": {
     "lead": {
-      "t001": "Finish the README for the first release",
-      "t002": "Continue the k8s cloud-sandbox work",
-      "t003": "Finish the core latency work (#1517)",
-      "t004": "Continue the CI optimization lane",
-      "t005": "Fix #1750 before the release",
-      "t006": "Implement W6 items 4 and 3 (GUI designs)",
-      "t007": "Implement W6 item 1 (Evaluation pane)",
-      "t008": "Implement W6 item 2 (Decisions pane)"
+      "t001": "Keep SDK runs going after a restart",
+      "t002": "Merge the decisions dashboard units",
+      "t003": "Pin eval routing to a config snapshot",
+      "t004": "Cut disk and CPU load of parallel builds",
+      "t005": "Fix Stop on a lane worker",
+      "t006": "Optimize CI and fix flaky tests",
+      "t007": "Re-measure thread retention",
+      "t008": "Cut core CPU load and resync",
+      "t009": "Add Windows support, wave 1",
+      "t010": "Relax the yolo permission mode",
+      "t011": "Make GUI operations feel immediate",
+      "t012": "Try Fly.io Sprites 2 as a build host",
+      "t013": "Clean up the Kubernetes PoC",
+      "t014": "Let reviews approve requested effects",
+      "t015": "Show messages after the running tool",
+      "t016": "Close a gap in repeated Stop",
+      "t017": "Reduce lane notification noise",
+      "t018": "Show agent messages in transcripts",
+      "t019": "Design cloud lanes on Sprites",
+      "t020": "Speed up desktop GUI operations",
+      "t021": "Add the cloud sandbox providers",
+      "t022": "Design cloud environment preparation",
+      "t023": "Run tools inside cloud environments",
+      "t024": "Give each lane a cloud environment",
+      "t025": "Fix two flaky SDK tests",
+      "t026": "Speed up core startup",
+      "t027": "Let supplements wake a waiting lane",
+      "t028": "Take over the CI flake fixes",
+      "t029": "Prove cloud environment destroy",
+      "t030": "Investigate database growth",
+      "t031": "Finish the destroy check",
+      "t032": "Track the remaining CI flakes",
+      "t033": "Fix small GUI display items",
+      "t034": "Clear open issues and todos",
+      "t035": "Finish the Decisions dashboard",
+      "t036": "Let evorch take in GitHub notices",
+      "t037": "Make every theme readable",
+      "t038": "Retire the core Restart feature",
+      "t039": "Print the build path when tagging",
+      "t040": "Keep clicks when Lanes rows shift",
+      "t041": "Retake the README screenshots"
     }
   },
-  "settings": {
-    "source": "role chains, routes and models of the author's config: user config read 2026-12-19, completed on 2026-12-20 from the running core's read-only binding-settings query (the one the Agent Roles screen sends); no credential lines; provider profile names replaced by neutral ones",
-    "providers": [
+  "quota": {
+    "reading_date": "2027-01-02",
+    "answer_recorded_at": "2027-01-02",
+    "source": "user-provided quota reading",
+    "note": "the user asked for 100% on every window on 2027-01-02; not a measured value; no reset time",
+    "profiles": [
       {
-        "name": "claude-api",
-        "kind": "anthropic",
-        "models": [
-          "claude-opus-5-5",
-          "claude-haiku-5-5",
-          "claude-fable-5-2"
-        ],
-        "default_model": "claude-haiku-5-5"
+        "profile": "codex-sub",
+        "provider": "codex",
+        "windows": [
+          {
+            "id": "7d",
+            "label": "7d",
+            "remaining_percent": 100
+          }
+        ]
       },
+      {
+        "profile": "opencode-go",
+        "provider": "opencode_go",
+        "windows": [
+          {
+            "id": "rolling",
+            "label": "5h",
+            "remaining_percent": 100
+          },
+          {
+            "id": "weekly",
+            "label": "Weekly",
+            "remaining_percent": 100
+          },
+          {
+            "id": "monthly",
+            "label": "Monthly",
+            "remaining_percent": 100
+          }
+        ]
+      }
+    ]
+  },
+  "settings": {
+    "source": "role chains, routes and models of the author's config, read on 2027-01-02 from the running core's read-only binding-settings query (the one the Agent Roles screen sends); each route keeps its first candidate; provider profile names replaced by neutral ones",
+    "providers": [
       {
         "name": "claude-sub",
         "kind": "anthropic_subscription",
         "models": [
-          "claude-sonnet-5-5",
-          "claude-haiku-5-5"
+          "claude-fable-5-2",
+          "claude-opus-5-5",
+          "claude-opus-5-6"
+        ],
+        "default_model": "claude-fable-5-2"
+      },
+      {
+        "name": "claude-sub-2",
+        "kind": "anthropic_subscription",
+        "models": [
+          "claude-haiku-5-5",
+          "claude-sonnet-5-6"
         ],
         "default_model": "claude-haiku-5-5"
       },
@@ -320,69 +463,80 @@
         "name": "codex-sub",
         "kind": "openai_codex",
         "models": [
-          "gpt-6-astra",
+          "codex-auto-review",
           "gpt-6-luna",
-          "gpt-6.1-sol",
           "gpt-6.1-terra",
           "gpt-6.2-sol",
-          "gpt-6.3-astra",
-          "codex-auto-review"
+          "gpt-6.3-astra"
         ],
-        "default_model": "gpt-6-luna"
-      },
-      {
-        "name": "opencode-go",
-        "kind": "opencode_go",
-        "models": [
-          "deepseek-v4.1-flash",
-          "glm-5.3",
-          "glm-5.3-flash",
-          "glm-5.4",
-          "muse-ember-1.1",
-          "kimi-k3.1-pro"
-        ],
-        "default_model": "deepseek-v4.1-flash"
+        "default_model": "codex-auto-review"
       },
       {
         "name": "cursor",
         "kind": "cursor",
         "models": [
-          "gemini-4-argon-high",
-          "gemini-4-hydrogen-high",
           "gemini-4-neon-high"
         ],
-        "default_model": "gemini-4-hydrogen-high"
+        "default_model": "gemini-4-neon-high"
+      },
+      {
+        "name": "fireworks",
+        "kind": "openai_compatible",
+        "models": [
+          "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+        ],
+        "default_model": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+      },
+      {
+        "name": "opencode-go",
+        "kind": "opencode_go",
+        "models": [
+          "muse-ember-1.1"
+        ],
+        "default_model": "muse-ember-1.1"
       }
     ],
     "routes": {
       "claude-fable": [
         {
-          "profile": "claude-api",
+          "profile": "claude-sub",
           "model": "claude-fable-5-2"
         }
       ],
       "claude-haiku": [
         {
-          "profile": "claude-sub",
+          "profile": "claude-sub-2",
           "model": "claude-haiku-5-5"
         }
       ],
       "claude-opus": [
         {
-          "profile": "claude-api",
+          "profile": "claude-sub",
           "model": "claude-opus-5-5"
+        }
+      ],
+      "claude-opus-5-6": [
+        {
+          "profile": "claude-sub",
+          "model": "claude-opus-5-6"
         }
       ],
       "claude-sonnet": [
         {
-          "profile": "claude-sub",
-          "model": "claude-sonnet-5-5"
+          "profile": "claude-sub-2",
+          "model": "claude-sonnet-5-6"
         }
       ],
       "command-review": [
         {
           "profile": "codex-sub",
           "model": "codex-auto-review"
+        }
+      ],
+      "deepseek-v4-1-flash": [
+        {
+          "profile": "fireworks",
+          "model": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
         }
       ],
       "gemini": [
@@ -394,7 +548,8 @@
       "gpt-astra": [
         {
           "profile": "codex-sub",
-          "model": "gpt-6.3-astra"
+          "model": "gpt-6.3-astra",
+          "speed": "fast"
         }
       ],
       "gpt-luna+fast": [
@@ -407,13 +562,15 @@
       "gpt-sol": [
         {
           "profile": "codex-sub",
-          "model": "gpt-6.2-sol"
+          "model": "gpt-6.2-sol",
+          "speed": "fast"
         }
       ],
       "gpt-terra": [
         {
           "profile": "codex-sub",
-          "model": "gpt-6.1-terra"
+          "model": "gpt-6.1-terra",
+          "speed": "fast"
         }
       ],
       "muse-ember": [
@@ -446,6 +603,10 @@
         {
           "route": "gpt-luna+fast",
           "reasoning_effort": "medium"
+        },
+        {
+          "route": "deepseek-v4-1-flash",
+          "reasoning_effort": "low"
         }
       ],
       "worker": [
@@ -457,7 +618,7 @@
       "reviewer": [
         {
           "route": "gpt-astra",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         },
         {
           "route": "claude-opus",
@@ -466,12 +627,12 @@
       ],
       "web_researcher": [
         {
-          "route": "muse-ember",
-          "reasoning_effort": "high"
-        },
-        {
           "route": "gpt-terra",
           "reasoning_effort": "medium"
+        },
+        {
+          "route": "muse-ember",
+          "reasoning_effort": "high"
         },
         {
           "route": "gpt-luna+fast",
@@ -522,24 +683,17 @@
       ],
       "compactor": [
         {
-          "route": "gpt-luna+fast"
+          "route": "gpt-luna+fast",
+          "reasoning_effort": "low"
+        },
+        {
+          "route": "deepseek-v4-1-flash",
+          "reasoning_effort": "low"
         }
       ]
     },
     "categories": {
       "worker": {
-        "quick": [
-          {
-            "route": "gpt-luna+fast",
-            "reasoning_effort": "xhigh"
-          }
-        ],
-        "wide": [
-          {
-            "route": "claude-opus",
-            "reasoning_effort": "xhigh"
-          }
-        ],
         "focused": [
           {
             "route": "gpt-astra",
@@ -556,10 +710,32 @@
             "reasoning_effort": "medium"
           }
         ],
+        "quick": [
+          {
+            "route": "gpt-luna+fast",
+            "reasoning_effort": "xhigh"
+          }
+        ],
+        "research": [
+          {
+            "route": "gpt-luna+fast",
+            "reasoning_effort": "medium"
+          },
+          {
+            "route": "deepseek-v4-1-flash",
+            "reasoning_effort": "low"
+          }
+        ],
         "visual": [
           {
-            "route": "claude-opus",
+            "route": "claude-opus-5-6",
             "reasoning_effort": "high"
+          }
+        ],
+        "wide": [
+          {
+            "route": "claude-opus-5-6",
+            "reasoning_effort": "xhigh"
           }
         ],
         "writing": [
@@ -569,12 +745,6 @@
           },
           {
             "route": "gpt-sol",
-            "reasoning_effort": "medium"
-          }
-        ],
-        "research": [
-          {
-            "route": "gpt-luna+fast",
             "reasoning_effort": "medium"
           }
         ]
@@ -597,59 +767,19 @@
         ]
       },
       "advisor": {
-        "requirements": [
-          {
-            "route": "claude-fable",
-            "reasoning_effort": "xhigh"
-          }
-        ],
         "optimization": [
           {
             "route": "gpt-astra",
             "reasoning_effort": "xhigh"
           }
+        ],
+        "requirements": [
+          {
+            "route": "claude-fable",
+            "reasoning_effort": "xhigh"
+          }
         ]
       }
     }
-  },
-  "quota": {
-    "reading_date": "2026-12-19",
-    "answer_recorded_at": "2026-12-19T12:58:29.778Z",
-    "source": "user-provided quota reading",
-    "note": "answer_recorded_at is when the user's answer was recorded; the user read the values at or before this time; no reset time",
-    "profiles": [
-      {
-        "profile": "codex-sub",
-        "provider": "codex",
-        "windows": [
-          {
-            "id": "7d",
-            "label": "7d",
-            "remaining_percent": 15
-          }
-        ]
-      },
-      {
-        "profile": "opencode-go",
-        "provider": "opencode_go",
-        "windows": [
-          {
-            "id": "rolling",
-            "label": "5h",
-            "remaining_percent": 100
-          },
-          {
-            "id": "weekly",
-            "label": "Weekly",
-            "remaining_percent": 100
-          },
-          {
-            "id": "monthly",
-            "label": "Monthly",
-            "remaining_percent": 100
-          }
-        ]
-      }
-    ]
   }
 }

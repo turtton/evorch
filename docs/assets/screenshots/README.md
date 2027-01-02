@@ -11,22 +11,28 @@ are the author's real session, translated or paraphrased into English, with ids 
 number and state comes from `crates/gui/visual-support/readme/measured.json`: answers of the
 author's running core to the same read-only queries the GUI sends, each with the time it was
 retrieved. They are not one snapshot. A wall time that was still running is shown as retrieved. The
-quota bars are the author's own reading, with the time it was recorded. Provider profile names are
+quota bars are the value the user gave, with the time it was recorded. Provider profile names are
 replaced by neutral ones. A value the core did not return stays a dash. The subagent transcripts are
 short English paraphrases. The role chains and routes are the author's settings, read from the
 running core's read-only settings query. One exception to the measured values: blocked and other
 non-in-progress plan nodes are shown as completed at the user's request; in-progress nodes are
 unchanged. The plan is a dummy plan, and its titles are from the real plan.
 
-All shots are 2560×1600 (a 1280×800 window at twice the pixel density) in the `graphite` theme.
+Every shot draws the same 1280×800 window at twice the pixel density (2560×1600) in the
+`graphite` theme. `overview.png` keeps the whole window. Each feature shot keeps only the parts of
+it that its README text describes, cut along the rects the GUI drew them at (the dock's panes, and
+the status line, plan band, subagent card, footer and Model Settings modal) and put side by side or
+one above the other on the canvas colour with a 24 px gap. The crop is code in
+`crates/gui/visual-support/readme.rs` (`parts`); no pixel position is written down.
 
-| File | What the shot must show | Scenario (`--set readme`) |
-| --- | --- | --- |
-| `subagents-and-lanes.png` | The lead thread with an open lane in the sidebar, the Lanes tab, and the Agents tab with two or more subagents, each with its status and a transcript pane. | `subagents-and-lanes` |
-| `cache-tps-ttft.png` | The status line with the cache hit rate, TPS and TTFT of the latest request next to their averages, and a finished subagent card with cost, cache hit rate, TPS, TTFT and wall time. No minimum value is required. | `cache-tps-ttft` |
-| `plan.png` | The plan band and Plan tab of a dummy plan with its original in-progress tasks retained and other tasks shown as completed at the user's request. The fixture does not load the plan history. | `plan` |
-| `role-agents.png` | The Agent Roles tab with every role (core agents, specialists and system roles) and its model chain from the author's settings. | `role-agents` |
-| `usage.png` | The Usage tab, Overview over the last 7 days, the cost of today in the footer, and the remaining quota: Codex 7d at 15%, OpenCode Go 5h, Weekly and Monthly at 100% (the author's reading of 2026-12-19). | `usage` |
+| File | Size (px) | What the shot must show | Scenario (`--set readme`) |
+| --- | --- | --- | --- |
+| `overview.png` | 2560×1600 | The whole window: the lead thread with several lanes in the sidebar, its conversation and plan band, and the Agents tab. | `overview` |
+| `subagents-and-lanes.png` | 1311×1489 | The sidebar, with the lead thread and its lanes, beside the Agents pane with two or more subagents, each with its status and a transcript pane. | `subagents-and-lanes` |
+| `cache-tps-ttft.png` | 1158×358 | A finished subagent card with cost, cache hit rate, TPS, TTFT and wall time, above the status line with the cache hit rate, TPS and TTFT of the latest request next to their averages. No minimum value is required. | `cache-tps-ttft` |
+| `plan.png` | 1301×892 | The plan band above the Plan tab, of a dummy plan with its original in-progress tasks retained and other tasks shown as completed at the user's request. The fixture does not load the plan history. | `plan` |
+| `role-agents.png` | 2212×1556 | The Model Settings modal on the Agent Roles tab with every role (core agents, specialists and system roles) and its model chain from the author's settings. | `role-agents` |
+| `usage.png` | 1545×1582 | The Usage tab, Overview over the last 7 days, above the footer with the cost of today and the remaining quota: Codex 7d, OpenCode Go 5h, Weekly and Monthly, all at 100% (the value the user asked for on 2027-01-02). | `usage` |
 
 ## How the shots are made
 
@@ -41,7 +47,7 @@ All shots are 2560×1600 (a 1280×800 window at twice the pixel density) in the 
 4. Spot-check representative numbers in the events database with a read-only
    `sqlite3 'file:<db>?mode=ro'` and explain every difference. The criterion is no implausible
    numbers, not an exact match.
-5. Run `scripts/readme-screenshots/capture.sh` to draw and write the five PNGs. In a clean
+5. Run `scripts/readme-screenshots/capture.sh` to draw, crop and write the six PNGs. In a clean
    checkout, `scripts/readme-screenshots/capture.sh --check` redraws them and compares them with
    the committed ones; it writes nothing.
 6. Before each commit, search the added lines, the README fixture, the `texts --set readme` output
