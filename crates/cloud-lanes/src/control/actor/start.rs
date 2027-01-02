@@ -127,6 +127,14 @@ pub(super) struct Start {
     pub(super) reply: StartReply,
 }
 
+impl Start {
+    /// Whether this request is aimed at that incarnation of its lane. One whose first
+    /// incarnation is still to be recorded is aimed at none.
+    pub(super) fn aims_at(&self, incarnation: u32) -> bool {
+        self.incarnation == Some(incarnation)
+    }
+}
+
 /// A create or wake in flight. It holds its reservation.
 pub(super) struct Flight {
     pub(super) start: Start,

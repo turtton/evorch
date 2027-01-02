@@ -1,11 +1,14 @@
 //! A person's dispose of an environment picked from a list (T17, T33, T34, T36 and T37 of
-//! U3b-3c). T27, what the ledger alone says afterwards, is asserted along the way.
+//! U3b-3c; T-D1 to T-D4 of U3b-5). T27, what the ledger alone says afterwards, is asserted
+//! along the way.
 
 use std::pin::pin;
 
 use cloud::{CloudError, CloudProvider as _, CreateSpec, EnvState, EnvironmentName, Op};
 use config::CloudProviderKind;
-use storage::cloud_ledger::{CloudIncarnationState, DestroyOutcomeTag, EndCause, ProviderTag};
+use storage::cloud_ledger::{
+    CloudIncarnationState, DestroyOutcomeTag, EndCause, ProviderTag, StartKindTag, StartOutcomeTag,
+};
 use tokio::task::JoinHandle;
 
 use super::support::*;
@@ -14,7 +17,7 @@ use crate::control::actor::{
     CloudControl, ControlRefusal, ControlSnapshot, Disposal, DisposeOutcome, Gate, HaltCause,
     Observation, SessionRetire as _, WakeStep,
 };
-use crate::control::ownership::{EndedBy, Ownership};
+use crate::control::ownership::{EndedBy, LaneEnvironment, Ownership};
 use crate::control::{Condition, EnvClass, OpResult};
 
 const DESTROYED: Ownership = Ownership::Ended(EndedBy::DestroyRecorded);
@@ -88,11 +91,12 @@ async fn restarted(fixture: &Fixture, control: CloudControl) -> CloudControl {
 }
 
 // T17a, K-3c-6
-// Given: a foreign environment, one only a row names, lanes that never opened theirs, have a
-// later generation, an incarnation row or an end row that cannot be read, and picks that are
-// not what the current observation shows
+// Given: a foreign environment, one only a row names, lanes that never opened theirs, have
+// an incarnation row or an end row that cannot be read, and picks that are not what the
+// current observation shows
 // When: a person disposes of each
-// Then: each is refused with nothing recorded and nothing sent, and another lane goes on
+// Then: each is refused with nothing recorded and nothing sent, and another lane and the
+// earlier generation of a lane can still be disposed of
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dispose_that_is_not_allowed_sends_nothing() {
     let fixture = Fixture::new();
@@ -145,8 +149,7 @@ async fn a_dispose_that_is_not_allowed_sends_nothing() {
         (foreign, not_disposable),
         (row_only, not_disposable),
         (env(2), Err(ControlRefusal::NotOpened)),
-        // The superseded generation, the unreadable one and the unreadable end.
-        (env(3), quarantined),
+        // The unreadable generation and the unreadable end.
         (env(4), quarantined),
         (env(6), quarantined),
     ];
@@ -181,10 +184,12 @@ async fn a_dispose_that_is_not_allowed_sends_nothing() {
     assert_eq!(fixture.rows("cloud_destroy_ops"), 0);
     assert_eq!(fixture.provider.count(Op::Destroy), 0);
     assert_eq!(fixture.retired.calls(), [(name(3), 1), (name(4), 1)]);
-    assert_eq!(
-        dispose(&control, picked(&observation, env(1))).await,
-        CONFIRMED
-    );
+    for allowed in [env(3), env(1)] {
+        assert_eq!(
+            dispose(&control, picked(&observation, allowed)).await,
+            CONFIRMED
+        );
+    }
 }
 
 // T17a, K-3c-6
@@ -1012,4 +1017,297 @@ async fn a_lost_dispose_does_not_prove_an_unproven_create() {
         control.wake(thread(1)).await,
         Err(ControlRefusal::OwnershipUnproven)
     );
+}
+
+const HUMAN_OF_FIRST: &str = "cloud_destroy_ops WHERE form='lane' AND origin='human' \
+    AND thread_id='thread-1' AND incarnation=1";
+
+/// Lane 1 with two incarnations it created: `env-1` and, planted after it, `env-12`.
+async fn two_incarnations() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.own(1).await;
+    fixture.plant(
+        "cloud_incarnations",
+        "INSERT INTO cloud_incarnations VALUES ('thread-1',2,'local','env-12',1,1)",
+    );
+    fixture.start_at(1, 2, StartKindTag::Create, Some(StartOutcomeTag::Effect));
+    fixture.create_environment(12).await;
+    fixture
+}
+
+fn incarnation(snapshot: &ControlSnapshot, number: u32) -> LaneEnvironment {
+    snapshot.owned.incarnations[&(ThreadKey(thread(1)), number)].clone()
+}
+
+/// Disposes of the environment of the first incarnation, which is in `before` and counted,
+/// and asserts that the second is left as it was.
+async fn dispose_of_the_first(
+    fixture: &Fixture,
+    control: &CloudControl,
+    observation: &Observation,
+    before: Ownership,
+) {
+    let shown = control.snapshot().await.unwrap();
+    assert_eq!(incarnation(&shown, 1).state, before);
+    assert!(counted(&shown, 1));
+    assert_eq!(observation.environments[&env(1)].class, lane_class(1));
+    let destroys = fixture.provider.count(Op::Destroy);
+    let second_closed = fixture.retired.closed(&id(12), 2);
+    let second_there = fixture.environment_state(12).await;
+
+    assert_eq!(
+        dispose(control, picked(observation, env(1))).await,
+        CONFIRMED
+    );
+
+    let after = control.snapshot().await.unwrap();
+    assert_eq!(incarnation(&after, 1).state, DESTROYED);
+    assert!(!counted(&after, 1));
+    assert_eq!(incarnation(&after, 2), incarnation(&shown, 2));
+    assert_eq!(fixture.retired.closed(&id(12), 2), second_closed);
+    assert_eq!(fixture.environment_state(12).await, second_there);
+    assert_eq!(fixture.environment_state(1).await, None);
+    assert_eq!(fixture.provider.count(Op::Destroy), destroys + 1);
+    assert_eq!(fixture.rows(HUMAN_OF_FIRST), 1);
+    assert_eq!(human_rows(fixture), 1);
+}
+
+// T-D1
+// Given: a lane with a later incarnation, and its first one superseded
+// When: a person disposes of the first one's environment
+// Then: one human destroy of it is recorded and confirmed and the later one is as it was
+#[tokio::test(flavor = "multi_thread")]
+async fn a_superseded_incarnation_can_be_disposed() {
+    let fixture = two_incarnations().await;
+    let control = fixture.open().await;
+    let observation = observe(&control).await;
+
+    dispose_of_the_first(&fixture, &control, &observation, Ownership::Superseded).await;
+}
+
+// T-D1
+// Given: a first incarnation that was found gone, whose environment is listed again
+// When: a person disposes of it
+// Then: it is disposed of although the lane has a later one
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_earlier_incarnation_can_be_disposed() {
+    let fixture = two_incarnations().await;
+    fixture.plant(
+        "cloud_env_ends",
+        "INSERT INTO cloud_env_ends VALUES ('local','env-1','thread-1',1,'absent',1,1)",
+    );
+    fixture.local.destroy(&id(1)).await.unwrap();
+    let control = fixture.open().await;
+    fixture.provider.ghost_next_list(1, EnvState::Awake);
+    let observation = observe(&control).await;
+    // It is there after all, so that its destroy can be confirmed.
+    fixture.create_environment(1).await;
+
+    let ended = Ownership::Ended(EndedBy::EndRecorded(EndCause::Absent));
+    dispose_of_the_first(&fixture, &control, &observation, ended).await;
+}
+
+// T-D1
+// Given: a lane closed while the actor runs, which destroys only its last environment
+// When: a person disposes of the first one's environment
+// Then: it is not busy and is destroyed
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_earlier_incarnation_can_be_disposed() {
+    let fixture = two_incarnations().await;
+    let control = fixture.open().await;
+    fixture.close_lane(1);
+    control.reconcile().await.unwrap();
+    control.destroys_settled(1).await;
+    let observation = observe(&control).await;
+
+    dispose_of_the_first(&fixture, &control, &observation, Ownership::Closed).await;
+}
+
+// T-D1
+// Given: a destroy row of the thread that names no environment, which halts its automatic
+// destroys
+// When: a person disposes of the first incarnation
+// Then: it is disposed of, as the last one would be
+#[tokio::test(flavor = "multi_thread")]
+async fn a_halted_thread_lets_a_person_dispose_of_an_earlier_incarnation() {
+    let fixture = two_incarnations().await;
+    fixture.plant(
+        "cloud_destroy_ops",
+        "INSERT INTO cloud_destroy_ops(op_id,form,provider,env_name,thread_id,incarnation,\
+         origin,surface,client_id,epoch,recorded_at_ns) VALUES \
+         (41,'lane','local','BAD','thread-1',1,'lane_close',NULL,NULL,1,1)",
+    );
+    let control = fixture.open().await;
+    let observation = observe(&control).await;
+
+    dispose_of_the_first(&fixture, &control, &observation, Ownership::Quarantined).await;
+}
+
+// T-D1
+// Given: an end row of the thread that names no environment, which quarantines it without
+// halting its automatic destroys
+// When: a person disposes of the first incarnation
+// Then: it is refused with nothing recorded and nothing sent
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quarantined_earlier_incarnation_is_left_alone() {
+    let fixture = two_incarnations().await;
+    fixture.plant(
+        "cloud_env_ends",
+        "INSERT INTO cloud_env_ends VALUES ('local',x'00','thread-1',1,'absent',1,1)",
+    );
+    let control = fixture.open().await;
+    let observation = observe(&control).await;
+    let snapshot = control.snapshot().await.unwrap();
+    assert_eq!(incarnation(&snapshot, 1).state, Ownership::Quarantined);
+
+    assert_eq!(
+        dispose(&control, picked(&observation, env(1))).await,
+        Err(ControlRefusal::Quarantined)
+    );
+    assert_eq!(fixture.rows("cloud_destroy_ops"), 0);
+    assert_eq!(fixture.provider.count(Op::Destroy), 0);
+}
+
+// T-D2 (i), K-11
+// Given: a wake of the later incarnation waiting for the slot the first one holds
+// When: a person disposes of the first one's environment
+// Then: the wake keeps waiting and is sent once the destroy is confirmed
+#[tokio::test(flavor = "multi_thread")]
+async fn disposing_an_earlier_incarnation_keeps_the_wake_of_the_last() {
+    let fixture = two_incarnations().await;
+    fixture.local.sleep(&id(12)).await.unwrap();
+    fixture.limits.set_user(1);
+    let control = fixture.open().await;
+    let waker = control.clone();
+    let mut wake = pin!(waker.wake(thread(1)));
+    sent(wake.as_mut()).await;
+    let observation = observe(&control).await;
+    let held = fixture.provider.hold(Op::Destroy, At::BeforeInner);
+    let answer = disposing(&control, picked(&observation, env(1)));
+    held.entered.await.unwrap();
+
+    // The destroy is recorded, so the first one is ended, and the wake still waits.
+    let snapshot = control.snapshot().await.unwrap();
+    assert_eq!(incarnation(&snapshot, 1).state, DESTROYED);
+    assert_eq!(snapshot.cap.tickets.len(), 1);
+    assert_eq!(fixture.provider.count(Op::Wake), 0);
+    held.release.send(()).unwrap();
+
+    let outcome = answer.await.unwrap().unwrap();
+    assert_eq!(outcome.result, DestroyOutcomeTag::Confirmed);
+    assert_eq!(wake.await, Ok(AWAKE));
+    assert_eq!(fixture.provider.count(Op::Wake), 1);
+    assert_eq!(fixture.environment_state(12).await, Some(EnvState::Awake));
+}
+
+// T-D2 (ii), K-11
+// Given: a wake of the later incarnation waiting for the slot the first one holds, and a
+// ledger that cannot record a destroy
+// When: a person disposes of the first one's environment, and a list then finds it asleep
+// Then: the wake keeps waiting and takes the freed slot
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unrecorded_dispose_of_an_earlier_incarnation_keeps_the_wake_of_the_last() {
+    let fixture = two_incarnations().await;
+    fixture.local.sleep(&id(12)).await.unwrap();
+    fixture.limits.set_user(1);
+    let control = fixture.open().await;
+    let waker = control.clone();
+    let mut wake = pin!(waker.wake(thread(1)));
+    sent(wake.as_mut()).await;
+    let observation = observe(&control).await;
+    let failing = fixture.fail_inserts("cloud_destroy_ops");
+
+    assert_eq!(
+        dispose(&control, picked(&observation, env(1))).await,
+        Err(ControlRefusal::Storage)
+    );
+    drop(failing);
+    let snapshot = control.snapshot().await.unwrap();
+    assert_eq!(snapshot.cap.tickets.len(), 1);
+
+    fixture.local.sleep(&id(1)).await.unwrap();
+    control.reconcile().await.unwrap();
+    assert_eq!(wake.await, Ok(AWAKE));
+    assert_eq!(fixture.provider.count(Op::Wake), 1);
+}
+
+// T-D3, K-6
+// Given: a running environment of an earlier incarnation
+// When: the lane is left unused past the deadline, or closed, and the actor is restarted
+// Then: only the environment of the last one is destroyed
+#[tokio::test(flavor = "multi_thread")]
+async fn the_actor_never_destroys_an_earlier_incarnation() {
+    for close in [false, true] {
+        let fixture = two_incarnations().await;
+        let control = fixture.open().await;
+        control.reconcile().await.unwrap();
+        if close {
+            fixture.close_lane(1);
+            control.reconcile().await.unwrap();
+        } else {
+            fixture.clock.advance_to(THRESHOLD);
+        }
+        control.destroys_settled(1).await;
+
+        let control = restarted(&fixture, control).await;
+        control.reconcile().await.unwrap();
+        fixture.clock.advance(2 * THRESHOLD);
+        answered(&control).await;
+
+        assert_eq!(fixture.destroys_of(1), 1, "close: {close}");
+        assert_eq!(
+            fixture.rows("cloud_destroy_ops WHERE incarnation=2"),
+            1,
+            "close: {close}"
+        );
+        assert_eq!(fixture.provider.count(Op::Destroy), 1, "close: {close}");
+        assert_eq!(fixture.environment_state(12).await, None);
+        assert_eq!(fixture.environment_state(1).await, Some(EnvState::Awake));
+        control.stop().await;
+    }
+}
+
+// T-D4
+// Given: observations of an environment of an earlier incarnation
+// When: a person picks it by a replaced one, as the last incarnation, again while its
+// destroy is in flight, by the same observation afterwards and then by a new one
+// Then: only a current observation is accepted, while nothing goes on with it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dispose_of_an_earlier_incarnation_needs_a_current_observation() {
+    let fixture = two_incarnations().await;
+    let control = fixture.open().await;
+    let previous = observe(&control).await;
+    let observation = observe(&control).await;
+    let stale = Err(ControlRefusal::Stale);
+
+    assert_eq!(dispose(&control, picked(&previous, env(1))).await, stale);
+    let mut as_the_last = picked(&observation, env(1));
+    as_the_last.class = picked(&observation, env(12)).class;
+    assert_eq!(dispose(&control, as_the_last).await, stale);
+    assert_eq!(fixture.rows("cloud_destroy_ops"), 0);
+
+    fixture.provider.inject(
+        Op::Destroy,
+        When::Before,
+        CloudError::OutcomeUnknown { op: Op::Destroy },
+    );
+    let held = fixture.provider.hold(Op::Destroy, At::BeforeInner);
+    let answer = disposing(&control, picked(&observation, env(1)));
+    held.entered.await.unwrap();
+    assert_eq!(
+        dispose(&control, picked(&observation, env(1))).await,
+        Err(ControlRefusal::Busy)
+    );
+    held.release.send(()).unwrap();
+    let outcome = answer.await.unwrap().unwrap();
+    assert_eq!(outcome.result, DestroyOutcomeTag::Unknown);
+
+    assert_eq!(dispose(&control, picked(&observation, env(1))).await, stale);
+    let observation = observe(&control).await;
+    assert_eq!(
+        dispose(&control, picked(&observation, env(1))).await,
+        CONFIRMED
+    );
+    assert_eq!(fixture.rows(HUMAN_OF_FIRST), 2);
+    assert_eq!(fixture.provider.count(Op::Destroy), 2);
 }
