@@ -148,3 +148,82 @@ fn startup_recovery_failure_preserves_orphan_and_retry_reclaims_it() {
     assert!(meta.names().unwrap().is_empty());
     s.recover_dead_uploads().unwrap();
 }
+
+#[test]
+fn five_videos_of_50_mib_fill_the_store() {
+    let (_temp, mut s) = service();
+    let video = |s: &mut AttachmentService, thread: usize| {
+        s.begin(
+            project(),
+            ThreadId::new(format!("thread-{thread}")).unwrap(),
+            uuid::Uuid::new_v4().to_string(),
+            "clip.mp4".into(),
+            String::new(),
+            VIDEO_ATTACHMENT_FILE_BYTES,
+        )
+    };
+    for thread in [0, 0, 1, 1, 2] {
+        video(&mut s, thread).unwrap();
+    }
+    let refused = video(&mut s, 2).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::LimitExceeded);
+    assert!(
+        refused.message.contains("(256 files / 256 MiB)"),
+        "{}",
+        refused.message
+    );
+}
+
+#[test]
+#[ignore = "subprocess entry point; invoked by a_dead_process_frees_its_large_video_slot"]
+fn orphan_video_process() {
+    let root = std::env::var_os("EVORCH_ORPHAN_ROOT").expect("parent root");
+    let mut service = AttachmentService::new(AttachmentRoot::at(root.into()));
+    let id = service
+        .begin(
+            project(),
+            thread(),
+            "draft".into(),
+            "clip.mp4".into(),
+            String::new(),
+            workbench_protocol::conversation::ATTACHMENT_FILE_BYTES + 1,
+        )
+        .unwrap();
+    service.append(&id, 0, b"partly").unwrap();
+}
+
+#[test]
+fn a_dead_process_frees_its_large_video_slot() {
+    let (_temp, mut s) = service();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "attachments::tests::lifecycle::orphan_video_process",
+            "--include-ignored",
+            "--nocapture",
+        ])
+        .env("EVORCH_ORPHAN_ROOT", s.root.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let directory = s.root.thread(thread().as_str()).unwrap();
+    let staging = directory.directory("staging").unwrap();
+    assert_eq!(staging.names().unwrap().len(), 1);
+    s.recover_dead_uploads().unwrap();
+    assert!(staging.names().unwrap().is_empty());
+    for _ in 0..2 {
+        s.begin(
+            project(),
+            thread(),
+            uuid::Uuid::new_v4().to_string(),
+            "clip.mp4".into(),
+            String::new(),
+            VIDEO_ATTACHMENT_FILE_BYTES,
+        )
+        .unwrap();
+    }
+}

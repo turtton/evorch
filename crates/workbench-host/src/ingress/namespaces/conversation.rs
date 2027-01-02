@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use workbench_protocol::{
     commands::{CommandReply, CommandResult, ContinueChat},
-    conversation::{AttachmentLimits, ConversationCommand, ConversationResult},
+    conversation::{AttachmentKind, AttachmentLimits, ConversationCommand, ConversationResult},
     envelope::Provenance,
     errors::{ErrorCode, RetryAdvice, WorkbenchError},
     ids::ThreadId,
@@ -181,6 +181,7 @@ impl CommandHost {
                 self.project_root(&project)?;
                 self.check_thread_not_deleted(&thread)?;
                 self.check_attachment_thread_active(thread.as_str())?;
+                let file_bytes = AttachmentKind::of(&filename).max_file_bytes();
                 let upload_id = self.with_attachment_service(|service, host| {
                     service.begin_checked(
                         (project, thread),
@@ -194,7 +195,7 @@ impl CommandHost {
                 ConversationResult::AttachmentBegun {
                     upload_id,
                     limits: AttachmentLimits {
-                        file_bytes: crate::attachments::FILE_BYTES,
+                        file_bytes,
                         chunk_bytes: crate::attachments::CHUNK_BYTES as u64,
                         thread_pending_count: crate::attachments::THREAD_PENDING_COUNT as u32,
                         thread_pending_bytes: crate::attachments::THREAD_PENDING_BYTES,

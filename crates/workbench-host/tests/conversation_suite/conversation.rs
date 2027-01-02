@@ -190,6 +190,103 @@ fn generic_attachments_are_scoped_and_commands_are_correlatable_by_receipt() {
     .unwrap();
 }
 
+/// Hands the first request's user text to the test and never answers.
+struct UserText(tokio::sync::mpsc::UnboundedSender<String>);
+
+#[async_trait::async_trait]
+impl runtime::AgentModel for UserText {
+    async fn complete(
+        &self,
+        _: &runtime::AgentInvocationContext,
+        _: runtime::Role,
+        messages: &[providers::Message],
+        _: &[providers::ToolSpec],
+    ) -> Result<providers::ChatResponse, runtime::RuntimeError> {
+        let text = messages
+            .iter()
+            .filter(|message| message.role == providers::Role::User)
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                providers::ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        let _ = self.0.send(text);
+        std::future::pending().await
+    }
+
+    fn selected_model(&self, _: runtime::Role, _: Option<&str>) -> String {
+        "recording-model".into()
+    }
+}
+
+#[test]
+fn a_video_above_8_mib_is_uploaded_over_ipc_and_sent_as_a_path() {
+    use workbench_protocol::conversation::{AttachmentLimits, VIDEO_ATTACHMENT_FILE_BYTES};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (texts, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let bus = std::sync::Arc::new(event_bus::EventBus::new(64));
+    let runtime = runtime::AgentRuntime::new(
+        bus.clone(),
+        std::sync::Arc::new(tools::ToolExecutor::new(bus)),
+        std::sync::Arc::new(UserText(texts)),
+    );
+    let mut host = host_with_project(&rt, runtime, dir.path());
+    let mut upload = |filename: &str, bytes: &[u8]| {
+        let reply = host
+            .handle_command(begin(filename, bytes.len() as u64), web())
+            .unwrap();
+        let ConversationResult::AttachmentBegun { upload_id, limits } = conversation_result(reply)
+        else {
+            panic!("the upload begins")
+        };
+        for (index, chunk) in bytes.chunks(256 * 1024).enumerate() {
+            host.handle_command(
+                Command::Conversation(Conversation::AppendAttachment {
+                    upload_id: upload_id.clone(),
+                    offset: (index * 256 * 1024) as u64,
+                    data_base64: STANDARD.encode(chunk),
+                }),
+                web(),
+            )
+            .unwrap();
+        }
+        host.handle_command(
+            Command::Conversation(Conversation::FinishAttachment {
+                upload_id: upload_id.clone(),
+            }),
+            web(),
+        )
+        .unwrap();
+        (upload_id, limits)
+    };
+    // What a file that is no video is told did not change.
+    assert_eq!(
+        upload("notes.txt", b"notes").1,
+        AttachmentLimits {
+            file_bytes: 8 * 1024 * 1024,
+            chunk_bytes: 256 * 1024,
+            thread_pending_count: 32,
+            thread_pending_bytes: 64 * 1024 * 1024,
+            store_pending_count: 256,
+            store_pending_bytes: 256 * 1024 * 1024,
+            thread_sent_bytes: 512 * 1024 * 1024,
+        }
+    );
+    let (video, limits) = upload("clip.mp4", &vec![1; 8 * 1024 * 1024 + 1]);
+    assert_eq!(limits.file_bytes, VIDEO_ATTACHMENT_FILE_BYTES);
+    let mut chat = send("thread-1", "video-input", "Look at it");
+    chat.attachments.push(video.clone());
+    host.handle_command(
+        Command::Conversation(Conversation::CreateExecution(chat)),
+        local_desktop(),
+    )
+    .unwrap();
+    let text = rt.block_on(requests.recv()).unwrap();
+    assert!(text.contains(&format!("{video}.mp4\"")), "{text}");
+}
+
 fn save_access(path: &Path, root: &Path, trust: &str) {
     let mut document = workspace_state::SidebarDocument::default();
     let project = workspace_state::ProjectId::new(project().as_str());

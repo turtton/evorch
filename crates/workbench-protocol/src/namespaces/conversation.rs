@@ -29,13 +29,79 @@ pub use composing::{
 pub use input_draft::{GetInputDraft, InputDraft, MAX_INPUT_DRAFT_BYTES};
 pub use reminders::*;
 
-/// Base64 bound keeps a complete upload below the default 1 MiB frame.
+/// Largest attachment that is not a video. Uploads travel in chunks of
+/// [`ATTACHMENT_CHUNK_BYTES`], whose base64 stays below the default 1 MiB frame.
 pub const ATTACHMENT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Largest video attachment.
+pub const VIDEO_ATTACHMENT_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// Unsent uploads above [`ATTACHMENT_FILE_BYTES`] that one thread may hold.
+pub const THREAD_PENDING_LARGE_VIDEOS: usize = 2;
 pub const ATTACHMENT_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_ATTACHMENT_CHUNK_BASE64_BYTES: usize = (256 * 1024_usize).div_ceil(3) * 4;
 pub const MAX_PROJECT_ROOT_BYTES: usize = 4096;
 /// Identity used by the host-owned setup workspace, never a user project.
 pub const SETUP_PROJECT_ID: &str = "evorch-support";
+
+/// What an attachment is, which decides its size limit. Only the extension of the
+/// display filename counts: neither the media type hint nor the bytes are looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    File,
+    Video,
+}
+
+impl AttachmentKind {
+    #[must_use]
+    pub fn of(filename: &str) -> Self {
+        match video_media_type(filename) {
+            Some(_) => Self::Video,
+            None => Self::File,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_file_bytes(self) -> u64 {
+        match self {
+            Self::File => ATTACHMENT_FILE_BYTES,
+            Self::Video => VIDEO_ATTACHMENT_FILE_BYTES,
+        }
+    }
+
+    /// Why a declaration above [`Self::max_file_bytes`] is refused.
+    #[must_use]
+    pub const fn oversize_reason(self) -> &'static str {
+        match self {
+            Self::File => {
+                "attachment exceeds 8 MiB; only videos (mp4, m4v, mov, webm, mkv) may be up to 50 MiB"
+            }
+            Self::Video => "video attachment exceeds 50 MiB",
+        }
+    }
+}
+
+/// The media type of a video filename, `None` for anything else. The extensions are
+/// the containers the core's video reader opens.
+#[must_use]
+pub fn video_media_type(filename: &str) -> Option<&'static str> {
+    let (_, extension) = filename.rsplit_once('.')?;
+    [
+        ("mp4", "video/mp4"),
+        ("m4v", "video/mp4"),
+        ("mov", "video/quicktime"),
+        ("webm", "video/webm"),
+        ("mkv", "video/x-matroska"),
+    ]
+    .into_iter()
+    .find(|(known, _)| extension.eq_ignore_ascii_case(known))
+    .map(|(_, media_type)| media_type)
+}
+
+/// A large upload counts against [`THREAD_PENDING_LARGE_VIDEOS`] instead of the
+/// thread's pending byte limit. Only a video may be this large.
+#[must_use]
+pub const fn is_large(byte_length: u64) -> bool {
+    byte_length > ATTACHMENT_FILE_BYTES
+}
 
 /// Wire names of the namespace's commands.
 pub const COMMAND_OPERATIONS: &[&str] = &[
@@ -193,10 +259,11 @@ impl ConversationCommand {
                     crate::limits::MAX_MIME_BYTES,
                     true,
                 )?;
-                if *byte_length > 8 * 1024 * 1024 {
+                let kind = AttachmentKind::of(filename);
+                if *byte_length > kind.max_file_bytes() {
                     return Err(ValidationError::OutOfRange {
                         field: "byte_length",
-                        reason: "attachment exceeds 8 MiB",
+                        reason: kind.oversize_reason(),
                     });
                 }
                 Ok(())
@@ -221,6 +288,7 @@ impl ConversationCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentLimits {
+    /// The limit that applies to the upload just begun.
     pub file_bytes: u64,
     pub chunk_bytes: u64,
     pub thread_pending_count: u32,
@@ -465,5 +533,62 @@ pub struct SetupReview {
 impl SetupReview {
     fn validate(&self) -> Result<(), ValidationError> {
         check_line("provider", &self.provider, 128, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIDEOS: [&str; 6] = ["a.mp4", "A.MOV", "x.tar.webm", "v.m4v", ".mp4", "clip.mkv"];
+    const OTHERS: [&str; 5] = ["a.mp4.txt", "mp4", "a.", "a.avi", "a.pdf"];
+
+    #[test]
+    fn only_the_extension_makes_an_attachment_a_video() {
+        for name in VIDEOS {
+            assert_eq!(AttachmentKind::of(name), AttachmentKind::Video, "{name}");
+        }
+        for name in OTHERS {
+            assert_eq!(AttachmentKind::of(name), AttachmentKind::File, "{name}");
+        }
+        assert_eq!(video_media_type("A.MOV"), Some("video/quicktime"));
+        assert_eq!(video_media_type("v.m4v"), Some("video/mp4"));
+        assert_eq!(video_media_type("clip.mkv"), Some("video/x-matroska"));
+        assert!(!is_large(ATTACHMENT_FILE_BYTES));
+        assert!(is_large(ATTACHMENT_FILE_BYTES + 1));
+    }
+
+    #[test]
+    fn a_begin_declaration_is_bounded_by_its_kind() {
+        let validate = |filename: &str, byte_length| {
+            ConversationCommand::BeginAttachment {
+                project: ProjectId::new("project").unwrap(),
+                thread: ThreadId::new("thread").unwrap(),
+                client_upload_id: "draft".into(),
+                filename: filename.into(),
+                media_type_hint: "video/mp4".into(),
+                byte_length,
+            }
+            .validate()
+        };
+        let refused = |reason| {
+            Err(ValidationError::OutOfRange {
+                field: "byte_length",
+                reason,
+            })
+        };
+        assert_eq!(validate("clip.mp4", VIDEO_ATTACHMENT_FILE_BYTES), Ok(()));
+        assert_eq!(
+            validate("clip.mp4", VIDEO_ATTACHMENT_FILE_BYTES + 1),
+            refused("video attachment exceeds 50 MiB")
+        );
+        // The media type hint does not raise the limit.
+        assert_eq!(validate("clip.txt", ATTACHMENT_FILE_BYTES), Ok(()));
+        assert_eq!(
+            validate("clip.txt", ATTACHMENT_FILE_BYTES + 1),
+            refused(
+                "attachment exceeds 8 MiB; only videos (mp4, m4v, mov, webm, mkv) may be up to 50 MiB"
+            )
+        );
     }
 }

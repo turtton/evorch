@@ -246,6 +246,46 @@ async fn a_web_send_waits_for_the_lock_off_the_async_worker() {
     assert!(!run_of(&reply).is_empty());
 }
 
+// Given: a Web upload while the attachment store's lock is held, on a runtime with one thread
+// When: the Begin is handled
+// Then: it waits off that thread, so the test goes on and lets the lock go; run on the async
+// worker it would never be released
+#[tokio::test]
+async fn a_web_attachment_command_waits_off_the_async_worker() {
+    let (_dir, core) = open(0).await;
+    let held = core
+        .runtime
+        .attachment_root()
+        .unwrap()
+        .lock("store")
+        .unwrap();
+    let backend = Arc::new(HostBackend::new(core.host.clone(), "web-upload".into()));
+    let (session, context) = web_session();
+    let begin = RequestEnvelope {
+        request_id: RequestId::new("upload").unwrap(),
+        session_id: SessionId::new("web-session").unwrap(),
+        body: RequestBody::Command(Command::Conversation(
+            ConversationCommand::BeginAttachment {
+                project: ProjectId::new("p").unwrap(),
+                thread: ThreadId::new("web-upload").unwrap(),
+                client_upload_id: "draft".into(),
+                filename: "clip.mp4".into(),
+                media_type_hint: "video/mp4".into(),
+                byte_length: 1,
+            },
+        )),
+    };
+    let task = tokio::spawn(async move { backend.handle_request(&session, begin, context).await });
+    tokio::task::yield_now().await;
+    drop(held);
+    let reply = task.await.unwrap();
+    assert!(
+        matches!(reply.result, ReplyResult::Success(_)),
+        "{:?}",
+        reply.result
+    );
+}
+
 // Given: a Web send whose command panics on the blocking pool, run as a tracked restart task
 // When: the task is joined and the restart drains / Then: the task ended in a panic, and the drain
 // fails, as a panic in the command itself always did
