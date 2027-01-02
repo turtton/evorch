@@ -44,7 +44,7 @@ pub(crate) fn is_repo(repo: &str) -> bool {
             })
     };
     repo.split_once('/').is_some_and(|(owner, name)| {
-        part(owner, 39, b"-_")
+        part(owner, 39, b"-")
             && !owner.starts_with('-')
             && part(name, 100, b"-_.")
             && !matches!(name, "." | "..")

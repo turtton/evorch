@@ -38,31 +38,44 @@ fn keys(row: &Row<'_>, first: usize) -> rusqlite::Result<(Option<CommentTarget>,
     Ok((target.filter(CommentTarget::is_valid), digest))
 }
 
+// What a row may be repaired for, over `?1` (the core epoch) and `?2` (now).
+const ORPHANED: &str = "state = 'sending' AND core_epoch IS NOT ?1";
+const UNREADABLE_STATE: &str =
+    "typeof(state) <> 'text' OR state NOT IN ('sending', 'posted', 'not_sent', 'unknown')";
+const UNREADABLE_TIME: &str = "typeof(started_at) <> 'integer' OR started_at > ?2";
+
 /// `sending` rows of another core will never be settled by it. Returns how many.
 fn settle_orphans(conn: &Connection, core_epoch: &str, now_ms: i64) -> Result<usize, StorageError> {
     Ok(conn.execute(
-        "UPDATE github_comment_attempts SET state = 'unknown', settled_at = ?2 \
-         WHERE state = 'sending' AND core_epoch IS NOT ?1",
+        &format!(
+            "UPDATE github_comment_attempts SET state = 'unknown', settled_at = ?2 WHERE {ORPHANED}"
+        ),
         params![core_epoch, now_ms],
     )?)
 }
 
 /// Orphans become `unknown`; so does a state that cannot be read, and a time that cannot be
 /// read or lies ahead counts from now, so that a damaged row never frees a slot.
+/// Returns how many rows were repaired: a row with two damaged columns counts once.
 fn repair(conn: &Connection, permit: &CommentPermit) -> Result<usize, StorageError> {
-    let orphans = settle_orphans(conn, &permit.core_epoch, permit.now_ms)?;
-    let states = conn.execute(
-        "UPDATE github_comment_attempts SET state = 'unknown' \
-         WHERE typeof(state) <> 'text' \
-            OR state NOT IN ('sending', 'posted', 'not_sent', 'unknown')",
+    let rows: i64 = conn.query_row(
+        &format!(
+            "SELECT count(*) FROM github_comment_attempts \
+             WHERE ({ORPHANED}) OR ({UNREADABLE_STATE}) OR ({UNREADABLE_TIME})"
+        ),
+        params![permit.core_epoch, permit.now_ms],
+        |row| row.get(0),
+    )?;
+    settle_orphans(conn, &permit.core_epoch, permit.now_ms)?;
+    conn.execute(
+        &format!("UPDATE github_comment_attempts SET state = 'unknown' WHERE {UNREADABLE_STATE}"),
         [],
     )?;
-    let times = conn.execute(
-        "UPDATE github_comment_attempts SET started_at = ?1 \
-         WHERE typeof(started_at) <> 'integer' OR started_at > ?1",
-        [permit.now_ms],
+    conn.execute(
+        &format!("UPDATE github_comment_attempts SET started_at = ?2 WHERE {UNREADABLE_TIME}"),
+        params![permit.core_epoch, permit.now_ms],
     )?;
-    Ok(orphans + states + times)
+    Ok(usize::try_from(rows).unwrap_or(usize::MAX))
 }
 
 fn prune(conn: &Connection, now_ms: i64) -> Result<(), StorageError> {
