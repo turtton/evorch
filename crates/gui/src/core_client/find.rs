@@ -178,6 +178,15 @@ fn find_all(text: &str, needle: &[char]) -> Vec<Range<usize>> {
 }
 
 impl Find {
+    /// The bar open for `target` and searching `query`, as after typing it.
+    #[cfg(feature = "transcript-bench")]
+    pub(super) fn open_for_bench(&mut self, target: Target, query: &str) {
+        self.open = true;
+        self.target = Some(target);
+        self.query = query.to_owned();
+        self.settled = query.to_owned();
+    }
+
     #[cfg(test)]
     pub(super) fn is_open(&self) -> bool {
         self.open

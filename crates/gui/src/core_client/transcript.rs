@@ -39,6 +39,10 @@ mod selection;
 mod shell_output;
 pub(super) mod touch_scroll;
 mod window;
+#[cfg(any(test, feature = "transcript-bench"))]
+pub(super) use window::take_frame_totals;
+#[cfg(feature = "transcript-bench")]
+pub(super) use window::{FrameTotals, Kind as UnitKind};
 #[cfg(test)]
 pub(super) use window::{Metrics as WindowMetrics, metrics as window_metrics};
 
@@ -693,6 +697,8 @@ pub(super) fn render_transcript(
             });
             for item in items {
                 let id = item.unit_id(transcript_id);
+                #[cfg(any(test, feature = "transcript-bench"))]
+                units.next_is(ui, transcript_id, &item);
                 match item {
                     Item::Message(message) => {
                         // Inherited rows come from a different history projection.
