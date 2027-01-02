@@ -106,7 +106,7 @@ mod linux {
                 )])
                 .unwrap();
                 assert!(
-                    core_launcher::handoff::targets::describe_at_entry(
+                    core_launcher::handoff::describe_at_entry(
                         &entry,
                         || Ok(description()),
                         io::stdout()

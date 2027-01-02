@@ -1,7 +1,7 @@
-//! Physical handoff evidence, not reconstructible from durable state.
-/// Verified inheritance of a lifetime lock and sealed handoff ticket.
-/// No serialization or public production constructor: only the adopting
-/// process may authorize planned recovery (D10).
+//! Handoff evidence for the logical planned-recovery test fixtures, not
+//! reconstructible from durable state.
+/// No serialization; only `test_support::inherited_handoff_proof` constructs it
+/// (todo 43 BI-3), so no product path can authorize planned recovery (D10).
 ///
 /// Durable JSON cannot manufacture execution authority:
 /// ```compile_fail

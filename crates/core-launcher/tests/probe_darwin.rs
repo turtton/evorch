@@ -145,7 +145,6 @@ async fn a_thin_arm64_description_is_probed_and_reprobed() {
         core_instance::platform::darwin::image::target_identity(&elf).unwrap()
     );
     description.require(1, 1, 1, 62, 1, PLATFORM).unwrap();
-    target.reprobe(limits()).await.unwrap();
     // The described image replaced after the probe: the target no longer revalidates.
     fs::copy(&candidate, &elf).unwrap();
     assert!(target.revalidate().is_err());

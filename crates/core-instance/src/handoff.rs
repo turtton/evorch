@@ -182,8 +182,9 @@ pub fn elf_identity(path: &Path) -> io::Result<String> {
     Ok(format!("sha256:{:x}", hash.finalize()))
 }
 #[cfg(target_os = "linux")]
-/// Preflight the fallback resources without changing flags. Actual CLOEXEC is
-/// applied only under the final spawn/FD fence.
+/// Preflight the fallback resources without changing flags. The Update probe runs
+/// it (`HandoffTarget::probe_within`); nothing clears CLOEXEC afterwards (the exec
+/// was removed in todo 43 BI-3).
 pub fn preflight_exec() -> io::Result<()> {
     let check = || {
         crate::platform::linux::descriptors()?;

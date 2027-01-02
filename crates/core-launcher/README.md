@@ -54,6 +54,12 @@ Amended 2027-01-01 (todo 43 BI-3): `exec_handoff`, `prepare_exec_handoff`,
 restart targets (until BI-6) and the receipt reader remain. The numbered steps
 below are historical.
 
+Amended 2027-01-02 (todo 43 BI-6): `RestartTarget`, `CaptureCheckedTarget`,
+`TargetSelection`, `TargetRequirements`, `CurrentElf` and
+`HandoffTarget::reprobe*` are removed; `describe_at_entry` moved to `handoff`.
+The probe, its supervisor, `revalidate`, `preflight_exec` and the receipt reader
+remain for Update and the fixtures. The target steps below are historical.
+
 This is a foundation, not a product restart entrypoint. No SafeRestart capability,
 core parser wiring, target configuration, database access or runtime dependency is
 added here. The feature-gated executable is a test fixture only.
@@ -139,6 +145,12 @@ Amended 2027-01-01 (todo 43 BI-3): `exec_handoff`, `prepare_exec_handoff`,
 `preflight_exec`, `EntryOptions` (which still refuses handoff arguments), the
 restart targets (until BI-6) and the receipt reader remain. The exec and
 successor steps below are historical.
+
+Amended 2027-01-02 (todo 43 BI-6): `RestartTarget`, `CaptureCheckedTarget`,
+`TargetSelection`, `TargetRequirements`, `CurrentElf` and
+`HandoffTarget::reprobe*` are removed; `describe_at_entry` moved to `handoff`.
+The probe, its supervisor, `revalidate`, `preflight_exec` and the receipt reader
+remain for Update and the fixtures. The target steps below are historical.
 
 - At each new request, the coordinator calls
   `Config::load_restart_settings(config_dir)` and `settings.target_path(id)`.

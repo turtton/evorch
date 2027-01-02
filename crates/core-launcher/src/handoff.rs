@@ -1,9 +1,9 @@
 //! Target probing and revalidation. No runtime/storage dependency, target
 //! configuration, production request entry, or capability advertisement.
 use crate::CoreBinary;
-use core_instance::handoff::preflight_exec;
 #[cfg(target_os = "linux")]
-use core_instance::handoff::{elf_identity, running_elf_identity};
+use core_instance::handoff::elf_identity;
+use core_instance::handoff::preflight_exec;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -16,8 +16,6 @@ use std::{
 #[path = "handoff_diagnostics.rs"]
 pub mod diagnostics;
 mod supervisor;
-#[path = "handoff_targets.rs"]
-pub mod targets;
 
 pub use crate::handoff_description::{HandoffDescription, ProtocolMismatch, SchemaRange};
 impl HandoffDescription {
@@ -119,68 +117,6 @@ fn target_identity(path: &Path) -> io::Result<String> {
 fn target_identity(path: &Path) -> io::Result<String> {
     core_instance::platform::darwin::image::target_identity(path)
 }
-/// The identity of an image that can run here: an ELF on Linux, any Mach-O that runs on
-/// aarch64-darwin (thin or universal); only a target must be thin.
-#[cfg(target_os = "linux")]
-fn image_identity(path: &Path) -> io::Result<String> {
-    elf_identity(path)
-}
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn image_identity(path: &Path) -> io::Result<String> {
-    core_instance::platform::darwin::image::image_identity(&File::open(path)?)
-}
-
-/// ELF recorded at startup, not the wrapper used to start this process. A
-/// replaced/deleted path never silently resolves to a different current build.
-pub struct CurrentElf {
-    path: PathBuf,
-    fingerprint: Fingerprint,
-}
-impl CurrentElf {
-    #[cfg(target_os = "linux")]
-    pub fn record() -> io::Result<Self> {
-        let current = Self::record_path(&std::env::current_exe()?)?;
-        let live = std::fs::metadata("/proc/self/exe")?;
-        if current.fingerprint.device != live.dev()
-            || current.fingerprint.inode != live.ino()
-            || format!("sha256:{}", current.fingerprint.digest) != running_elf_identity()?
-        {
-            return Err(changed());
-        }
-        Ok(current)
-    }
-    /// The aarch64-darwin variant: the path of the image pinned at entry, which must still
-    /// name that image (the same device, inode and identity) when it is recorded.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    pub fn record() -> io::Result<Self> {
-        let running = core_instance::platform::darwin::image::running()?;
-        let current = Self::record_path(running.path())?;
-        running.revalidate(&current.path)?;
-        if format!("sha256:{}", current.fingerprint.digest) != running.identity() {
-            return Err(changed());
-        }
-        Ok(current)
-    }
-    fn record_path(path: &Path) -> io::Result<Self> {
-        let binary = CoreBinary::explicit(path)?;
-        image_identity(&binary.0)?;
-        Ok(Self {
-            fingerprint: Fingerprint::read(&binary)?,
-            path: binary.0,
-        })
-    }
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-    pub fn revalidate(&self) -> io::Result<CoreBinary> {
-        let binary = CoreBinary::explicit(&self.path)?;
-        if Fingerprint::read(&binary)? != self.fingerprint {
-            return Err(changed());
-        }
-        Ok(binary)
-    }
-}
-
 fn check_containment(binary: &CoreBinary, root: Option<&Path>) -> io::Result<()> {
     if root.is_some_and(|root| binary.0 == root || !binary.0.starts_with(root)) {
         return Err(io::Error::new(
@@ -246,26 +182,6 @@ impl HandoffTarget {
     pub fn canonical_entrypoint(&self) -> &Path {
         &self.binary.0
     }
-    /// Capture-time re-probe. A changed build/catalog/format is a reversible
-    /// cancellation, not permission to replace the recorded transaction target.
-    pub async fn reprobe(&self, limits: ProbeLimits) -> io::Result<()> {
-        self.reprobe_cancellable(limits, std::future::pending())
-            .await
-    }
-    pub async fn reprobe_cancellable(
-        &self,
-        limits: ProbeLimits,
-        cancel: impl Future<Output = ()>,
-    ) -> io::Result<()> {
-        self.revalidate()?;
-        let next = Self::probe_within(&self.requested, self.output_root.as_deref(), limits, cancel)
-            .await?;
-        if next.description != self.description || next.entry != self.entry || next.elf != self.elf
-        {
-            return Err(changed());
-        }
-        Ok(())
-    }
     pub fn revalidate(&self) -> io::Result<()> {
         let binary = CoreBinary::explicit(&self.requested)?;
         let elf = CoreBinary::explicit(&self.description.elf_path)?;
@@ -281,30 +197,39 @@ impl HandoffTarget {
     }
 }
 
+/// Call at entry before creating a runtime, DB, owner, socket or ordinary service.
+/// The description supplier is never evaluated for a normal boot.
+pub fn describe_at_entry(
+    entry: &core_instance::handoff::entry::EntryOptions,
+    describe: impl FnOnce() -> io::Result<HandoffDescription>,
+    mut output: impl io::Write,
+) -> io::Result<bool> {
+    if !entry.describe {
+        return Ok(false);
+    }
+    let description = describe()?;
+    description.validate()?;
+    let data = serde_json::to_vec(&description)?;
+    if data.len() > 16384 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "self-description too large",
+        ));
+    }
+    output.write_all(&data)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     #[test]
     fn default_probe_timeout_is_fifteen_seconds() {
         assert_eq!(ProbeLimits::default().timeout, Duration::from_secs(15));
     }
 
-    #[test]
-    fn current_rejects_identical_bytes_in_a_replacement_inode() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("elf");
-        fs::copy(std::env::current_exe().unwrap(), &p).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
-        let current = CurrentElf::record_path(&p).unwrap();
-        let replacement = dir.path().join("replacement");
-        fs::copy(&p, &replacement).unwrap();
-        fs::rename(replacement, &p).unwrap();
-        assert!(current.revalidate().is_err());
-        fs::remove_file(&p).unwrap();
-        assert!(current.revalidate().is_err());
-    }
     #[test]
     fn compatibility_checks_inclusive_schema_edges() {
         let d = HandoffDescription::for_running(
@@ -401,5 +326,20 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(ProtocolMismatch::of(&error), None);
         assert_eq!(ProtocolMismatch::of(&io::Error::other("unrelated")), None);
+    }
+
+    #[test]
+    fn ordinary_entry_does_not_evaluate_description_or_write_output() {
+        let entry = core_instance::handoff::entry::EntryOptions::parse([]).unwrap();
+        let mut output = Vec::new();
+        assert!(
+            !describe_at_entry(
+                &entry,
+                || panic!("ordinary bootstrap must not probe"),
+                &mut output
+            )
+            .unwrap()
+        );
+        assert!(output.is_empty());
     }
 }
