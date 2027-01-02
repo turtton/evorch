@@ -212,6 +212,9 @@ impl GithubRowDiagnostic {
     pub const INBOX_QUARANTINED: &'static str = "github_inbox_row_quarantined";
     /// A candidate budget that cannot be read: nothing is reserved until an intervention.
     pub const CANDIDATE_BUDGET_UNREADABLE: &'static str = "github_candidate_budget_unreadable";
+    /// A comment ledger row was repaired: an unreadable state or time, or an attempt another
+    /// core left unsettled.
+    pub const COMMENT_ROW_REPAIRED: &'static str = "github_comment_row_repaired";
 
     /// The binding and the row count, as text for a diagnostic event.
     pub fn detail(&self) -> String {

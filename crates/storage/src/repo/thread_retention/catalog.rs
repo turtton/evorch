@@ -806,6 +806,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         ReclaimThread,
         "replies and route facts waiting for the deleted intake thread, including a redacted instruction",
     ),
+    (
+        "github_comment_attempts",
+        Keep,
+        "comment budget and the never-resend evidence across all bindings, not thread content; deleting an intake thread or removing a binding must not reset it",
+    ),
 ];
 
 #[cfg(test)]
