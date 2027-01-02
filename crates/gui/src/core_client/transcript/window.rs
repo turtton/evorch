@@ -9,6 +9,16 @@ mod reuse;
 pub(super) use reuse::Version;
 #[cfg(test)]
 pub(in crate::core_client) use reuse::{Metrics, metrics};
+#[cfg(any(test, feature = "transcript-bench"))]
+#[cfg_attr(
+    not(feature = "transcript-bench"),
+    allow(dead_code, reason = "most totals are read by the bench only")
+)]
+mod totals;
+#[cfg(any(test, feature = "transcript-bench"))]
+pub(in crate::core_client) use totals::take_frame_totals;
+#[cfg(feature = "transcript-bench")]
+pub(in crate::core_client) use totals::{FrameTotals, Kind};
 
 #[derive(Clone)]
 #[cfg_attr(
@@ -54,6 +64,8 @@ pub(super) struct Layout {
     without_spacing: Arc<Style>,
     #[cfg(test)]
     flat: Option<bool>,
+    #[cfg(any(test, feature = "transcript-bench"))]
+    tally: totals::Tally,
 }
 
 pub(super) struct WindowInputs<'a> {
@@ -90,7 +102,15 @@ impl Layout {
             without_spacing: Arc::new(style),
             #[cfg(test)]
             flat,
+            #[cfg(any(test, feature = "transcript-bench"))]
+            tally: totals::Tally::default(),
         }
+    }
+
+    /// For the measurement totals: the next unit laid out shows `item`.
+    #[cfg(any(test, feature = "transcript-bench"))]
+    pub fn next_is(&mut self, ui: &Ui, transcript: Id, item: &super::Item<'_>) {
+        self.tally.next_is(ui, transcript, item);
     }
 
     pub fn start_window(&mut self, ui: &Ui, inputs: WindowInputs<'_>) {
@@ -102,6 +122,8 @@ impl Layout {
         if !forced_all {
             self.window = reuse::Pass::start(ui, inputs);
         } else {
+            #[cfg(any(test, feature = "transcript-bench"))]
+            self.tally.force();
             reuse::keep_alive(ui, inputs.transcript_id);
         }
     }
@@ -132,8 +154,12 @@ impl Layout {
                         skipped: true,
                     });
                 }
+                #[cfg(any(test, feature = "transcript-bench"))]
+                self.tally.skipped();
                 return;
             };
+            #[cfg(any(test, feature = "transcript-bench"))]
+            let since = web_time::Instant::now();
             if self.measurements.is_some() {
                 self.measure(ui, id, view, draw);
                 if let (Some(visit), Some(window)) = (view.visits.last().cloned(), &mut self.window)
@@ -150,7 +176,11 @@ impl Layout {
                     .expect("message rows always visit their anchors");
                 window.record(ui, before, visit);
             }
+            #[cfg(any(test, feature = "transcript-bench"))]
+            self.tally.laid_out(since);
         } else {
+            #[cfg(any(test, feature = "transcript-bench"))]
+            let since = web_time::Instant::now();
             if let Some(window) = &mut self.window {
                 window.flush(ui);
             }
@@ -159,6 +189,8 @@ impl Layout {
             if let Some(window) = &mut self.window {
                 window.laid_out(top, ui.cursor().min.y - top);
             }
+            #[cfg(any(test, feature = "transcript-bench"))]
+            self.tally.laid_out(since);
         }
     }
 
@@ -169,6 +201,8 @@ impl Layout {
         view: &mut ViewAnchor,
         draw: impl FnOnce(&mut Ui, &mut ViewAnchor),
     ) {
+        #[cfg(any(test, feature = "transcript-bench"))]
+        let since = web_time::Instant::now();
         if let Some(window) = &mut self.window {
             window.flush(ui);
         }
@@ -195,6 +229,8 @@ impl Layout {
         if let Some(window) = &mut self.window {
             window.laid_out(top, ui.cursor().min.y - top);
         }
+        #[cfg(any(test, feature = "transcript-bench"))]
+        self.tally.laid_out(since);
     }
 
     /// Also used when there is already a row scope to assign the stable ID to.
@@ -247,6 +283,8 @@ impl Layout {
             relaid = window.relaid;
             window.store(ui);
         }
+        #[cfg(any(test, feature = "transcript-bench"))]
+        self.tally.store(ui.ctx());
         if let Some(mut index) = self.measurements {
             index.visits = std::mem::take(&mut view.visits);
             #[cfg(test)]

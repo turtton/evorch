@@ -12,6 +12,8 @@ use crate::theme::tokens::palette;
 
 mod cache;
 mod conversation_links;
+#[cfg(feature = "transcript-bench")]
+pub(crate) mod counters;
 pub(crate) mod layout_observations;
 mod table;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -228,6 +230,8 @@ fn render(
     marks: Option<&TextMarksFn<'_>>,
     known_thread: Option<&dyn Fn(&str) -> bool>,
 ) {
+    #[cfg(feature = "transcript-bench")]
+    let _timer = counters::render_timer();
     super::file_viewer::install_image_loader(ui.ctx());
     let commands_before = ui.ctx().output(|output| output.commands.len());
     let ambient = if base.is_none() && !missing_workspace {
@@ -273,6 +277,8 @@ fn render(
         let table_link_menu = link_menu.clone();
         let markdown = prepared.markdown.as_str();
         let html_blocks = Arc::clone(&prepared);
+        #[cfg(feature = "transcript-bench")]
+        counters::viewer(markdown);
         CommonMarkViewer::new()
             .link_menu_fn(Some(&link_menu))
             .link_filter_fn(Some(&super::web_link::is_clickable_link))
@@ -321,6 +327,8 @@ fn render(
                                                 (natural_width + crate::theme::tokens::SP_4)
                                                     .max(width),
                                             );
+                                            #[cfg(feature = "transcript-bench")]
+                                            counters::viewer(block);
                                             CommonMarkViewer::new().text_marks_fn(marks).show(
                                                 ui,
                                                 &mut CommonMarkCache::default(),
@@ -333,6 +341,8 @@ fn render(
                     );
                     ui.end_row();
                 } else {
+                    #[cfg(feature = "transcript-bench")]
+                    counters::viewer(html);
                     CommonMarkViewer::new()
                         .link_filter_fn(Some(&super::web_link::is_clickable_link))
                         .text_marks_fn(marks)
@@ -394,8 +404,16 @@ fn prepared_markdown(source: &str, base: Option<&Path>, links: bool) -> Arc<Prep
     })
 }
 
+/// Empties the prepared cache, for a bench trial that starts cold.
+#[cfg(feature = "transcript-bench")]
+pub(crate) fn clear_prepared() {
+    PREPARED.with(|cache| *cache.borrow_mut() = PreparedCache::default());
+}
+
 /// Rewrites local images and splits code blocks and tables out of `source`.
 fn prepare(source: &str, base: Option<&Path>, links: bool) -> Prepared {
+    #[cfg(feature = "transcript-bench")]
+    counters::prepared();
     #[cfg(test)]
     PREPARE_COUNT.with(|count| count.set(count.get() + 1));
     #[cfg(target_arch = "wasm32")]

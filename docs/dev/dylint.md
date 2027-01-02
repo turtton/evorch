@@ -29,10 +29,11 @@ runs take seconds.
 
 - **Checked**: every member of the root workspace (`crates/*`), `--all-targets`
   (libraries, binaries, unit-test builds, integration tests, examples, benches),
-  in four passes: the default workspace; `core-instance` and `core-launcher`
+  in five passes: the default workspace; `core-instance` and `core-launcher`
   with their handoff fixtures and `event-bus` with `otel-exporter` (the extra
   `cargo clippy` runs of the `lint` CI job); and `evorch-core` with
-  `bootstrap-test-support` and `renderer-test-helper`, whose targets need them.
+  `bootstrap-test-support` and `renderer-test-helper`, and `gui` with
+  `transcript-bench`, whose targets need them.
   The gate then compares the targets cargo reported with `cargo metadata`, by
   package, name, **kind and source file** (a library and an integration test of
   one name are two targets): a target that no pass checked (a new

@@ -14,6 +14,13 @@ name = "gui"
 # What the tests of an Update need from it: a record of the children its slots registered (see
 # `core_client::update::ChildLog`), so that a test ends exactly those and nothing else.
 test-support = []
+# The transcript measurement harness of docs/dev/transcript-bench.md and the counters it reads.
+# No product build and no default test asks for it.
+transcript-bench = []
+
+[[bin]]
+name = "transcript-bench"
+required-features = ["transcript-bench"]
 
 [dependencies]
 sha2 = { workspace = true }

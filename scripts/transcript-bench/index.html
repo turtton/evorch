@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>evorch transcript bench</title>
+<script type="module">
+import init, { start, prepare, frame, report } from './transcript-bench.js';
+
+// The driver (run-web.mjs) waits for `ready`, then asks for one frame at a time.
+window.ready = init().then(() => {
+  window.start = start;
+  window.bench = async (rows, mode, sample) => {
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    prepare(rows, mode, sample);
+    const began = performance.now();
+    frame();
+    const ms = performance.now() - began;
+    return report(ms);
+  };
+});
+</script>

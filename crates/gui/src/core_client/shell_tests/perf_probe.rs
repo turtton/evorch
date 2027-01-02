@@ -124,17 +124,34 @@ fn sample_frames(screen: &mut Screen, wheel: bool, update: impl FnMut(usize)) ->
         primitives: Vec::with_capacity(MEASURED_FRAMES),
         window: Vec::with_capacity(MEASURED_FRAMES),
     };
-    run_frames(&ctx, state, &mut time, WARMUP_FRAMES, false, |_| {}, None);
+    let input = if wheel { Input::Wheel } else { Input::None };
+    run_frames(
+        &ctx,
+        state,
+        &mut time,
+        WARMUP_FRAMES,
+        Input::None,
+        |_| {},
+        None,
+    );
     run_frames(
         &ctx,
         state,
         &mut time,
         MEASURED_FRAMES,
-        wheel,
+        input,
         update,
         Some(&mut samples),
     );
     samples
+}
+
+/// What arrives with each measured frame.
+#[derive(Clone, Copy, PartialEq)]
+enum Input {
+    None,
+    Wheel,
+    Text,
 }
 
 fn run_frames(
@@ -142,7 +159,7 @@ fn run_frames(
     screen: &mut CoreClientScreen,
     time: &mut f64,
     count: usize,
-    wheel: bool,
+    arriving: Input,
     mut update: impl FnMut(usize),
     mut samples: Option<&mut Samples>,
 ) {
@@ -155,7 +172,10 @@ fn run_frames(
             focused: true,
             ..Default::default()
         };
-        if wheel {
+        if arriving == Input::Text {
+            input.events.push(egui::Event::Text("x".to_owned()));
+        }
+        if arriving == Input::Wheel {
             input.events.extend([
                 egui::Event::PointerMoved(egui::pos2(760.0, 440.0)),
                 egui::Event::MouseWheel {
@@ -169,11 +189,13 @@ fn run_frames(
         }
         let mut completed_passes = 0;
         let started = Instant::now();
-        let output = ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             completed_passes += 1;
             screen.ui(ui);
         });
         let run_ui = started.elapsed();
+        // There is no renderer to upload textures to.
+        output.textures_delta.clear();
         let started = Instant::now();
         let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
         let tessellate = started.elapsed();
@@ -251,6 +273,46 @@ fn measure(label: &str, rows: Vec<CommittedMessage>, a11y: bool) {
     }
     let samples = sample_frames(&mut screen, false, |_| {});
     report(label, &samples);
+}
+
+/// Typing in the real composer while a committed reply arrives in every frame (the frames of
+/// `input_busy`, timed).
+#[test]
+#[ignore = "measurement"]
+fn perf_probe_typing_while_replies_arrive() {
+    let mut screen = super::input_busy::busy_screen();
+    screen.harness.ctx.disable_accesskit();
+    let ctx = screen.harness.ctx.clone();
+    let shared = screen.shared.clone();
+    let mut time = 1000.0;
+    let mut samples = Samples {
+        run_ui_ms: Vec::new(),
+        tessellate_ms: Vec::new(),
+        passes: Vec::new(),
+        primitives: Vec::new(),
+        window: Vec::new(),
+    };
+    let mut index = 600;
+    for (frames, measured) in [(WARMUP_FRAMES, false), (MEASURED_FRAMES, true)] {
+        run_frames(
+            &ctx,
+            screen.harness.state_mut(),
+            &mut time,
+            frames,
+            Input::Text,
+            |_| {
+                super::input_busy::commit_reply(&mut shared.lock().unwrap(), index);
+                index += 1;
+            },
+            measured.then_some(&mut samples),
+        );
+    }
+    assert_eq!(
+        screen.draft("thr-1").len(),
+        WARMUP_FRAMES + MEASURED_FRAMES,
+        "every typed character is in the draft"
+    );
+    report("input-busy/600/a11y-off", &samples);
 }
 
 #[test]

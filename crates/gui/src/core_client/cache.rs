@@ -17,6 +17,10 @@ use workbench_protocol::{
     views::*,
 };
 
+/// The transcript measurement harness (docs/dev/transcript-bench.md), in no product build.
+#[cfg(feature = "transcript-bench")]
+#[doc(hidden)]
+pub mod bench;
 mod revisions;
 pub(super) use revisions::{Revision, Rows as RowRevisions, next as next_view_revision};
 

@@ -180,6 +180,9 @@ fn band(top: f32, height: f32) -> Option<u32> {
 struct Entry {
     version: Version,
     bounds: Bounds,
+    /// Where the row started when it was measured.
+    #[cfg(any(test, feature = "transcript-bench"))]
+    top: f32,
     height: f32,
     band: Option<u32>,
     visits: Visit,
@@ -207,6 +210,12 @@ pub(in crate::core_client) struct Metrics {
     pub over_one_pixel: usize,
     pub cold: bool,
     pub environment_changed: bool,
+    #[cfg(any(test, feature = "transcript-bench"))]
+    pub top_same: usize,
+    #[cfg(any(test, feature = "transcript-bench"))]
+    pub band_same: usize,
+    #[cfg(any(test, feature = "transcript-bench"))]
+    pub neither: usize,
 }
 
 fn metrics_id(ctx: &egui::Context) -> Id {
@@ -357,6 +366,24 @@ impl Pass {
             if entry.version != version || entry.bounds != bounds {
                 self.metrics.key_miss += 1;
             }
+            // Measurement only: how a row that could be reused by height stands against
+            // the place it was measured at.
+            #[cfg(any(test, feature = "transcript-bench"))]
+            if entry.warm
+                && !entry.blocked
+                && entry.version == version
+                && entry.bounds == bounds
+                && (top > self.visible.max + self.overscan
+                    || top + entry.height < self.visible.min - self.overscan)
+            {
+                if top == entry.top {
+                    self.metrics.top_same += 1;
+                } else if coordinate {
+                    self.metrics.band_same += 1;
+                } else {
+                    self.metrics.neither += 1;
+                }
+            }
             if entry.warm
                 && !entry.blocked
                 && entry.version == version
@@ -451,6 +478,8 @@ impl Pass {
             Entry {
                 version: before.version,
                 bounds: before.bounds,
+                #[cfg(any(test, feature = "transcript-bench"))]
+                top: before.top,
                 height,
                 band,
                 visits: visit,
@@ -477,6 +506,8 @@ impl Pass {
         self.window
             .entries
             .retain(|_, entry| entry.seen == self.seen);
+        #[cfg(any(test, feature = "transcript-bench"))]
+        super::totals::add_window_pass(ui.ctx(), &self.metrics);
         let metrics_id = metrics_id(ui.ctx());
         ui.data_mut(|data| {
             data.get_temp_mut_or_default::<Windows>(self.context_id)
