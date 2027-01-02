@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
+    time::Duration,
 };
 
 use crate::send_lock::{self, SendLockBudget, SendLockSite};
@@ -13,8 +14,13 @@ use rustix::fs::{FlockOperation, OFlags, flock};
 use sandbox::attachments::{AttachmentRoot, PrivateDirectory};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+// The same clock as `std::time::Instant` outside a test that pauses it.
+use tokio::time::Instant;
 use workbench_protocol::{
     commands::AttachmentRef,
+    conversation::{
+        AttachmentKind, THREAD_PENDING_LARGE_VIDEOS, VIDEO_ATTACHMENT_FILE_BYTES, is_large,
+    },
     errors::{ErrorCode, RetryAdvice, WorkbenchError},
     ids::{AttachmentId, ProjectId, ThreadId},
 };
@@ -22,10 +28,15 @@ use workbench_protocol::{
 pub const FILE_BYTES: u64 = workbench_protocol::conversation::ATTACHMENT_FILE_BYTES;
 pub const CHUNK_BYTES: usize = 256 * 1024;
 pub const THREAD_PENDING_COUNT: usize = 32;
+/// Unsent bytes of one thread, not counting the large uploads that
+/// `THREAD_PENDING_LARGE_VIDEOS` limits by number.
 pub const THREAD_PENDING_BYTES: u64 = 64 * 1024 * 1024;
 pub const STORE_PENDING_COUNT: usize = 256;
 pub const STORE_PENDING_BYTES: u64 = 256 * 1024 * 1024;
 pub const THREAD_SENT_BYTES: u64 = 512 * 1024 * 1024;
+/// A client that is sending appends without pausing, so an unfinished upload left
+/// untouched this long was abandoned, possibly without the client learning its ID.
+const UNFINISHED_UPLOAD_IDLE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -211,9 +222,7 @@ impl AttachmentWriter {
             return Ok(());
         } // committed attachments are immutable
         let staging = directory.existing_directory("staging").map_err(io)?;
-        staging.remove_file(&format!("{id}.part")).map_err(io)?;
-        staging.remove_file(&format!("{id}.ready")).map_err(io)?;
-        meta.remove_file(&format!("{id}.json")).map_err(io)
+        remove_unpublished(&staging, &meta, id.as_str())
     }
 }
 
@@ -276,6 +285,7 @@ struct Upload {
     received: u64,
     digest: Sha256,
     finished: bool,
+    last_active: Instant,
 }
 
 pub struct AttachmentService {
@@ -335,14 +345,189 @@ fn write_metadata(directory: &PrivateDirectory, value: &Metadata) -> Result<(), 
     let mut file = directory
         .file(&temp, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)
         .map_err(io)?;
-    serde_json::to_writer(&mut file, value).map_err(|_| {
-        error(
-            ErrorCode::InvalidRequest,
-            "cannot encode attachment metadata",
-        )
-    })?;
-    file.sync_all().map_err(io)?;
-    directory.rename_to(&temp, directory, &name).map_err(io)
+    let written = (|| {
+        serde_json::to_writer(&mut file, value).map_err(|_| {
+            error(
+                ErrorCode::InvalidRequest,
+                "cannot encode attachment metadata",
+            )
+        })?;
+        file.sync_all().map_err(io)?;
+        directory.rename_to(&temp, directory, &name).map_err(io)
+    })();
+    if written.is_err() {
+        // A temporary left behind would make every later write of this ID fail.
+        let _ = directory.remove_file(&temp);
+    }
+    written
+}
+
+/// The data file of a new upload, locked for as long as it is open, and its metadata.
+/// A failure leaves neither behind.
+fn create_spool(
+    staging: &PrivateDirectory,
+    meta: &PrivateDirectory,
+    value: &Metadata,
+) -> Result<File, WorkbenchError> {
+    let name = format!("{}.part", value.reference.id);
+    let file = staging
+        .file(&name, OFlags::CREATE | OFlags::EXCL | OFlags::RDWR)
+        .map_err(io)?;
+    flock(&file, FlockOperation::LockExclusive).map_err(|e| io(e.into()))?;
+    if let Err(error) = write_metadata(meta, value) {
+        let _ = staging.remove_file(&name);
+        return Err(error);
+    }
+    Ok(file)
+}
+
+fn remove_unpublished(
+    staging: &PrivateDirectory,
+    meta: &PrivateDirectory,
+    id: &str,
+) -> Result<(), WorkbenchError> {
+    staging.remove_file(&format!("{id}.part")).map_err(io)?;
+    staging.remove_file(&format!("{id}.ready")).map_err(io)?;
+    meta.remove_file(&format!("{id}.json")).map_err(io)?;
+    meta.remove_file(&format!("{id}.tmp")).map_err(io)
+}
+
+/// The metadata of a spool file. `None` when it is missing or unparsable: the size,
+/// thread and creator of the spool are then unknown. Any other failure is an error.
+fn pending_entry(meta: &PrivateDirectory, id: &str) -> Result<Option<Metadata>, WorkbenchError> {
+    let file = match meta.file(&format!("{id}.json"), OFlags::RDONLY) {
+        Ok(file) => file,
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(cause) => return Err(io(cause)),
+    };
+    match serde_json::from_reader(file.take(16 * 1024)) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(cause) if cause.is_io() => Err(io(cause.into())),
+        Err(_) => Ok(None),
+    }
+}
+
+/// `None` when the entry is gone, as after a publication or a discard.
+fn open_spool(staging: &PrivateDirectory, name: &str) -> Result<Option<File>, WorkbenchError> {
+    match staging.file(name, OFlags::RDWR) {
+        Ok(file) => Ok(Some(file)),
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(cause) => Err(io(cause)),
+    }
+}
+
+/// Whether `held` is still the entry `name` and that entry still has no usable metadata.
+fn recheck_unknown(
+    staging: &PrivateDirectory,
+    meta: &PrivateDirectory,
+    name: &str,
+    id: &str,
+    held: &File,
+) -> Result<bool, WorkbenchError> {
+    let Some(current) = open_spool(staging, name)? else {
+        return Ok(false);
+    };
+    let current = current.metadata().map_err(io)?;
+    let held = held.metadata().map_err(io)?;
+    Ok((current.dev(), current.ino()) == (held.dev(), held.ino())
+        && pending_entry(meta, id)?.is_none())
+}
+
+/// Removes a spool without usable metadata once nothing holds its lock.
+///
+/// Only Begin is serialized with this scan. The owner may restore the metadata and
+/// publish the file, dropping its lock, after the entry was judged, so the entry is
+/// judged again under the lock. `opened` runs between opening and locking.
+fn reclaim_unknown(
+    staging: &PrivateDirectory,
+    meta: &PrivateDirectory,
+    name: &str,
+    id: &str,
+    opened: impl FnOnce(),
+) -> Result<(), WorkbenchError> {
+    let Some(file) = open_spool(staging, name)? else {
+        return Ok(());
+    };
+    opened();
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => return Ok(()),
+        Err(e) => return Err(io(e.into())),
+    }
+    if !recheck_unknown(staging, meta, name, id, &file)? {
+        return Ok(());
+    }
+    remove_unpublished(staging, meta, id)?;
+    tracing::warn!(
+        upload = id,
+        "removed an attachment spool without usable metadata"
+    );
+    Ok(())
+}
+
+/// What the unsent uploads found on disk take up.
+#[derive(Default)]
+struct PendingUsage {
+    total_count: usize,
+    total_bytes: u64,
+    thread_count: usize,
+    thread_bytes: u64,
+    thread_large: usize,
+}
+
+impl PendingUsage {
+    fn add(&mut self, byte_length: u64, own_thread: bool) {
+        self.total_count += 1;
+        self.total_bytes = self.total_bytes.saturating_add(byte_length);
+        if own_thread {
+            self.thread_count += 1;
+            if is_large(byte_length) {
+                self.thread_large += 1;
+            } else {
+                self.thread_bytes = self.thread_bytes.saturating_add(byte_length);
+            }
+        }
+    }
+
+    /// A live upload whose declaration cannot be read counts as the most it can be
+    /// in every limit, so that none is exceeded when its owner finishes it.
+    fn add_unknown(&mut self, own_thread: bool) {
+        self.total_count += 1;
+        self.total_bytes = self.total_bytes.saturating_add(VIDEO_ATTACHMENT_FILE_BYTES);
+        if own_thread {
+            self.thread_count += 1;
+            self.thread_large += 1;
+            self.thread_bytes = self.thread_bytes.saturating_add(FILE_BYTES);
+        }
+    }
+
+    /// Whether one more upload of `byte_length` bytes fits.
+    fn admit(&self, byte_length: u64) -> Result<(), WorkbenchError> {
+        let refuse = |message| Err(error(ErrorCode::LimitExceeded, message));
+        let thread_full = "pending attachment capacity reached; discard unused attachments";
+        if self.thread_count >= THREAD_PENDING_COUNT {
+            return refuse(thread_full);
+        }
+        if is_large(byte_length) {
+            if self.thread_large >= THREAD_PENDING_LARGE_VIDEOS {
+                return refuse(
+                    "at most 2 videos over 8 MiB can wait to be sent in a conversation; \
+                     send or remove one first",
+                );
+            }
+        } else if self.thread_bytes.saturating_add(byte_length) > THREAD_PENDING_BYTES {
+            return refuse(thread_full);
+        }
+        if self.total_count >= STORE_PENDING_COUNT
+            || self.total_bytes.saturating_add(byte_length) > STORE_PENDING_BYTES
+        {
+            return refuse(
+                "pending attachments of all conversations reached the core's limit \
+                 (256 files / 256 MiB); send or remove unused attachments",
+            );
+        }
+        Ok(())
+    }
 }
 
 // Runtime mounts may create only files/. Such a thread has no reservations.
@@ -452,8 +637,11 @@ impl AttachmentService {
         } else {
             media_type_hint
         };
-        if byte_length > FILE_BYTES
-            || client_upload_id.is_empty()
+        let kind = AttachmentKind::of(&filename);
+        if byte_length > kind.max_file_bytes() {
+            return Err(error(ErrorCode::LimitExceeded, kind.oversize_reason()));
+        }
+        if client_upload_id.is_empty()
             || client_upload_id.len() > 128
             || client_upload_id.chars().any(char::is_control)
             || media_type_hint.len() > 128
@@ -465,9 +653,11 @@ impl AttachmentService {
             ));
         }
         let _global = self.root.lock("store").map_err(io)?;
+        // Before the target thread's lock: a discard takes the lock of its own thread.
+        self.reclaim_idle(Instant::now());
         let _thread = self.root.lock_thread(thread.as_str()).map_err(io)?;
         check(thread.as_str())?;
-        for upload in self.uploads.values() {
+        for upload in self.uploads.values_mut() {
             let m = &upload.metadata;
             if m.project == project && m.thread == thread && m.client_upload_id == client_upload_id
             {
@@ -480,12 +670,13 @@ impl AttachmentService {
                         "client upload id was already used with different metadata",
                     ));
                 }
+                upload.last_active = Instant::now();
                 return Ok(m.reference.id.clone());
             }
         }
         self.reclaim_dead_locked()?;
-        let mut total = (0usize, 0u64);
-        let mut own = (0usize, 0u64);
+        let mut usage = PendingUsage::default();
+        let own_directory = AttachmentRoot::thread_name(thread.as_str());
         let root = self.root.prepare().map_err(io)?;
         for name in root
             .names()
@@ -504,25 +695,17 @@ impl AttachmentService {
                 .filter(|n| n.ends_with(".part") || n.ends_with(".ready"))
             {
                 let id = item.rsplit_once('.').unwrap().0;
-                let m = metadata(&meta, &format!("{id}.json"))?;
-                total.0 += 1;
-                total.1 = total.1.saturating_add(m.reference.byte_length);
-                if m.thread == thread {
-                    own.0 += 1;
-                    own.1 = own.1.saturating_add(m.reference.byte_length);
+                match pending_entry(&meta, id)? {
+                    Some(m) => usage.add(m.reference.byte_length, m.thread == thread),
+                    None => {
+                        if open_spool(&staging, &item)?.is_some() {
+                            usage.add_unknown(name == own_directory);
+                        }
+                    }
                 }
             }
         }
-        if own.0 >= THREAD_PENDING_COUNT
-            || own.1.saturating_add(byte_length) > THREAD_PENDING_BYTES
-            || total.0 >= STORE_PENDING_COUNT
-            || total.1.saturating_add(byte_length) > STORE_PENDING_BYTES
-        {
-            return Err(error(
-                ErrorCode::LimitExceeded,
-                "pending attachment capacity reached; discard unused attachments",
-            ));
-        }
+        usage.admit(byte_length)?;
         let directory = self.root.thread(thread.as_str()).map_err(io)?;
         let staging = directory.directory("staging").map_err(io)?;
         let meta = directory.directory("meta").map_err(io)?;
@@ -542,17 +725,7 @@ impl AttachmentService {
                 sha256: String::new(),
             },
         };
-        let file = staging
-            .file(
-                &format!("{id}.part"),
-                OFlags::CREATE | OFlags::EXCL | OFlags::RDWR,
-            )
-            .map_err(io)?;
-        flock(&file, FlockOperation::LockExclusive).map_err(|e| io(e.into()))?;
-        if let Err(error) = write_metadata(&meta, &m) {
-            let _ = staging.remove_file(&format!("{id}.part"));
-            return Err(error);
-        }
+        let file = create_spool(&staging, &meta, &m)?;
         self.uploads.insert(
             id.to_string(),
             Upload {
@@ -561,6 +734,7 @@ impl AttachmentService {
                 received: 0,
                 digest: Sha256::new(),
                 finished: false,
+                last_active: Instant::now(),
             },
         );
         Ok(id)
@@ -577,6 +751,7 @@ impl AttachmentService {
             .uploads
             .get_mut(id.as_str())
             .ok_or_else(|| error(ErrorCode::NotFound, "upload is unknown in this core epoch"))?;
+        upload.last_active = Instant::now();
         let _thread = self
             .root
             .lock_thread(upload.metadata.thread.as_str())
@@ -647,6 +822,7 @@ impl AttachmentService {
             .uploads
             .get_mut(id.as_str())
             .ok_or_else(|| error(ErrorCode::NotFound, "upload is unknown in this core epoch"))?;
+        upload.last_active = Instant::now();
         let _thread = self
             .root
             .lock_thread(upload.metadata.thread.as_str())
@@ -818,7 +994,7 @@ impl AttachmentService {
             }
             .map_err(io)?;
             // Finish is not authority for a directory entry replaced afterwards.
-            if m.reference.byte_length > FILE_BYTES
+            if m.reference.byte_length > AttachmentKind::of(&m.reference.filename).max_file_bytes()
                 || source.metadata().map_err(io)?.len() != m.reference.byte_length
                 || m.reference.id != *id
             {
@@ -877,6 +1053,7 @@ impl AttachmentService {
         Ok(result)
     }
 
+    /// A published file is immutable: only this service's handle on it is released.
     pub fn discard(&mut self, id: &AttachmentId) -> Result<(), WorkbenchError> {
         let Some(upload) = self.uploads.get(id.as_str()) else {
             return Ok(());
@@ -900,20 +1077,48 @@ impl AttachmentService {
                 }
                 Err(e) => return Err(io(e)),
             };
-        let staging = directory.existing_directory("staging").map_err(io)?;
-        staging.remove_file(&format!("{id}.part")).map_err(io)?;
-        staging.remove_file(&format!("{id}.ready")).map_err(io)?;
-        directory
-            .existing_directory("meta")
-            .map_err(io)?
-            .remove_file(&format!("{id}.json"))
-            .map_err(io)?;
+        // Another service may have committed it, as a retained send does.
+        let published = match directory.existing_directory("files") {
+            Ok(files) => files
+                .names()
+                .map_err(io)?
+                .contains(&upload.metadata.disk_name),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(io(e)),
+        };
+        if !published {
+            let staging = directory.existing_directory("staging").map_err(io)?;
+            let meta = directory.existing_directory("meta").map_err(io)?;
+            remove_unpublished(&staging, &meta, id.as_str())?;
+        }
         self.uploads.remove(id.as_str());
         Ok(())
     }
 
+    /// A Begin whose reply was lost leaves an upload its client cannot name; this is
+    /// what gives its reservation back while the service lives. A finished upload is
+    /// waiting to be sent and is kept.
+    fn reclaim_idle(&mut self, now: Instant) {
+        let idle = self
+            .uploads
+            .values()
+            .filter(|upload| {
+                !upload.finished
+                    && now.saturating_duration_since(upload.last_active) >= UNFINISHED_UPLOAD_IDLE
+            })
+            .map(|upload| upload.metadata.reference.id.clone())
+            .collect::<Vec<_>>();
+        for id in idle {
+            // A failure keeps the reservation and must not refuse another upload.
+            if let Err(failure) = self.discard(&id) {
+                tracing::warn!(upload = %id, code = ?failure.code, "idle upload was not discarded");
+            }
+        }
+    }
+
     /// Reclaim only after both creator death and an unlocked data fd are proven.
     /// Startup/upload cleanup never removes another process's active upload.
+    /// A spool without usable metadata names no creator; its lock alone decides.
     fn reclaim_dead_locked(&self) -> Result<(), WorkbenchError> {
         let root = self.root.prepare().map_err(io)?;
         for name in root
@@ -933,7 +1138,11 @@ impl AttachmentService {
                 if !matches!(ext, "part" | "ready") || self.uploads.contains_key(id) {
                     continue;
                 }
-                let creator = metadata(&meta, &format!("{id}.json"))?.creator_pid;
+                let Some(metadata) = pending_entry(&meta, id)? else {
+                    reclaim_unknown(&staging, &meta, &name, id, || {})?;
+                    continue;
+                };
+                let creator = metadata.creator_pid;
                 // Missing permission or a reused PID is conservative: do not reclaim.
                 let dead = rustix::process::Pid::from_raw(creator as i32).is_some_and(|pid| {
                     matches!(
@@ -949,6 +1158,7 @@ impl AttachmentService {
                     Ok(()) => {
                         staging.remove_file(&name).map_err(io)?;
                         meta.remove_file(&format!("{id}.json")).map_err(io)?;
+                        meta.remove_file(&format!("{id}.tmp")).map_err(io)?;
                     }
                     Err(rustix::io::Errno::WOULDBLOCK) => {}
                     Err(e) => return Err(io(e.into())),
@@ -979,6 +1189,8 @@ pub fn message_with_paths(text: &str, paths: &[PathBuf]) -> String {
 mod tests {
     use super::*;
     mod lifecycle;
+    mod unusable_metadata;
+    mod video;
 
     fn service() -> (tempfile::TempDir, AttachmentService) {
         let temp = tempfile::tempdir().unwrap();

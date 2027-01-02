@@ -5,3 +5,4 @@
 
 mod conversation;
 mod new_conversation;
+mod video_attachment;

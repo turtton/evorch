@@ -14,6 +14,8 @@ use workbench_protocol::{
 };
 use workbench_web::{BackendSubscription, WebSession, WorkbenchBackend};
 
+#[cfg(all(test, target_os = "linux"))]
+mod attachment_measure;
 mod endpoint;
 #[cfg(test)]
 mod web_ref_query_tests;
@@ -471,10 +473,11 @@ impl HostBackend {
             .run()
             .map(ReplyPayload::Query)
     }
-    /// A Web `SendChat` or `CreateExecution`, or a read that resolves report references. A send may
-    /// wait for the sidebar lock, and the host mutex is held while it does; such a read reads
-    /// artifact files. Either runs on the blocking pool and is awaited here: never abandoned, never
-    /// aborted. The checks before the host is asked wait for nothing and stay on the caller's task.
+    /// A Web `SendChat` or `CreateExecution`, an attachment command, or a read that resolves report
+    /// references. A send may wait for the sidebar lock, and the host mutex is held while it does;
+    /// an attachment command and such a read touch files. Each runs on the blocking pool and is
+    /// awaited here: never abandoned, never aborted. The checks before the host is asked wait for
+    /// nothing and stay on the caller's task.
     /// A job that panics panics this task too, which the tracked task of the request reports
     /// exactly as a panic in the request did before.
     async fn send_on_blocking_pool(
@@ -648,7 +651,10 @@ impl WorkbenchBackend for HostBackend {
         provenance: IngressContext,
     ) -> ReplyEnvelope {
         if request.body.admin_action().is_none() {
-            if is_user_send(&request.body) || is_ref_query(&request.body) {
+            if is_user_send(&request.body)
+                || is_attachment_command(&request.body)
+                || is_ref_query(&request.body)
+            {
                 return self.send_on_blocking_pool(request, provenance).await;
             }
             return self.raw_request(request, provenance);
@@ -761,6 +767,20 @@ fn is_user_send(body: &RequestBody) -> bool {
         body,
         RequestBody::Command(Command::Conversation(
             ConversationCommand::SendChat(_) | ConversationCommand::CreateExecution(_)
+        ))
+    )
+}
+
+/// The uploads of attachments, which read, hash and sync files.
+fn is_attachment_command(body: &RequestBody) -> bool {
+    use workbench_protocol::{commands::Command, namespaces::ConversationCommand};
+    matches!(
+        body,
+        RequestBody::Command(Command::Conversation(
+            ConversationCommand::BeginAttachment { .. }
+                | ConversationCommand::AppendAttachment { .. }
+                | ConversationCommand::FinishAttachment { .. }
+                | ConversationCommand::DiscardAttachment { .. }
         ))
     )
 }
