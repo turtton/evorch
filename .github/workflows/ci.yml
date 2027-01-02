@@ -1730,7 +1730,7 @@ jobs:
           -E 'package(=evorch-core) & binary(=planned_shutdown_watchdog_composition)'
           --success-output immediate --no-tests fail
       # ADR 0054 step 4: the probe's process-group supervisor against test-only descriptions (and
-      # its wait for a candidate whose exit note came before its status), the Mach-O identity of CurrentElf and of a target. Step 6: this build's own description
+      # its wait for a candidate whose exit note came before its status), the Mach-O identity of a target. Step 6: this build's own description
       # read by the Update probe.
       - name: Probe and targets on macOS
         run: >-
@@ -1756,13 +1756,6 @@ jobs:
         run: >-
           cargo nextest run --locked $LIFECYCLE_SELECTION --test darwin_launch_fd
           -E 'package(=evorch-core) & binary(=darwin_launch_fd)'
-          --success-output immediate --no-tests fail
-      # ADR 0054 step 5 (D1): the self-description entry and the restart targets of core-launcher;
-      # todo 43 BI-3 removed the core-instance exec boundary; handoff_targets.rs stays until BI-6.
-      - name: Handoff targets on macOS
-        run: >-
-          cargo nextest run --locked $LIFECYCLE_SELECTION --lib
-          -E 'package(=core-launcher) & kind(lib) & test(/^handoff::targets::tests::/)'
           --success-output immediate --no-tests fail
       # ADR 0054 step 6 (D3): the window's Update (the panel, the flow from the clean stop to the
       # new window, the record and the reopened-old-build notice) against fake cores. Its own
