@@ -1,8 +1,14 @@
 //! Production core bootstrap, real stdio processes and explicit control events.
 #[path = "support/mcp_traces.rs"]
 mod traces;
+// M1 uses only `begin` and `cancel`; the other helpers serve the sealing tests.
+#[allow(dead_code)]
+#[path = "../shared-test-support/host_quiesce.rs"]
+mod host_quiesce;
+use event_bus::ToolEvent;
 use event_bus::{AgentRunPhase, Event, EventKind, EventReceiver, LifecycleEvent};
 use providers::{ChatResponse, ContentBlock, FinishReason, Message, ToolSpec};
+use runtime::quiesce::{HostRestartPhase, RestartBlockerKind};
 use runtime::{AgentInvocationContext, AgentModel, Role, RunId, RuntimeError};
 use sandbox::{CredentialStore, Secret};
 use serde_json::{Value, json};
@@ -30,6 +36,7 @@ use workbench_protocol::{
 
 const SECRET: &str = "core-mcp-credential-must-never-be-observable";
 const TOOL: &str = "mcp__fixture__echo";
+const SHELL_CALL: &str = "background-shell";
 
 #[derive(Default)]
 struct Model {
@@ -772,4 +779,152 @@ async fn server_error_content_is_not_copied_into_host_diagnostics_or_logs() {
     }
     core.boot.shutdown().await.unwrap();
     traces::assert_redacted(SECRET);
+}
+
+#[tokio::test]
+async fn a_cancelled_quiesce_lets_the_dispatched_mcp_call_complete() {
+    cancelled_quiesce_with_a_dispatched_mcp_call(false).await;
+}
+
+#[tokio::test]
+async fn a_background_shell_and_a_dispatched_mcp_call_both_block_and_the_call_completes_after_cancel()
+ {
+    cancelled_quiesce_with_a_dispatched_mcp_call(true).await;
+}
+
+async fn cancelled_quiesce_with_a_dispatched_mcp_call(background_shell: bool) {
+    let mut core = Core::open().await;
+    if background_shell {
+        core.model.steps.lock().unwrap().extend([
+            ContentBlock::ToolUse {
+                id: SHELL_CALL.into(),
+                name: "shell".into(),
+                input: json!({"command":"read value","yield_ms":0}),
+            },
+            ContentBlock::ToolUse {
+                id: "held".into(),
+                name: TOOL.into(),
+                input: json!({}),
+            },
+            ContentBlock::Text {
+                text: "Evidence collected".into(),
+            },
+        ]);
+    } else {
+        core.model.call("held");
+    }
+    let run = core.send("thread", "first");
+    let job_uid = if background_shell {
+        Some(loop {
+            let event = core.events.recv().await.unwrap();
+            if let EventKind::Tool(ToolEvent::ToolCompleted {
+                call_id,
+                is_error,
+                detail,
+                ..
+            }) = &event.kind
+                && call_id == SHELL_CALL
+            {
+                assert!(!is_error, "the fixture shell must have yielded a live job");
+                let detail = detail.as_ref().unwrap();
+                assert_eq!(detail["shell_job"]["status"], "running");
+                break detail["shell_job"]["job_uid"].as_str().unwrap().to_owned();
+            }
+            check_progress(event, run);
+        })
+    } else {
+        None
+    };
+    let (mut peer, pid) = core.peer(run).await;
+    core.called(&mut peer, run).await;
+
+    let gate = core.boot.host.lock().unwrap().service().restart_gate();
+    let mut changes = core.boot.runtime.subscribe_restart_state();
+    let quiesce = host_quiesce::HostQuiesce::begin(
+        &core.boot.runtime,
+        &gate,
+        core.boot.restart_producers(),
+        1,
+    )
+    .unwrap();
+    let ours = loop {
+        let mut ours = core.boot.runtime.restart_blockers();
+        ours.retain(|blocker| blocker.run == run);
+        if ours.iter().any(|blocker| {
+            blocker
+                .uninterruptible_tool
+                .as_ref()
+                .is_some_and(|tool| tool.call_id == "held")
+        }) {
+            break ours;
+        }
+        changes.changed().await.unwrap();
+    };
+    let (mcp_kind, mcp) = ours
+        .iter()
+        .find_map(|blocker| {
+            let tool = blocker.uninterruptible_tool.as_ref()?;
+            (tool.call_id == "held").then_some((blocker.kind, tool))
+        })
+        .unwrap();
+    assert_eq!(mcp_kind, RestartBlockerKind::UnfinishedToolBatch);
+    assert_eq!(mcp.tool_name, TOOL);
+    assert_eq!(mcp.job_id, None);
+    assert!(mcp.reason().contains("teardown cannot be confirmed"));
+    assert!(!mcp.reason().contains("all shell descendants"));
+    if let Some(job_uid) = &job_uid {
+        assert_eq!(ours.len(), 2, "{ours:?}");
+        let shell = ours
+            .iter()
+            .find(|blocker| blocker.kind == RestartBlockerKind::ShellRunning)
+            .and_then(|blocker| blocker.uninterruptible_tool.as_ref())
+            .unwrap();
+        assert_eq!(shell.call_id, SHELL_CALL);
+        assert_eq!(shell.tool_name, "shell");
+        assert_eq!(shell.job_id.as_deref(), Some(job_uid.as_str()));
+        assert!(shell.reason().contains("all shell descendants"));
+    } else {
+        assert_eq!(ours.len(), 1, "{ours:?}");
+    }
+    quiesce.cancel().unwrap();
+    assert_eq!(gate.phase(), HostRestartPhase::Open);
+
+    peer.get_mut().write_all(b"continue\n").await.unwrap();
+    if background_shell {
+        loop {
+            if let EventKind::Tool(ToolEvent::ToolCompleted {
+                call_id, is_error, ..
+            }) = core.events.recv().await.unwrap().kind
+                && call_id == "held"
+            {
+                assert!(!is_error, "the original MCP call should still complete");
+                break;
+            }
+        }
+    } else {
+        let completed: Vec<bool> = core
+            .waiting(run)
+            .await
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Tool(ToolEvent::ToolCompleted {
+                    call_id, is_error, ..
+                }) if call_id == "held" => Some(*is_error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed, [false]);
+        assert!(
+            core.model
+                .inputs
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("mcp-ok")
+        );
+    }
+    core.boot.shutdown().await.unwrap();
+    assert_reaped_on_linux(pid);
 }
