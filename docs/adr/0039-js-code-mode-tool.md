@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. The direction was agreed with the user: JS only, no npm, and decide adoption after measurement. This ADR sets the design direction; adoption is decided by the evaluation below.
+Accepted (status confirmed 2027-01-02: implemented, off by default). The direction was agreed with the user: JS only, no npm, and decide adoption after measurement. This ADR sets the design direction; adoption is decided by the evaluation below.
 
 A prototype was merged into main with the feature **off by default**. The evaluation has been completed (two stages). Its conclusion is that the feature should **stay off by default** for now. A GUI switch in the Agent features settings is planned, and it is not merged yet.
 

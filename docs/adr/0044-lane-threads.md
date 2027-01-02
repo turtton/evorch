@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed in the source text. The phased implementation recorded in the source reached Phase 4E. The text below keeps
+Accepted (status confirmed 2027-01-02). The phased implementation recorded in the source reached Phase 4E. The text below keeps
 the rules that the code does not state by itself.
 
 ## Context
