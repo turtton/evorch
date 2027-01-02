@@ -589,9 +589,12 @@ pub struct IncarnationStateEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadCloudIncarnations {
     pub binding: BindingPresence,
-    /// The incarnation rows whose thread ID reads as this thread.
+    /// The incarnation rows whose thread ID is, as text, exactly this thread's ID.
     pub incarnations: Vec<IncarnationStateEntry>,
-    /// Whether there are incarnation rows whose thread ID cannot be read.
+    /// Whether an incarnation row has a thread ID that is not text: such a row may belong to
+    /// any thread, this one included. A text ID belongs to the thread whose ID it equals,
+    /// whether or not it is safe to show; whether an ID may be shown is a separate check
+    /// (`lane_id_is_nameable`) that every display and log keeps using.
     pub unattributed_rows: bool,
 }
 

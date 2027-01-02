@@ -155,12 +155,12 @@ pub(crate) fn binding_for_thread(
     thread_id: &str,
 ) -> Result<Option<CloudBindingRead>, StorageError> {
     Ok(conn
-        .query_row(
-            &format!("SELECT {COLUMNS} FROM cloud_environments WHERE thread_id=?1"),
-            [thread_id],
-            read,
-        )
+        .query_row(&binding_for_thread_sql(), [thread_id], read)
         .optional()?)
+}
+
+pub(crate) fn binding_for_thread_sql() -> String {
+    format!("SELECT {COLUMNS} FROM cloud_environments WHERE thread_id=?1")
 }
 
 /// Every row of the ledger, each decoded on its own.
