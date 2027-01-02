@@ -221,15 +221,17 @@ pub(crate) async fn fallback<B: WorkbenchBackend>(
     State(state): State<Arc<AppState<B>>>,
     request: Request<Body>,
 ) -> Response {
-    let path = request.uri().path();
+    // Only the head is read; the body is not `Sync` and the dist may be read asynchronously.
+    let (head, _body) = request.into_parts();
+    let path = head.uri.path();
     if path.starts_with("/api/") {
         return reject(StatusCode::NOT_FOUND, ErrorCode::NotFound, "not found");
     }
-    let accept = request
-        .headers()
+    let accept = head
+        .headers
         .get(http::header::ACCEPT_ENCODING)
         .and_then(|value| value.to_str().ok());
-    crate::dist::serve(state.dist, request.method(), path, accept)
+    state.dist.serve(&head.method, path, accept).await
 }
 
 /// The answer to a method a known API path does not support. Registered as the

@@ -5,7 +5,7 @@ mod idle;
 use crate::api;
 use crate::backend::WorkbenchBackend;
 use crate::config::{ConfigError, WebServerConfig};
-use crate::dist::DistFile;
+use crate::dist::{DistFile, Source};
 use crate::restart::Guarded;
 use crate::security::{Shared, guard};
 use crate::shutdown::ShutdownSignal;
@@ -69,13 +69,33 @@ impl WebApp {
         backend: Arc<B>,
         dist: &'static [DistFile],
     ) -> Result<Self, ConfigError> {
-        Self::build(config, backend, dist, crate::RestartTasks::default())
+        Self::build(
+            config,
+            backend,
+            Source::Embedded(dist),
+            crate::RestartTasks::default(),
+        )
+    }
+
+    /// Development only: the same router reading the dist from `dir` on each request.
+    #[cfg(feature = "dev-dist")]
+    pub fn with_dist_dir<B: WorkbenchBackend>(
+        config: &WebServerConfig,
+        backend: Arc<B>,
+        dir: std::path::PathBuf,
+    ) -> Result<Self, ConfigError> {
+        Self::build(
+            config,
+            backend,
+            Source::Directory(Arc::new(dir)),
+            crate::RestartTasks::default(),
+        )
     }
 
     fn build<B: WorkbenchBackend>(
         config: &WebServerConfig,
         backend: Arc<B>,
-        dist: &'static [DistFile],
+        dist: Source,
         tasks: crate::RestartTasks,
     ) -> Result<Self, ConfigError> {
         let policy = config.policy()?;
@@ -90,7 +110,7 @@ impl WebApp {
             shutdown: shutdown.clone(),
             tasks: tasks.clone(),
             observer: observer.clone(),
-            wasm_ui: !dist.is_empty(),
+            wasm_ui: dist.has_ui(),
         });
         let output_backend = Arc::clone(&backend);
         let state = Arc::new(AppState::new(backend, Arc::clone(&shared), config, dist));
@@ -151,7 +171,8 @@ pub struct WebServer {
 }
 
 impl WebServer {
-    /// Start serving the embedded wasm workbench.
+    /// Start serving the embedded wasm workbench. A `dev-dist` build can be told to read a
+    /// directory instead (the [`dist`](crate::dist) module).
     ///
     /// Returns `Ok(None)` without binding anything when `config.enabled` is
     /// false. An enabled configuration is validated first; a bind address that
@@ -174,7 +195,7 @@ impl WebServer {
         if !config.enabled {
             return Ok(None);
         }
-        let app = WebApp::build(&config, backend.clone(), crate::dist_files(), tasks)?;
+        let app = WebApp::build(&config, backend.clone(), Source::at_startup(), tasks)?;
         let backend_drain = Box::pin(async move { backend.drain_for_restart().await });
         let listener = TcpListener::bind(config.bind)
             .await
