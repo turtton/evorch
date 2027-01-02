@@ -174,11 +174,58 @@ fn held_facts_unless_activated(
     if activated { None } else { held() }
 }
 
+/// #2358: the calls of the completed batch a restore of this very run carries into its first
+/// request without proof that they never reached the old session: no restart activated it, the
+/// restart intent the restore consumed does not prove `ToolsApplied` for the snapshot restored
+/// (`restore == Some(false)`), no summary of this restore names the batch, no refused summary of
+/// this core holds facts for it, no mark of this very batch is kept yet, no wait is open, and the
+/// run holds an SDK session record those results could have reached.
+#[allow(clippy::too_many_arguments)]
+fn unproven_restored_batch(
+    restore: Option<bool>,
+    activated: bool,
+    unactivated: Option<&BoundaryFact>,
+    held: bool,
+    existing: Option<&[String]>,
+    no_open_wait: bool,
+    messages: &[providers::Message],
+    holds_session: impl FnOnce() -> bool,
+) -> Option<Vec<String>> {
+    if restore != Some(false) || activated || unactivated.is_some() || held || !no_open_wait {
+        return None;
+    }
+    let calls = last_batch_calls(messages)?;
+    // A mark of this very batch is kept as it is; one of another batch does not stand for it.
+    if existing == Some(calls.as_slice()) {
+        return None;
+    }
+    holds_session().then_some(calls)
+}
+
+/// Whether `run` holds an SDK session the results of a batch could have reached.
+fn holds_old_session(run: RunId) -> bool {
+    session_probe_holds(
+        run,
+        providers::provider::claude_agent_sdk::holds_session_record(&run.to_string()),
+    )
+}
+
+/// A probe that fails is never "none".
+fn session_probe_holds<E: std::fmt::Display>(run: RunId, probe: Result<bool, E>) -> bool {
+    probe.unwrap_or_else(|error| {
+        tracing::warn!(%run, %error, "the SDK session record could not be probed; the batch is marked");
+        true
+    })
+}
+
 impl crate::agent_loop::LoopState {
     /// Declares what a restored run carries into its first request: the restart that activated
     /// it (once: a later loop of the run declares none), a seal on a tool wait, and the facts
     /// its saved marks still hold.
-    pub(crate) fn declare_restored_sdk_boundary(&mut self) {
+    ///
+    /// `restore` is `Some` only for a restore of this very run: whether the restart intent that
+    /// restore consumed proves `ToolsApplied` for the snapshot restored.
+    pub(crate) fn declare_restored_sdk_boundary(&mut self, restore: Option<bool>) {
         let run = self.task.run_id;
         let (activation, consumed) = match self.runtime() {
             Some(runtime) => (
@@ -240,6 +287,19 @@ impl crate::agent_loop::LoopState {
         let held = held_facts_unless_activated(activation.is_some(), || {
             providers::provider::claude_agent_sdk::held_restart(&run.to_string())
         });
+        // #2358: marked like the unproven summary above, without gaining any summary.
+        if let Some(calls) = unproven_restored_batch(
+            restore,
+            activation.is_some(),
+            self.unactivated_batch.as_ref(),
+            held.is_some(),
+            self.sdk_batch_return_unknown.as_deref(),
+            self.recovery_waits.is_empty(),
+            &self.context.messages,
+            || holds_old_session(run),
+        ) {
+            self.sdk_batch_return_unknown = Some(calls);
+        }
         self.sdk_boundary.declare_restored(
             restart_fact(activation.as_ref(), consumed.as_ref()),
             sealed,
@@ -846,6 +906,109 @@ mod tests {
             None,
         );
         assert_eq!(pending.kinds(), [BoundaryFactKind::Seal]);
+    }
+
+    // Given: the restore of a run whose history ends in a completed batch, with each condition of
+    //        the mark met or not
+    // When: it is asked which calls to mark
+    // Then: only a restore of this run without the proof marks them, when nothing else names the
+    //       batch, no wait is open and a session record is held; a mark of another batch does not
+    //       stand for this one, and the record is not probed once the answer is already no
+    #[test]
+    fn a_restored_batch_is_marked_unless_its_consumed_intent_proves_it_applied() {
+        let messages = batch_messages(&["call-1"], &["call-1"]);
+        let named = BoundaryFact::CompletedBatch {
+            calls: vec!["call-1".into()],
+            stopped_at: providers::sdk_boundary::StopPoint::ToolsApplied,
+        };
+        let same = vec!["call-1".to_owned()];
+        let other = vec!["call-9".to_owned()];
+        let marked = Some(same.clone());
+        let unprobed = || -> bool { panic!("the session record was probed") };
+
+        let unproven = Some(false);
+        assert_eq!(
+            unproven_restored_batch(unproven, false, None, false, None, true, &messages, || true),
+            marked
+        );
+        assert_eq!(
+            unproven_restored_batch(
+                unproven,
+                false,
+                None,
+                false,
+                Some(other.as_slice()),
+                true,
+                &messages,
+                || true
+            ),
+            marked,
+            "a mark of another batch"
+        );
+        assert_eq!(
+            unproven_restored_batch(unproven, false, None, false, None, true, &messages, || {
+                false
+            }),
+            None,
+            "no session record"
+        );
+        for (restore, activated, unactivated, held, existing, no_open_wait, case) in [
+            (None, false, None, false, None, true, "not this run"),
+            (Some(true), false, None, false, None, true, "proven"),
+            (unproven, true, None, false, None, true, "activated"),
+            (unproven, false, Some(&named), false, None, true, "summary"),
+            (unproven, false, None, true, None, true, "held"),
+            (
+                unproven,
+                false,
+                None,
+                false,
+                Some(same.as_slice()),
+                true,
+                "marked",
+            ),
+            (unproven, false, None, false, None, false, "open wait"),
+        ] {
+            assert_eq!(
+                unproven_restored_batch(
+                    restore,
+                    activated,
+                    unactivated,
+                    held,
+                    existing,
+                    no_open_wait,
+                    &messages,
+                    unprobed
+                ),
+                None,
+                "{case}"
+            );
+        }
+        let mut answered = messages;
+        answered.push(providers::Message {
+            role: providers::Role::Assistant,
+            content: vec![providers::ContentBlock::Text {
+                text: "done".into(),
+            }],
+        });
+        assert_eq!(
+            unproven_restored_batch(
+                unproven, false, None, false, None, true, &answered, unprobed
+            ),
+            None,
+            "the last step is no batch"
+        );
+    }
+
+    // Given: a probe of the run's SDK session record
+    // When: it finds one, finds none, or fails
+    // Then: a failure counts as holding one
+    #[test]
+    fn a_failed_session_probe_counts_as_a_held_record() {
+        let run = RunId::new(1);
+        assert!(session_probe_holds(run, Ok::<_, &str>(true)));
+        assert!(!session_probe_holds(run, Ok::<_, &str>(false)));
+        assert!(session_probe_holds(run, Err("io")));
     }
 
     fn batch_messages(calls: &[&str], results: &[&str]) -> Vec<providers::Message> {

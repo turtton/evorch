@@ -9,7 +9,7 @@ use super::*;
 use claude_agent_sdk_support::finished_continuation::{
     NOT_FROM_USER_NOTICE, assert_calls_recorded, wire_calls,
 };
-use claude_agent_sdk_support::no_boundary::{allowance_used, stored};
+use claude_agent_sdk_support::no_boundary::{allowance_used, resave_with_batch_mark, stored};
 use event_bus::{AgentMessageKind, LifecycleEvent};
 use runtime::budget_tracker::{BudgetSettings, ResourceLimit};
 use runtime::{Role, RuntimeError};
@@ -221,15 +221,10 @@ fn assert_restored_by(events: &mut event_bus::EventReceiver, child: RunId, paren
 }
 
 fn snapshot_revision(rig: &Rig, run: RunId) -> impl PartialEq + std::fmt::Debug {
-    storage::Database::open(&storage::StorageConfig {
-        db_path: rig.dir.path().join("sdk-e2e.db"),
-        ..Default::default()
-    })
-    .unwrap()
-    .snapshot_bundle(&run.to_string())
-    .unwrap()
-    .unwrap()
-    .snapshot_revision
+    rig.read_db(|db| db.snapshot_bundle(&run.to_string()))
+        .unwrap()
+        .unwrap()
+        .snapshot_revision
 }
 
 /// The refusal of a parent's send to `child` on its used allowance.
@@ -626,6 +621,114 @@ async fn a_child_stopped_inside_a_call_is_continued_without_running_it_again() {
         .stop(child, runtime::StopScope::SelfOnly)
         .unwrap();
     until_phase(&mut later, child, AgentRunPhase::Stopped).await;
+}
+
+// Given: a stopped interactive child whose call completed, its record marking that batch as
+//        restored without proof, or saved again unchanged, and its parent resumed by Continue
+// When: the parent sends it a message, and another after it
+// Then: it continues from one host summary that records the call with its result, which is not
+//       run again; only the marked one says once that the request may have been processed; the
+//       following request reuses B's input
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_child_with_an_unproven_batch_mark_is_continued_as_a_possible_duplicate() {
+    const CHILD: &str = "CCCC-8021";
+    for marked in [false, true] {
+        let rig = Rig::start_observing_mcp().await.with_storage();
+        let mut events = rig.bus.subscribe();
+        let parent = parent_chat(&rig, &mut events, "8021").await;
+        let mut child_events = rig.bus.subscribe();
+        let child = rig
+            .runtime
+            .delegate_background_as_child(
+                parent,
+                Role::Worker,
+                purpose(CHILD),
+                runtime::RunConfig {
+                    interactive: true,
+                    keep_alive: true,
+                    ..child_config()
+                },
+            )
+            .unwrap();
+        until_phase(&mut child_events, child, AgentRunPhase::Waiting).await;
+
+        let read = format!("read it {}", read_marker("a.txt"));
+        let output = parent_tool_send(&rig, &mut events, parent, child, &read).await;
+        assert!(output.starts_with("msg-"), "{output}");
+        until_phase(&mut child_events, child, AgentRunPhase::Waiting).await;
+        rig.runtime
+            .stop(child, runtime::StopScope::SelfOnly)
+            .unwrap();
+        until_phase(&mut child_events, child, AgentRunPhase::Stopped).await;
+        sdk::wait_retired().await;
+        drop_kept_copy(child);
+        // The operator stop of the child holds until its root is explicitly resumed.
+        let mut stopped = rig.bus.subscribe();
+        rig.runtime
+            .stop(parent, runtime::StopScope::SelfOnly)
+            .unwrap();
+        until_phase(&mut stopped, parent, AgentRunPhase::Stopped).await;
+        sdk::wait_retired().await;
+        let mut events = rig.bus.subscribe();
+        press_continue_on(&rig.runtime, parent);
+        until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+
+        resave_with_batch_mark(&rig, child, marked);
+        let start = ChildStart::of(&rig, child, CHILD);
+        let calls = wire_calls(&stored_messages(&rig, child));
+        let executed = rig.executed.count();
+        let mut later = rig.bus.subscribe();
+        let output = parent_tool_send(&rig, &mut events, parent, child, "after the stop").await;
+        assert!(output.starts_with("msg-"), "{output}");
+        until_phase(&mut later, child, AgentRunPhase::Waiting).await;
+        assert_eq!(requests_of(&rig, CHILD).len(), start.requests + 1);
+        let (b, text) = assert_boundary(&rig, child, CHILD, &start, marked);
+        assert_eq!(
+            text.matches("直前の要求（結果不明").count(),
+            usize::from(marked),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("ToolExecutionOutcomeUnknown").count(),
+            0,
+            "the old call completed: {text}"
+        );
+        assert_calls_recorded(&text, &calls);
+        assert!(text.ends_with("after the stop"), "{text}");
+        assert_eq!(rig.executed.count(), executed, "no call ran again");
+
+        let again = format!("once more {}", read_marker("b.txt"));
+        rig.runtime
+            .send_agent_message(parent, child, AgentMessageKind::Send, &again, None)
+            .unwrap();
+        until_phase(&mut later, child, AgentRunPhase::Waiting).await;
+        let requests = requests_of(&rig, CHILD);
+        let n = &requests[start.requests + 1];
+        assert_eq!(host_continuity_broken(&b, n), None);
+        assert!(
+            reuses_previous_input(&b, n),
+            "N reused {} of {} bytes",
+            n.cached_bytes,
+            b.prompt_bytes
+        );
+        assert_paired_read(requests.last().unwrap(), "b.txt");
+        assert_eq!(rig.executed.count(), executed + 1, "only the new call ran");
+        assert_eq!(
+            read_paths(&rig),
+            ["a.txt", "b.txt"],
+            "the old call ran once"
+        );
+        rig.runtime
+            .stop(child, runtime::StopScope::SelfOnly)
+            .unwrap();
+        until_phase(&mut later, child, AgentRunPhase::Stopped).await;
+        rig.runtime
+            .stop(parent, runtime::StopScope::SelfOnly)
+            .unwrap();
+        until_phase(&mut later, parent, AgentRunPhase::Stopped).await;
+        rig.settle().await;
+        sdk::wait_retired().await;
+    }
 }
 
 // Given: a child whose first SDK request was refused, so no answer to it was adopted and no

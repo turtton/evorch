@@ -2,8 +2,9 @@
 
 ## Status
 
-Accepted (2026-10-12). It makes the fallback order of [ADR 0004](0004-provider-routing-separation.md) concrete in
-configuration and at run time.
+Accepted (2026-10-12). It makes the fallback order concrete in configuration and at run time. The fallback order is: the current provider
+profile first, then the same model with another profile, then an alternative logical model. Session affinity keeps a task
+on the same profile, because that is what makes the prompt cache work (moved from the deleted ADR 0004).
 
 Amended by [ADR 0046](0046-development-roles-and-review-rounds.md): for the final review, the Reviewer's model
 candidates come from the opposing candidate list in the binding of the Worker under review, not from the Reviewer itself.

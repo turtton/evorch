@@ -3,8 +3,12 @@
 
 pub(crate) mod authority;
 #[cfg_attr(not(test), allow(dead_code))]
+mod candidates;
+#[cfg_attr(not(test), allow(dead_code))]
 mod delivery;
 pub(crate) mod designation;
+#[cfg_attr(not(test), allow(dead_code))]
+mod evidence;
 #[cfg_attr(not(test), allow(dead_code))]
 mod gh;
 #[cfg(test)]

@@ -617,6 +617,7 @@ pub async fn product_member_switch() {
         dir,
         work_base,
         db: None,
+        reader: None,
         bundle: observed_bundle_dir(),
     }
     .with_storage();

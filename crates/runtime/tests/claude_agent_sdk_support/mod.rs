@@ -320,6 +320,22 @@ pub struct Process {
     pub bus: Arc<EventBus>,
 }
 
+/// A rig's own read connections of its store, opened while it holds no run and kept for the
+/// rig's life, so that no check of a test opens the database again.
+pub struct HeldReader {
+    db: storage::Database,
+    sql: rusqlite::Connection,
+}
+
+impl HeldReader {
+    pub fn open(config: &storage::StorageConfig) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            db: storage::Database::open(config).unwrap(),
+            sql: rusqlite::Connection::open(&config.db_path).unwrap(),
+        }))
+    }
+}
+
 pub struct Rig {
     pub runtime: AgentRuntime,
     pub bus: Arc<EventBus>,
@@ -329,6 +345,8 @@ pub struct Rig {
     pub dir: test_socket_dir::SplitDir,
     pub work_base: PathBuf,
     pub db: Option<storage::Storage>,
+    /// The read connections of [`Rig::read_db`] and [`Rig::read_sql`], with storage.
+    pub reader: Option<Arc<Mutex<HeldReader>>>,
     /// The bundle the run's sessions start from, for the process a restart brings up too.
     pub bundle: PathBuf,
 }
@@ -632,6 +650,7 @@ impl Rig {
             dir,
             work_base,
             db: None,
+            reader: None,
             bundle,
         }
     }
@@ -902,8 +921,27 @@ impl Rig {
             .runtime
             .clone()
             .with_run_store(runtime::RunStore::open(&config, db.handle()).unwrap());
+        self.reader = Some(HeldReader::open(&config));
         self.db = Some(db);
         self
+    }
+
+    /// Reads the store through the rig's held connection.
+    pub fn read_db<T>(&self, read: impl FnOnce(&storage::Database) -> T) -> T {
+        read(&self.held_reader().db)
+    }
+
+    /// [`Self::read_db`] for a query the store's API does not offer.
+    pub fn read_sql<T>(&self, read: impl FnOnce(&rusqlite::Connection) -> T) -> T {
+        read(&self.held_reader().sql)
+    }
+
+    fn held_reader(&self) -> std::sync::MutexGuard<'_, HeldReader> {
+        self.reader
+            .as_ref()
+            .expect("a rig with storage")
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A chat run that stays alive between turns, holding its session.

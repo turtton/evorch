@@ -10,7 +10,7 @@ clarification, extension proposals, and optimization. It still gives advice only
 
 [ADR 0002](0002-role-capability-boundaries.md) keeps the role boundaries. This decision separates consultation before a
 decision from the independent acceptance review. Earlier uses of Oracle as a reviewer remain in the history of
-[ADR 0025](0025-agent-experience-evaluation.md).
+the agent-experience evaluation (see [design-rationale](../dev/design-rationale.md)).
 
 ## Decision
 

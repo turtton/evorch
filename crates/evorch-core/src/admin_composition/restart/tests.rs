@@ -168,6 +168,18 @@ async fn target_in(root: &std::path::Path) {
     )
     .unwrap();
 }
+/// The configured target of [`target`] without the probe-checked wrapper: the product
+/// composition never lists or probes targets.
+fn configured_target(root: &std::path::Path) {
+    std::fs::write(
+        root.join("config.toml"),
+        format!(
+            "[core.restart.targets.target]\npath = {:?}\n",
+            root.join("target")
+        ),
+    )
+    .unwrap();
+}
 async fn binding(conn: &mut Conn, operation: &str) -> RestartBinding {
     let RestartReply::Targets(targets) =
         view(conn.call(&query("targets", RestartQuery::Targets)).await)
@@ -233,7 +245,7 @@ async fn installed_restart_is_published_and_unauthenticated_changes_never_reach_
         return;
     }
     let mut core = ComposedCore::new().await;
-    target(&core).await;
+    configured_target(core.dir.path());
     support::seed(&core.host, core.host.storage_config(), true);
     assert_eq!(compose(&core), Publication::Published);
     assert!(core.host.admin.installed_facades().all());
@@ -336,7 +348,7 @@ async fn product_restart_leaf_answers_status_and_refuses_every_planned_operation
         return;
     }
     let mut core = ComposedCore::new().await;
-    target(&core).await;
+    configured_target(core.dir.path());
     support::seed(&core.host, core.host.storage_config(), true);
     assert_eq!(compose(&core), Publication::Published);
     assert!(core.host.admin.installed_facades().all());
@@ -460,6 +472,34 @@ async fn management_bindings_remain_fixed_when_hello_projection_is_invalidated()
     let attempt = core.driver.restart.snapshot().id.unwrap();
     core.driver.restart.cancel(attempt).unwrap();
     release.send(()).unwrap();
+    stop.send(true).unwrap();
+    server.abort();
+    core.host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn product_status_keeps_the_admin_epoch_after_the_hello_projection_is_invalidated() {
+    if masked_child().await {
+        return;
+    }
+    let mut core = ComposedCore::new().await;
+    let epoch = core.host.admin.epoch();
+    core.backend.projection.invalidate();
+    assert_ne!(core.backend.projection.instance_epoch(), epoch);
+    assert_eq!(compose(&core), Publication::Published);
+    let socket = core.dir.sockets().join("wire");
+    let (stop, server) = serve(
+        tokio::net::UnixListener::bind(&socket).unwrap(),
+        core.backend.clone(),
+    );
+    let mut conn = Conn::open(&socket, "restart-epoch-status").await;
+    assert_ne!(conn.hello.instance_epoch, epoch);
+    let RestartReply::Status(status) =
+        view(conn.call(&query("status", RestartQuery::Status)).await)
+    else {
+        panic!("status")
+    };
+    assert_eq!(status.core_epoch, epoch);
     stop.send(true).unwrap();
     server.abort();
     core.host.shutdown().await.unwrap();

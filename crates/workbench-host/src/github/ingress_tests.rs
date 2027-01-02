@@ -117,6 +117,15 @@ impl Harness {
         model: Arc<dyn AgentModel>,
         requests: Arc<AtomicUsize>,
     ) -> Self {
+        Self::with_tools(vec![read], model, requests)
+    }
+
+    /// [`Self::with`] over several real tools, each in place of the stub of its name.
+    pub(super) fn with_tools(
+        real: Vec<Arc<dyn tools::Tool>>,
+        model: Arc<dyn AgentModel>,
+        requests: Arc<AtomicUsize>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
         std::fs::create_dir_all(dir.path().join("project")).unwrap();
@@ -135,12 +144,15 @@ impl Harness {
             let _ = executor.register(Arc::new(Stub(name)));
         }
         // Replaces the stub of the same name.
-        executor.register(read).unwrap();
+        for tool in real {
+            executor.register(tool).unwrap();
+        }
         let runtime = AgentRuntime::new(bus, Arc::new(executor), model)
             .with_run_store(RunStore::open(&storage_config, storage.handle()).unwrap());
         let sidebar = dir.path().join("config/sidebar.json");
         let service = CommandService::new(runtime.clone(), tokio::runtime::Handle::current())
-            .with_sidebar_path(sidebar.clone());
+            .with_sidebar_path(sidebar.clone())
+            .with_reminder_writer(storage.handle());
         let mut projects = StaticProjects::default();
         projects.insert(
             &ProjectId::new(PROJECT).unwrap(),

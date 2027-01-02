@@ -552,6 +552,7 @@ async fn reloadable_rig(first: Option<&str>) -> (Rig, impl Fn(Option<&str>)) {
         dir,
         work_base,
         db: None,
+        reader: None,
         bundle,
     }
     .with_storage();

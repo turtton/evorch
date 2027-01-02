@@ -192,6 +192,7 @@ async fn member_rig_with(
         dir,
         work_base,
         db: None,
+        reader: None,
         bundle: observed_bundle_dir(),
     }
     .with_storage();

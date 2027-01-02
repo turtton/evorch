@@ -1,5 +1,5 @@
 use super::*;
-use crate::quiesce::{ResumeIntent, SnapshotAdmission, StopReason};
+use crate::quiesce::{ResumeIntent, SnapshotAdmission, StopProof, StopReason};
 use crate::restore::{RestoredState, RunRestoreDescriptor};
 use crate::sdk_entry::{Settlement, Wake};
 use crate::{CorruptContextError, RunRestoreFailure, RunStore};
@@ -411,6 +411,7 @@ impl AgentRuntime {
                 .map_err(|error| {
                     fail(RunRestoreFailure::SnapshotConsumeFailed(error.to_string()))
                 })?;
+            let tools_applied = std::cell::Cell::new(false);
             let (_, saved) = self
                 .admit_intent_with_snapshot(
                     recipient,
@@ -424,6 +425,10 @@ impl AgentRuntime {
                     Some(SnapshotAdmission {
                         write: &write,
                         predecessor: evidence,
+                        stop_proof: Some(StopProof {
+                            record: &bundle.record,
+                            tools_applied: &tools_applied,
+                        }),
                     }),
                 )
                 .map_err(|error| {
@@ -431,6 +436,7 @@ impl AgentRuntime {
                 })?;
             let saved = saved.expect("atomic restore admission returns a snapshot receipt");
             restored.snapshot_revision.commit(saved.snapshot_revision);
+            restored.sdk_stop_proven = tools_applied.get();
             Self::install_restored_execution(
                 recipient,
                 parent,

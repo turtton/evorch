@@ -52,7 +52,7 @@ Candidates were compared with a prototype on the same fixtures. The main results
 
 ### Prerequisites
 
-- Tool results can carry images, with provider differences absorbed by the canonical message normalisation of [ADR 0020](0020-canonical-message-normalization.md). MCP images are passed through, not dropped.
+- Tool results can carry images, with provider differences absorbed by the canonical message normalisation (formerly ADR 0020, now deleted; its rules are in the code). MCP images are passed through, not dropped.
 - Browser session management is split out of the GUI crate, so runtime and tools can use it.
 
 ### Conversation cards
