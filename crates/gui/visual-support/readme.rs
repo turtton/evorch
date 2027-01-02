@@ -738,7 +738,7 @@ impl Answers {
                     .get(key)
                     .ok_or_else(|| format!("no measured plan for {key}"))?;
                 let titles = fixture.inputs.plan_titles.get(key);
-                let nodes = plan
+                let mut nodes = plan
                     .tree
                     .value
                     .nodes
@@ -763,6 +763,12 @@ impl Answers {
                         })
                     })
                     .collect::<Result<Vec<_>, String>>()?;
+                // The tree shows one screenful of a flat plan and the tasks in progress are
+                // spread over all of it, so the shot lists them first.
+                nodes.sort_by_key(|node| node.status != Some(PlanTaskStatus::InProgress));
+                for (position, node) in (0..).zip(&mut nodes) {
+                    node.position = position;
+                }
                 ExecutionReply::ConversationPlanTree(Box::new(PlanTreePage {
                     plan_id: plan.summary.value.plan_id.clone(),
                     revision: plan.tree.value.revision,
@@ -1262,6 +1268,71 @@ fn collapse_artifacts(built: &mut Built) -> Result<(), String> {
     collapse_lowest(built, |x| x > SIZE.0 / 2.0)
 }
 
+/// Drags with the pointer from `from` to `to`, then lets the screen settle.
+fn drag(built: &mut Built, from: egui::Pos2, to: egui::Pos2) -> Result<(), String> {
+    built.harness.hover_at(from);
+    built.harness.run_steps(1);
+    built.harness.drag_at(from);
+    built.harness.run_steps(1);
+    built.harness.hover_at(to);
+    built.harness.run_steps(1);
+    built.harness.drop_at(to);
+    built.harness.run_steps(3);
+    built.settle()?;
+    built.harness.run_steps(4);
+    Ok(())
+}
+
+fn pane_of(built: &Built, tab: CoreTab) -> Result<Rect, String> {
+    built
+        .harness
+        .state()
+        .pane_rect(tab)
+        .ok_or_else(|| format!("no pane with {tab:?} in front"))
+}
+
+/// The one node labelled with `part`.
+fn node_rect(built: &Built, part: &str) -> Result<Rect, String> {
+    let nodes: Vec<_> = built.harness.query_all_by_label_contains(part).collect();
+    let [node] = nodes.as_slice() else {
+        return Err(format!(
+            "{} nodes have {part:?} in their label",
+            nodes.len()
+        ));
+    };
+    Ok(node.rect())
+}
+
+/// Drags the lower edge of the Agents list, right above the row of finished runs, until the
+/// first card of the thread's own subagents is whole. The cards of its lanes' subagents sit
+/// above that one, so two or more cards are then whole.
+fn show_two_cards(built: &mut Built) -> Result<(), String> {
+    let pane = pane_of(built, CoreTab::Feature(FeatureId::Execution))?;
+    let edge = |built: &Built| {
+        node_rect(built, "Finished: ").map(|row| egui::pos2(pane.center().x, row.min.y - 4.5))
+    };
+    // As far down as it goes first, so that the card is drawn whole and has a rect.
+    let from = edge(built)?;
+    drag(built, from, egui::pos2(from.x, pane.max.y))?;
+    let card = first_finished_card(built)?;
+    let from = edge(built)?;
+    drag(built, from, egui::pos2(from.x, card.max.y + 4.0))?;
+    first_finished_card(built).map(drop)
+}
+
+/// Drags the separator left of the Plan pane until it is as wide as the conversation: its
+/// tabs and task titles then fit, and it is about as wide as the band above the composer.
+fn widen_plan(built: &mut Built) -> Result<(), String> {
+    let conversation = pane_of(built, CoreTab::Conversation)?;
+    let plan = pane_of(built, CoreTab::Plan)?;
+    let y = plan.center().y;
+    drag(
+        built,
+        egui::pos2((conversation.max.x + plan.min.x) / 2.0, y),
+        egui::pos2((conversation.min.x + plan.max.x) / 2.0, y),
+    )
+}
+
 /// The screen of `id`, settled and ready to be drawn or inspected.
 pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     let spec = SCENARIOS
@@ -1288,17 +1359,21 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     built.harness.run_steps(4);
     match id {
         // The conversation stays in front: the sidebar lists the lanes and Agents the subagents.
-        "subagents-and-lanes" => {
+        // The lower left leaf has nothing to show and is folded.
+        "subagents-and-lanes" | "overview" => {
             collapse_artifacts(&mut built)?;
-            // The projects list gets its whole column too, so both crops are as tall.
             collapse_lowest(&mut built, |x| x < SIZE.0 / 8.0)?;
+            show_two_cards(&mut built)?;
         }
-        "overview" => collapse_artifacts(&mut built)?,
         "cache-tps-ttft" => {
             collapse_artifacts(&mut built)?;
             click(&mut built, "Agents scope: This thread")?;
         }
-        "plan" => click(&mut built, "Open plan")?,
+        "plan" => {
+            click(&mut built, "Open plan")?;
+            collapse_artifacts(&mut built)?;
+            widen_plan(&mut built)?;
+        }
         "role-agents" => {
             built.open_model_settings()?;
             click(&mut built, "Agent Roles")?;
@@ -1324,13 +1399,8 @@ const GAP: u32 = 24;
 /// What the shot `id` keeps of the screen, as rows of parts that sit side by side, in logical
 /// points as the screen drew them. No rows means the whole window.
 pub fn parts(built: &Built, id: &str) -> Result<Vec<Vec<Rect>>, String> {
-    let screen = built.harness.state();
     let ctx = &built.harness.ctx;
-    let pane = |tab: CoreTab| {
-        screen
-            .pane_rect(tab)
-            .ok_or_else(|| format!("{id}: no pane with {tab:?} in front"))
-    };
+    let pane = |tab: CoreTab| pane_of(built, tab);
     let part = |part: Part<'_>| {
         drawn::rect(ctx, part).ok_or_else(|| format!("{id}: {part:?} is not drawn whole"))
     };
@@ -1340,10 +1410,22 @@ pub fn parts(built: &Built, id: &str) -> Result<Vec<Vec<Rect>>, String> {
             pane(CoreTab::Feature(FeatureId::Execution))?,
         ]],
         "cache-tps-ttft" => vec![
-            vec![finished_card(built)?],
+            vec![first_finished_card(built)?],
             vec![part(Part::StatusLine)?.expand2(egui::vec2(4.0, 0.0))],
         ],
-        "plan" => vec![vec![part(Part::Band)?], vec![pane(CoreTab::Plan)?]],
+        "plan" => {
+            // The tasks in progress and a few completed ones: the shot ends below a whole row.
+            let mut rows: Vec<Rect> = built
+                .harness
+                .query_all_by_label_contains(", Completed, weight ")
+                .map(|node| node.rect())
+                .collect();
+            rows.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+            let last = rows.get(2).ok_or_else(|| format!("{id}: too few tasks"))?;
+            let mut plan = pane(CoreTab::Plan)?;
+            plan.max.y = last.max.y + 4.0;
+            vec![vec![part(Part::Band)?], vec![plan]]
+        }
         "role-agents" => {
             let centre = egui::pos2(SIZE.0 / 2.0, SIZE.1 / 2.0);
             let modal = ctx
@@ -1360,10 +1442,10 @@ pub fn parts(built: &Built, id: &str) -> Result<Vec<Vec<Rect>>, String> {
                 footer.min,
                 egui::pos2(quota.max.x + footer.min.x + 8.0, footer.max.y),
             );
-            vec![
-                vec![pane(CoreTab::Feature(FeatureId::Diagnostics))?],
-                vec![left],
-            ]
+            // The chart under this heading does not fit the window, so the shot ends above it.
+            let mut usage = pane(CoreTab::Feature(FeatureId::Diagnostics))?;
+            usage.max.y = node_rect(built, "Request health")?.min.y - 4.0;
+            vec![vec![usage], vec![left]]
         }
         "overview" => Vec::new(),
         other => return Err(format!("no crop for {other}")),
@@ -1371,7 +1453,7 @@ pub fn parts(built: &Built, id: &str) -> Result<Vec<Vec<Rect>>, String> {
 }
 
 /// The topmost card of a finished subagent that the Agents list shows whole.
-fn finished_card(built: &Built) -> Result<Rect, String> {
+fn first_finished_card(built: &Built) -> Result<Rect, String> {
     Fixture::load()?
         .measured
         .runs
@@ -1390,10 +1472,21 @@ pub fn render(built: &mut Built, id: &str) -> Result<RgbaImage, String> {
     if rows.is_empty() {
         return Ok(full);
     }
-    let rows: Vec<Vec<RgbaImage>> = rows
+    let mut rows: Vec<Vec<RgbaImage>> = rows
         .iter()
         .map(|row| row.iter().map(|rect| crop(&full, *rect)).collect())
         .collect();
+    // Neither pane fills its column; both are cut where the longer one's content ends.
+    if id == "subagents-and-lanes" {
+        for row in &mut rows {
+            let height = row.iter().map(content_height).max().unwrap_or(0) + GAP;
+            for part in row {
+                *part =
+                    image::imageops::crop_imm(part, 0, 0, part.width(), height.min(part.height()))
+                        .to_image();
+            }
+        }
+    }
     let sizes: Vec<(u32, u32)> = rows
         .iter()
         .map(|row| {
@@ -1417,6 +1510,20 @@ pub fn render(built: &mut Built, id: &str) -> Result<RgbaImage, String> {
         y += row_height + GAP;
     }
     Ok(canvas)
+}
+
+/// The rows of `image` down to the last one that is not one colour from side to side, the
+/// edges of a pane aside.
+fn content_height(image: &RgbaImage) -> u32 {
+    let inner = 16..image.width().saturating_sub(16);
+    (0..image.height())
+        .rev()
+        .find(|&y| {
+            inner
+                .clone()
+                .any(|x| image.get_pixel(x, y) != image.get_pixel(inner.start, y))
+        })
+        .map_or(0, |y| y + 1)
 }
 
 /// The pixels of `image` under `rect`, which is in logical points at [`DPI`].

@@ -16,23 +16,30 @@ replaced by neutral ones. A value the core did not return stays a dash. The suba
 short English paraphrases. The role chains and routes are the author's settings, read from the
 running core's read-only settings query. One exception to the measured values: blocked and other
 non-in-progress plan nodes are shown as completed at the user's request; in-progress nodes are
-unchanged. The plan is a dummy plan, and its titles are from the real plan.
+unchanged. The plan is a dummy plan, and its titles are from the real plan. Its in-progress tasks
+are listed first, so that one screenful shows all of them (they are spread over the real order).
 
 Every shot draws the same 1280×800 window at twice the pixel density (2560×1600) in the
 `graphite` theme. `overview.png` keeps the whole window. Each feature shot keeps only the parts of
 it that its README text describes, cut along the rects the GUI drew them at (the dock's panes, and
 the status line, plan band, subagent card, footer and Model Settings modal) and put side by side or
 one above the other on the canvas colour with a 24 px gap. The crop is code in
-`crates/gui/visual-support/readme.rs` (`parts`); no pixel position is written down.
+`crates/gui/visual-support/readme.rs` (`parts`, `render`); no pixel position is written down.
+
+Before drawing, the scenarios arrange the window as a person could: they fold leaves the shot does
+not need, drag the Agents list until two subagent cards are whole (`subagents-and-lanes`,
+`overview`) and widen the Plan pane (`plan`). `subagents-and-lanes` also drops the blank rows under
+the longer pane, `plan` ends below a whole task row and `usage` ends above the Request health chart,
+which does not fit the window.
 
 | File | Size (px) | What the shot must show | Scenario (`--set readme`) |
 | --- | --- | --- | --- |
-| `overview.png` | 2560×1600 | The whole window: the lead thread with several lanes in the sidebar, its conversation and plan band, and the Agents tab. | `overview` |
-| `subagents-and-lanes.png` | 1311×1489 | The sidebar, with the lead thread and its lanes, beside the Agents pane with two or more subagents, each with its status and a transcript pane. | `subagents-and-lanes` |
+| `overview.png` | 2560×1600 | The whole window: the lead thread with several lanes in the sidebar, its conversation and plan band, and the Agents tab with two whole subagent cards. The lower left leaf is folded. | `overview` |
+| `subagents-and-lanes.png` | 1311×1237 | The sidebar, with the lead thread and its lanes, beside the Agents pane with two whole subagent cards, each with its status, and a transcript pane. | `subagents-and-lanes` |
 | `cache-tps-ttft.png` | 1158×358 | A finished subagent card with cost, cache hit rate, TPS, TTFT and wall time, above the status line with the cache hit rate, TPS and TTFT of the latest request next to their averages. No minimum value is required. | `cache-tps-ttft` |
-| `plan.png` | 1301×892 | The plan band above the Plan tab, of a dummy plan with its original in-progress tasks retained and other tasks shown as completed at the user's request. The fixture does not load the plan history. | `plan` |
+| `plan.png` | 1007×856 | The plan band above the Plan tab, of a dummy plan with its original in-progress tasks retained and other tasks shown as completed at the user's request: all in-progress tasks and the first completed ones. The history below the list is cut off; the fixture does not load it. | `plan` |
 | `role-agents.png` | 2212×1556 | The Model Settings modal on the Agent Roles tab with every role (core agents, specialists and system roles) and its model chain from the author's settings. | `role-agents` |
-| `usage.png` | 1545×1582 | The Usage tab, Overview over the last 7 days, above the footer with the cost of today and the remaining quota: Codex 7d, OpenCode Go 5h, Weekly and Monthly, all at 100% (the value the user asked for on 2027-01-02). | `usage` |
+| `usage.png` | 1545×1421 | The Usage tab, Overview over the last 7 days down to the Token activity chart, above the footer with the cost of today and the remaining quota: Codex 7d, OpenCode Go 5h, Weekly and Monthly, all at 100% (the value the user asked for on 2027-01-02). | `usage` |
 
 ## How the shots are made
 
