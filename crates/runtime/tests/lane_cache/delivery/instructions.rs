@@ -152,8 +152,12 @@ async fn cold_legacy_checkpoint_delivery_and_followup_preserve_the_wire_cache_an
     n.cancel().await;
 }
 
+// Given: a running lane with a queued supplement and brief revision of its lead
+// When: the lead detaches it, and the lane's delivery is driven and followed by two turns
+// Then: both are withdrawn and recorded for want of a lead, neither reaches the lane, and its
+//       requests only grow
 #[tokio::test]
-async fn instructions_accepted_before_detach_arrive_in_order_once_and_keep_the_wire_prefix() {
+async fn instructions_queued_before_a_detach_are_withdrawn_and_the_wire_prefix_is_kept() {
     let mut n = NudgeFixture::new().await;
     let lead = lead_run(&n);
     let lane_id = n.observation.lane_id.clone();
@@ -184,45 +188,43 @@ async fn instructions_accepted_before_detach_arrive_in_order_once_and_keep_the_w
     let second = result(&n.f.h, "revise-1");
     assert_eq!(second["operation"]["instruction_seq"], 2);
     assert_eq!(second["operation"]["brief_revision"], 2);
-    assert_eq!(
-        result(&n.f.h, "detach")["current_lane"]["policy"],
-        "detached"
-    );
+    let detached = result(&n.f.h, "detach");
+    assert_eq!(detached["current_lane"]["policy"], "detached");
+    assert_eq!(detached["operation"]["withdrawn_instructions"], 2);
     let late: Value = result(&n.f.h, "late-1");
     assert_eq!(late["results"][0]["error"]["code"], "not_current_lead");
-    assert_eq!(n.receipts(), 0);
+    let recorded: String = n
+        .f
+        .store
+        .handle()
+        .query_row_for_test(&format!(
+            "SELECT group_concat(withdrawn_instructions||':'||reason) FROM lane_instruction_withdrawals WHERE lane_id='{lane_id}'"
+        ))
+        .unwrap();
+    assert_eq!(recorded, "2:the lane has no lead");
 
     n.f.host.checked.notified().await;
     n.f.host.denied.store(false, Ordering::SeqCst);
-    for (reply, expected_seq) in [
-        ("lane read the supplement", 1),
-        ("lane read the revision", 2),
-    ] {
-        n.f.h.mock.enqueue(vec![text_response(reply)]);
-        assert_eq!(
-            n.drive().await.unwrap(),
-            LaneDeliveryOutcome::Delivered { notifications: 1 }
-        );
-        n.f.delivered_request().await;
+    assert_eq!(n.drive().await.unwrap(), LaneDeliveryOutcome::Empty);
+    for seq in [1, 2] {
         assert_eq!(
             n.f.store
                 .handle()
-                .lane_instruction_delivery(&lane_id, expected_seq)
+                .lane_instruction_delivery(&lane_id, seq)
                 .unwrap(),
-            Some(LaneInstructionDelivery::Delivered)
+            Some(LaneInstructionDelivery::Withdrawn)
         );
     }
-    assert_eq!(n.drive().await.unwrap(), LaneDeliveryOutcome::Empty);
-    assert_eq!(n.receipts(), 2);
-    n.f.followup("ordinary turn after both instructions").await;
+    assert_eq!(n.receipts(), 0);
+    n.f.followup("ordinary turn after the detach").await;
+    n.f.followup("another ordinary turn").await;
 
     let requests = n.f.requests();
+    assert!(requests.len() >= 3, "{}", requests.len());
     let text = lane_text(requests.last().unwrap());
-    assert_eq!(text.matches("prefer the small fix").count(), 1);
-    assert_eq!(text.matches("Reworked objective").count(), 1);
-    assert!(text.find("prefer the small fix") < text.find("Reworked objective"));
-    assert_eq!(text.matches("Agent-authored instruction").count(), 2);
-    assert!(!text.contains("no longer manages the lane"));
+    assert!(!text.contains("prefer the small fix"));
+    assert!(!text.contains("Reworked objective"));
+    assert!(!text.contains("Agent-authored instruction"));
     n.f.verify(0);
 
     let tool_names = |request: &Value| -> Vec<String> {
