@@ -3911,6 +3911,7 @@ mod execution_tabs;
 mod features;
 #[cfg(target_os = "linux")]
 mod inline_preview;
+mod input_busy;
 mod launch_splash;
 mod many_subagents;
 mod modal_stack;

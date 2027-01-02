@@ -5,7 +5,7 @@ import { parseArgs } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { until, withChromium } from './chromium.mjs';
 import { rowCounts, startFixture } from './fixture.mjs';
-import { markdown, summarize } from './report.mjs';
+import { markdown, percentile, summarize } from './report.mjs';
 import { matchTouchMotion, measureCoast, scrollDisplacement, verifyScroll } from './scroll.mjs';
 import { measureThreadList, threadListMarkdown } from './thread-list.mjs';
 
@@ -16,8 +16,28 @@ const composer = '[data-evorch-field=composer]';
 function instrument(threadList, interactionPipeline) {
   const sample = window.webPerf = {
     frames: [], keys: [], commits: [], touches: [], errors: [], wasm: [], firstDraw: null,
-    resizeFallback: false, phase: null, scrollMotion: [],
+    resizeFallback: false, phase: null, scrollMotion: [], drawCount: 0,
   };
+  // The input-busy phase (--input-busy): an arriving event closes the gate, so no animation frame
+  // runs until the composer has had its input, which is then typed into data not yet drawn.
+  const busy = { events: [], inputs: [], closed: false, held: [], eventWaiters: new Map(), drawWaiters: [] };
+  sample.busy = busy;
+  sample.nextEvent = id => new Promise(resolve => {
+    if (busy.events.some(event => event.id === id)) resolve();
+    else busy.eventWaiters.set(id, resolve);
+  });
+  // Resolves in the task that ends the first drawing frame started after `after`, with what the
+  // composer shows then.
+  sample.nextDraw = after => new Promise(resolve => {
+    const answer = frame => {
+      const field = document.querySelector('[data-evorch-field=composer]');
+      const button = document.querySelector('[data-evorch-button=composer-send]');
+      resolve({ start: frame.start, end: frame.end, value: field?.value, enabled: button ? !button.disabled : null });
+    };
+    const drawn = sample.frames.find(f => f.phase === 'input-busy' && f.draws && f.start > after);
+    if (drawn) answer(drawn);
+    else busy.drawWaiters.push({ after, answer });
+  });
   window.addEventListener('error', event => sample.errors.push(event.message));
   window.addEventListener('unhandledrejection', event => sample.errors.push(String(event.reason)));
   window.addEventListener('securitypolicyviolation', event => sample.errors.push(event.violatedDirective));
@@ -31,6 +51,11 @@ function instrument(threadList, interactionPipeline) {
       });
       // Register first so this timestamp precedes the app's handling of the event.
       this.addEventListener('ui_event', event => {
+        if (sample.phase === 'input-busy') {
+          busy.events.push({ id: event.lastEventId, t: performance.now(), draws: sample.drawCount });
+          busy.closed = true;
+          busy.eventWaiters.get(event.lastEventId)?.();
+        }
         if (sample.phase === 'commits') {
           sample.commits.push({ id: event.lastEventId, t: performance.now() });
         }
@@ -114,7 +139,11 @@ function instrument(threadList, interactionPipeline) {
   const counters = () => probes.map(([, global]) => global.value);
   const raf = window.requestAnimationFrame;
   window.requestAnimationFrame = function (callback) {
-    return raf.call(this, timestamp => {
+    const run = timestamp => {
+      if (busy.closed) {
+        busy.held.push(run);
+        return;
+      }
       const current = { timestamp, start: performance.now(), draws: 0, phase: sample.phase };
       const before = probes.length ? counters() : null;
       frame = current;
@@ -126,9 +155,16 @@ function instrument(threadList, interactionPipeline) {
         if (current.draws && ['input-detail', 'input-wrap'].includes(current.phase)) current.inputState = inputState();
         sample.frames.push(current);
         if (current.draws && ['verify-scroll', 'observe-flick'].includes(current.phase)) measureMotion(current);
+        if (current.draws && current.phase === 'input-busy') {
+          for (const waiter of busy.drawWaiters.filter(w => current.start > w.after)) {
+            busy.drawWaiters.splice(busy.drawWaiters.indexOf(waiter), 1);
+            waiter.answer(current);
+          }
+        }
         frame = null;
       }
-    });
+    };
+    return raf.call(this, run);
   };
   const get = HTMLCanvasElement.prototype.getContext;
   const wrapped = new WeakSet();
@@ -141,6 +177,8 @@ function instrument(threadList, interactionPipeline) {
       context.drawElements = function (...args) {
         sample.firstDraw ??= performance.now();
         if (frame) frame.draws++;
+        // Also the paints outside an animation frame (eframe paints from its ResizeObserver).
+        sample.drawCount++;
         return draw.apply(this, args);
       };
     }
@@ -178,6 +216,12 @@ function instrument(threadList, interactionPipeline) {
   for (const type of ['keydown', 'input']) {
     window.addEventListener(type, event => {
       if (event.target.dataset?.evorchField !== 'composer') return;
+      if (sample.phase === 'input-busy' && type === 'input') {
+        busy.inputs.push({ t: performance.now(), value: event.target.value, draws: sample.drawCount });
+        // Through the browser's own requestAnimationFrame: after the app has handled this input.
+        busy.closed = false;
+        for (const run of busy.held.splice(0)) raf.call(window, run);
+      }
       if (sample.phase === 'input') {
         sample.keys.push({ type, t: performance.now(), key: event.key, length: event.target.value.length });
       } else if (['input-detail', 'input-wrap'].includes(sample.phase)) {
@@ -207,6 +251,58 @@ function matchStrips(frames) {
     previous = current;
     return { ...frame, px };
   });
+}
+
+// Types 15 keys, each after a committed row has reached the page and before any frame has drawn
+// it. Throws unless every key was typed in that order, appears exactly once and Send is enabled.
+// Every wait is a page event; the CDP reply timeout only ends a hung run.
+async function inputBusy(page, fixture, firstRow) {
+  const before = await page.js(`(() => {
+    const field = document.querySelector(${JSON.stringify(composer)});
+    field.focus();
+    field.setSelectionRange(field.value.length, field.value.length);
+    webPerf.phase = 'input-busy';
+    return field.value;
+  })()`);
+  let expected = before, last;
+  const ids = [], latencies = [];
+  for (let i = 0; i < keyCount; i++) {
+    const key = String.fromCharCode(97 + i);
+    const info = { key, code: 'Key' + key.toUpperCase(), windowsVirtualKeyCode: 65 + i };
+    const id = fixture.publish(firstRow + i);
+    ids.push(id);
+    await page.js(`webPerf.nextEvent(${JSON.stringify(id)})`);
+    await page.call('Input.dispatchKeyEvent', { type: 'keyDown', ...info, text: key, unmodifiedText: key });
+    await page.call('Input.dispatchKeyEvent', { type: 'keyUp', ...info });
+    expected += key;
+    const inputs = await page.js('webPerf.busy.inputs.length');
+    if (inputs !== i + 1) throw new Error(`input-busy: ${inputs} composer inputs after key ${i + 1}`);
+    last = await page.js(`webPerf.nextDraw(webPerf.busy.inputs[${i}].t)`);
+  }
+  const { events, inputs, frames } = await page.js(`(() => {
+    webPerf.phase = null;
+    return {
+      events: webPerf.busy.events, inputs: webPerf.busy.inputs,
+      frames: webPerf.frames.filter(f => f.phase === 'input-busy' && f.draws),
+    };
+  })()`);
+  if (events.length !== keyCount || events.some((event, i) => event.id !== ids[i])) {
+    throw new Error(`input-busy: ${events.length} events for ${keyCount} keys, or out of order`);
+  }
+  events.forEach((event, i) => {
+    const input = inputs[i];
+    const between = frames.filter(f => f.end > event.t && f.start < input.t);
+    const next = frames.find(f => f.start > input.t);
+    if (!(event.t < input.t) || between.length || event.draws !== input.draws || !next) {
+      throw new Error(`input-busy: key ${i + 1} was not typed before the row was drawn ` +
+        `(${JSON.stringify({ event, input, between: between.length, next: next?.start })})`);
+    }
+    latencies.push(next.end - input.t);
+  });
+  if (last.value !== expected || last.enabled !== true) {
+    throw new Error(`input-busy: composer ${JSON.stringify(last)} is not ${JSON.stringify(expected)} with Send enabled`);
+  }
+  return { keys: keyCount, inputToDraw: percentile(latencies) };
 }
 
 async function measure(cdp, fixture, rate, rows, options, prefix) {
@@ -524,7 +620,10 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
         browser.commits.some(({ id }, i) => id !== commitIds[i])) {
       throw new Error('Not all measured SSE commits reached the page in order in the commits phase');
     }
+    // After the trace and its checks: this phase commits more rows.
+    const busy = options.inputBusy ? await inputBusy(page, fixture, rows + commitCount) : undefined;
     const raw = {
+      inputBusy: busy,
       digest: fixture.digest, diagnostic: fixture.diagnostic, rows, rate, viewport: start.viewport, canvas: start.canvas,
       startup, afterStartupRequests: fixture.requests.slice(startup.requests.length),
       keyCount, commitCount, scrollInput: options.scrollInput, scrollProof, verifiedMotion, touchLatency, flick, flickMotion,
@@ -532,7 +631,7 @@ async function measure(cdp, fixture, rate, rows, options, prefix) {
     };
     await writeFile(`${prefix}.json`, JSON.stringify(raw));
     await writeFile(`${prefix}.trace.json`, JSON.stringify({ traceEvents }));
-    return summarize(raw, traceEvents);
+    return { ...summarize(raw, traceEvents), ...(busy ? { inputBusy: busy } : {}) };
   } catch (error) {
     const counts = new Map();
     for (const { kind } of fixture.requests) counts.set(kind, (counts.get(kind) ?? 0) + 1);
@@ -554,19 +653,24 @@ async function main() {
     'scroll-input': { type: 'string', default: 'wheel' },
     'interaction-pipeline': { type: 'boolean' },
     'cpu-profile': { type: 'boolean' }, screenshots: { type: 'boolean' }, help: { type: 'boolean' },
+    'input-busy': { type: 'boolean' },
   } });
   if (args.help) {
     console.log(`Usage: node scripts/web-perf/profile.mjs (--dist DIR | --base DIR --head DIR) --out NEW_DIR
   [--fixture control50|replay250|replay1000|list500|list2000] [--cpu 1|4|6] (repeatable)
   [--scroll-input wheel|touch|verified-touch] [--dpr 1|2.6] [--chromium EXE] [--no-sandbox]
-  [--protocol N] [--base-protocol N] [--cpu-profile] [--screenshots] [--interaction-pipeline]`);
+  [--protocol N] [--base-protocol N] [--cpu-profile] [--screenshots] [--interaction-pipeline]
+  [--input-busy]`);
     return;
   }
   const builds = args.dist ? [['single', args.dist]] : [['base', args.base], ['head', args.head]];
   if (!args.out || builds.some(([, path]) => !path) || (args.dist && (args.base || args.head))) {
     throw new Error('Use --dist or both --base and --head, and a new --out directory (see --help)');
   }
-  const fixtures = args.fixture ?? ['control50', 'replay250'];
+  const fixtures = args.fixture ?? (args['input-busy'] ? ['replay1000'] : ['control50', 'replay250']);
+  if (args['input-busy'] && !fixtures.includes('replay1000')) {
+    throw new Error('--input-busy runs on the replay1000 fixture');
+  }
   const listFixtures = { list500: 500, list2000: 2000 };
   const rates = (args.cpu ?? ['4', '6']).map(Number);
   const dpr = Number(args.dpr);
@@ -600,6 +704,7 @@ async function main() {
             const result = await measure(cdp, fixture, rate, rowCounts[name], {
               cpuProfile: args['cpu-profile'], screenshots: args.screenshots, scrollInput, rate, dpr,
               interactionPipeline: args['interaction-pipeline'],
+              inputBusy: args['input-busy'] && name === 'replay1000',
             }, prefix);
             results.push({ label, fixture: name, ...result });
           } finally {
@@ -610,7 +715,10 @@ async function main() {
     }
     const transcript = results.filter(r => !r.threads);
     const lists = results.filter(r => r.threads);
-    const table = `Chromium: ${version}\n\n${transcript.length ? markdown(transcript) : ''}${lists.length ? threadListMarkdown(lists) : ''}`;
+    const typed = results.filter(r => r.inputBusy).map(r => `input-busy ${r.label} ${r.fixture}: ` +
+      `${r.inputBusy.keys} keys typed before their rows were drawn, none lost or repeated; ` +
+      `input to draw p50 ${r.inputBusy.inputToDraw.p50} ms, p95 ${r.inputBusy.inputToDraw.p95} ms\n`).join('');
+    const table = `Chromium: ${version}\n\n${transcript.length ? markdown(transcript) : ''}${lists.length ? threadListMarkdown(lists) : ''}${typed}`;
     await writeFile(join(args.out, 'summary.json'), JSON.stringify({ version, dpr, protocol, baseProtocol, results }, null, 2) + '\n');
     await writeFile(join(args.out, 'summary.md'), table);
     console.log(table);
