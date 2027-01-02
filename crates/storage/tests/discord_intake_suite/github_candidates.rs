@@ -12,22 +12,22 @@ use storage::github_notice::{GithubItemKind, GithubRowDiagnostic, ViewerFence};
 use storage::thread_index::*;
 use storage::{Database, Storage, StorageConfig, StorageError, StorageHandle};
 
-const HOUR: i64 = 3_600_000_000_000;
-const NOW: i64 = 1_000 * HOUR;
-const REPO: &str = "o/r";
-const LEAD: &str = "lead";
-const CORE: &str = "core-1";
+pub(crate) const HOUR: i64 = 3_600_000_000_000;
+pub(crate) const NOW: i64 = 1_000 * HOUR;
+pub(crate) const REPO: &str = "o/r";
+pub(crate) const LEAD: &str = "lead";
+pub(crate) const CORE: &str = "core-1";
 
-fn thread(key: &str) -> String {
+pub(crate) fn thread(key: &str) -> String {
     format!("intake-{key}")
 }
 
-fn candidate_id(number: u32) -> String {
+pub(crate) fn candidate_id(number: u32) -> String {
     format!("gcand-{number:032x}")
 }
 
 /// A usable binding with one repository and `lead` as its conversation.
-fn bound(key: &str, lead: Option<&str>) -> ObservedBinding {
+pub(crate) fn bound(key: &str, lead: Option<&str>) -> ObservedBinding {
     with_repos(key, lead, &[REPO])
 }
 
@@ -44,7 +44,7 @@ fn with_repos(key: &str, lead: Option<&str>, repos: &[&str]) -> ObservedBinding 
     }
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     storage: Storage,
     reader: Database,
     config: StorageConfig,
@@ -53,7 +53,7 @@ struct Fixture {
 
 impl Fixture {
     /// Two bindings, `a` and `b`, whose candidates go to the same lead.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = StorageConfig {
             db_path: dir.path().join("github.db"),
@@ -71,19 +71,19 @@ impl Fixture {
         fixture
     }
 
-    fn handle(&self) -> StorageHandle {
+    pub(crate) fn handle(&self) -> StorageHandle {
         self.storage.handle()
     }
 
-    fn sql(&self) -> rusqlite::Connection {
+    pub(crate) fn sql(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(&self.config.db_path).unwrap()
     }
 
-    fn observe(&self, bindings: &[ObservedBinding]) -> Vec<GithubRowDiagnostic> {
+    pub(crate) fn observe(&self, bindings: &[ObservedBinding]) -> Vec<GithubRowDiagnostic> {
         self.observe_as(true, bindings)
     }
 
-    fn observe_as(
+    pub(crate) fn observe_as(
         &self,
         enumerable: bool,
         bindings: &[ObservedBinding],
@@ -101,7 +101,7 @@ impl Fixture {
         }
     }
 
-    fn expect(&self, key: &str) -> GithubExpect {
+    pub(crate) fn expect(&self, key: &str) -> GithubExpect {
         let row = self.reader.github_binding_row(key).unwrap().unwrap();
         GithubExpect {
             binding_key: row.binding_key,
@@ -110,7 +110,7 @@ impl Fixture {
         }
     }
 
-    fn proposal(&self, key: &str, number: u32) -> GithubProposal {
+    pub(crate) fn proposal(&self, key: &str, number: u32) -> GithubProposal {
         GithubProposal {
             expect: self.expect(key),
             viewer_fence: None,
@@ -128,15 +128,15 @@ impl Fixture {
         }
     }
 
-    fn propose_as(&self, proposal: GithubProposal) -> GithubProposeOutcome {
+    pub(crate) fn propose_as(&self, proposal: GithubProposal) -> GithubProposeOutcome {
         self.handle().github_propose(proposal).unwrap().outcome
     }
 
-    fn propose(&self, key: &str, number: u32) -> GithubProposeOutcome {
+    pub(crate) fn propose(&self, key: &str, number: u32) -> GithubProposeOutcome {
         self.propose_as(self.proposal(key, number))
     }
 
-    fn queued(&self, key: &str, number: u32) -> String {
+    pub(crate) fn queued(&self, key: &str, number: u32) -> String {
         match self.propose(key, number) {
             GithubProposeOutcome::Queued {
                 candidate_id,
@@ -146,10 +146,12 @@ impl Fixture {
         }
     }
 
-    fn claim(&self, key: &str) -> GithubCandidateClaim {
+    pub(crate) fn claim(&self, key: &str) -> GithubCandidateClaim {
         GithubCandidateClaim {
             binding_key: key.into(),
             lead_thread: LEAD.into(),
+            project_key: "project".into(),
+            intake_thread: thread(key),
             core_epoch: CORE.into(),
             expect: self.expect(key),
             viewer_fence: None,
@@ -161,28 +163,28 @@ impl Fixture {
         }
     }
 
-    fn reserve_as(&self, claim: GithubCandidateClaim) -> GithubCandidateReservation {
+    pub(crate) fn reserve_as(&self, claim: GithubCandidateClaim) -> GithubCandidateReservation {
         self.handle().reserve_github_candidate(claim).unwrap()
     }
 
-    fn reserve(&self, key: &str) -> GithubCandidateReserve {
+    pub(crate) fn reserve(&self, key: &str) -> GithubCandidateReserve {
         self.reserve_as(self.claim(key)).result
     }
 
-    fn reserved(&self, key: &str) -> GithubReservedCandidate {
+    pub(crate) fn reserved(&self, key: &str) -> GithubReservedCandidate {
         match self.reserve(key) {
             GithubCandidateReserve::Reserved(candidate) => candidate,
             other => panic!("expected a reservation, got {other:?}"),
         }
     }
 
-    fn release(&self, candidate_id: &str, core: &str, hold: bool) -> bool {
+    pub(crate) fn release(&self, candidate_id: &str, core: &str, hold: bool) -> bool {
         self.handle()
             .release_github_candidate(candidate_id.into(), core.into(), hold)
             .unwrap()
     }
 
-    fn accept_as(
+    pub(crate) fn accept_as(
         &self,
         candidate_id: &str,
         key: &str,
@@ -209,7 +211,7 @@ impl Fixture {
         )
     }
 
-    fn accept(&self, candidate_id: &str, key: &str, run: &str) {
+    pub(crate) fn accept(&self, candidate_id: &str, key: &str, run: &str) {
         assert!(
             self.accept_as(candidate_id, key, CORE, run)
                 .unwrap()
@@ -218,31 +220,31 @@ impl Fixture {
     }
 
     /// Proposes, reserves and adopts one candidate.
-    fn delivered(&self, key: &str, number: u32, run: &str) -> String {
+    pub(crate) fn delivered(&self, key: &str, number: u32, run: &str) -> String {
         let id = self.queued(key, number);
         assert_eq!(self.reserved(key).candidate_id, id);
         self.accept(&id, key, run);
         id
     }
 
-    fn row(&self, candidate_id: &str) -> GithubCandidateRow {
+    pub(crate) fn row(&self, candidate_id: &str) -> GithubCandidateRow {
         self.reader_candidate(candidate_id).unwrap()
     }
 
-    fn reader_candidate(&self, candidate_id: &str) -> Option<GithubCandidateRow> {
+    pub(crate) fn reader_candidate(&self, candidate_id: &str) -> Option<GithubCandidateRow> {
         self.handle().github_candidate(candidate_id.into()).unwrap()
     }
 
-    fn state(&self, candidate_id: &str) -> GithubCandidateState {
+    pub(crate) fn state(&self, candidate_id: &str) -> GithubCandidateState {
         self.row(candidate_id).state
     }
 
-    fn budget(&self, key: &str) -> (u64, u64) {
+    pub(crate) fn budget(&self, key: &str) -> (u64, u64) {
         let budget = self.handle().github_candidate_budget(key.into()).unwrap();
         (budget.epoch, budget.presented)
     }
 
-    fn intervene(&self) {
+    pub(crate) fn intervene(&self) {
         assert!(
             self.handle()
                 .note_github_lead_intervention(LEAD.into())
@@ -250,30 +252,40 @@ impl Fixture {
         );
     }
 
-    fn read_target(&self, candidate_id: &str, run: &str) -> Option<GithubLeadReadTarget> {
+    pub(crate) fn read_target(
+        &self,
+        candidate_id: &str,
+        run: &str,
+    ) -> Option<GithubLeadReadTarget> {
         self.handle()
             .github_lead_read_target(candidate_id.into(), run.into(), LEAD.into())
             .unwrap()
     }
 
-    fn received(&self, run: &str) -> GithubCandidateReceived {
+    pub(crate) fn received(&self, run: &str) -> GithubCandidateReceived {
         self.handle()
             .github_candidate_received_by(run.into())
             .unwrap()
     }
 
-    fn adopted(&self, candidate_id: &str, run: &str, generation: u64, revision: u64) -> bool {
+    pub(crate) fn adopted(
+        &self,
+        candidate_id: &str,
+        run: &str,
+        generation: u64,
+        revision: u64,
+    ) -> bool {
         self.handle()
             .github_candidate_adopted(candidate_id.into(), run.into(), generation, revision)
             .unwrap()
     }
 
-    fn count(&self, sql: &str) -> i64 {
+    pub(crate) fn count(&self, sql: &str) -> i64 {
         self.sql().query_row(sql, [], |row| row.get(0)).unwrap()
     }
 
     /// Writes around the table's constraints and triggers.
-    fn damage(&self, sql: &str) {
+    pub(crate) fn damage(&self, sql: &str) {
         let connection = self.sql();
         connection
             .pragma_update(None, "ignore_check_constraints", true)
@@ -281,7 +293,7 @@ impl Fixture {
         assert!(connection.execute(sql, []).unwrap() > 0, "{sql}");
     }
 
-    fn tombstone(&self, thread: &str) {
+    pub(crate) fn tombstone(&self, thread: &str) {
         self.sql()
             .execute(
                 "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) \
@@ -899,6 +911,46 @@ fn reserve_retires_ignored_blocked_or_unlisted() {
         reserved.result,
         GithubCandidateReserve::Reserved(c) if c.candidate_id == eligible
     ));
+}
+
+// Given: queued rows of the binding's current generation, two of which name another project or
+//        intake thread than the binding has
+// When: a reservation is made
+// Then: they are set aside and reported, take no room, and the row that matches is reserved
+#[test]
+fn reserve_sets_aside_a_row_of_another_project_or_intake_thread() {
+    let f = Fixture::new();
+    let mut elsewhere = f.proposal("a", 1);
+    elsewhere.project_key = "another-project".into();
+    f.propose_as(elsewhere);
+    f.queued("a", 2);
+    f.sql()
+        .execute(
+            "UPDATE github_candidates SET intake_thread = 'another-thread' WHERE number = 2",
+            [],
+        )
+        .unwrap();
+    let eligible = f.queued("a", 3);
+
+    let reserved = f.reserve_as(f.claim("a"));
+
+    assert!(matches!(
+        reserved.result,
+        GithubCandidateReserve::Reserved(c) if c.candidate_id == eligible
+    ));
+    assert_eq!(
+        reserved
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>(),
+        [GithubRowDiagnostic::CANDIDATE_SET_ASIDE]
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM github_candidates WHERE state = 'retired'"),
+        2
+    );
+    assert_eq!(f.budget("a"), (1, 1));
 }
 
 // Given: lists naming `@me`

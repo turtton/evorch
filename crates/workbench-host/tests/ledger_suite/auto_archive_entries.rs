@@ -87,7 +87,7 @@ fn workspace_attachment_and_shutdown_entries_have_canonical_lock_or_admission_ro
         ),
         (
             "bootstrap/mod.rs",
-            "activate_after_ready area_work_notify graph_collector open open_adopted_for_core open_adopted_for_core_with_test_seams open_for_core open_for_core_with_test_seams open_with_mcp_test_seams open_with_service_observer open_with_service_seams open_with_test_seams planned_probe_stats probe_after_ready quiesce_for_restart restart_preparing_services restart_producers shutdown storage_config storage_writer",
+            "activate_after_ready area_work_notify graph_collector open open_adopted_for_core open_adopted_for_core_with_test_seams open_for_core open_for_core_with_test_seams open_with_mcp_test_seams open_with_service_observer open_with_service_seams open_with_test_seams probe_after_ready quiesce_for_restart restart_preparing_services restart_producers shutdown storage_config storage_writer",
             "G10 delegated: production owners borrow dedicated DB/root writer authority; restart_producers pauses/drains retention and shutdown joins before storage barrier. Probes/test seams cannot forge authority; missing root stays disabled until restart.",
         ),
         (
@@ -97,18 +97,13 @@ fn workspace_attachment_and_shutdown_entries_have_canonical_lock_or_admission_ro
         ),
         (
             "bootstrap/mod.rs",
-            "open_adopted_for_core_with_identity open_for_core_with_identity",
+            "open_for_core_with_identity",
             "G10 delegated: give the same core bootstrap a config identity for shell CPU policy. The identity does not grant DB/root writer authority or bypass worker shutdown.",
         ),
         (
             "bootstrap/mod.rs",
             "activate_cold_product open_cold_product",
             "G10 delegated: cold bootstrap acquires DB/root writer leases through the same startup path and keeps the host gate Preparing. After obtaining the instance lock and listeners, the product consumes the pending Cold startup and passes its startup lease to recovery before opening admission.",
-        ),
-        (
-            "bootstrap/planned_exit.rs",
-            "cleanup completed first_five restart_transaction_guard scratch_archive take_planned_exit validate_planned_exit writer",
-            "G10 delegated: retained producers stop/join at WorkersJoined before StorageDrained; scratch_archive only exposes the already-owned worker for stop/join before exec. Getters/cleanup do not admit new work.",
         ),
         (
             "bootstrap/planned_exit.rs",

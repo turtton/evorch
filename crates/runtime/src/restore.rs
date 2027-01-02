@@ -842,6 +842,23 @@ pub(crate) fn persist_discord_candidate_delivery(
     )
 }
 
+pub(crate) fn persist_github_candidate_delivery(
+    state: &LoopState,
+    context: &crate::AgentContext,
+    accept: &storage::github_candidate::GithubCandidateAccept,
+    now: i64,
+) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
+    write_snapshot_gated(
+        state,
+        context,
+        "Checkpoint",
+        context.messages.len(),
+        &[],
+        Some(Adoption::GithubCandidate(accept, now)),
+        None,
+    )
+}
+
 pub(crate) fn persist_reminder_delivery(
     state: &LoopState,
     context: &crate::AgentContext,
@@ -887,6 +904,8 @@ enum Adoption<'a> {
         i64,
     ),
     Github(&'a storage::github_notice::GithubNoticeClaim, i64),
+    /// A GitHub candidate the lead takes for the first time.
+    GithubCandidate(&'a storage::github_candidate::GithubCandidateAccept, i64),
     /// A Discord candidate the lead takes: its id, the core that reserved it and the time.
     Candidate(&'a str, &'a str, i64),
 }
@@ -1197,6 +1216,25 @@ fn write_snapshot_gated(
             .handle
             .adopt_discord_batch(claim.clone(), outcomes.to_vec(), write, now)?
             .ok_or(SnapshotError::RevisionUnknown)?;
+        (saved, Vec::new())
+    } else if let Some(Adoption::GithubCandidate(accept, now)) = adoption {
+        // Nothing is written when this run already took the candidate.
+        let saved = store
+            .handle
+            .accept_github_candidate(accept.clone(), write, now)?
+            .ok_or(storage::StorageError::LaneDeliveryConflict(
+                "stale_candidate",
+            ))?;
+        #[cfg(test)]
+        if runtime
+            .shared
+            .lanes
+            .delivery
+            .github_candidates
+            .lose_acknowledgement()
+        {
+            return Err(SnapshotError::RevisionUnknown);
+        }
         (saved, Vec::new())
     } else if let Some(Adoption::Github(claim, now)) = adoption {
         let saved = store

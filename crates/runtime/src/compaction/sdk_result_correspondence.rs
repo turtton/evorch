@@ -37,6 +37,19 @@ use super::sdk_result_section::{
 use crate::RunId;
 use crate::meta::{drop_ignored_arguments, parse_run_id, wait_contract};
 
+/// Which candidate name spaces have their own `send` route in this core.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReplyRoutes {
+    pub(crate) discord: bool,
+    pub(crate) github: bool,
+}
+
+#[cfg(test)]
+pub(crate) const BOTH_ROUTES: ReplyRoutes = ReplyRoutes {
+    discord: true,
+    github: true,
+};
+
 /// A call of the batch the extractor does not accept, or a batch that does not pair up.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum CorrespondenceError {
@@ -59,7 +72,7 @@ type Fields = Vec<(String, FieldValue)>;
 pub(crate) fn correspondence_values(
     messages: &[Message],
     assistant_index: usize,
-    candidate_route: bool,
+    routes: ReplyRoutes,
 ) -> Result<TypedValues, CorrespondenceError> {
     let matched = match_batch(messages, assistant_index)?;
     let mut values = TypedValues::new();
@@ -69,7 +82,7 @@ pub(crate) fn correspondence_values(
             found.call.input,
             found.is_error,
             found.content,
-            candidate_route,
+            routes,
         )
         .map_err(|detail| CorrespondenceError::Mismatch {
             call_id: found.call.id.to_string(),
@@ -83,7 +96,7 @@ pub(crate) fn correspondence_values(
     Ok(values)
 }
 
-/// [`call_values_routed`] for a core whose candidate route is on.
+/// [`call_values_routed`] for a core whose candidate routes are on.
 #[cfg(test)]
 pub(crate) fn call_values(
     name: &str,
@@ -91,19 +104,20 @@ pub(crate) fn call_values(
     is_error: bool,
     content: &[ToolResultContent],
 ) -> Result<Option<CallValues>, String> {
-    call_values_routed(name, input, is_error, content, true)
+    call_values_routed(name, input, is_error, content, BOTH_ROUTES)
 }
 
 /// The typed values of one call, `None` when the call has none to give (see the module
-/// documentation), or the detail of the first contradiction. `candidate_route` is whether a `send`
-/// into the candidate name space is the candidate route's (its answer is `recorded`, never a
+/// documentation), or the detail of the first contradiction. `routes` is whether a `send`
+/// into a candidate name space is that candidate route's (its answer is `recorded` or
+/// `recorded_instruction`, never a
 /// message ID); off, it is an ordinary `send`, which answers a message ID as it always did.
 pub(crate) fn call_values_routed(
     name: &str,
     input: &Value,
     is_error: bool,
     content: &[ToolResultContent],
-    candidate_route: bool,
+    routes: ReplyRoutes,
 ) -> Result<Option<CallValues>, String> {
     if is_error || !LISTED_TOOLS.contains(&name) {
         return Ok(None);
@@ -122,7 +136,7 @@ pub(crate) fn call_values_routed(
         "delegate" => delegate(input, payload)?,
         "run_output" => run_output(input, payload)?,
         "wait" => wait(input, payload)?,
-        "send" => send(input, payload, candidate_route)?,
+        "send" => send(input, payload, routes)?,
         "send_message" => send_message(input, payload)?,
         "inbox" => inbox(payload)?,
         "ask_user" => ask_user(input, payload)?,
@@ -852,14 +866,51 @@ fn candidate_reply(
     ])
 }
 
-fn send(input: &Value, payload: &str, candidate_route: bool) -> Result<Fields, String> {
+/// A reply about a GitHub candidate is not a message either. One of the three words was answered
+/// `recorded` and any other text with something in it `recorded_instruction`. No length is judged:
+/// the saved argument may be redacted, so it says nothing about what was typed.
+fn github_candidate_reply(
+    args: &Map<String, Value>,
+    recipient: RunId,
+    reply_to: &str,
+    payload: &str,
+) -> Result<Fields, String> {
+    let message = args
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|_| args.len() == 4 && args.get("kind").and_then(Value::as_str) == Some("reply"));
+    let expected = match message {
+        Some("accepted" | "declined" | "completed") => "recorded",
+        Some(text) if !text.trim().is_empty() => "recorded_instruction",
+        _ => return Err("a reply to a GitHub candidate does not have its four keys".into()),
+    };
+    if payload != expected {
+        return Err(format!(
+            "a reply to a GitHub candidate was not answered {expected}"
+        ));
+    }
+    Ok(vec![
+        field("status", text(expected)),
+        field("recipient_run_id", text(&recipient.to_string())),
+        field("kind", text("reply")),
+        field("reply_to", text(reply_to)),
+    ])
+}
+
+fn send(input: &Value, payload: &str, routes: ReplyRoutes) -> Result<Fields, String> {
     let args = normalized("send", input)?;
     let recipient = recipient_of(&args)?;
-    if candidate_route
+    if routes.discord
         && let Some(Value::String(reply_to)) = args.get("reply_to")
         && config::CandidateId::in_namespace(reply_to)
     {
         return candidate_reply(&args, recipient, reply_to, payload);
+    }
+    if routes.github
+        && let Some(Value::String(reply_to)) = args.get("reply_to")
+        && reply_to.starts_with(storage::github_candidate::GITHUB_CANDIDATE_PREFIX)
+    {
+        return github_candidate_reply(&args, recipient, reply_to, payload);
     }
     let kind = match args.get("kind") {
         None => "send",

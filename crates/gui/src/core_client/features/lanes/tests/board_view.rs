@@ -521,3 +521,280 @@ fn a_retried_list_is_neither_counted_nor_called_empty_before_its_answer() {
         }
     }
 }
+
+/// [`serve`], leaving the reads `held` picks unanswered and returning them.
+fn serve_holding(
+    screen: &mut Harness<'_, Screen>,
+    core: &Core,
+    held: impl Fn(&Query) -> bool,
+) -> Vec<FeatureAction> {
+    let mut kept = Vec::new();
+    loop {
+        let actions = requested(screen);
+        if actions.is_empty() {
+            return kept;
+        }
+        for action in actions {
+            if matches!(&action.request, FeatureRequest::Query(query) if held(query)) {
+                kept.push(action);
+            } else if let Some(reply) = core.reply(&action) {
+                screen.state_mut().feature.reply(action.tag, reply);
+            }
+        }
+    }
+}
+
+/// The board of `core` at `width`, without the answers to the reads `held` picks.
+fn board_holding(
+    core: &Core,
+    width: f32,
+    held: impl Fn(&Query) -> bool,
+) -> (Harness<'static, Screen>, Vec<FeatureAction>) {
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    screen.state_mut().in_pane = true;
+    // Tall enough that nothing pressed is scrolled out of view.
+    screen.set_size(egui::vec2(width, 4000.0));
+    let reads = serve_holding(&mut screen, core, held);
+    (screen, reads)
+}
+
+/// A click on `label` whose press and release are separate frames, with a frame that draws
+/// what `arrive` brought between them. Returns what the screen asked for after it.
+fn click_across(
+    screen: &mut Harness<'_, Screen>,
+    label: &str,
+    arrive: impl FnOnce(&mut Harness<'_, Screen>),
+) -> Vec<FeatureAction> {
+    screen.run_steps(4);
+    let pos = screen.get_by_label(label).rect().center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    screen.hover_at(pos);
+    screen.step();
+    screen.event(button(true));
+    screen.step();
+    arrive(screen);
+    screen.step();
+    screen.event(button(false));
+    screen.step();
+    requested(screen)
+}
+
+/// Answers the only read of `reads` with `reply`.
+fn arrives(reads: &[FeatureAction], reply: FeatureReply) -> impl FnOnce(&mut Harness<'_, Screen>) {
+    assert_eq!(reads.len(), 1);
+    let tag = reads[0].tag;
+    move |screen| screen.state_mut().feature.reply(tag, reply)
+}
+
+fn managed(asked: &[FeatureAction], wanted: impl Fn(&LaneManagementAction) -> bool) -> bool {
+    asked.iter().any(|action| {
+        matches!(&action.request,
+            FeatureRequest::Command(Command::Lanes(LanesCommand::ManageLane(manage)))
+                if wanted(&manage.request.action))
+    })
+}
+
+fn is_notices(query: &Query) -> bool {
+    matches!(query, Query::Lanes(LanesQuery::ListLaneRecordIssues(_)))
+}
+
+const READING_NOTICES: &str = "Reading lane notices to check…";
+
+// Given: a board whose lane notices are not read yet, so that their loading row is above the
+//        filters, the lane and the detached fold
+// When: each of those is pressed, the read is answered or refused, and the press released
+// Then: the press does what it was made on
+#[test]
+fn a_press_held_while_the_notices_read_ends_is_still_a_click() {
+    type Done = fn(&Harness<'_, Screen>, &[FeatureAction]) -> bool;
+    let cases: [(&str, Done); 6] = [
+        ("Detach lane", |_, asked| {
+            managed(asked, |action| {
+                matches!(action, LaneManagementAction::Detach)
+            })
+        }),
+        ("Discard…", |_, asked| {
+            asked
+                .iter()
+                .any(|action| matches!(&action.request, FeatureRequest::Query(q) if is_preview(q)))
+        }),
+        ("Expand lane", |screen, _| {
+            screen.query_by_label("Collapse lane").is_some()
+        }),
+        ("Blocked 0", |screen, _| {
+            screen.query_by_label("No loaded lane is blocked").is_some()
+        }),
+        ("Detached lanes · 1", |screen, _| {
+            screen.query_by_label("Detached: objective b").is_some()
+        }),
+        ("Reattach", |_, asked| {
+            asked.iter().any(|action| {
+                matches!(
+                    &action.request,
+                    FeatureRequest::Query(Query::Lanes(LanesQuery::GetLaneManagement { .. }))
+                )
+            })
+        }),
+    ];
+    for (label, done) in cases {
+        for refused in [false, true] {
+            let mut core = core(vec![reported("a", "working")]);
+            core.detached = page(vec![summary("b", "detached", 3)]);
+            let (mut screen, reads) = board_holding(&core, 900.0, is_notices);
+            if label == "Reattach" {
+                screen.get_by_label("Detached lanes · 1").click();
+                assert!(serve_holding(&mut screen, &core, is_notices).is_empty());
+            }
+            screen.get_by_label(READING_NOTICES);
+            let reply = if refused {
+                FeatureReply::Query(Err(FeatureError::new("the core went away")))
+            } else {
+                query_reply(
+                    json!({"type": "lanes", "payload": {"type": "lane_record_issues",
+                    "payload": {"items": [], "snapshot_revision": "1"}}}),
+                )
+            };
+
+            let asked = click_across(&mut screen, label, arrives(&reads, reply));
+
+            assert!(screen.query_by_label(READING_NOTICES).is_none());
+            assert!(done(&screen, &asked), "{label}, refused: {refused}");
+        }
+    }
+}
+
+// Given: a control below another row that a read adds or takes away
+// When: it is pressed, that read is answered, and the press released
+// Then: the press does what it was made on
+#[test]
+fn a_press_held_while_a_row_above_changes_is_still_a_click() {
+    // The detached fold, below "Reading lanes…" and then the lanes.
+    let mut data = core(vec![reported("a", "working")]);
+    data.detached = page(vec![summary("b", "detached", 3)]);
+    let is_managed =
+        |q: &Query| matches!(q, Query::Lanes(LanesQuery::ListLanes(list)) if !list.detached);
+    let (mut screen, reads) = board_holding(&data, 900.0, is_managed);
+    screen.get_by_label("Reading lanes…");
+    let reply =
+        query_reply(json!({"type": "lanes", "payload": {"type": "lanes", "payload": data.lanes}}));
+    click_across(&mut screen, "Detached lanes · 1", arrives(&reads, reply));
+    screen.get_by_label("Detached: objective b");
+
+    // The retry of the detached list, below the warning about lanes that could not be read.
+    let is_list = |q: &Query| matches!(q, Query::Lanes(LanesQuery::ListLanes(_)));
+    let (mut screen, reads) = board_holding(&data, 900.0, is_list);
+    let detached = tag_of(&reads, is_detached_list);
+    screen.state_mut().feature.reply(
+        detached,
+        FeatureReply::Query(Err(FeatureError::new("the core went away"))),
+    );
+    let managed_read = tag_of(&reads, self::is_list);
+    let mut unreadable = data.lanes.clone();
+    unreadable["unreadable_lanes"] = json!({"lane_ids": ["lane-8"], "omitted": 0});
+    let reply =
+        query_reply(json!({"type": "lanes", "payload": {"type": "lanes", "payload": unreadable}}));
+    let asked = click_across(&mut screen, "Retry loading detached lanes", |screen| {
+        screen.state_mut().feature.reply(managed_read, reply);
+    });
+    assert!(
+        asked
+            .iter()
+            .any(|a| matches!(&a.request, FeatureRequest::Query(q) if is_detached_list(q))),
+        "retry"
+    );
+
+    // The fold of notices, below the same warning.
+    data.lanes = unreadable;
+    let (mut screen, reads) = board_holding(&data, 900.0, |q| is_notices(q) || self::is_list(q));
+    let notices = tag_of(&reads, is_notices);
+    let managed_read = tag_of(&reads, self::is_list);
+    screen.state_mut().feature.reply(
+        notices,
+        query_reply(
+            json!({"type": "lanes", "payload": {"type": "lane_record_issues", "payload": {
+            "items": [{"lane_id": "l", "issue": {"type": "unreadable_withdrawal_record",
+                "payload": {}}}], "snapshot_revision": "1"}}}),
+        ),
+    );
+    let reply =
+        query_reply(json!({"type": "lanes", "payload": {"type": "lanes", "payload": data.lanes}}));
+    click_across(&mut screen, "Lane notices to check · 1 shown", |screen| {
+        screen.state_mut().feature.reply(managed_read, reply);
+    });
+    screen.get_by_label("l: a withdrawal record this version cannot read");
+
+    // The way to the lane's thread, below "Reading the latest report…".
+    let data = core(vec![reported("a", "working")]);
+    let is_detail = |q: &Query| matches!(q, Query::Lanes(LanesQuery::GetLane { .. }));
+    let (mut screen, _) = board_holding(&data, 900.0, is_detail);
+    let thread = serde_json::from_value(json!({"id": "thread-a", "project": "p",
+        "title": "the lane thread", "state": "idle", "revision": "1", "updated_at": "1"}))
+    .unwrap();
+    screen
+        .state_mut()
+        .cache
+        .threads
+        .insert("thread-a".to_owned(), thread);
+    screen.get_by_label("Expand lane").click();
+    let reads = serve_holding(&mut screen, &data, is_detail);
+    screen.get_by_label("Reading the latest report…");
+    let reply =
+        query_reply(json!({"type": "lanes", "payload": {"type": "lane", "payload": data.detail}}));
+    click_across(&mut screen, "Open lane", arrives(&reads, reply));
+    assert_eq!(screen.state().frame.navigation.len(), 1, "Open lane");
+
+    // The lane's policy, below "Reading milestones…" when the row is one column.
+    let is_tree = |q: &Query| {
+        matches!(q, Query::Execution(ExecutionQuery::ReadConversationPlanTree(tree))
+            if tree.thread.as_str() == "thread-a")
+    };
+    let (mut screen, _) = board_holding(&data, 400.0, is_tree);
+    screen.get_by_label("Expand lane").click();
+    let reads = serve_holding(&mut screen, &data, is_tree);
+    screen.get_by_label("Reading milestones…");
+    let zeros = json!({"pending": 0, "in_progress": 0, "completed": 0, "blocked": 0,
+        "interrupted": 0});
+    let node = |id: &str, position: u32| {
+        json!({"task_id": id, "parent_id": null, "position": position, "depth": 0,
+            "title": id, "weight": 1, "status": "pending", "child_count": 0,
+            "progress_ppm": zeros})
+    };
+    let reply = query_reply(
+        json!({"type": "execution", "payload": {"type": "conversation_plan_tree", "payload": {
+        "plan_id": "plan", "revision": "1",
+        "progress": {"node_count": 2, "leaf_count": 2, "leaf_counts": zeros,
+            "weighted_ppm": zeros},
+        "nodes": [node("first", 0), node("second", 1)], "next_cursor": null}}}),
+    );
+    let asked = click_across(
+        &mut screen,
+        "Report completion only (summary)",
+        arrives(&reads, reply),
+    );
+    assert!(
+        managed(&asked, |action| matches!(
+            action,
+            LaneManagementAction::SetPolicy { .. }
+        )),
+        "Summary"
+    );
+
+    // The further page of lanes, below the warning that the attention could not be read.
+    let mut data = core(vec![reported("a", "working")]);
+    data.lanes["next_cursor"] = json!("c");
+    let is_attention = |q: &Query| matches!(q, Query::Lanes(LanesQuery::ListLeadAttention(_)));
+    let (mut screen, reads) = board_holding(&data, 900.0, is_attention);
+    let reply = FeatureReply::Query(Err(FeatureError::new("the core went away")));
+    let asked = click_across(&mut screen, "Show more", arrives(&reads, reply));
+    assert!(
+        asked.iter().any(|a| matches!(&a.request,
+            FeatureRequest::Query(Query::Lanes(LanesQuery::ListLanes(list)))
+                if list.page.cursor.is_some())),
+        "Show more"
+    );
+}

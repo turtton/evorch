@@ -23,6 +23,8 @@ mod branch;
 #[allow(dead_code)]
 #[path = "../../runtime/tests/mcp_cache_support/mod.rs"]
 mod cache;
+#[path = "../shared-test-support/host_quiesce.rs"]
+mod host_quiesce;
 
 struct Unisolated;
 impl runtime::SandboxFactory for Unisolated {
@@ -222,12 +224,14 @@ async fn wire_workflow(restart: bool) {
     cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
 
     if restart {
-        let driver = evorch_core::lifecycle::LifecycleDriver::new(&core);
-        let coordinator = driver.restart;
-        let id = coordinator.request().unwrap();
-        assert_eq!(id, coordinator.request().unwrap());
-        let proof = coordinator.wait_sealed(id).await.unwrap();
-        assert!(coordinator.busy());
+        let gate = core.host.lock().unwrap().service().restart_gate();
+        let quiesce =
+            host_quiesce::HostQuiesce::begin(&core.runtime, &gate, core.restart_producers(), 1)
+                .unwrap();
+        quiesce.sealing().await.unwrap();
+        let proof = quiesce.seal().await.unwrap();
+        proof.validate(&core.runtime).unwrap();
+        assert!(gate.busy());
         assert!(core.busy());
         assert_eq!(provider.requests().len(), 1);
         let refused = SendChat {
@@ -254,7 +258,7 @@ async fn wire_workflow(restart: bool) {
                 )
                 .is_err()
         );
-        coordinator.cancel(id).unwrap();
+        quiesce.cancel().unwrap();
         assert!(proof.validate(&core.runtime).is_err());
         assert!(
             core.runtime

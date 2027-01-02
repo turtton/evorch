@@ -1135,6 +1135,12 @@ impl Desktop {
         self.harness.query_all_by_label(label).next().is_some()
     }
 
+    // The first record-issues reply can remove a line above the lane rows and change
+    // their egui widget IDs between pointer down and up, losing the click (#2373).
+    fn lane_notices_loaded(&self) -> bool {
+        !self.shows("Reading lane notices to check…")
+    }
+
     fn shows_part(&self, part: &str) -> bool {
         self.harness
             .query_all_by_label_contains(part)
@@ -1297,7 +1303,8 @@ impl Desktop {
     /// Opens the board's fold of detached lanes, whatever it counts, once it is drawn.
     async fn unfold_detached(&mut self) {
         const FOLD: &str = "Detached lanes · ";
-        self.until(|d| d.shows_part(FOLD)).await;
+        self.until(|d| d.shows_part(FOLD) && d.lane_notices_loaded())
+            .await;
         self.press(|d| {
             d.harness
                 .query_all_by_label_contains(FOLD)
@@ -1756,7 +1763,9 @@ async fn lane_operations_on_the_screen_reach_the_ledger_and_survive_a_thread_swi
     let listed = world.web_lanes("web-lanes", false).await;
     assert_eq!(listed.items.len(), 1);
     assert_eq!(listed.items[0].lane_id.as_str(), lane.lane_id);
-    desktop.until(|d| d.shows(OBJECTIVE)).await;
+    desktop
+        .until(|d| d.shows(OBJECTIVE) && d.lane_notices_loaded())
+        .await;
 
     // Detach from the screen: the core's event, not a reload, brings the lane to the
     // detached section and takes it out of the lead's list.
@@ -2032,7 +2041,9 @@ async fn a_lane_discarded_from_the_screen_is_recorded_as_discarded_and_its_run_k
     waiting(&world.boot.runtime, lane.root_run_id).await;
     let mut desktop = world.desktop();
     desktop.select(LEAD);
-    desktop.until(|d| d.shows(OBJECTIVE)).await;
+    desktop
+        .until(|d| d.shows(OBJECTIVE) && d.lane_notices_loaded())
+        .await;
     let before = world
         .boot
         .runtime

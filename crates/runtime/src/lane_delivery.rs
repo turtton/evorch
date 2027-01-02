@@ -363,6 +363,7 @@ pub(crate) struct DeliveryRuntime {
     pub(crate) discord: crate::discord_delivery::DiscordDelivery,
     pub(crate) github: crate::github_delivery::GithubDelivery,
     pub(crate) candidates: crate::discord_candidates::CandidateDelivery,
+    pub(crate) github_candidates: crate::github_candidates::GithubCandidateDelivery,
     host: Mutex<Option<Arc<dyn LaneDeliveryHost>>>,
     pub(crate) flying: Mutex<HashSet<String>>,
     /// Consecutive failed attempts per destination thread (process-local, saturating at
@@ -382,6 +383,7 @@ impl Default for DeliveryRuntime {
             discord: Default::default(),
             github: Default::default(),
             candidates: Default::default(),
+            github_candidates: Default::default(),
             #[cfg(test)]
             worker_steps: Mutex::new(None),
             host: Mutex::new(None),
@@ -479,6 +481,7 @@ impl AgentRuntime {
         }
         self.start_lane_monitor();
         self.settle_orphaned_discord_candidates();
+        self.settle_orphaned_github_candidates();
         if self.shared.lanes.delivery.manual_drive() {
             return None;
         }
@@ -566,6 +569,7 @@ impl AgentRuntime {
                 }
                 runtime.schedule_pending_discord_deliveries();
                 runtime.schedule_pending_discord_candidates();
+                runtime.schedule_pending_github_candidates();
                 runtime.schedule_pending_github_deliveries();
                 if let Err(error) = runtime.drive_pending_lane_deliveries().await {
                     runtime.lane_delivery_diagnostic(
@@ -2745,7 +2749,8 @@ impl crate::agent_loop::LoopState {
         let notices = self.flush_discord_notices();
         let candidates = self.flush_discord_candidates();
         let github = self.flush_github_notices();
-        Ok(notices || candidates || github || lane)
+        let github_candidates = self.flush_github_candidates();
+        Ok(notices || candidates || github || github_candidates || lane)
     }
     fn flush_outbox_deliveries(&mut self) -> Result<bool, String> {
         let Some(runtime) = self.runtime() else {
