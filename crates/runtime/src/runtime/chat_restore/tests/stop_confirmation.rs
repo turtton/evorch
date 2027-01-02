@@ -3,23 +3,10 @@
 
 use super::resume::wait_for_waiting;
 use super::*;
+use crate::sdk_test_support::host_services;
 use providers::provider::claude_agent_sdk::{
-    current_refusal, install_host_services, refuse_stop_for_tests, stop_hold_for_tests,
+    current_refusal, refuse_stop_for_tests, stop_hold_for_tests,
 };
-use std::sync::OnceLock;
-
-/// The services of the SDK backend, installed once: its holds are per process, and installing
-/// again would drop the holds of a test running beside this one. Another test that installs them
-/// again (`compose::tests::run_backend`) is kept apart only by the runner's one process per test
-/// (nextest), not by this cell.
-pub(super) fn host_services() {
-    static INSTALLED: OnceLock<tempfile::TempDir> = OnceLock::new();
-    INSTALLED.get_or_init(|| {
-        let base = tempfile::tempdir().unwrap();
-        install_host_services(sandbox::SpawnLedger::new(), base.path()).unwrap();
-        base
-    });
-}
 
 async fn stopped_root(fixture: &Fixture) -> RunId {
     host_services();

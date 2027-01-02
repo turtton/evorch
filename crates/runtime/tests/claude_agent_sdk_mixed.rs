@@ -285,6 +285,7 @@ impl World {
             db_path: dir.path().join("sdk-e2e.db"),
             ..Default::default()
         };
+        let reader_config = storage_config.clone();
         let db = storage::Storage::open(storage_config).unwrap();
         let executed = Arc::new(Executed::default());
         let live = bring_up(&parts, epoch, &dir, &db, &executed);
@@ -297,6 +298,7 @@ impl World {
             dir,
             work_base,
             db: Some(db),
+            reader: Some(claude_agent_sdk_support::HeldReader::open(&reader_config)),
             bundle: parts.bundle.clone(),
         };
         Self {

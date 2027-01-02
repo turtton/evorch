@@ -3,10 +3,10 @@
 //! continuation would send (the real routing is covered in `compose/tests/continuation_sdk.rs`);
 //! these tests cover what the runtime asks, with which input, and what it does with the answer.
 use super::resume::wait_for_waiting;
-use super::stop_confirmation::host_services;
 use super::*;
 use crate::runtime::child_renewal::{FinishedEntry, RootContinuation, SdkRoute};
 use crate::sdk_finished::{self as finished, Basis, ContinueInput};
+use crate::sdk_test_support::host_services;
 use providers::provider::claude_agent_sdk::{
     AcceptedInput, hold_run_end_for_tests, pending_of, refuse_stop_for_tests, run_copy_dir,
     write_finished_mark_for_tests,

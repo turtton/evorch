@@ -1,17 +1,21 @@
-//! The host side of `github_read`: one item and a few of its comments, as data.
+//! The host side of `github_read`: one item and a few of its comments, as data. A lead's
+//! `intake_read` is the same read under the binding its candidate names.
 //!
 //! The binding is observed and judged before `gh` starts and again after it answered, and the
 //! second observation's policy decides what is shown. The runtime's own check of the caller
 //! comes last. No lock is held while `gh` runs.
+//!
+//! What an intake run was shown is remembered in the host, for its proposals.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use config::GithubBinding;
+use runtime::discord_tools::CallerLive;
 use runtime::github_tools::{
-    COMMENT_WINDOW, GithubCaller, GithubItemKind, GithubReadRequest, GithubToolAnswer,
-    GithubToolSink, READ_MAX_BYTES,
+    COMMENT_WINDOW, GithubCaller, GithubItemKind, GithubLeadCaller, GithubProposeAnswer,
+    GithubProposeRequest, GithubReadRequest, GithubToolAnswer, GithubToolSink, READ_MAX_BYTES,
 };
 use secret_guard::{SecretRedactor, redact_text_to_fixed_point};
 use serde::Deserialize;
@@ -19,6 +23,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use tools::{ToolResult, escape_control_markers};
 
+use super::evidence::{ItemKey, Seen};
 use super::gh::{self, GhClient, GhFailure};
 use super::host::GithubHost;
 use super::observe::GithubObservation;
@@ -84,14 +89,24 @@ const fn kind_of(kind: GithubItemKind) -> Kind {
     }
 }
 
+/// What a read hands out.
+pub(super) struct Shown {
+    pub(super) line: String,
+    /// The item's author, `None` when it cannot be told.
+    author_key: Option<String>,
+}
+
 pub(crate) struct GithubReadSink {
-    host: Arc<GithubHost>,
+    pub(super) host: Arc<GithubHost>,
     gh: GhClient,
     /// When each `gh` read of the last hour started, per binding.
     windows: Mutex<HashMap<String, VecDeque<Instant>>>,
     /// Runs once between the second observation and the last check of the caller.
     #[cfg(test)]
     pub(super) after_observation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once between the judgment of a proposal and the transaction that stores it.
+    #[cfg(test)]
+    pub(super) before_proposal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl GithubReadSink {
@@ -102,6 +117,8 @@ impl GithubReadSink {
             windows: Mutex::default(),
             #[cfg(test)]
             after_observation: Mutex::default(),
+            #[cfg(test)]
+            before_proposal: Mutex::default(),
         }
     }
 
@@ -122,27 +139,30 @@ impl GithubReadSink {
         }
         room
     }
-}
 
-#[async_trait::async_trait]
-impl GithubToolSink for GithubReadSink {
-    async fn read(&self, caller: &GithubCaller, request: GithubReadRequest) -> GithubToolAnswer {
-        let repo = format!("{}/{}", request.owner, request.name);
-        let (host, asking, wanted) = (self.host.clone(), caller.clone(), repo.clone());
+    /// One bounded `gh` read of an item under the binding `binding_of` finds, which is asked
+    /// before the call and again after it; the second answer's policy decides what is shown, and
+    /// `live` is asked last. The binding's name keys its window of reads.
+    pub(super) async fn read_item<B>(
+        &self,
+        request: &GithubReadRequest,
+        binding_of: B,
+        live: CallerLive,
+    ) -> Result<Shown, GithubToolAnswer>
+    where
+        B: Fn(&GithubHost) -> Option<(String, GithubBinding)> + Clone + Send + 'static,
+    {
+        let (host, first) = (self.host.clone(), binding_of.clone());
         // Observing reads files and commits to storage.
-        let key = tokio::task::spawn_blocking(move || {
-            let observation = host.observe().ok()?;
-            judge(&observation, &asking, &wanted).map(|(key, _)| key.to_owned())
-        })
-        .await;
+        let key = tokio::task::spawn_blocking(move || first(&host).map(|(key, _)| key)).await;
         let Ok(Some(key)) = key else {
-            return GithubToolAnswer::Unavailable;
+            return Err(GithubToolAnswer::Unavailable);
         };
         let Some(permit) = self.gh.tool_permit().await else {
-            return GithubToolAnswer::RateLimited;
+            return Err(GithubToolAnswer::RateLimited);
         };
         if !self.count(key) {
-            return GithubToolAnswer::RateLimited;
+            return Err(GithubToolAnswer::RateLimited);
         }
         let mut strings = vec![
             ("owner", request.owner.as_str()),
@@ -165,41 +185,88 @@ impl GithubToolSink for GithubReadSink {
         let stdout = match answered {
             Ok(stdout) => stdout,
             Err(error) => {
-                return match gh::gh_failure(&error) {
+                return Err(match gh::gh_failure(&error) {
                     GhFailure::Unavailable => GithubToolAnswer::Unavailable,
                     GhFailure::GhUnavailable => GithubToolAnswer::GhUnavailable,
                     GhFailure::RateLimited => GithubToolAnswer::RateLimited,
-                };
+                });
             }
         };
-        let (host, asking) = (self.host.clone(), caller.clone());
+        let (host, request) = (self.host.clone(), request.clone());
         #[cfg(test)]
         let hook = self
             .after_observation
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let line = tokio::task::spawn_blocking(move || {
-            let observation = host.observe().ok()?;
-            let (_, binding) = judge(&observation, &asking, &repo)?;
-            let line = render(&stdout, &request, binding)?;
+        let shown = tokio::task::spawn_blocking(move || {
+            let (_, binding) = binding_of(&host)?;
+            let shown = render(&stdout, &request, &binding)?;
             #[cfg(test)]
             if let Some(hook) = hook {
                 hook();
             }
             // Last: whatever was revoked since the observation still withholds the content.
-            asking.live.is_live().then_some(line)
+            live.is_live().then_some(shown)
         })
         .await;
-        line.ok()
-            .flatten()
-            .map_or(GithubToolAnswer::Unavailable, GithubToolAnswer::Json)
+        shown.ok().flatten().ok_or(GithubToolAnswer::Unavailable)
+    }
+}
+
+#[async_trait::async_trait]
+impl GithubToolSink for GithubReadSink {
+    async fn read(&self, caller: &GithubCaller, request: GithubReadRequest) -> GithubToolAnswer {
+        let repo = format!("{}/{}", request.owner, request.name);
+        let (asking, wanted) = (caller.clone(), repo.clone());
+        let binding_of = move |host: &GithubHost| {
+            let observation = host.observe().ok()?;
+            judge(&observation, &asking, &wanted)
+                .map(|(key, binding)| (key.to_owned(), binding.clone()))
+        };
+        match self
+            .read_item(&request, binding_of, caller.live.clone())
+            .await
+        {
+            Ok(shown) => {
+                // Only what the intake itself was handed counts as read.
+                self.host.evidence.record(
+                    (caller.run, caller.generation),
+                    ItemKey {
+                        repo,
+                        kind: request.kind,
+                        number: request.number,
+                    },
+                    Seen {
+                        author_key: shown.author_key,
+                    },
+                );
+                GithubToolAnswer::Json(shown.line)
+            }
+            Err(answer) => answer,
+        }
+    }
+
+    async fn propose(
+        &self,
+        caller: &GithubCaller,
+        request: GithubProposeRequest,
+    ) -> GithubProposeAnswer {
+        self.propose_item(caller, request).await
+    }
+
+    async fn lead_read(
+        &self,
+        caller: &GithubLeadCaller,
+        request: GithubReadRequest,
+    ) -> GithubToolAnswer {
+        self.lead_read_item(caller, request).await
     }
 }
 
 /// The key and the binding of the caller's intake, when it is still enabled, of the caller's
 /// generation, and lists `repo`.
-fn judge<'a>(
+pub(super) fn judge<'a>(
     observation: &'a GithubObservation,
     caller: &GithubCaller,
     repo: &str,
@@ -223,7 +290,7 @@ fn judge<'a>(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Standing {
+pub(super) enum Standing {
     Normal,
     Ignored,
     Hidden,
@@ -248,8 +315,8 @@ pub(super) fn author_key(typename: Option<&str>, login: Option<&str>) -> Option<
     })
 }
 
-/// `viewer` is who `@me` stands for: the account that got this very answer.
-fn standing(binding: &GithubBinding, author: Option<&str>, viewer: &str) -> Standing {
+/// `viewer` is who `@me` stands for: for a read, the account that got this very answer.
+pub(super) fn standing(binding: &GithubBinding, author: Option<&str>, viewer: &str) -> Standing {
     let listed = |entries: &[String]| {
         author.is_some_and(|author| {
             entries.iter().any(|entry| {
@@ -315,9 +382,9 @@ fn key_of(author: Option<&Author>) -> Option<String> {
     author.and_then(|author| author_key(author.typename.as_deref(), author.login.as_deref()))
 }
 
-/// The line a successful read answers with, or `None` when the answer cannot be trusted or
-/// must not be shown.
-fn render(stdout: &[u8], request: &GithubReadRequest, binding: &GithubBinding) -> Option<String> {
+/// What a successful read answers with, or `None` when the answer cannot be trusted or must
+/// not be shown.
+fn render(stdout: &[u8], request: &GithubReadRequest, binding: &GithubBinding) -> Option<Shown> {
     let mut answer: Value = serde_json::from_slice(stdout).ok()?;
     if gh::carries_errors(&answer) {
         return None;
@@ -400,7 +467,10 @@ fn render(stdout: &[u8], request: &GithubReadRequest, binding: &GithubBinding) -
     shorten(&mut envelope, "body", fits);
     shorten(&mut envelope, "title", fits);
     let line = encoded(&envelope);
-    (line.len() <= READ_MAX_BYTES && delivered_unchanged(&line)).then_some(line)
+    (line.len() <= READ_MAX_BYTES && delivered_unchanged(&line)).then_some(Shown {
+        line,
+        author_key: author,
+    })
 }
 
 /// The cursor to continue with, `Some(None)` at the end. `None` when more is said to follow

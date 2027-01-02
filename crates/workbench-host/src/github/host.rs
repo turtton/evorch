@@ -56,6 +56,8 @@ pub(crate) struct GithubHost {
     viewer: Mutex<Option<String>>,
     /// Moves, under `viewer`, whenever that account changes.
     viewer_epoch: Arc<AtomicU64>,
+    /// What the intake runs read in this process. Never held with another lock.
+    pub(super) evidence: super::evidence::ReadEvidence,
     /// Wakes the poll task to observe again.
     pub(super) wake: tokio::sync::Notify,
     #[cfg(test)]
@@ -141,6 +143,7 @@ mod enabled {
             state_reported: Default::default(),
             viewer: Mutex::default(),
             viewer_epoch: Default::default(),
+            evidence: Default::default(),
             wake: Default::default(),
             #[cfg(test)]
             poller: Mutex::default(),
@@ -167,6 +170,18 @@ mod enabled {
     ) -> bool {
         let sink = crate::github::read::GithubReadSink::new(host.clone(), gh);
         tool.bind(runtime, Arc::new(sink))
+    }
+
+    /// Binds the propose and `intake_read` tools to `sink`, the one `github_read` uses: they
+    /// share its windows of reads.
+    #[cfg(test)]
+    pub(crate) fn install_candidates(
+        runtime: &AgentRuntime,
+        sink: Arc<crate::github::read::GithubReadSink>,
+        propose: &runtime::github_candidate_tools::GithubProposeTool,
+        intake_read: &runtime::github_candidate_tools::IntakeReadTool,
+    ) -> bool {
+        propose.bind(runtime, sink.clone()) && intake_read.bind(runtime, sink)
     }
 
     /// A started poll task and how it is told to stop.

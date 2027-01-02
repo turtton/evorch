@@ -5,7 +5,7 @@
 //! input it receives. No test here waits on a clock: each one waits for an event.
 use super::*;
 use claude_agent_sdk_support::finished_continuation::{Start, assert_continued};
-use claude_agent_sdk_support::no_boundary::stored;
+use claude_agent_sdk_support::no_boundary::{resave_with_batch_mark, stored};
 use runtime::budget_tracker::{BudgetSettings, ResourceLimit};
 use runtime::{Role, RuntimeError, StopScope};
 
@@ -994,12 +994,10 @@ fn saved_exclusions(
     run: RunId,
     text: &str,
 ) -> Vec<Option<storage::thread_index::ExcludedReason>> {
-    let database = storage::Database::open(&storage::StorageConfig {
-        db_path: rig.dir.path().join("sdk-e2e.db"),
-        ..Default::default()
-    })
-    .unwrap();
-    let bundle = database.snapshot_bundle(&run.to_string()).unwrap().unwrap();
+    let bundle = rig
+        .read_db(|db| db.snapshot_bundle(&run.to_string()))
+        .unwrap()
+        .unwrap();
     let provenance = bundle.provenance.expect("the snapshot has provenance");
     let messages = stored_messages(rig, run);
     let mut found = Vec::new();
@@ -1056,9 +1054,10 @@ impl UserWrites {
         let descriptor: Value = serde_json::from_str(&record.config_json).unwrap();
         Self {
             receipts: receipts(rig, run).len(),
-            evidence: rusqlite::Connection::open(rig.dir.path().join("sdk-e2e.db"))
-                .unwrap()
-                .query_row("SELECT count(*) FROM review_evidence", [], |row| row.get(0))
+            evidence: rig
+                .read_sql(|sql| {
+                    sql.query_row("SELECT count(*) FROM review_evidence", [], |row| row.get(0))
+                })
                 .unwrap(),
             host_inputs: record.host_inputs_json,
             turn: descriptor["turn"].clone(),
@@ -1094,6 +1093,65 @@ async fn assert_continue_continues(
     assert_eq!(occurrences(&texts, CONTINUE_TEXT), 1, "{texts:?}");
     assert!(texts.last().unwrap().ends_with(CONTINUE_TEXT), "{texts:?}");
     texts
+}
+
+/// The words the host adds to an input it cannot prove was not processed already.
+const POSSIBLE_DUPLICATE: &str = "直前の要求（結果不明";
+
+/// Ends a continued root, so that the next rig of the test starts with no session.
+async fn release(rig: &Rig, events: &mut event_bus::EventReceiver, run: RunId) {
+    rig.runtime.stop(run, StopScope::SelfOnly).unwrap();
+    until_phase(events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+    sdk::wait_retired().await;
+}
+
+// Given: a stopped SDK root whose record marks a batch restored without proof, and the same
+//        record saved again unchanged
+// When: its user sends it a message
+// Then: it continues in place from one host summary either way; only the marked one says once
+//       that the request may have been processed, and no call is run again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_sdk_root_with_an_unproven_batch_mark_continues_as_a_possible_duplicate() {
+    for marked in [false, true] {
+        let (rig, mut events, run) = stopped_chat().await;
+        resave_with_batch_mark(&rig, run, marked);
+        let start = Start::of(&rig, run);
+        let executed = rig.executed.count();
+
+        continue_with(&rig, run, "carry on").unwrap();
+        until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+
+        let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, marked).await;
+        assert_eq!(
+            occurrences(&texts, POSSIBLE_DUPLICATE),
+            usize::from(marked),
+            "{texts:?}"
+        );
+        assert!(texts.last().unwrap().ends_with("carry on"), "{texts:?}");
+        assert_eq!(rig.executed.count(), executed, "no call ran again");
+        release(&rig, &mut events, run).await;
+    }
+}
+
+// Given: the same two records
+// When: its user presses Continue
+// Then: the same, with the fixed input as the current one
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continue_on_a_stopped_sdk_root_with_an_unproven_batch_mark_marks_a_possible_duplicate() {
+    for marked in [false, true] {
+        let (rig, mut events, run) = stopped_chat().await;
+        resave_with_batch_mark(&rig, run, marked);
+
+        let texts = assert_continue_continues(&rig, &mut events, run, run_config(), marked).await;
+
+        assert_eq!(
+            occurrences(&texts, POSSIBLE_DUPLICATE),
+            usize::from(marked),
+            "{texts:?}"
+        );
+        release(&rig, &mut events, run).await;
+    }
 }
 
 // Given: a root run the SDK answered that ended Done

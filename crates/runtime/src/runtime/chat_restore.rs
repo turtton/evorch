@@ -1096,15 +1096,25 @@ impl AgentRuntime {
             Some(recovery) if recovery.fence.archived_waiting.is_none() => {
                 Some(recovery.take_stop_evidence(&bundle.record, abort_waits)?)
             }
-            None if wake == crate::sdk_entry::Wake::Human => {
+            // #2358: a root saved mid-run reads what its intent proves whoever woke it; only the
+            // wake decides what that may start (`check_entry`). Nothing else can prove
+            // `ToolsApplied`.
+            None if wake == crate::sdk_entry::Wake::Human
+                || bundle.record.terminal_phase == "Checkpoint" =>
+            {
                 Some(self.read_stop_evidence(store, run_id, &bundle.record, abort_waits))
             }
+            // A retained wait's checkpoint is never `ToolsApplied`.
             Some(_) | None => None,
         };
         restored.sdk_wake = wake;
         restored.sdk_user_origin = user_origin(&continuation, after_stop.as_ref());
         restored.sdk_safe_stop =
             settlement.and_then(|settlement| crate::sdk_entry::check_entry(wake, settlement).ok());
+        restored.sdk_stop_proven = settlement
+            == Some(crate::sdk_entry::Settlement::Settled(
+                crate::checkpoint::CheckpointBoundary::ToolsApplied,
+            ));
         cloud
             .keep_notices(
                 &mut record,

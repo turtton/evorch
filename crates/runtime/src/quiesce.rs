@@ -229,6 +229,16 @@ pub(crate) struct SnapshotAdmission<'a> {
     /// When a continuation is tied to a registered predecessor, do not adopt
     /// the incarnation found by the coordinator's fallback durable read.
     pub(crate) predecessor: Option<String>,
+    /// #2358: what the durable intent this admission replaces proves for a restored record.
+    pub(crate) stop_proof: Option<StopProof<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StopProof<'a> {
+    /// The saved record as the restore read it, before its own edits; `write` pins its revision.
+    pub(crate) record: &'a storage::RunContextRecord,
+    /// Set once the admission committed: whether the replaced intent proved `ToolsApplied`.
+    pub(crate) tools_applied: &'a std::cell::Cell<bool>,
 }
 
 impl<'a> From<&'a storage::thread_index::SnapshotWrite> for SnapshotAdmission<'a> {
@@ -236,6 +246,7 @@ impl<'a> From<&'a storage::thread_index::SnapshotWrite> for SnapshotAdmission<'a
         Self {
             write,
             predecessor: None,
+            stop_proof: None,
         }
     }
 }
@@ -567,6 +578,17 @@ impl Coordinator {
             return Err(STALE_INCARNATION.into());
         }
         let fenced = fenced.is_some();
+        // #2358: judged under this lock against the intent this admission replaces; the save below
+        // pins the record (snapshot revision) and the predecessor (incarnation, revocation) judged.
+        let proof = snapshot.as_ref().and_then(|snapshot| snapshot.stop_proof);
+        let tools_applied = proof
+            .zip(previous.as_ref().filter(|_| expected.is_some()))
+            .is_some_and(|(proof, old)| {
+                crate::sdk_entry::settlement(old, proof.record, false)
+                    == crate::sdk_entry::Settlement::Settled(
+                        crate::checkpoint::CheckpointBoundary::ToolsApplied,
+                    )
+            });
         if let Some(old) = previous {
             // Re-registration changes authority/incarnation, never the already
             // sent prefix or an input no committed snapshot consumed. PR 06
@@ -597,6 +619,9 @@ impl Coordinator {
                 return Err(error);
             }
         };
+        if let Some(proof) = proof {
+            proof.tools_applied.set(tools_applied);
+        }
         if store.is_some() {
             inner.persisted.insert(intent.run_id);
         }

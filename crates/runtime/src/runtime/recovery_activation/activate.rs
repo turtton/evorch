@@ -253,6 +253,12 @@ impl AgentRuntime {
                 }
                 let mut restored =
                     RestoredState::from_recovery_bundle(bundle, &source.record.waits)?;
+                // #2358: the claim fences the intent judged here, the one activation replaces.
+                restored.sdk_stop_proven =
+                    crate::sdk_entry::settlement(&source.intent, &bundle.record, false)
+                        == crate::sdk_entry::Settlement::Settled(
+                            crate::checkpoint::CheckpointBoundary::ToolsApplied,
+                        );
                 restored.idle_turn_observed = source.record.idle_turn_observed;
                 if restored.plan_notice == crate::conversation_plan::notice::PlanNotice::Pending
                     && self.has_restart_adoption()
