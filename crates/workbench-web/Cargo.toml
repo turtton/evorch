@@ -11,6 +11,9 @@ description = "Web adapter (HTTP + SSE) for the evorch workbench protocol (ADR 0
 # scripts/check-workbench-boundaries.sh enforces the allowed dependencies.
 [features]
 test-support = []
+# Development only (#2397): lets `EVORCH_WEB_DEV_DIST_DIR` make the server read the Web UI dist
+# from disk. No packaging path (Nix, scripts/product-artifact.sh, CI product) may enable it.
+dev-dist = []
 
 [dependencies]
 workbench-authority = { path = "../workbench-authority" }
