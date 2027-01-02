@@ -56,3 +56,22 @@ the local changes). Each keeps its upstream license files.
   [`LICENSE-MIT`](LICENSE-MIT).
 - Used in `Palette::catppuccin_mocha()` of `crates/gui/src/theme/tokens.rs`: colour values of
   the Mocha flavor, for the Catppuccin Mocha theme. evorch is not affiliated with Catppuccin.
+
+## Inter (SIL Open Font License 1.1)
+
+- Upstream: <https://github.com/rsms/inter>. Copyright (c) 2016 The Inter Project Authors.
+- License: SIL Open Font License 1.1. Full text:
+  [`crates/gui/assets/fonts/Inter-LICENSE.txt`](crates/gui/assets/fonts/Inter-LICENSE.txt).
+- Used in `crates/gui/assets/fonts/InterVariable.ttf` (Inter 4.1 variable font; see
+  [`crates/gui/assets/fonts/README.md`](crates/gui/assets/fonts/README.md)).
+
+## CEF / Chromium
+
+- Upstream: <https://github.com/chromiumembedded/cef>. The pinned CEF distribution is
+  `154.0.34` (cef-rs `154.5.0`, Chromium `154.0.8037.98`), downloaded from
+  <https://cef-builds.spotifycdn.com/cef_binary_154.0.34+g14c5a08+chromium-154.0.8037.98_linux64_minimal.tar.bz2>
+  as pinned in `flake.nix`.
+- License: CEF is BSD-3-Clause; its license text is `LICENSE.txt` in the CEF distribution.
+  Chromium's third-party licenses are listed in `LICENSES.chromium.html`, shipped in the
+  CEF distribution.
+- Used by `crates/browser-cef` for the in-app HTML artifact preview.

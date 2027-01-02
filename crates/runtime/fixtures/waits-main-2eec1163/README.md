@@ -62,7 +62,7 @@
 
 ~~~sh
 RUSTC_WRAPPER= WAIT_FIXTURE_OUT=/var/tmp/evo-1000-1b531f2b/thread-9gkyvvvf/wait-fixtures \
-  /home/turtton/.ghr/github.com/turtton/evorch/.agents/skills/sandbox-build/scripts/with-dev-env.sh \
+  /path/to/evorch/.agents/skills/sandbox-build/scripts/with-dev-env.sh \
   cargo nextest run --offline -p runtime --lib capture_main_wait_fixtures --no-capture
 ~~~
 
@@ -71,7 +71,7 @@ RUSTC_WRAPPER= WAIT_FIXTURE_OUT=/var/tmp/evo-1000-1b531f2b/thread-9gkyvvvf/wait-
 
 ~~~sh
 RUSTC_WRAPPER= WAIT_FIXTURE_OUT=/var/tmp/evo-1000-1b531f2b/thread-9gkyvvvf/wait-fixtures \
-  /home/turtton/.ghr/github.com/turtton/evorch/.agents/skills/sandbox-build/scripts/with-dev-env.sh \
+  /path/to/evorch/.agents/skills/sandbox-build/scripts/with-dev-env.sh \
   cargo nextest run --offline -p runtime --lib \
   -E '(test(agent_loop::tools_waiting::tests::) | test(restore::waiting::tests::)) & !test(capture_main_wait_fixtures)' --no-capture
 ~~~

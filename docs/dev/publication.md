@@ -15,10 +15,10 @@ The user-facing Nix package outputs declare `meta.license` as MIT and Apache-2.0
 | Component | License | Where the license text is | Status |
 |---|---|---|---|
 | `crates/apply-patch` (port of `codex-rs/apply-patch` from openai/codex) | `Apache-2.0` only (`license` in its `Cargo.toml`) | `crates/apply-patch/LICENSE-APACHE` | Present |
-| Inter font (`crates/gui/assets/fonts/InterVariable.ttf`) | SIL Open Font License 1.1 | `crates/gui/assets/fonts/Inter-LICENSE.txt`; `README.md` in the same directory | Present. Not listed in `THIRD_PARTY_NOTICES.md` (see section 6) |
+| Inter font (`crates/gui/assets/fonts/InterVariable.ttf`) | SIL Open Font License 1.1 | `crates/gui/assets/fonts/Inter-LICENSE.txt`; `README.md` in the same directory | Present and listed in `THIRD_PARTY_NOTICES.md` |
 | oh-my-pi (Cursor provider and parts of the Claude provider) | MIT | `crates/providers/src/provider/cursor/OMP-LICENSE`; `OMP-NOTICE.md` | Present and listed in `THIRD_PARTY_NOTICES.md` |
 | Vendored egui crates (`vendor/`) | MIT OR Apache-2.0 | `LICENSE-MIT` and `LICENSE-APACHE` in each vendored crate | Present and listed in `THIRD_PARTY_NOTICES.md` |
-| CEF / Chromium (binary distribution) | Third-party licenses, to be confirmed for the distributed binary | Not in the source repository | Not applicable to the source repository. Handled by the AppImage issue (section 4) |
+| CEF / Chromium (binary distribution) | CEF: BSD-3-Clause; Chromium third-party licenses | `LICENSE.txt` and `LICENSES.chromium.html` in the pinned CEF distribution | Present in the distribution and listed in `THIRD_PARTY_NOTICES.md` |
 
 ### Apache-2.0 NOTICE obligation for `crates/apply-patch`
 
@@ -52,6 +52,8 @@ The user-facing Nix package outputs declare `meta.license` as MIT and Apache-2.0
 
 The English templates are `.github/ISSUE_TEMPLATE/bug_report.md`, `.github/ISSUE_TEMPLATE/feature_request.md` and `.github/pull_request_template.md`. They use only the labels that already exist in the repository (`bug`, `enhancement`). No labels were created.
 
+The root `SECURITY.md` explains private vulnerability reporting and the supported-version policy.
+
 The one-month rule is read as follows: when the responsible contributor is mentioned on a bug report and does not respond within one month of that mention, the feature is removed.
 
 ## 3. Scope of the English-language change
@@ -62,10 +64,10 @@ Findings and actions:
 
 - Only the files below contained Japanese prose. The other `docs/` files outside `docs/dev/` and `docs/adr/` were already English.
   - `docs/README.md`: the descriptions of the ADR index entries.
-  - `docs/product/mission.md`, `docs/product/overview.md`, `docs/product/roadmap.md`: translated.
+  - `docs/product/mission.md`, `docs/product/overview.md`, `docs/product/roadmap.md`: translated; the `docs/product/` directory was removed on 2026-12-19.
 - `AGENTS.md` and `CLAUDE.md` contain no Japanese on `main`, so they were not changed.
 - `docs/config/evorch-config-v3.schema.json` contains no Japanese.
-- Links and anchors: the heading `Orchestrator と delegation` in `docs/product/overview.md` became `Orchestrator and delegation`. The links to it in `docs/dev/design-rationale.md` and in `docs/adr/0022-parent-child-tree-addressing-and-nested-delegation.md` were updated to the new anchor. That ADR change is one line; the rest of `docs/adr/` is untouched. No other link to a Japanese anchor was found.
+- Links and anchors: before `docs/product/` was removed on 2026-12-19, the heading `Orchestrator と delegation` in `docs/product/overview.md` became `Orchestrator and delegation`. The links to it in `docs/dev/design-rationale.md` and in `docs/adr/0022-parent-child-tree-addressing-and-nested-delegation.md` were updated to the new anchor. That ADR change is one line; the rest of `docs/adr/` is untouched. No other link to a Japanese anchor was found.
 - `docs/dev/clarifications/open.md` was removed together with its link from the docs index, because it was the record of the removed intent-cli queue.
 
 ## 4. Distribution
@@ -80,6 +82,6 @@ Findings and actions:
 
 ## 6. Open items found during this review
 
-These are not changed by this record. They need a decision or a separate change.
+The following item has since been resolved:
 
-- `THIRD_PARTY_NOTICES.md` does not list the Inter font (SIL OFL 1.1). The license text is already in the repository.
+- The Inter font (SIL OFL 1.1) is listed in `THIRD_PARTY_NOTICES.md`; its license text is in the repository.
