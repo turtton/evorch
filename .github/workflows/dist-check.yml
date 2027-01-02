@@ -1,0 +1,44 @@
+# Builds and verifies the prebuilt distribution (scripts/dist/) on pull requests that change it,
+# with the script the release's prepare job runs. It publishes and uploads nothing.
+name: dist-check
+
+on:
+  pull_request:
+    paths:
+      - scripts/dist/**
+      - scripts/setup-cef.sh
+      - scripts/tests/test_dist_static.sh
+      - about.toml
+      - about.hbs
+      - crates/renderer-ipc/tests/shipped_hello.rs
+      - crates/evorch-js-worker/tests/run_js_e2e.rs
+      - .github/workflows/dist-check.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dist-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Distribution static tests
+        run: scripts/tests/test_dist_static.sh
+
+  build-verify:
+    needs: static
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build and verify the tarball
+        run: scripts/dist/ci-build-verify.sh --assets tarball "$RUNNER_TEMP/dist"

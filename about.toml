@@ -1,0 +1,30 @@
+# cargo-about settings of the distribution's license documents (scripts/dist/lib.sh).
+# The generated documents are checked against `cargo tree` and against every package's license
+# expression by scripts/dist/check-licenses.py: these settings only steer the generator.
+
+# In order of preference: an `OR` expression takes the first of these that satisfies it. A GPL
+# family license is never listed (an expression that needs one stops the build).
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unlicense",
+    "0BSD",
+    "MIT-0",
+    "CC0-1.0",
+    "BSL-1.0",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# The workspace's own crates (all `publish = false`) are covered by the repository's licenses.
+private = { ignore = true }

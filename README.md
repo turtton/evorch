@@ -5,7 +5,8 @@ from an Orchestrator that delegates to subagents and lanes, and shows what each 
 
 ## Getting Started
 
-Requirements: x86_64 Linux with [Nix](https://nixos.org/) (flakes enabled).
+Requirements: x86_64 Linux with [Nix](https://nixos.org/) (flakes enabled). Without Nix, use a
+[prebuilt release](#install-without-nix) and continue with step 2.
 
 ### 1. Start evorch
 
@@ -36,6 +37,62 @@ cause and save again, or press **Try again**.
 Choose a model and press **Start with this model** to let it help you assign models to roles.
 You can also choose them yourself in the **Agent Roles** tab of Model Settings; the
 [model routing guide](docs/model-routing-guide.md) describes each role and suggests models.
+
+## Install without Nix
+
+Releases with prebuilt assets attach `evorch-<version>-x86_64-unknown-linux-gnu.tar.gz` and
+`SHA256SUMS`. The tarball holds the GUI and its browser engine (CEF), the command line, the core
+with the Web UI, and the tools. It is built for Ubuntu 22.04, Debian 12 and newer.
+
+1. Check the download:
+
+   ```sh
+   sha256sum -c --ignore-missing SHA256SUMS
+   gh attestation verify evorch-<version>-x86_64-unknown-linux-gnu.tar.gz --repo turtton/evorch
+   ```
+
+2. Install the host packages (Ubuntu 22.04 and Debian 12 names; on newer releases some of them
+   end in `t64`, such as `libasound2t64`), plus a Vulkan driver for your graphics hardware (for
+   example `mesa-vulkan-drivers`):
+
+   ```sh
+   sudo apt install bubblewrap git debianutils \
+     libvulkan1 libwayland-client0 libwayland-cursor0 libwayland-egl1 libxkbcommon0 \
+     libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcursor1 libxi6 libxrandr2 \
+     libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libcairo2 libcups2 libdbus-1-3 \
+     libexpat1 libgbm1 libglib2.0-0 libnspr4 libnss3 libpango-1.0-0 libudev1 libxcb1 \
+     libxcomposite1 libxdamage1 libxext6 libxfixes3
+   ```
+
+3. Extract it and link the entry points:
+
+   ```sh
+   (umask 022; mkdir -p ~/.local/opt ~/.local/bin)
+   tar -xpzf evorch-<version>-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/opt
+   ln -sfn ~/.local/opt/evorch-<version>-x86_64-unknown-linux-gnu/AppRun ~/.local/bin/evorch
+   ln -sfn ~/.local/opt/evorch-<version>-x86_64-unknown-linux-gnu/AppRun ~/.local/bin/evorch-gui
+   ```
+
+`evorch` is the command line and `evorch-gui` is the GUI. For a menu entry, copy `evorch.desktop`
+to `~/.local/share/applications/` and set its `Exec=` to the full path of `AppRun`.
+
+**Keep the modes of the archive.** Extract with `tar -p` and a umask such as `022`. The core
+refuses to run from a directory that the group or others can write.
+
+**Upgrading:** extract the new version into its own directory, quit the GUI, run
+`evorch core stop`, then point the links at the new directory. Keep the old directory until its
+core has exited.
+
+**Sandboxes:**
+
+- The HTML preview (CEF) needs unprivileged user namespaces for the Chromium sandbox. Ubuntu
+  24.04 and newer restrict them with AppArmor; see [docs/browser.md](docs/browser.md).
+- The agent sandbox and `run_js` need a host `bwrap` that can create its sandbox on your machine.
+  Where it cannot, these features fail with an error.
+- evorch never turns either sandbox off by itself.
+
+**Only in the Nix package:** the Claude subscription SDK backend, the cloud environment bundle and
+in-app updates. The license texts of the tarball are in `usr/share/licenses/evorch/`.
 
 ## Features
 

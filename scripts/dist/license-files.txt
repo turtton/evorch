@@ -1,0 +1,24 @@
+# Fixed license files of usr/share/licenses/evorch/ in every artifact. Each destination is a
+# byte-identical copy of its source (scripts/dist/check-licenses.py).
+#   repo <path in the repository> -> <destination>
+#   dep <name>@<version> <path in the locked package> -> <destination>
+#   cef <path in the pinned CEF archive> -> <destination>   (scripts/setup-cef.sh --licenses)
+repo LICENSE-MIT -> LICENSE-MIT
+repo LICENSE-APACHE -> LICENSE-APACHE
+repo NOTICE -> NOTICE
+repo THIRD_PARTY_NOTICES.md -> THIRD_PARTY_NOTICES.md
+repo crates/apply-patch/LICENSE-APACHE -> apply-patch/LICENSE-APACHE
+repo crates/apply-patch/NOTICE -> apply-patch/NOTICE
+repo crates/apply-patch/UPSTREAM.md -> apply-patch/UPSTREAM.md
+repo crates/providers/src/provider/cursor/OMP-LICENSE -> oh-my-pi/OMP-LICENSE
+repo crates/providers/src/provider/OMP-NOTICE.md -> oh-my-pi/OMP-NOTICE.md
+repo vendor/egui-winit/LICENSE-MIT -> vendor/egui-winit/LICENSE-MIT
+repo vendor/egui-winit/LICENSE-APACHE -> vendor/egui-winit/LICENSE-APACHE
+repo vendor/egui_commonmark/LICENSE-MIT -> vendor/egui_commonmark/LICENSE-MIT
+repo vendor/egui_commonmark/LICENSE-APACHE -> vendor/egui_commonmark/LICENSE-APACHE
+repo vendor/egui_commonmark_backend/LICENSE-MIT -> vendor/egui_commonmark_backend/LICENSE-MIT
+repo vendor/egui_commonmark_backend/LICENSE-APACHE -> vendor/egui_commonmark_backend/LICENSE-APACHE
+repo crates/gui/assets/fonts/Inter-LICENSE.txt -> inter/Inter-LICENSE.txt
+dep rquickjs-sys@0.14.0 quickjs/LICENSE -> quickjs/LICENSE
+cef LICENSE.txt -> cef/LICENSE.txt
+cef CREDITS.html -> cef/CREDITS.html

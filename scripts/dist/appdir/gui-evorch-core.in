@@ -1,0 +1,14 @@
+#!/bin/sh
+# The evorch-core beside evorch-gui: its launcher starts only a regular file. It runs the tree's
+# real core (whose process guard sits beside it) with this directory's renderer helper.
+here=$(/usr/bin/dirname "$(/usr/bin/readlink -f "$0")")
+root=${here%/usr/lib/evorch-gui}
+export EVORCH_RENDERER_EXEC="${EVORCH_RENDERER_EXEC-$here/evorch-renderer}"
+case ":${PATH-}:" in
+  *":$root/usr/bin:"*) ;;
+  *)
+    PATH=${PATH:+$PATH:}$root/usr/bin
+    export PATH
+    ;;
+esac
+exec "$root/usr/bin/evorch-core" "$@"
