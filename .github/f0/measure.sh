@@ -38,13 +38,18 @@ test_os() {
     apt-get update -qq
     apt-get install -yq --no-install-recommends $packages $2
     useradd -m spike
-    runuser -u spike -- xvfb-run -a python3 .github/f0/probe.py smoke
+    cp -a AppDir /opt/
+    cd /opt
+    runuser -u spike -- xvfb-run -a python3 /src/.github/f0/probe.py smoke
   " || { echo "F0-3 $1 FAIL"; return 1; }
   echo "F0-3 $1 PASS"
 }
 test_os "$base" 'libgtk-3-0 libasound2' || test_os ubuntu:24.04 'libgtk-3-0t64 libasound2t64' || :
 sudo apt-get update -qq
 sudo apt-get install -y $packages fuse3 squashfs-tools
+if xvfb-run -a python3 -u .github/f0/probe.py smoke; then
+  echo 'F0-3 VM control PASS'
+else echo 'F0-3 VM control FAIL'; fi
 if ./evorch.AppImage --appimage-extract >extract.log; then
   echo "F0-6 extract rc=0 $(stat -c 'uid=%u mode=%a' squashfs-root/bin/evorch-core)"
 else echo "F0-6 extract rc=$?"; fi

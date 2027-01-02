@@ -30,7 +30,10 @@ if sys.argv[1] == "smoke":
     a.settimeout(30)
     msg = b'{"generation":1,"id":1,"request":{"type":"hello","protocol":3}}'
     a.sendall(struct.pack("<4sHBBII", b"ERIP",3,1,0,len(msg),0)+msg)
-    header = struct.unpack("<4sHBBII", a.recv(16, socket.MSG_WAITALL))
+    data = a.recv(16, socket.MSG_WAITALL)
+    if not data:
+        sys.exit(f"F0-3 renderer closed before Hello: exit {p.wait(timeout=10)}")
+    header = struct.unpack("<4sHBBII", data)
     reply = json.loads(a.recv(header[4], socket.MSG_WAITALL))
     print("F0-3 renderer", reply)
     a.close()
@@ -61,7 +64,7 @@ if not mounted():
 print("F0-6 FUSE PASS", mount)
 worker = mount/"bin/evorch-js-worker"
 payload = '{"type":"run","code":"return 6 * 7;","timeout_ms":5000,"memory_limit_bytes":67108864,"tools":[]}\n'
-for cmd in [[worker], ["bwrap","--ro-bind","/","/","--ro-bind",worker,"/worker","/worker"]]:
+for cmd in [[worker], ["bwrap","--ro-bind","/","/","--tmpfs","/run","--ro-bind",worker,"/run/worker","/run/worker"]]:
     r = sp.run(cmd, input=payload, text=True, stdout=sp.PIPE, timeout=12)
     ok = not r.returncode and '"type":"done"' in r.stdout and '"value":42' in r.stdout
     print("F0-7 worker protocol", cmd[0], "PASS" if ok else "FAIL", r.stdout)
