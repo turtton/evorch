@@ -1,0 +1,12 @@
+{{!-- One block per license text, with the markers scripts/dist/check-licenses.py reads. --}}
+{{#each licenses}}
+<section data-license="{{id}}" data-used-by="{{#each used_by}}{{crate.name}}@{{crate.version}} {{/each}}">
+<h2>{{name}}</h2>
+<ul>
+{{#each used_by}}
+<li>{{crate.name}} {{crate.version}}</li>
+{{/each}}
+</ul>
+<pre>{{text}}</pre>
+</section>
+{{/each}}

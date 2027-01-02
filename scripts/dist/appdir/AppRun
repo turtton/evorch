@@ -1,0 +1,48 @@
+#!/bin/sh
+# Entry of the evorch tree (the tarball, and an AppImage of it): chooses the CLI or the GUI, sets
+# their defaults and execs it, so the PID, signals and locks stay those of this process.
+# It finds itself without PATH.
+here=$(/usr/bin/dirname "$(/usr/bin/readlink -f "$0")")
+
+# ARGV0 is the invoked name only when this is the AppImage's own mount.
+name=$0
+if [ "${APPDIR-}" = "$here" ]; then name=${ARGV0-$0}; fi
+case ${name##*/} in
+  evorch) mode=cli ;;
+  evorch-gui) mode=gui ;;
+  *)
+    if [ $# -eq 0 ]; then
+      mode=gui
+    elif [ "$1" = gui ]; then
+      mode=gui
+      shift
+    else
+      mode=cli
+    fi
+    ;;
+esac
+
+export EVORCH_RENDERER_EXEC="${EVORCH_RENDERER_EXEC-$here/usr/lib/evorch-gui/evorch-renderer}"
+# usr/bin goes last in PATH; the mark tells an update which entry was appended (as the Nix
+# GUI wrapper does).
+unset EVORCH_WRAPPER_APPENDED_PATH
+case ":${PATH-}:" in
+  *":$here/usr/bin:"*) ;;
+  *)
+    PATH=${PATH:+$PATH:}$here/usr/bin
+    export PATH EVORCH_WRAPPER_APPENDED_PATH="$here/usr/bin"
+    ;;
+esac
+
+if [ "$mode" = cli ]; then
+  exec "$here/usr/bin/evorch" "$@"
+fi
+
+restrict=
+clone=
+read -r restrict 2>/dev/null </proc/sys/kernel/apparmor_restrict_unprivileged_userns
+read -r clone 2>/dev/null </proc/sys/kernel/unprivileged_userns_clone
+if [ "$restrict" = 1 ] || [ "$clone" = 0 ]; then
+  echo "evorch: unprivileged user namespaces are restricted, so the HTML preview may not start; see the sandbox section of https://github.com/turtton/evorch/blob/main/docs/browser.md" >&2
+fi
+exec "$here/usr/lib/evorch-gui/evorch-gui" "$@"

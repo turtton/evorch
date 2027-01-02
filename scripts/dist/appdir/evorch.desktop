@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=evorch
+Comment=Agent harness and workbench
+Exec=AppRun
+Icon=evorch
+Categories=Development;
+Terminal=false

@@ -1,0 +1,35 @@
+evorch: prebuilt GUI tree for x86_64 Linux (no Nix needed)
+
+Start
+  ./AppRun            the GUI
+  ./AppRun --help     the command line
+  Symlink ~/.local/bin/evorch or ~/.local/bin/evorch-gui to AppRun to run it by name:
+  evorch is the command line, evorch-gui the GUI. For a menu entry, copy evorch.desktop to
+  ~/.local/share/applications/ and set Exec= to the full path of AppRun.
+
+Host packages (Ubuntu and Debian names)
+  @HOST_PACKAGES@
+  The GUI also needs a Vulkan driver for your graphics hardware.
+
+Sandbox
+  The HTML preview (CEF) needs unprivileged user namespaces for the Chromium sandbox.
+  The agent sandbox and run_js need a host bwrap that can create its sandbox on this machine.
+  evorch never turns either sandbox off by itself. See the sandbox section of
+  https://github.com/turtton/evorch/blob/main/docs/browser.md
+
+Installing and upgrading
+  Extract with a normal umask, for example:
+    (umask 022; mkdir -p ~/.local/opt) && tar -xpzf evorch-*.tar.gz -C ~/.local/opt
+  The core refuses to run from a directory that the group or others can write, and the process
+  guard needs the modes that the archive records.
+  To upgrade, extract the new version into a new directory, quit the GUI, run
+  "evorch core stop", then point the symlinks at the new directory. Keep the old directory
+  until its core has exited.
+
+Not included
+  The Claude subscription SDK backend, the cloud environment bundle and in-app updates
+  (these are only in the Nix package).
+
+Licenses
+  usr/share/licenses/evorch/
+  Project: https://github.com/turtton/evorch
