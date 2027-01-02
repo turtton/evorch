@@ -72,6 +72,5 @@ the local changes). Each keeps its upstream license files.
   <https://cef-builds.spotifycdn.com/cef_binary_154.0.34+g14c5a08+chromium-154.0.8037.98_linux64_minimal.tar.bz2>
   as pinned in `flake.nix`.
 - License: CEF is BSD-3-Clause; its license text is `LICENSE.txt` in the CEF distribution.
-  Chromium's third-party licenses are listed in `LICENSES.chromium.html`, shipped in the
-  CEF distribution.
+  Chromium's third-party licenses are listed in `CREDITS.html`, shipped in the CEF distribution.
 - Used by `crates/browser-cef` for the in-app HTML artifact preview.
