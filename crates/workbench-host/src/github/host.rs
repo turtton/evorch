@@ -7,6 +7,8 @@ pub(crate) use enabled::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use storage::github_notice::ViewerFence;
+
 #[cfg(test)]
 type Hook = Box<dyn FnOnce() + Send>;
 
@@ -56,6 +58,8 @@ pub(crate) struct GithubHost {
     viewer: Mutex<Option<String>>,
     /// Moves, under `viewer`, whenever that account changes.
     viewer_epoch: Arc<AtomicU64>,
+    /// Names this host in the comment ledger: a `sending` row of another one is never settled.
+    pub(super) core_epoch: String,
     /// What the intake runs read in this process. Never held with another lock.
     pub(super) evidence: super::evidence::ReadEvidence,
     /// Wakes the poll task to observe again.
@@ -70,11 +74,20 @@ pub(crate) struct GithubHost {
 impl GithubHost {
     /// The resolved account, its epoch and the host's current epoch, read together.
     pub(super) fn viewer(&self) -> Option<(String, u64, Arc<AtomicU64>)> {
+        let (viewer, fence) = self.viewer_with_fence();
+        viewer.map(|login| (login, fence.expected(), self.viewer_epoch.clone()))
+    }
+
+    /// The account, resolved or not, and the fence of its epoch, read together.
+    pub(super) fn viewer_with_fence(&self) -> (Option<String>, ViewerFence) {
         let viewer = self.viewer.lock().unwrap_or_else(PoisonError::into_inner);
-        viewer.as_ref().map(|login| {
-            let epoch = self.viewer_epoch.load(Ordering::SeqCst);
-            (login.clone(), epoch, self.viewer_epoch.clone())
-        })
+        (viewer.clone(), self.viewer_fence())
+    }
+
+    /// A fence of the epoch as it is now.
+    pub(super) fn viewer_fence(&self) -> ViewerFence {
+        let epoch = self.viewer_epoch.load(Ordering::SeqCst);
+        ViewerFence::new(self.viewer_epoch.clone(), epoch)
     }
 
     /// Only the poll task calls this, from a valid answer about the viewer.
@@ -143,6 +156,7 @@ mod enabled {
             state_reported: Default::default(),
             viewer: Mutex::default(),
             viewer_epoch: Default::default(),
+            core_epoch: format!("gcore-{}", uuid::Uuid::new_v4().simple()),
             evidence: Default::default(),
             wake: Default::default(),
             #[cfg(test)]
@@ -169,6 +183,26 @@ mod enabled {
         gh: crate::github::gh::GhClient,
     ) -> bool {
         let sink = crate::github::read::GithubReadSink::new(host.clone(), gh);
+        tool.bind(runtime, Arc::new(sink))
+    }
+
+    /// Settles what other hosts left `sending` and binds `tool` to a comment sink of `host`.
+    #[cfg(test)]
+    pub(crate) fn install_comment(
+        host: &Arc<GithubHost>,
+        runtime: &AgentRuntime,
+        tool: &runtime::github_tools::GithubCommentTool,
+        gh: crate::github::gh::GhClient,
+    ) -> bool {
+        let clock = crate::github::comment::system_clock();
+        if host
+            .storage
+            .settle_orphaned_github_comments(host.core_epoch.clone(), clock())
+            .is_err()
+        {
+            return false;
+        }
+        let sink = crate::github::comment::GithubCommentSink::new(host.clone(), gh, clock);
         tool.bind(runtime, Arc::new(sink))
     }
 
