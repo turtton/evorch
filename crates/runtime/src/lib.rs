@@ -219,6 +219,8 @@ mod codex_nullable_catalog_tests;
 mod golden;
 #[cfg(test)]
 mod intake_parity_tests;
+#[cfg(test)]
+mod sdk_test_support;
 
 #[cfg(test)]
 use config::types::provider as corpus_defaults;

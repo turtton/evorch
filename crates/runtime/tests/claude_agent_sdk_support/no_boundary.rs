@@ -7,6 +7,7 @@ use super::mock::Recorded;
 use event_bus::{CompactionEvent, EventKind};
 use providers::provider::claude_agent_sdk as sdk;
 use runtime::RunId;
+use runtime::restore::RunRestoreDescriptor;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -15,14 +16,82 @@ pub fn binding_of(dir: &Path) -> Value {
 }
 
 pub fn stored(rig: &Rig, run: RunId) -> storage::RunContextRecord {
-    storage::Database::open(&storage::StorageConfig {
-        db_path: rig.dir.path().join("sdk-e2e.db"),
-        ..Default::default()
-    })
-    .unwrap()
-    .run_context(&run.to_string())
-    .unwrap()
-    .unwrap()
+    rig.read_db(|db| db.run_context(&run.to_string()))
+        .unwrap()
+        .unwrap()
+}
+
+/// Writes the saved record of `run` again with its descriptor changed by `edit` and nothing else:
+/// the sidecar keeps the status and map read, and the revision advances by one under the store's
+/// own compare-and-swap, as a save of the runtime does. Returns the descriptor now stored.
+pub fn resave_descriptor(
+    rig: &Rig,
+    run: RunId,
+    edit: impl FnOnce(&mut RunRestoreDescriptor),
+) -> RunRestoreDescriptor {
+    let id = run.to_string();
+    let read = || {
+        rig.read_db(|db| {
+            (
+                db.snapshot_bundle(&id).unwrap().unwrap(),
+                db.thread_of_run(&id).unwrap(),
+            )
+        })
+    };
+    let (before, binding) = read();
+    let sidecar = before
+        .provenance
+        .clone()
+        .expect("the snapshot has provenance");
+    let mut record = before.record.clone();
+    let mut descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json).unwrap();
+    edit(&mut descriptor);
+    record.config_json = serde_json::to_string(&descriptor).unwrap();
+    rig.db
+        .as_ref()
+        .expect("a rig with storage")
+        .handle()
+        .save_snapshot_bundle(&storage::thread_index::SnapshotWrite {
+            record,
+            expected_snapshot_revision: Some(before.snapshot_revision),
+            binding: binding.clone(),
+            status: sidecar.status.clone(),
+            map: sidecar.map.clone(),
+        })
+        .unwrap();
+    let (after, bound) = read();
+    assert_eq!(bound, binding, "the thread binding");
+    assert_eq!(after.snapshot_revision, before.snapshot_revision + 1);
+    let written = after.provenance.expect("the sidecar is kept");
+    assert_eq!(written.status, sidecar.status);
+    assert_eq!(written.map, sidecar.map);
+    assert_eq!(written.snapshot_sha256, sidecar.snapshot_sha256);
+    let (old, new) = (before.record, after.record);
+    assert_eq!(new.messages_json, old.messages_json);
+    assert_eq!(new.checkpoints_json, old.checkpoints_json);
+    assert_eq!(new.host_inputs_json, old.host_inputs_json);
+    assert_eq!(new.terminal_phase, old.terminal_phase);
+    assert_eq!(new.restorable, old.restorable);
+    serde_json::from_str(&new.config_json).unwrap()
+}
+
+/// [`resave_descriptor`] that, when `marked`, names the run's last call as a batch restored
+/// without proof (#2358), and saves the record unchanged otherwise.
+pub fn resave_with_batch_mark(rig: &Rig, run: RunId, marked: bool) {
+    let call = stored_messages(rig, run)
+        .iter()
+        .rev()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_use")
+        .and_then(|block| block["id"].as_str())
+        .expect("the history holds a call")
+        .to_owned();
+    let stored = resave_descriptor(rig, run, |descriptor| {
+        if marked {
+            descriptor.sdk_batch_return_unknown = Some(vec![call]);
+        }
+    });
+    assert_eq!(stored.sdk_batch_return_unknown.is_some(), marked);
 }
 
 pub fn stored_messages(rig: &Rig, run: RunId) -> Vec<Value> {
@@ -35,7 +104,7 @@ pub fn stored_checkpoints(rig: &Rig, run: RunId) -> Vec<Value> {
 
 /// Whether the saved record of `run` holds its non-human recovery allowance as used.
 pub fn allowance_used(rig: &Rig, run: RunId) -> bool {
-    serde_json::from_str::<runtime::restore::RunRestoreDescriptor>(&stored(rig, run).config_json)
+    serde_json::from_str::<RunRestoreDescriptor>(&stored(rig, run).config_json)
         .unwrap()
         .sdk_unattended_boundary
 }

@@ -1959,7 +1959,7 @@ async fn a_marked_batch_is_no_activations_and_the_parents_unproven_send_marks_it
             &activation,
         );
 
-        state.declare_restored_sdk_boundary();
+        state.declare_restored_sdk_boundary(None);
 
         let expected = if names_the_batch {
             vec![Cold, CompletedBatch]
@@ -1980,7 +1980,7 @@ async fn a_marked_batch_is_no_activations_and_the_parents_unproven_send_marks_it
     state.sdk_wake = crate::sdk_entry::Wake::ParentSend;
     state.sdk_safe_stop = Some(providers::sdk_boundary::StopPoint::Unknown);
 
-    state.declare_restored_sdk_boundary();
+    state.declare_restored_sdk_boundary(None);
 
     assert_eq!(state.unactivated_batch, Some(unproven_batch()));
     assert_eq!(
@@ -1988,6 +1988,67 @@ async fn a_marked_batch_is_no_activations_and_the_parents_unproven_send_marks_it
         Some(vec!["call-1".to_owned()])
     );
     runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: a run with a session record whose history ends in a batch, restored without and with
+//        the proof that the batch was applied
+// When: what it carries is saved, read back and later declared for a restart activation
+// Then: without the proof the mark is saved and the activation names the restart alone; with it
+//       there is no mark and the activation names the batch
+#[tokio::test]
+async fn a_saved_unproven_mark_keeps_a_later_activation_from_naming_the_batch() {
+    use providers::sdk_boundary::BoundaryFactKind::{Cold, CompletedBatch};
+    crate::sdk_test_support::host_services();
+    for proven in [false, true] {
+        let model = Finds::new(Ok(None));
+        let (_dir, _storage, runtime, mut state) = restored_with_its_store(&model).await;
+        ends_in_a_batch_and_a_message(&mut state);
+        let run = state.task.run_id;
+        crate::sdk_test_support::record_session(run);
+        let mark = (!proven).then(|| vec!["call-1".to_owned()]);
+
+        state.declare_restored_sdk_boundary(Some(proven));
+
+        assert_eq!(state.sdk_batch_return_unknown, mark, "{proven}");
+        crate::restore::persist_checkpoint(&state).unwrap();
+        let record = runtime
+            .shared
+            .run_store
+            .get()
+            .unwrap()
+            .restore_record(run)
+            .unwrap()
+            .unwrap();
+        let descriptor: crate::restore::RunRestoreDescriptor =
+            serde_json::from_str(&record.config_json).unwrap();
+        assert_eq!(descriptor.sdk_batch_return_unknown, mark, "{proven}");
+
+        state.sdk_batch_return_unknown = descriptor.sdk_batch_return_unknown;
+        let incarnation = runtime.run_incarnation(run).unwrap();
+        runtime.shared.sdk_restarts.lock().unwrap().note(
+            [(
+                run,
+                incarnation,
+                Some(crate::checkpoint::CheckpointBoundary::BeforeModelRequest),
+            )],
+            &crate::sdk_boundary::Activation {
+                origin: crate::sdk_boundary::RestartOrigin::Cold,
+                old_build: None,
+                new_build: None,
+                stopped_at: None,
+            },
+        );
+        state.declare_restored_sdk_boundary(Some(false));
+
+        let expected = if proven {
+            vec![Cold, CompletedBatch]
+        } else {
+            vec![Cold]
+        };
+        assert_eq!(state.sdk_boundary.kinds(), expected, "{proven}");
+        assert_eq!(state.sdk_boundary.lone_restart().is_some(), !proven);
+        runtime.cancel(state.caller_run_id()).unwrap();
+    }
 }
 
 // Given: the same run, and a provider that finds nothing for the batch, or whose question fails

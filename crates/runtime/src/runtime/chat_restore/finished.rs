@@ -147,7 +147,9 @@ impl AgentRuntime {
             )));
         }
         // Nothing proves that a first request which got no adopted answer was not processed.
+        // #2358: a saved mark names a batch whose results may have reached the old session.
         let unknown = unanswered_first
+            || descriptor.sdk_batch_return_unknown.is_some()
             || match basis {
                 Basis::Input | Basis::Continue | Basis::Lane => {
                     finished::last_request_unknown(run, completed)
