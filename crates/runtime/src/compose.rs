@@ -1003,7 +1003,7 @@ impl RoutedModel {
         }
         Ok(match &invocation.model_preference {
             Some(preference) => {
-                // Explicit user selection is authoritative: never apply ADR 0004 fallback.
+                // Explicit user selection is authoritative: never apply ADR 0030 fallback.
                 let provider =
                     self.providers
                         .get(&preference.profile)
