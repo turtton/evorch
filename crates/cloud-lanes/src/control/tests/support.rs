@@ -871,10 +871,21 @@ impl Fixture {
             .unwrap();
     }
 
-    /// Records a start, and its outcome if it has one.
+    /// Records a start of the first incarnation, and its outcome if it has one.
     pub fn start(
         &self,
         lane: u32,
+        kind: StartKindTag,
+        outcome: Option<StartOutcomeTag>,
+    ) -> StartRecord {
+        self.start_at(lane, 1, kind, outcome)
+    }
+
+    /// As [`start`](Self::start), of the incarnation, which must be the last one.
+    pub fn start_at(
+        &self,
+        lane: u32,
+        incarnation: u32,
         kind: StartKindTag,
         outcome: Option<StartOutcomeTag>,
     ) -> StartRecord {
@@ -882,7 +893,7 @@ impl Fixture {
             .store
             .record_cloud_start(NewCloudStart {
                 thread_id: thread(lane),
-                incarnation: 1,
+                incarnation,
                 kind,
                 epoch: self.epoch,
                 at_ns: 3,

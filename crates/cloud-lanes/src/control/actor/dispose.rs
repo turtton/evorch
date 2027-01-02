@@ -261,7 +261,7 @@ impl Actor {
         };
         // The lane keeps the environment and no session can reach it: what waits to start it
         // is answered so, before a halt would answer it otherwise.
-        self.withdraw(&thread, ControlRefusal::SessionsClosed);
+        self.withdraw_incarnation(&thread, incarnation, ControlRefusal::SessionsClosed);
         self.reevaluate();
         if let Some(cause) = halted {
             self.halt(cause).await;
@@ -269,9 +269,9 @@ impl Actor {
         Err(refusal)
     }
 
-    /// Reads the ledger again: a person may dispose of the last incarnation of a lane unless
-    /// nothing shows that the lane had it, something else is to destroy it or a row forbids
-    /// every call.
+    /// Reads the ledger again: a person may dispose of an incarnation of a lane unless a row
+    /// forbids every call. The last one is also kept from them when nothing shows that the
+    /// lane had it or something else is to destroy it.
     async fn check_disposable(
         &mut self,
         thread: &ThreadKey,
@@ -298,11 +298,38 @@ impl Actor {
         if self.owned.quarantined_threads.contains(thread) {
             return Err(ControlRefusal::Quarantined);
         }
-        match self.latest(thread) {
-            Some((latest, entry)) if latest == incarnation => {
+        let latest = self.latest(thread).map(|(latest, _)| latest);
+        match self.owned.incarnations.get(&(thread.clone(), incarnation)) {
+            Some(entry) if latest == Some(incarnation) => {
                 self.disposable(thread, incarnation, entry)
             }
-            _ => Err(ControlRefusal::Quarantined),
+            Some(entry) => self.older_disposable(thread, incarnation, entry.state),
+            None => Err(ControlRefusal::Quarantined),
+        }
+    }
+
+    /// An incarnation before the last one: nothing starts it and the actor destroys none by
+    /// itself, so only a row that forbids every call keeps a person from it. Whether a
+    /// create of it took effect does not matter: its environment was listed.
+    fn older_disposable(
+        &self,
+        thread: &ThreadKey,
+        incarnation: u32,
+        state: Ownership,
+    ) -> Result<(), ControlRefusal> {
+        match state {
+            Ownership::Ended(_) | Ownership::Closed | Ownership::Superseded => Ok(()),
+            Ownership::Quarantined
+                if self.halted_thread(thread) && !self.write_refused(thread, incarnation) =>
+            {
+                Ok(())
+            }
+            Ownership::OtherProvider => Err(ControlRefusal::OtherProvider),
+            // `Superseded` ranks before the last three, so only a quarantine is expected.
+            Ownership::Quarantined
+            | Ownership::Owned
+            | Ownership::Unproven
+            | Ownership::Unestablished => Err(ControlRefusal::Quarantined),
         }
     }
 
@@ -384,5 +411,131 @@ impl Actor {
                 incarnation: *incarnation,
                 env: entry.env.clone(),
             })
+    }
+}
+
+/// What no request of a [`CloudControl`](super::CloudControl) can bring about, driven on an
+/// actor that is not spawned.
+#[cfg(test)]
+mod tests {
+    use cloud::CloudProvider as _;
+    use storage::cloud_ledger::{StartKindTag, StartOutcomeTag};
+    use tokio::sync::oneshot::{self, error::TryRecvError};
+    use tokio::sync::watch;
+
+    use super::super::{Actor, ControlRefusal, Gate, StartReply};
+    use crate::cap::{Decision, ThreadKey};
+    use crate::control::ownership::Ownership;
+    use crate::control::tests::support::*;
+    use crate::control::{AutoDestroyScope, Condition};
+
+    /// Lane 1 with two incarnations it created: `env-1` and, planted after it, `env-12`,
+    /// which is asleep.
+    async fn two_incarnations() -> Fixture {
+        let fixture = Fixture::new();
+        fixture.own(1).await;
+        fixture.plant(
+            "cloud_incarnations",
+            "INSERT INTO cloud_incarnations VALUES ('thread-1',2,'local','env-12',1,1)",
+        );
+        fixture.start_at(1, 2, StartKindTag::Create, Some(StartOutcomeTag::Effect));
+        fixture.create_environment(12).await;
+        fixture.local.sleep(&id(12)).await.unwrap();
+        fixture
+    }
+
+    /// An actor that has applied its first list. The sender keeps it from counting as
+    /// stopped.
+    async fn listed(fixture: &Fixture) -> (Actor, watch::Sender<bool>) {
+        let (stop, stopped) = watch::channel(false);
+        let mut actor = Actor::new(fixture.deps(fixture.provider.clone(), 1), stopped);
+        actor.restore().await;
+        let list = actor.tasks.join_next_with_id().await.unwrap();
+        actor.joined(list).await;
+        actor.advance().await;
+        assert_eq!(actor.gate, Gate::Open);
+        (actor, stop)
+    }
+
+    // T-D2 (iii), K-11
+    // Given: a wake of the last incarnation whose slot is granted and not yet delivered
+    // When: what waits for the first incarnation is withdrawn, as ended and as closed
+    // Then: the grant, its slot and the request are as before
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grant_of_the_last_incarnation_outlives_an_earlier_one() {
+        let fixture = two_incarnations().await;
+        let (mut actor, _stop) = listed(&fixture).await;
+        let lane = ThreadKey(thread(1));
+        fixture.limits.set_user(0);
+        let (reply, mut answer) = oneshot::channel();
+        actor.begin(thread(1), StartReply::Wake(reply)).await;
+        let ticket = *actor.waiting.keys().next().unwrap();
+        fixture.limits.set_user(u32::MAX);
+        actor.reevaluate();
+        let granted = actor.outbox.clone();
+        assert!(matches!(
+            granted.iter().collect::<Vec<_>>()[..],
+            [Decision::Granted { ticket: of, .. }] if *of == ticket
+        ));
+        let reserved = actor.book.snapshot().reservations;
+        assert_eq!(reserved.len(), 1);
+
+        for refusal in [ControlRefusal::Ended, ControlRefusal::SessionsClosed] {
+            actor.withdraw_incarnation(&lane, 1, refusal);
+            assert_eq!(actor.outbox, granted, "{refusal:?}");
+            assert_eq!(actor.book.snapshot().reservations, reserved);
+            assert!(actor.waiting.contains_key(&ticket));
+            assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+        }
+
+        // The grant is there to be taken back: its own incarnation does.
+        actor.withdraw_incarnation(&lane, 2, ControlRefusal::Ended);
+        assert!(actor.outbox.is_empty());
+        assert!(actor.book.snapshot().reservations.is_empty());
+        assert!(actor.waiting.is_empty());
+        assert_eq!(answer.try_recv(), Ok(Err(ControlRefusal::Ended)));
+    }
+
+    // T-D1
+    // Given: a lane with two incarnations, and one whose first is of another provider
+    // When: an incarnation the lane does not have, another provider's, and a quarantined one
+    // of a halted thread before and after a refused write are checked
+    // Then: only the quarantined one with no refused write may be disposed of
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_no_observation_offers_is_checked_too() {
+        let fixture = two_incarnations().await;
+        fixture.bind(2, storage::cloud_ledger::ProviderTag::Local);
+        fixture.plant(
+            "cloud_incarnations",
+            "INSERT INTO cloud_incarnations VALUES ('thread-2',1,'fly','env-2',1,1), \
+             ('thread-2',2,'local','env-22',1,1)",
+        );
+        let (mut actor, _stop) = listed(&fixture).await;
+        let lane = ThreadKey(thread(1));
+        let quarantined = Err(ControlRefusal::Quarantined);
+
+        for number in [0, 3] {
+            assert_eq!(actor.check_disposable(&lane, number).await, quarantined);
+        }
+        assert_eq!(
+            actor.check_disposable(&ThreadKey(thread(2)), 1).await,
+            Err(ControlRefusal::OtherProvider)
+        );
+
+        let first = (lane.clone(), 1);
+        actor.owned.incarnations.get_mut(&first).unwrap().state = Ownership::Quarantined;
+        assert_eq!(actor.check_disposable(&lane, 1).await, quarantined);
+        let halted = AutoDestroyScope::Thread(lane.clone());
+        actor
+            .owned
+            .conditions
+            .push(Condition::AutoDestroyHalted(halted));
+        assert_eq!(actor.check_disposable(&lane, 1).await, Ok(()));
+        actor.conditions.push(Condition::WriteRefused {
+            thread: lane.clone(),
+            incarnation: 1,
+            env: env(1),
+        });
+        assert_eq!(actor.check_disposable(&lane, 1).await, quarantined);
     }
 }

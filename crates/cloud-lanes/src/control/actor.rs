@@ -1249,24 +1249,31 @@ impl Actor {
     }
 
     /// Adds the evidence that a lane is done with an environment and closes its sessions.
-    /// What the lane waits for is withdrawn when its ownership ended; a close is applied to
-    /// the cap instead. The caller passes over the queue afterwards.
+    /// What waits for this incarnation is withdrawn when its ownership ended; a close is
+    /// applied to the cap instead. The caller passes over the queue afterwards.
     fn retire(&mut self, thread: &ThreadKey, incarnation: u32, evidence: Ownership) {
         let key = (thread.clone(), incarnation);
         if let Some(entry) = self.owned.incarnations.get_mut(&key) {
             entry.state = entry.state.with(evidence);
             if matches!(evidence, Ownership::Ended(_)) {
-                self.withdraw(thread, ControlRefusal::Ended);
+                self.withdraw_incarnation(thread, incarnation, ControlRefusal::Ended);
             }
             self.untrack(&key);
             self.close_sessions(key.0, incarnation);
         }
     }
 
-    /// Answers what the lane waits for, and releases the slots granted to it and not yet
-    /// used.
-    fn withdraw(&mut self, thread: &ThreadKey, refusal: ControlRefusal) {
-        for ticket in self.tickets_of(thread) {
+    /// Answers what waits for this incarnation of the lane, and releases the slot granted
+    /// to it and not yet used. What waits for another incarnation is left alone.
+    fn withdraw_incarnation(
+        &mut self,
+        thread: &ThreadKey,
+        incarnation: u32,
+        refusal: ControlRefusal,
+    ) {
+        let mut tickets = self.tickets_of(thread);
+        tickets.retain(|ticket| self.waiting[ticket].aims_at(incarnation));
+        for &ticket in &tickets {
             // False once the cap granted it: `revoke_grants` answers those.
             if self.book.cancel(ticket)
                 && let Some(start) = self.waiting.remove(&ticket)
@@ -1274,7 +1281,7 @@ impl Actor {
                 start.reply.refuse(refusal);
             }
         }
-        self.revoke_grants(thread, refusal);
+        self.revoke_grants(&tickets, refusal);
     }
 
     fn tickets_of(&self, thread: &ThreadKey) -> Vec<TicketId> {
@@ -1285,9 +1292,8 @@ impl Actor {
             .collect()
     }
 
-    /// Releases the slots granted to the lane and not yet used.
-    fn revoke_grants(&mut self, thread: &ThreadKey, refusal: ControlRefusal) {
-        let tickets = self.tickets_of(thread);
+    /// Releases the slots granted to these requests and not yet used.
+    fn revoke_grants(&mut self, tickets: &[TicketId], refusal: ControlRefusal) {
         let mut revoked = Vec::new();
         self.outbox.retain(|decision| match *decision {
             Decision::Granted {
@@ -1329,7 +1335,8 @@ impl Actor {
                 .map(|thread| Event::ThreadClosed { thread });
             self.apply(closed.collect());
             for thread in &threads {
-                self.revoke_grants(thread, ControlRefusal::Closed);
+                let tickets = self.tickets_of(thread);
+                self.revoke_grants(&tickets, ControlRefusal::Closed);
             }
         }
     }
