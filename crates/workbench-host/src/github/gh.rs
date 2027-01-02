@@ -17,6 +17,10 @@ pub(crate) const GH_MAX_CONCURRENT: usize = 3;
 pub(crate) const TOOL_PERMIT_WAIT: Duration = Duration::from_secs(10);
 pub(crate) const READ_DEADLINE: Duration = Duration::from_secs(30);
 pub(crate) const READ_STDOUT_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const POLL_DEADLINE: Duration = Duration::from_secs(30);
+pub(crate) const POLL_STDOUT_LIMIT: usize = 256 * 1024;
+pub(crate) const VIEWER_DEADLINE: Duration = Duration::from_secs(15);
+pub(crate) const VIEWER_STDOUT_LIMIT: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct GhClient {
@@ -40,6 +44,12 @@ impl GhClient {
             .await
             .ok()?
             .ok()
+    }
+
+    /// A permit for polling, waited for without a limit: whoever polls gives up by dropping
+    /// the wait.
+    pub(crate) async fn poll_permit(&self) -> Option<OwnedSemaphorePermit> {
+        self.permits.clone().acquire_owned().await.ok()
     }
 
     #[cfg(test)]

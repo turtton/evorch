@@ -125,7 +125,7 @@ impl GithubHost {
         }
     }
 
-    fn report(&self, code: &str, detail: &str) {
+    pub(super) fn report(&self, code: &str, detail: &str) {
         let Some(runtime) = self.parts.runtime.upgrade() else {
             return;
         };

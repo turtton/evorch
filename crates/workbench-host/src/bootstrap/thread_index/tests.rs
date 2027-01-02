@@ -193,23 +193,24 @@ async fn only_pending_targets_retain_the_idle_core() {
     host.shutdown().await.unwrap();
 }
 #[tokio::test]
-async fn shutdown_and_planned_stop_release_before_the_barrier_and_never_step_again() {
-    for planned in [false, true] {
+async fn shutdown_and_clean_stop_exit_release_before_the_barrier_and_never_step_again() {
+    for clean_exit in [false, true] {
         let dir = test_socket_dir::SplitDir::new();
         let mut host = open(&dir).await;
         let handle = writer(&host);
         let config = host.composition.storage.clone();
-        if planned {
+        // The exit owns the storage bridge, so it must outlive the lease check.
+        let mut exit = None;
+        if clean_exit {
             for producer in host.restart_producers() {
                 producer.close();
             }
-            host.runtime.pause_learning();
-            host.runtime.drain_learning_for_restart().await.unwrap();
-            host.runtime.seal_learning_for_capture().unwrap();
+            host.runtime.learning_gate().close();
             let gate = host.host.lock().unwrap().service().restart_gate();
-            gate.transition(1, HostRestartPhase::Capturing);
-            let resources = host.take_planned_exit(&gate).unwrap();
-            resources.lock().await.first_five(|_| Ok(())).await.unwrap();
+            assert!(gate.transition(1, HostRestartPhase::ShuttingDown));
+            let resources = exit.insert(host.take_clean_stop_exit(&gate).unwrap());
+            resources.reap().await.unwrap();
+            resources.drain().await.unwrap();
             handle.barrier().unwrap();
             let before = handle.thread_index_job_status().unwrap().counters;
             fixture(&conn(&dir), "after-barrier", false);
@@ -220,11 +221,12 @@ async fn shutdown_and_planned_stop_release_before_the_barrier_and_never_step_aga
         } else {
             host.shutdown().await.unwrap();
         }
-        if planned {
+        if clean_exit {
             // This is still the same resident writer until process exit.
             let lease = handle.acquire_thread_index_lease(&other(), 1, S).unwrap();
             assert!(matches!(lease, LeaseResult::Acquired(_)));
             host.shutdown().await.unwrap();
+            drop(exit);
         } else {
             drop(host);
             let next = Storage::open(config).unwrap();

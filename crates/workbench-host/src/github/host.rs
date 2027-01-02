@@ -4,6 +4,9 @@
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use enabled::*;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
 #[cfg(test)]
 type Hook = Box<dyn FnOnce() + Send>;
 
@@ -13,6 +16,8 @@ type Hook = Box<dyn FnOnce() + Send>;
 pub(crate) struct ObserveHooks {
     pub(crate) before_lock: std::sync::Mutex<Option<Hook>>,
     pub(crate) after_read: std::sync::Mutex<Option<Hook>>,
+    /// How many observations were made.
+    pub(crate) observations: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -28,6 +33,8 @@ impl ObserveHooks {
     }
 
     pub(super) fn before_lock(&self) {
+        self.observations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Self::run(&self.before_lock);
     }
 
@@ -44,14 +51,46 @@ pub(crate) struct GithubHost {
     /// takes it.
     pub(super) observe_lock: std::sync::Mutex<()>,
     pub(super) state_reported: std::sync::atomic::AtomicBool,
+    /// Who `@me` stands for, as this process last resolved it. Never held across an await or
+    /// with another lock.
+    viewer: Mutex<Option<String>>,
+    /// Moves, under `viewer`, whenever that account changes.
+    viewer_epoch: Arc<AtomicU64>,
+    /// Wakes the poll task to observe again.
+    pub(super) wake: tokio::sync::Notify,
+    #[cfg(test)]
+    poller: Mutex<Option<enabled::Polling>>,
     #[cfg(test)]
     pub(super) hooks: ObserveHooks,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl GithubHost {
+    /// The resolved account, its epoch and the host's current epoch, read together.
+    pub(super) fn viewer(&self) -> Option<(String, u64, Arc<AtomicU64>)> {
+        let viewer = self.viewer.lock().unwrap_or_else(PoisonError::into_inner);
+        viewer.as_ref().map(|login| {
+            let epoch = self.viewer_epoch.load(Ordering::SeqCst);
+            (login.clone(), epoch, self.viewer_epoch.clone())
+        })
+    }
+
+    /// Only the poll task calls this, from a valid answer about the viewer.
+    pub(super) fn set_viewer(&self, login: &str) {
+        let mut viewer = self.viewer.lock().unwrap_or_else(PoisonError::into_inner);
+        if viewer.as_deref() != Some(login) {
+            *viewer = Some(login.to_owned());
+            self.viewer_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 mod enabled {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+    #[cfg(test)]
+    use tokio::{sync::watch, task::JoinHandle};
 
     use runtime::github_intake::INTAKE_CATEGORY;
     use runtime::{AgentRuntime, RunConfig, RunPurpose};
@@ -100,6 +139,11 @@ mod enabled {
             storage,
             observe_lock: Mutex::new(()),
             state_reported: Default::default(),
+            viewer: Mutex::default(),
+            viewer_epoch: Default::default(),
+            wake: Default::default(),
+            #[cfg(test)]
+            poller: Mutex::default(),
             #[cfg(test)]
             hooks: Default::default(),
         });
@@ -123,6 +167,54 @@ mod enabled {
     ) -> bool {
         let sink = crate::github::read::GithubReadSink::new(host.clone(), gh);
         tool.bind(runtime, Arc::new(sink))
+    }
+
+    /// A started poll task and how it is told to stop.
+    #[cfg(test)]
+    pub(crate) struct Polling {
+        stop: watch::Sender<bool>,
+        task: JoinHandle<()>,
+    }
+
+    /// Declares the host's view as the runtime's delivery sink.
+    #[cfg(test)]
+    pub(crate) fn install_delivery(host: &Arc<GithubHost>, runtime: &AgentRuntime) {
+        let sink = crate::github::delivery::GithubDeliverySinkImpl { host: host.clone() };
+        runtime.declare_github_delivery(Arc::new(sink));
+    }
+
+    /// Starts the poll task of `host` over `gh`. False when the host already holds one.
+    #[cfg(test)]
+    pub(crate) fn start_poller(host: &Arc<GithubHost>, gh: crate::github::gh::GhClient) -> bool {
+        let mut polling = host.poller.lock().unwrap_or_else(PoisonError::into_inner);
+        if polling.is_some() {
+            return false;
+        }
+        let poller = crate::github::poll::Poller::new(host.clone(), gh);
+        let (stop, mut stopped) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                _ = stopped.changed() => {}
+                () = poller.run() => {}
+            }
+        });
+        *polling = Some(Polling { stop, task });
+        true
+    }
+
+    /// Stops the poll task and waits for it. A call in flight is dropped and its round is not
+    /// committed.
+    #[cfg(test)]
+    pub(crate) async fn stop_poller(host: &Arc<GithubHost>) {
+        let polling = host
+            .poller
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(polling) = polling {
+            let _ = polling.stop.send(true);
+            let _ = polling.task.await;
+        }
     }
 
     impl GithubHost {
@@ -169,6 +261,7 @@ mod enabled {
     pub(crate) fn observe_saved(dir: &Path) {
         for host in hosts_of(dir) {
             host.observe_and_report();
+            host.wake.notify_one();
         }
     }
 }

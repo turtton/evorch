@@ -19,7 +19,8 @@ path = "tests/owned_graphs_admin.rs"
 harness = false
 
 # These targets call the recovery fixtures (capture_recovery_records,
-# set_restart_builtin_catalog_for_fixture, ...) that only this feature exposes
+# set_restart_builtin_catalog_for_fixture, ...) and the logical adoption
+# (adopt_restart_handoff) that only this feature exposes
 # to an integration test. Without it, `cargo nextest -p runtime` skips them
 # instead of failing to compile; workspace and CI selections include evorch-core,
 # whose dev-dependency enables the feature, so they still run there.
@@ -37,6 +38,16 @@ required-features = ["recovery-test-support"]
 [[test]]
 name = "claude_agent_sdk_restart"
 path = "tests/claude_agent_sdk_restart.rs"
+required-features = ["recovery-test-support"]
+
+[[test]]
+name = "claude_agent_sdk_mixed"
+path = "tests/claude_agent_sdk_mixed.rs"
+required-features = ["recovery-test-support"]
+
+[[test]]
+name = "model_switch_cache"
+path = "tests/model_switch_cache.rs"
 required-features = ["recovery-test-support"]
 
 # autotests is off: every integration test target is listed here and in
@@ -92,10 +103,6 @@ path = "tests/claude_agent_sdk_finished_continuation.rs"
 [[test]]
 name = "claude_agent_sdk_live_default"
 path = "tests/claude_agent_sdk_live_default.rs"
-
-[[test]]
-name = "claude_agent_sdk_mixed"
-path = "tests/claude_agent_sdk_mixed.rs"
 
 [[test]]
 name = "claude_agent_sdk_recovery_gate"
@@ -184,10 +191,6 @@ path = "tests/lane_suite/main.rs"
 [[test]]
 name = "mcp_cache_e2e"
 path = "tests/mcp_cache_e2e.rs"
-
-[[test]]
-name = "model_switch_cache"
-path = "tests/model_switch_cache.rs"
 
 [[test]]
 name = "process_env_credential"

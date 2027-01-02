@@ -294,6 +294,15 @@ impl AgentRuntime {
         let _ = self.shared.github_delivery.set(sink);
     }
 
+    /// Returns once a claim of `run` waits for its next boundary, for a test that has to act
+    /// between a claim and its adoption.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn wait_github_claim_for_test(&self, run: RunId) {
+        let delivery = &self.shared.lanes.delivery;
+        let mut version = delivery.version.subscribe();
+        while !delivery.github.pending().contains_key(&run) && version.changed().await.is_ok() {}
+    }
+
     /// Whether `run` may still take notices of `thread`: a live, unstopped intake root of the
     /// current intake conversing there. Reads the authority, so it blocks.
     fn github_intake_live(&self, run: RunId, thread: &str) -> Option<GithubGeneration> {
