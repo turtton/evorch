@@ -1169,7 +1169,10 @@ async fn restart_full_and_new_account_resolves_viewer_and_progresses() {
         let (outcome, sent) = core.deliver(run).await;
         assert_eq!(
             outcome,
-            GithubDeliveryOutcome::Delivered { notices: 20 },
+            GithubDeliveryOutcome::Delivered {
+                notices: 20,
+                inbox: 0
+            },
             "damaged={damaged}"
         );
         assert_eq!(*sent.last().unwrap(), core.notice_message(1..=20));
@@ -1261,7 +1264,13 @@ async fn viewer_change_between_view_and_claim_txn_is_stale() {
     assert_eq!(core.notices(), ["7 issue pending"]);
 
     let (outcome, _) = core.deliver(run).await;
-    assert_eq!(outcome, GithubDeliveryOutcome::Delivered { notices: 1 });
+    assert_eq!(
+        outcome,
+        GithubDeliveryOutcome::Delivered {
+            notices: 1,
+            inbox: 0
+        }
+    );
 }
 
 // Given: a claimed delivery
