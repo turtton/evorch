@@ -37,15 +37,21 @@ pub(super) fn send_notice(
         panel
     };
     panel.show(ui, |ui| {
-        outbox::undimmed(ui, "send-notice", |ui| {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(outbox::NOT_SHOWN_YET)
-                        .size(FONT_SMALL)
-                        .color(palette().TEXT_MUTED),
-                )
-                .wrap(),
-            );
-        });
+        // A bare label keeps its height past the panel's limit and pushes the question row into
+        // the composer on a very short screen; a scroll area gives way.
+        egui::ScrollArea::vertical()
+            .min_scrolled_height(0.0)
+            .show(ui, |ui| {
+                outbox::undimmed(ui, "send-notice", |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(outbox::NOT_SHOWN_YET)
+                                .size(FONT_SMALL)
+                                .color(palette().TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
     });
 }

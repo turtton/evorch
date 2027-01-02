@@ -476,3 +476,49 @@ fn no_editor_opens_over_a_message_that_goes_out() {
         );
     }
 }
+
+// Given: a lane's conversation on a phone with a blocking question, and an accepted message of
+//        which no row comes
+// When: thirty seconds have passed, on a tall screen and on one with no room for the notice
+// Then: the layout settles with the row of the questions above the composer, and the notice
+//       between them where it fits
+#[test]
+fn the_notice_leaves_a_lane_its_question_row_and_the_layout_settles() {
+    for height in [844.0, 260.0] {
+        let (mut screen, dom) = lane_typing();
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            shared.cache.runs.remove("run-1");
+            let mut question = populated().cache.questions.into_values().next().unwrap();
+            question.blocking = true;
+            shared
+                .cache
+                .questions
+                .insert(question.id.to_string(), question);
+        }
+        screen.harness.run_steps(4);
+        let sent = send(&mut screen, &dom, "hello");
+        answer(&mut screen, sent, Answer::Accept);
+        screen.harness.set_size(egui::vec2(390.0, height));
+        screen.harness.run_steps(6);
+        screen.harness.state_mut().clock_at =
+            Some(web_time::Instant::now() + std::time::Duration::from_secs(31));
+        // `run` fails when the frames never stop asking for another one.
+        screen.harness.run();
+        let notice = screen.harness.get_by_label("Sent — not shown yet").rect();
+        let questions = screen.harness.get_by_label("Open questions").rect();
+        let field = dom.field(COMPOSER).unwrap();
+        assert!(dom.is_visible(COMPOSER), "{height}");
+        assert!(questions.height() >= 44.0, "{height}: {questions:?}");
+        assert!(
+            questions.bottom() <= field.rect.top(),
+            "{height}: {questions:?} {field:?}"
+        );
+        if height > 600.0 {
+            assert!(
+                questions.bottom() <= notice.top() && notice.bottom() <= field.rect.top(),
+                "{questions:?} {notice:?} {field:?}"
+            );
+        }
+    }
+}
