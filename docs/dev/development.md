@@ -210,6 +210,28 @@ EVORCH_WEB_DIST="$PWD/target/web-ui-dist" cargo build -p evorch-core
 
 A plain `cargo build -p evorch-core` without `EVORCH_WEB_DIST` does not build or bundle the browser UI. With Web access enabled, that binary displays **Web UI not built** at `/`; it does not serve the retired JS UI. To check a finished binary, use `evorch-core --print-web-ui-digest` (`none` means it carries no dist).
 
+### Reloading the Web UI without restarting the core (development only)
+
+A core built with the `web-dev-dist` feature can serve the dist from a directory, read on every request, so a Web UI change needs no core rebuild or restart and running agents are not interrupted.
+
+1. Build the core with the feature, and the dist into a dedicated directory (the script empties it):
+
+   ```sh
+   cargo build -p evorch-core --features web-dev-dist
+   scripts/build-web-ui.sh "$HOME/.cache/evorch-web-dev-dist"
+   ```
+
+2. Start that core with `EVORCH_WEB_DEV_DIST_DIR` set to the directory and Web access enabled (`--web`, or `[web] enabled`). The variable is read from the core's environment when the Web server starts, so a core that is already running without it has to be restarted once.
+3. After a Web UI change, run `scripts/build-web-ui.sh` with the same directory again, wait for it to finish, and reload the browser. `WASM_OPT=skip` shortens the build.
+
+- Choose a directory that agent runs cannot write, outside every workspace and allowed directory. The browser runs whatever is in it with the authority of the Web UI, and every file below it can be read by anyone who can reach the Web port.
+- The rebuilt UI talks to the running core. A change that also needs new core code (for example a protocol change) still needs a core rebuild and restart.
+- Responses are sent with `no-cache`. Only files that resolve inside the directory are served: a symlink that leads out of it is answered with `404`. The Host and Origin checks and the security headers are the same as for the embedded dist.
+- While the script is rewriting the directory, a reload can fail or get a partial file; reload again once it has finished.
+- `--print-web-ui-digest` still describes the embedded dist, not the directory.
+- Default, Nix and product builds do not enable the feature: they serve only the embedded dist and ignore the variable. Never enable it in a packaging path.
+- Tests: `cargo nextest run -p workbench-web --features dev-dist --test dev_dist`.
+
 ## `upstream-cargo` shell and `sccache`
 
 - In `nix develop .#upstream-cargo`, every checkout (main clone and each git worktree) builds into its own `target/` (Cargo's default, gitignored). Do not point `CARGO_TARGET_DIR` at one directory from several checkouts: same-named workspace crates overwrite each other's artifacts and cause spurious compile errors.

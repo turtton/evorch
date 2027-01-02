@@ -289,12 +289,16 @@ fn a_human_close_writes_the_terminal_row_and_nothing_follows() {
 
 /// A started lane with one instruction the lane has not received.
 fn with_queued_instruction(c: &Cluster, lane: &str) {
-    c.h().start_lane_run(lane, 0, "run-1", 2).unwrap();
+    with_queued_instruction_of(c, lane, "run-1", "send-1");
+}
+
+fn with_queued_instruction_of(c: &Cluster, lane: &str, run: &str, operation: &str) {
+    c.h().start_lane_run(lane, 0, run, 2).unwrap();
     let state = c.state(lane);
     let sent = c
         .h()
         .federation_send_instruction(FederatedInstruction {
-            context: c.ctx(PEER, "send-1", "h1"),
+            context: c.ctx(PEER, operation, "h1"),
             remote_lane_id: lane.into(),
             expected_management_revision: state["management_revision"].as_u64().unwrap(),
             expected_brief_revision: state["brief_revision"].as_u64().unwrap(),
@@ -908,4 +912,180 @@ fn a_remote_lead_is_told_once_of_an_unstarted_lane_that_cannot_be_read() {
         .query_row("SELECT COUNT(*) FROM lane_notifications", [], |r| r.get(0))
         .unwrap();
     assert_eq!(outbox, 0);
+}
+
+/// Queues one more instruction of the peer for `lane`, whose run [`with_queued_instruction`]
+/// started; its notice ID.
+fn queued_instruction(c: &Cluster, lane: &str, operation: &str) -> String {
+    let state = c.state(lane);
+    let sent = c
+        .h()
+        .federation_send_instruction(FederatedInstruction {
+            context: c.ctx(PEER, operation, operation),
+            remote_lane_id: lane.into(),
+            expected_management_revision: state["management_revision"].as_u64().unwrap(),
+            expected_brief_revision: state["brief_revision"].as_u64().unwrap(),
+            message: operation.into(),
+        })
+        .unwrap();
+    assert!(sent.applied, "{sent:?}");
+    c.h()
+        .query_row_for_test(&format!(
+            "SELECT notification_id FROM lane_instructions WHERE lane_id='{lane}' ORDER BY instruction_seq DESC LIMIT 1"
+        ))
+        .unwrap()
+}
+
+fn unreadable(c: &Cluster, notification_id: &str) {
+    c.h()
+        .execute_batch_for_test(&format!(
+            "UPDATE lane_notifications SET payload='not json' WHERE notification_id='{notification_id}'"
+        ))
+        .unwrap();
+}
+
+fn withdrawal_rows(c: &Cluster) -> Vec<JournalRow> {
+    let mut rows = c.rows(PEER);
+    rows.retain(|row| row.kind == INSTRUCTIONS_WITHDRAWN);
+    rows
+}
+
+// Given: a peer's lanes with a queued instruction, one while the link is active and one after
+//        it ended, and instructions withdrawn when the lane claims them
+// When: a person changes the policy, or the lane's thread claims
+// Then: the active link gets one journal row per withdrawal, the ended one a record and no row,
+//       and a claim that fails writes none until it is retried
+#[test]
+fn a_policy_change_journals_the_withdrawal_only_while_the_link_is_active() {
+    use storage::lane_delivery::{
+        LaneClaimRequest, LaneClaimResult, LaneDeliveryOwner, LaneDestinationAction,
+    };
+    use storage::lane_management::{
+        LaneManagementAction, LaneManagementActor, LaneManagementRequest, ManagedLanePolicy,
+    };
+    let c = Cluster::new();
+    let change = |lane: &str| {
+        c.h()
+            .apply_lane_management_transition(
+                LaneManagementRequest {
+                    operation_id: format!("summary-{lane}"),
+                    lane_id: lane.into(),
+                    expected_management_revision: 1,
+                    action: LaneManagementAction::SetPolicy {
+                        policy: ManagedLanePolicy::Summary,
+                    },
+                },
+                LaneManagementActor::User,
+                None,
+                20,
+            )
+            .unwrap()
+    };
+
+    let active = c.open(PEER, "fed-lane-1", "open-1");
+    with_queued_instruction(&c, &active);
+    let result = change(&active);
+    assert_eq!(result.withdrawn_instructions, Some(1));
+    assert!(!result.local_withdrawal_notice);
+    let [row] = <[_; 1]>::try_from(withdrawal_rows(&c)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&row.body_json).unwrap(),
+        serde_json::json!({
+            "management_revision": 2,
+            "withdrawn_instructions": 1,
+            "cause": "management_change",
+            "change_revision": 2,
+            "kind": INSTRUCTIONS_WITHDRAWN,
+            "lane_id": active,
+            "local_lane_id": "fed-lane-1",
+        })
+    );
+
+    let ended = c.open(PEER, "fed-lane-2", "open-2");
+    with_queued_instruction_of(&c, &ended, "run-2", "send-2");
+    c.h()
+        .execute_batch_for_test(&format!(
+            "UPDATE federation_lanes SET state='ended',terminal_seq=999 WHERE remote_lane_id='{ended}'"
+        ))
+        .unwrap();
+    assert_eq!(change(&ended).withdrawn_instructions, Some(1));
+    assert_eq!(withdrawal_rows(&c).len(), 1);
+    let reason: String = c
+        .h()
+        .query_row_for_test(&format!(
+            "SELECT reason FROM lane_instruction_withdrawals WHERE lane_id='{ended}'"
+        ))
+        .unwrap();
+    assert_eq!(reason, "the link to the lead's core has ended");
+
+    // Withdrawals at delivery, at one management revision.
+    let claimed = c.open(PEER, "fed-lane-3", "open-3");
+    c.h().start_lane_run(&claimed, 0, "run-3", 2).unwrap();
+    let owner = LaneDeliveryOwner {
+        root_run_id: "run-3".into(),
+        generation: 1,
+    };
+    c.h()
+        .bind_lane_delivery_destination(
+            "thread-open-3".into(),
+            0,
+            owner.clone(),
+            LaneDestinationAction::Bind,
+        )
+        .unwrap();
+    let claim = |now: i64| {
+        c.h().claim_lane_deliveries(LaneClaimRequest {
+            destination_thread_id: "thread-open-3".into(),
+            expected_destination_epoch: 1,
+            owner: owner.clone(),
+            token: format!("claim-{now}"),
+            now_ns: now,
+            lease_until_ns: now + 100,
+            allow_non_waking: false,
+        })
+    };
+    let ids = |c: &Cluster| {
+        withdrawal_rows(c)
+            .into_iter()
+            .map(|row| row.notice_id)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let first = queued_instruction(&c, &claimed, "send-3a");
+    unreadable(&c, &first);
+    let before = ids(&c);
+    assert_eq!(claim(1_000).unwrap(), LaneClaimResult::Empty);
+    let one: Vec<_> = ids(&c).difference(&before).cloned().collect();
+    assert_eq!(one.len(), 1);
+
+    let second = queued_instruction(&c, &claimed, "send-3b");
+    unreadable(&c, &second);
+    assert_eq!(claim(2_000).unwrap(), LaneClaimResult::Empty);
+    assert_eq!(ids(&c).len(), before.len() + 2);
+
+    // The journal is append-only; what reclaim removes is the withdrawn instruction's notice row.
+    c.h()
+        .execute_batch_for_test(&format!(
+            "DELETE FROM lane_notifications WHERE notification_id='{first}'"
+        ))
+        .unwrap();
+    let third = queued_instruction(&c, &claimed, "send-3c");
+    unreadable(&c, &third);
+    assert_eq!(claim(3_000).unwrap(), LaneClaimResult::Empty);
+    assert_eq!(ids(&c).len(), before.len() + 3);
+    assert!(ids(&c).contains(&one[0]));
+
+    let damaged = queued_instruction(&c, &claimed, "send-3d");
+    unreadable(&c, &damaged);
+    queued_instruction(&c, &claimed, "send-3e");
+    c.h()
+        .execute_batch_for_test("CREATE TRIGGER fail_claim BEFORE UPDATE OF claim_epoch ON lane_delivery_destinations BEGIN SELECT RAISE(ABORT,'injected'); END;")
+        .unwrap();
+    let rows = withdrawal_rows(&c).len();
+    assert!(claim(4_000).is_err());
+    assert_eq!(withdrawal_rows(&c).len(), rows);
+    c.h()
+        .execute_batch_for_test("DROP TRIGGER fail_claim")
+        .unwrap();
+    assert!(matches!(claim(5_000).unwrap(), LaneClaimResult::Claimed(_)));
+    assert_eq!(withdrawal_rows(&c).len(), rows + 1);
 }

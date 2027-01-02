@@ -153,7 +153,16 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/v134.sql"),
     include_str!("migrations/v135.sql"),
     include_str!("migrations/v136.sql"),
+    concat!(
+        include_str!("migrations/v137.sql"),
+        include_str!("migrations/v137_collect.sql")
+    ),
 ];
+
+/// The collection step of the instruction withdrawal migration. The migration runs it once;
+/// tests run it over rows set up at the latest schema.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const WITHDRAWAL_COLLECT: &str = include_str!("migrations/v137_collect.sql");
 
 /// Migration v40 without its last step: the new tables, the header columns and the
 /// triggers. The conversion command runs it on a v39 database that still has
@@ -330,12 +339,13 @@ fn migration_error(version: u32, error: rusqlite::Error) -> StorageError {
     }
 }
 
-/// Reverts migrations v136 through v46 (see `undo/undo_v46.sql`).
+/// Reverts migrations v137 through v46 (see `undo/undo_v46.sql`).
 /// v90 only sets values in the columns dropped by `undo_v85.sql`;
 /// apply it before [`UNDO_V45`].
 #[cfg(test)]
 pub(crate) const UNDO_V46: &str = concat!(
     concat!(
+        include_str!("../undo/undo_v137.sql"),
         include_str!("../undo/undo_v136.sql"),
         include_str!("../undo/undo_v135.sql"),
         include_str!("../undo/undo_v134.sql"),
@@ -692,3 +702,7 @@ mod v135_tests;
 #[cfg(test)]
 #[path = "migrations/v136_tests.rs"]
 mod v136_tests;
+
+#[cfg(test)]
+#[path = "migrations/v137_tests.rs"]
+mod v137_tests;

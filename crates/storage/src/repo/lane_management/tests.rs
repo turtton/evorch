@@ -242,6 +242,11 @@ fn a_policy_change_or_detach_refuses_a_lane_notice_it_cannot_carry() {
         "thread",
     );
     let instruction = f.instruction();
+    // Received: a change of management carries it, so it has to be readable.
+    f.receipt(
+        &instruction,
+        &Fixture::good_provenance(&instruction, "thread"),
+    );
     let rowid = |id: &str| -> i64 {
         f.c()
             .query_row(
@@ -982,3 +987,391 @@ fn a_lane_stays_with_the_thread_that_opened_it_across_detach_and_reattach() {
 }
 #[path = "move_tests.rs"]
 mod move_tests;
+
+impl Fixture {
+    /// A further supplement of the lead of the lane [`Self::instruction`] started.
+    fn queue(&self, operation: &str) -> String {
+        use crate::lane_instructions::*;
+        let lane = lane(self.c(), "lane").unwrap();
+        crate::repo::lane_instructions::apply(
+            self.c(),
+            &LaneInstructionRequest {
+                operation_id: operation.into(),
+                lane_id: "lane".into(),
+                expected_management_revision: lane.management_revision,
+                expected_brief_revision: lane.brief_revision,
+                action: LaneInstructionAction::Supplement {
+                    message: operation.into(),
+                },
+            },
+            &LaneInstructionActor {
+                thread_id: "lead".into(),
+                root_run_id: "lead-root".into(),
+            },
+            4,
+        )
+        .unwrap()
+        .notification_id
+        .unwrap()
+    }
+    /// A second lane of the same lead, whose thread is `thread2`.
+    fn other_lane(&self) {
+        let mut brief = lane(self.c(), "lane").unwrap().brief;
+        brief.objective = "other work".into();
+        crate::repo::lanes::create(
+            self.c(),
+            &NewLane {
+                lane_id: "other".into(),
+                thread_id: "thread2".into(),
+                origin_thread_id: "lead".into(),
+                origin_run_id: "lead-root".into(),
+                creation_key: "open-other".into(),
+                brief,
+                start_seed: "seed".into(),
+                project_id: Some("project".into()),
+                project_root: None,
+                title: None,
+                at_ns: 1,
+            },
+        )
+        .unwrap();
+    }
+    fn execute(&self, sql: &str) {
+        self.c().execute_batch(sql).unwrap();
+    }
+    /// The withdrawal notices `destination` has, in row order.
+    pub(super) fn withdrawals_told(&self, destination: &str) -> Vec<LaneNotification> {
+        self.c()
+            .prepare("SELECT payload FROM lane_notifications WHERE destination_thread_id=?1 AND event_kind='instructions_withdrawn' ORDER BY rowid")
+            .unwrap()
+            .query_map([destination], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|p| parse(&p.unwrap()).unwrap())
+            .collect()
+    }
+    /// Every withdrawal record as (lane, count, cause, change revision, notice, reason).
+    fn records(&self) -> Vec<(String, u64, String, u64, String, Option<String>)> {
+        self.c()
+            .prepare("SELECT lane_id,withdrawn_instructions,cause,change_revision,notice,reason FROM lane_instruction_withdrawals ORDER BY withdrawal_id")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+    /// Every column of the notice `id`, as SQLite holds it.
+    fn columns(&self, id: &str) -> Vec<String> {
+        self.c()
+            .query_row(
+                "SELECT * FROM lane_notifications WHERE notification_id=?1",
+                [id],
+                |r| {
+                    (0..r.as_ref().column_count())
+                        .map(|i| Ok(format!("{:?}", r.get_ref(i)?)))
+                        .collect()
+                },
+            )
+            .unwrap()
+    }
+    fn revision_of(&self, id: &str) -> u64 {
+        self.c()
+            .query_row(
+                "SELECT management_revision FROM lane_notifications WHERE notification_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+}
+
+const SUMMARY: LaneManagementAction = LaneManagementAction::SetPolicy {
+    policy: ManagedLanePolicy::Summary,
+};
+
+fn told(count: u64, revision: u64) -> LaneNotificationKind {
+    LaneNotificationKind::InstructionsWithdrawn {
+        withdrawn_instructions: count,
+        cause: WithdrawalCause::ManagementChange,
+        change_revision: revision,
+    }
+}
+
+// Given: a lane with a received instruction and a queued one
+// When: a person changes the policy, and the operation is replayed
+// Then: the queued one is withdrawn and the same lead is told once of one; the received one is
+//       carried to the new revision, and the replay says the same and queues nothing
+#[test]
+fn a_persons_policy_change_withdraws_queued_instructions_and_tells_the_same_lead() {
+    let f = Fixture::new(LanePolicy::Attached);
+    let received = f.instruction();
+    f.receipt(&received, &Fixture::good_provenance(&received, "thread"));
+    let queued = f.queue("second");
+
+    let result = f.apply("summary", 1, SUMMARY);
+
+    assert_eq!(result.withdrawn_instructions, Some(1));
+    assert!(result.local_withdrawal_notice);
+    assert_eq!(f.state(&queued), "obsolete");
+    assert_eq!(
+        (f.state(&received), f.revision_of(&received)),
+        ("pending".into(), 2)
+    );
+    let [notice] = <[_; 1]>::try_from(f.withdrawals_told("lead")).unwrap();
+    assert_eq!(notice.kind, told(1, 2));
+    assert_eq!((notice.management_revision, notice.report_seq), (2, None));
+    assert_eq!(notice.source_thread_id, "thread");
+
+    let replay = f.apply("summary", 1, SUMMARY);
+    assert!(replay.replayed);
+    assert_eq!(replay.withdrawn_instructions, Some(1));
+    assert!(!replay.local_withdrawal_notice);
+    assert_eq!(f.withdrawals_told("lead").len(), 1);
+    assert!(f.records().is_empty());
+}
+
+// Given: queued instructions whose notices name a plain row, an unknown kind and another
+//        destination, a received one, and one the tombstone fence keeps
+// When: a person changes the policy
+// Then: every queued ledger row that can be updated is withdrawn, whatever its columns
+#[test]
+fn a_management_change_withdraws_every_queued_ledger_row_whatever_its_columns() {
+    let f = Fixture::new(LanePolicy::Attached);
+    let plain = f.instruction();
+    let unknown = f.queue("unknown");
+    let astray = f.queue("astray");
+    let received = f.queue("received");
+    let fenced = f.queue("fenced");
+    f.receipt(&received, &Fixture::good_provenance(&received, "thread"));
+    f.execute(&format!(
+        "UPDATE lane_notifications SET event_kind='future_kind' WHERE notification_id='{unknown}';
+         UPDATE lane_notifications SET destination_thread_id='lead' WHERE notification_id='{astray}';
+         UPDATE lane_notifications SET destination_thread_id='gone' WHERE notification_id='{fenced}';
+         INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('gone','gone',5);"
+    ));
+
+    let result = f.apply("summary", 1, SUMMARY);
+
+    assert_eq!(result.withdrawn_instructions, Some(3));
+    for id in [&plain, &unknown, &astray] {
+        assert_eq!(f.state(id), "obsolete", "{id}");
+    }
+    assert_eq!(
+        (f.state(&received), f.revision_of(&received)),
+        ("pending".into(), 2)
+    );
+    assert_eq!(
+        (f.state(&fenced), f.revision_of(&fenced)),
+        ("pending".into(), 1)
+    );
+    let [notice] = <[_; 1]>::try_from(f.withdrawals_told("lead")).unwrap();
+    assert_eq!(notice.kind, told(3, 2));
+}
+
+// Given: a queued instruction of one lane whose notice's lane column names another lane
+// When: each lane's policy is changed
+// Then: only the change of its ledger lane withdraws it, and a deleted lane that the column
+//       names keeps the row and its claim untouched
+#[test]
+fn a_ledger_row_is_withdrawn_only_by_a_change_of_its_own_lane() {
+    let f = Fixture::new(LanePolicy::Attached);
+    f.other_lane();
+    let plain = f.instruction();
+    let astray = f.queue("astray");
+    f.execute(&format!(
+        "UPDATE lane_notifications SET lane_id='other' WHERE notification_id='{astray}';"
+    ));
+
+    let mut request = f.request("other-summary", 1, SUMMARY);
+    request.lane_id = "other".into();
+    let other = apply(f.c(), &request, &LaneManagementActor::User, None, 10).unwrap();
+    assert_eq!(other.withdrawn_instructions, None);
+    assert_eq!(
+        (f.state(&astray), f.revision_of(&astray)),
+        ("pending".into(), 1)
+    );
+
+    let own = f.apply("summary", 1, SUMMARY);
+    assert_eq!(own.withdrawn_instructions, Some(2));
+    assert_eq!(f.state(&plain), "obsolete");
+    assert_eq!(f.state(&astray), "obsolete");
+    let [notice] = <[_; 1]>::try_from(f.withdrawals_told("lead")).unwrap();
+    assert_eq!(notice.kind, told(2, 2));
+
+    // The same destination has a sound answer, which the change carries.
+    let f = Fixture::new(LanePolicy::Attached);
+    f.other_lane();
+    f.question();
+    let answer = f.notice(
+        LaneNotificationKind::Answer {
+            question_id: "question-q-0".into(),
+            routing_revision: 1,
+        },
+        "thread",
+    );
+    let fenced = f.instruction();
+    f.execute(&format!(
+        "UPDATE lane_notifications SET lane_id='other', claim_epoch=5 WHERE notification_id='{fenced}';
+         INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('thread2','thread2',5);"
+    ));
+    let before = f.columns(&fenced);
+
+    let result = f.apply("summary", 1, SUMMARY);
+
+    assert_eq!(result.withdrawn_instructions, None);
+    assert_eq!(
+        (f.state(&answer), f.revision_of(&answer)),
+        ("pending".into(), 2)
+    );
+    assert_eq!(f.columns(&fenced), before);
+}
+
+// Given: a lane with a queued instruction
+// When: its own lead changes the policy
+// Then: the result counts the withdrawal and the lead is sent no notice
+#[test]
+fn a_leads_own_policy_change_counts_the_withdrawal_and_queues_nothing() {
+    let f = Fixture::new(LanePolicy::Attached);
+    let queued = f.instruction();
+    let lead = LaneManagementActor::Lead {
+        thread_id: "lead".into(),
+        root_run_id: "lead-root".into(),
+    };
+
+    let result = apply(f.c(), &f.request("summary", 1, SUMMARY), &lead, None, 10).unwrap();
+
+    assert_eq!(result.withdrawn_instructions, Some(1));
+    assert!(!result.local_withdrawal_notice);
+    assert_eq!(f.state(&queued), "obsolete");
+    assert!(f.withdrawals_told("lead").is_empty());
+    assert!(f.records().is_empty());
+}
+
+// Given: a lane with no queued instruction
+// When: a person changes the policy
+// Then: the result serializes with the fields it had before
+#[test]
+fn a_change_that_withdraws_nothing_keeps_the_result_as_before() {
+    let f = Fixture::new(LanePolicy::Attached);
+
+    let result = f.apply("summary", 1, SUMMARY);
+
+    assert_eq!(result.withdrawn_instructions, None);
+    let value = serde_json::to_value(&result).unwrap();
+    let mut fields: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "changed",
+            "family_topology_revision",
+            "lane",
+            "operation_id",
+            "projection_pending",
+            "replayed",
+        ]
+    );
+}
+
+// Given: a lane with a queued instruction
+// When: a person detaches it
+// Then: it is withdrawn and, with no lead to tell, a record is kept
+#[test]
+fn a_detach_withdraws_and_keeps_a_record_when_no_lead_is_left() {
+    let f = Fixture::new(LanePolicy::Attached);
+    let queued = f.instruction();
+
+    let result = f.apply("detach", 1, LaneManagementAction::Detach);
+
+    assert_eq!(result.withdrawn_instructions, Some(1));
+    assert!(!result.local_withdrawal_notice);
+    assert_eq!(f.state(&queued), "obsolete");
+    assert_eq!(
+        f.records(),
+        [(
+            "lane".into(),
+            1,
+            "management_change".into(),
+            2,
+            "unreachable".into(),
+            Some("the lane has no lead".into())
+        )]
+    );
+}
+
+// Given: a queued instruction this build cannot read, match or place at the lane's revision
+// When: a person changes the policy, or detaches the lane
+// Then: the change succeeds and withdraws it
+#[test]
+fn a_policy_change_or_detach_withdraws_an_unreceived_instruction_it_cannot_read() {
+    for damage in [
+        "payload='not json'",
+        "payload=json_set(payload,'$.added',1)",
+        "management_revision=7",
+    ] {
+        for action in [SUMMARY, LaneManagementAction::Detach] {
+            let f = Fixture::new(LanePolicy::Attached);
+            let queued = f.instruction();
+            f.execute(&format!(
+                "UPDATE lane_notifications SET {damage} WHERE notification_id='{queued}';"
+            ));
+
+            let result = f.apply("change", 1, action);
+
+            assert_eq!(result.withdrawn_instructions, Some(1), "{damage}");
+            assert_eq!(f.state(&queued), "obsolete", "{damage}");
+        }
+    }
+}
+
+// Given: a queued instruction, and a lead that was deleted or a notice that cannot be written
+// When: a person changes the policy
+// Then: the change succeeds, withdraws it and keeps a record of why the lead was not told
+#[test]
+fn a_withdrawal_whose_lead_cannot_be_told_is_recorded() {
+    for (fault, reason) in [
+        (
+            "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('lead','lead',5);",
+            "the lead's thread was deleted",
+        ),
+        (
+            "CREATE TRIGGER fail_withdrawal BEFORE INSERT ON lane_notifications WHEN NEW.event_kind='instructions_withdrawn' BEGIN SELECT RAISE(ABORT,'injected'); END;",
+            "the notice could not be written",
+        ),
+    ] {
+        let f = Fixture::new(LanePolicy::Attached);
+        let queued = f.instruction();
+        f.execute(fault);
+
+        let result = f.apply("summary", 1, SUMMARY);
+
+        assert_eq!(result.withdrawn_instructions, Some(1), "{reason}");
+        assert!(!result.local_withdrawal_notice, "{reason}");
+        assert_eq!(f.state(&queued), "obsolete", "{reason}");
+        assert!(f.withdrawals_told("lead").is_empty(), "{reason}");
+        assert_eq!(
+            f.records(),
+            [(
+                "lane".into(),
+                1,
+                "management_change".into(),
+                2,
+                "unreachable".into(),
+                Some(reason.into())
+            )]
+        );
+    }
+}

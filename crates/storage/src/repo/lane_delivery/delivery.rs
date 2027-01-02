@@ -249,6 +249,7 @@ pub(crate) fn claim<N: OutboxNotice>(
         &tx,
         &request.destination_thread_id,
         request.allow_non_waking,
+        request.now_ns,
     )?;
     let mut notifications = Vec::new();
     let mut extra_bytes = 0;
@@ -501,6 +502,19 @@ fn set_aside(conn: &Connection, rowid: i64) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// What [`withdraw_unusable_instructions`] did.
+#[derive(Default)]
+struct Settled {
+    withdrawn: usize,
+    /// The row of the first instruction that passes.
+    head: Option<i64>,
+    /// The lane and its revision as the ledger rows were read, and the sequence number of the
+    /// first withdrawn one that has one.
+    lane_id: Option<String>,
+    lane_revision: Option<u64>,
+    first_seq: Option<u64>,
+}
+
 /// Settles the head of the instruction queue of the lane whose thread `destination` is. From
 /// its oldest queued instruction in ledger order, withdraws each one this build cannot read,
 /// know or match, each of an earlier management revision, and each whose receipt ID another
@@ -509,7 +523,7 @@ fn set_aside(conn: &Connection, rowid: i64) -> Result<(), StorageError> {
 fn withdraw_unusable_instructions(
     conn: &Connection,
     destination: &str,
-) -> Result<(usize, Option<i64>), StorageError> {
+) -> Result<Settled, StorageError> {
     // One row past the page: it is only judged, and delivered if it passes.
     let mut statement = conn.prepare(&format!(
         "SELECT n.rowid,{LANE_ROW_COLUMNS},1,i.lane_id,i.instruction_seq,l.thread_id,l.management_revision,
@@ -523,7 +537,7 @@ fn withdraw_unusable_instructions(
     ))?;
     let mut rows = statement.query([destination])?;
     let mut unusable = Vec::new();
-    let mut head = None;
+    let mut settled = Settled::default();
     while let Some(row) = rows.next()? {
         let rowid: i64 = row.get(0)?;
         let columns = LaneRowColumns::read(row, 1)?;
@@ -538,12 +552,17 @@ fn withdraw_unusable_instructions(
             }
         });
         let Some(problem) = problem else {
-            head = Some(rowid);
+            settled.head = Some(rowid);
             break;
         };
         if unusable.len() == LANE_DELIVERY_PAGE_MAX {
             break;
         }
+        if let Some(ledger) = &ledger {
+            settled.lane_id = settled.lane_id.or_else(|| ledger.lane_id.clone());
+            settled.first_seq = settled.first_seq.or(ledger.instruction_seq);
+        }
+        settled.lane_revision = settled.lane_revision.or(lane_revision);
         unusable.push((rowid, problem));
     }
     drop(rows);
@@ -558,7 +577,8 @@ fn withdraw_unusable_instructions(
             "queued lane instruction withdrawn"
         );
     }
-    Ok((unusable.len(), head))
+    settled.withdrawn = unusable.len();
+    Ok(settled)
 }
 
 /// Retires every unreceived notice addressed to `destination` that no ledger entry holds and
@@ -623,6 +643,7 @@ pub(crate) trait OutboxNotice: Serialize + DeserializeOwned + Sized {
         conn: &Connection,
         destination: &str,
         allow_non_waking: bool,
+        _now_ns: i64,
     ) -> Result<Candidates, StorageError> {
         let mut statement = conn.prepare(Self::ELIGIBLE_QUERY)?;
         let rows = statement
@@ -675,13 +696,34 @@ impl OutboxNotice for LaneNotification {
         &self.notification_id
     }
     /// Settles the instruction queue and the unreadable rows of the destination, then selects
-    /// once: `ELIGIBLE_QUERY` takes a ledger row only as the head just judged (`?3`).
+    /// once: `ELIGIBLE_QUERY` takes a ledger row only as the head just judged (`?3`). The lead
+    /// is told of what the queue withdrew.
     fn candidates(
         conn: &Connection,
         destination: &str,
         allow_non_waking: bool,
+        now_ns: i64,
     ) -> Result<Candidates, StorageError> {
-        let (withdrawn, head) = withdraw_unusable_instructions(conn, destination)?;
+        let Settled {
+            withdrawn,
+            head,
+            lane_id,
+            lane_revision,
+            first_seq,
+        } = withdraw_unusable_instructions(conn, destination)?;
+        if withdrawn > 0 {
+            crate::repo::lane_withdrawals::after_delivery_withdrawal(
+                conn,
+                &crate::repo::lane_withdrawals::DeliveryWithdrawal {
+                    lane_thread_id: destination,
+                    lane_id: lane_id.as_deref(),
+                    lane_revision,
+                    first_seq,
+                    count: withdrawn as u64,
+                },
+                now_ns,
+            )?;
+        }
         let retired = set_aside_unreadable_notices(conn, destination)?;
         let mut statement = conn.prepare(Self::ELIGIBLE_QUERY)?;
         let rows = statement

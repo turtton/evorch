@@ -267,7 +267,21 @@ fn an_unreadable_oldest_instruction_is_withdrawn_and_the_next_is_claimed() {
     }
 }
 
-// Given: two lanes restamped by a policy change, one of which then lost the restamp of its
+/// Lane `n` as a management change left it in a build that restamped queued instructions
+/// instead of withdrawing them: its revision raised and its pending notices carried to it.
+fn restamp(f: &Fixture, n: u32) {
+    let revision = format!("(SELECT management_revision FROM lanes WHERE lane_id='lane-{n}')");
+    f.h()
+        .execute_batch_for_test(&format!(
+            "UPDATE lanes SET management_revision=management_revision+1 WHERE lane_id='lane-{n}';
+             UPDATE lane_notifications SET management_revision={revision},
+                 payload=json_set(payload,'$.management_revision',{revision})
+             WHERE lane_id='lane-{n}' AND state='pending';"
+        ))
+        .unwrap();
+}
+
+// Given: two lanes restamped to a later revision, one of which then lost the restamp of its
 //        oldest instruction
 // When: their threads claim
 // Then: the instruction of the earlier revision is withdrawn; the restamped one is delivered
@@ -279,7 +293,7 @@ fn a_readable_instruction_of_an_earlier_revision_is_withdrawn_and_a_restamped_on
     let mut lanes = Vec::new();
     for n in [1, 2] {
         let first = supplement_to(&f, n, &format!("l{n}-s1"), 1);
-        summarize(&f, n);
+        restamp(&f, n);
         let second = supplement_to(&f, n, &format!("l{n}-s2"), 2);
         lanes.push((first, second));
     }
@@ -470,7 +484,7 @@ fn an_instruction_the_tombstone_fence_keeps_is_passed_over_unchanged() {
     for n in 1..=3 {
         let first = supplement_to(&f, n, &format!("l{n}-s1"), 1);
         let revision = if n == 3 {
-            summarize(&f, n);
+            restamp(&f, n);
             2
         } else {
             1

@@ -12,14 +12,7 @@ Amended on 2026-12-26: in `yolo`, a `shell` call made from `run_js` runs on the 
 
 Some agent tools (oh-my-pi, senpi) provide an `eval` tool that runs JS or Python code which can call the agent's own tools. Similar ideas exist in Cloudflare's Code Mode and Anthropic's "code execution with MCP": tools are exposed as a code API, and intermediate results are processed without returning to the context. Cloudflare runs such code in a sandbox that can reach only the tools passed in.
 
-We measured how the current tools are used. The data came from a read-only aggregation of the GUI store on 2026-10-22 (34,464 tool events over 950 runs, and 35,967 successful requests costing $842). Turns were assigned to the last request of the run before each tool started. Read-only status was judged by regular expressions on tool names and shell commands, so these are approximations.
-- 83% of turns that used tools had exactly one call.
-- 38% of those turns used only read-only tools. Read-only turns often run two or more in a row (1,434 such runs; the longest was 94 turns).
-- Merging those runs would remove at most 15.4% of requests, about 20.8% of prompt tokens, and $175 of $842. Some of that exploration depends on reading results before deciding the next step, so the real saving would be smaller.
-- Scripts written inside shell commands were common: 339 Python calls, 157 of which failed with "command not found" in this environment. Node scripts appeared 194 times, with a median command length of 1,144 characters. Scripts often rewrote files directly, bypassing `edit`/`write`. So diffs were not shown, and the post-edit hooks did not run.
-- For the user, long shell scripts are hard to follow. File rewrites are visible only as a result diff. Chained one-line commands (build, test, `sed`, `git grep`) make it unclear which step is running.
-
-The measurement is older than several shell and edit changes (automatic yield and poll for synchronous shell calls, multi-location `edit`, and `apply_patch`). So its numbers are not a current baseline.
+The motivating observations come from a read-only aggregate of the GUI store on 2026-10-22 (34,464 tool events over 950 runs). Most tool-using turns made one call. Read-only turns often ran in sequences, but merging them would have saved at most 15% of requests by estimate. Inline shell scripts were common, hard to follow, and often rewrote files directly, which bypassed `edit`/`write` and the post-edit hooks. The measurement predates several shell and edit changes, so its numbers are not a current baseline.
 
 Existing parts used: tools run through the common executor (argument validation, approval, result normalisation, and events); per-role tool permissions; shell runs only inside bwrap (ADR 0021), and out-of-sandbox runs go through per-call review; write paths have boundaries (ADR 0033) and post-edit hooks; shared tools within a turn run concurrently; an interrupted tool call is not re-run, but restored as "result unknown" (ADR 0027); thread replay evaluation (ADR 0036).
 
@@ -123,8 +116,8 @@ Ordinary tool output is written for a model reader. For example, `read` truncate
   - Later change (PR #567): Reviewer gained `shell`, so its permitted tools are `read`, `grep`, `shell`, `git_diff`, and `run_js` (not `write`, `edit`, or `apply_patch`). A Reviewer with `run_js` can also call `shell` from code. Read-only is enforced by instruction, not technically.
 - Not given to Orchestrator (ADR 0002), Evaluator, or MultimodalLooker, even if listed in settings.
 - Given only when enabled in settings. Default: disabled.
-- When enabled, the output is restricted by a scopes setting (user layer only). Each entry is a role, or a role and category. Invalid entries are rejected by strict validation. Default: Worker's `deep` and `high-reasoning` categories.
-  - Reason: in evaluation, a lighter model (luna, used for Explorer, WebResearcher, and quick) got worse with `run_js`. Read roles gain little, because they cannot call shell from code, and were not evaluated. The `high-reasoning` sol was not evaluated either. It was judged that only capable models use it well, so it is limited to Worker's `deep` and `high-reasoning` for now.
+- When enabled, the output is restricted by a scopes setting (user layer only). Each entry is a role, or a role and category (for example `worker:wide`). Invalid entries are rejected by strict validation. Default: `worker:wide` and `worker:focused`, the exploring Worker categories (`DEFAULT_RUN_JS_SCOPES` in `crates/config/src/types/tools.rs`).
+  - Reason: in evaluation, a lighter model (luna, used for Explorer, WebResearcher, and quick) got worse with `run_js`. Read roles gain little, because they cannot call shell from code, and were not evaluated. Roles outside the Worker categories are therefore not enabled by default.
   - Eligibility is decided at run start, by role and category, and does not change during the run (prompt cache). The call-time gate checks the same rule against current settings, and additionally requires that the run had `run_js` at start. Disabling or removing a scope refuses calls in running runs. Added scopes take effect in the next run.
   - Headless evaluation runs have no category, so the evaluation overlay sets `scopes = ["worker"]`.
 - The explanation's content is set in the section "Explanation to the agent".
@@ -135,16 +128,8 @@ The purpose is to improve turn and token efficiency. A second aim is to make pro
 
 #### Stage 1: observe models using `run_js` and improve it
 
-- Method: Worker runs are executed headless with `run_js` enabled. The model is switched by an overlay configuration directory for each model. The thread replay (ADR 0036) was not used. Running a fixed task under the same conditions for each model was judged lighter.
-- Models: five candidates. Provider `codex-personal`: sol, luna, astra. Provider `claude-personal`: opus, sonnet. Four were evaluated. sol was excluded at the user's decision, because its provider reported "model is not advertised".
-- Material: a specific evorch commit. Each run uses a dedicated clone or worktree of that commit, never the user's working tree.
-- Tasks: about six. Each has a check command that confirms the work finished correctly: (1) investigation and summary across files; (2) log or JSON aggregation; (3) an edit following the same rule in several places; (4) a multi-step task including build and test; (5) a single-call task, as a control where `run_js` should not be used; (6) investigate then fix a mixed task.
-- Repetition: a preliminary pass of each task once per model (to check procedure and cost), then about three repeats per condition to see variance.
-- Metrics per run: turns and tokens (input, cache read, cache write, output), and cost; `run_js` usage (count, sub-calls per execution, output size returned to context, errors and retries, limit stops, attempts to call approval-needing tools inside); fit (use where useful, none where not); shell processing (inline script count, script file rewrites, one-liner complexity measured by programmatic structure); and quality (check results and LLM grading).
-- Improvement: problems found (not using where useful, misuse, misreading of the explanation, awkward result shapes) led to changes in the explanation, result shape, helpers, and limits, then the same tasks were re-run. Changes and their metric effects were recorded.
-- Task history: tasks were revised from v1 to v3. v1 and v2 let the model finish in one script, so there were not enough round trips to measure `run_js`. v3 added varied inputs, facts that need reading to find, fixes driven by compiler output, and multi-crate changes, which made round trips necessary.
-- Rounds r1 to r4. In r3, a cut-off cargo inside `run_js` left an unobserved job, leading to the runaway above. Results up to r3 led to fixes in accounting, result shape, explanation, and unobserved-job handling.
-- r4 (the first complete v3 run with the final design): 22 of 24 pairs passed. Cost by price table was $9.76. In the five non-control tasks, `run_js` was used in: astra 5, luna 5, opus 3, sonnet 3 of the tasks. The two Claude models continued to write shell programs (such as heredocs) even after explanation changes.
+- Method: headless Worker runs with `run_js` enabled, in a dedicated clone of one evorch commit, for four models (astra and luna on `codex-personal`; opus and sonnet on `claude-personal`; sol was excluded at the user's decision because its provider did not advertise it). Six fixed tasks each had a check command, including one single-call control task. Tasks were revised from v1 to v3 to require real round trips. The rounds (r1 to r4), their metrics and the explanation and result-shape changes are recorded under `evals/run-js/`.
+- In r3, a cut-off cargo inside `run_js` left an unobserved job, which led to the runaway guard under Limits.
 - The 72-run repeat (4 models × 6 tasks × 3) finished with no aborted runs. The results are in the next section.
 
 #### Stage 2: comparison with `run_js` disabled

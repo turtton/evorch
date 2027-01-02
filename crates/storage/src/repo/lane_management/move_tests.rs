@@ -775,6 +775,10 @@ fn notices_to_the_lane_are_restamped_and_damaged_ones_refuse_the_move() {
     );
     f.receipt(&answer, &Fixture::good_provenance(&answer, "thread"));
     let instruction = f.instruction();
+    f.receipt(
+        &instruction,
+        &Fixture::good_provenance(&instruction, "thread"),
+    );
     f.mv("move", 1, "target");
     for id in [&answer, &instruction] {
         assert_eq!(f.state(id), "pending");
@@ -810,7 +814,8 @@ fn notices_to_the_lane_are_restamped_and_damaged_ones_refuse_the_move() {
     ];
     for (name, sql) in damages {
         let f = Fixture::new(LanePolicy::Attached);
-        f.instruction();
+        let id = f.instruction();
+        f.receipt(&id, &Fixture::good_provenance(&id, "thread"));
         f.c().execute_batch(sql).unwrap();
         f.refused(unreadable_error(), |f| {
             f.try_move("move", 1, "target", None, false).unwrap_err()
@@ -1329,4 +1334,62 @@ fn a_move_retires_a_withdrawal_notice() {
                 .is_empty()
         );
     }
+}
+
+// Given: a lane with a queued instruction
+// When: a person moves it
+// Then: the instruction is withdrawn and the new lead, not the old one, is told
+#[test]
+fn a_move_withdraws_the_old_leads_instructions_and_tells_the_new_lead() {
+    let f = Fixture::new(LanePolicy::Attached);
+    let queued = f.instruction();
+
+    let moved = f.mv("move", 1, "target");
+
+    assert_eq!(moved.withdrawn_instructions, Some(1));
+    assert!(moved.local_withdrawal_notice);
+    assert_eq!(f.state(&queued), "obsolete");
+    assert!(f.withdrawals_told("lead").is_empty());
+    let [notice] = <[_; 1]>::try_from(f.withdrawals_told("target")).unwrap();
+    assert_eq!(
+        notice.kind,
+        LaneNotificationKind::InstructionsWithdrawn {
+            withdrawn_instructions: 1,
+            cause: WithdrawalCause::ManagementChange,
+            change_revision: 2,
+        }
+    );
+}
+
+// Given: a queued instruction this build cannot read, alone and beside an unreadable pending
+//        answer
+// When: a person moves the lane
+// Then: alone it is withdrawn with the move; the answer, which the move would carry, refuses
+//       the whole move
+#[test]
+fn a_move_withdraws_damaged_queued_rows_but_refuses_what_it_carries() {
+    let damage = "UPDATE lane_notifications SET payload='not json' WHERE event_kind='instruction'";
+    let f = Fixture::new(LanePolicy::Attached);
+    let queued = f.instruction();
+    f.c().execute_batch(damage).unwrap();
+    assert_eq!(f.mv("move", 1, "target").withdrawn_instructions, Some(1));
+    assert_eq!(f.state(&queued), "obsolete");
+
+    let f = Fixture::new(LanePolicy::Attached);
+    f.question();
+    f.notice(
+        LaneNotificationKind::Answer {
+            question_id: "question-q-0".into(),
+            routing_revision: 1,
+        },
+        "thread",
+    );
+    f.instruction();
+    f.c().execute_batch(damage).unwrap();
+    f.c()
+        .execute_batch("UPDATE lane_notifications SET payload='not json' WHERE event_kind='answer'")
+        .unwrap();
+    f.refused(unreadable_error(), |f| {
+        f.try_move("move", 1, "target", None, false).unwrap_err()
+    });
 }
