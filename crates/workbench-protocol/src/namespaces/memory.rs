@@ -28,13 +28,13 @@ use super::diagnostics::{BoundedText, OperationTarget, ReadOutcome};
 use crate::{
     errors::ErrorCode,
     handshake::{Capability, WireLimits},
-    ids::{MemoryId, OperationId, ProjectId},
-    limits::{MAX_NAME_BYTES, MAX_REFERENCE_BYTES},
+    ids::{MemoryId, OperationId, PageCursor, ProjectId},
+    limits::{MAX_MEMORY_ID_BYTES, MAX_PAGE_SIZE, MAX_REFERENCE_BYTES},
     management::{DenialReason, MemoryAction, MemoryRef, MemoryState, MemoryStatus},
     operation::OperationView,
     queries::PageRequest,
     validation::{ValidationError, check_bytes, check_count, check_line},
-    views::Page,
+    views::{Page, is_zero},
     wire::Revision,
 };
 use serde::{Deserialize, Serialize};
@@ -195,6 +195,44 @@ impl MemoryUpdateView {
     }
 }
 
+/// One page of [`ListMemory`]: a [`Page`] of summaries, and how many lessons the list
+/// left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryPage {
+    pub items: Vec<MemorySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<PageCursor>,
+    pub snapshot_revision: Revision,
+    /// Lessons of this list that are on no page of it: the stored row could not be read,
+    /// or the id cannot be carried on the wire. The causes are not told apart, and every
+    /// page of the operation carries the same total.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unreadable_lessons: u32,
+}
+
+impl From<Page<MemorySummary>> for MemoryPage {
+    fn from(page: Page<MemorySummary>) -> Self {
+        Self {
+            items: page.items,
+            next_cursor: page.next_cursor,
+            snapshot_revision: page.snapshot_revision,
+            unreadable_lessons: 0,
+        }
+    }
+}
+
+impl MemoryPage {
+    /// Reject an oversized page, then check every item with `check`.
+    pub fn validate_with(
+        &self,
+        check: impl Fn(&MemorySummary) -> Result<(), ValidationError>,
+    ) -> Result<(), ValidationError> {
+        check_count("items", self.items.len(), MAX_PAGE_SIZE as usize)?;
+        self.items.iter().try_for_each(check)
+    }
+}
+
 /// Who a lesson is about, which decides where a promoted lesson is used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -302,7 +340,7 @@ impl MemoryQuery {
     deny_unknown_fields
 )]
 pub enum MemoryReply {
-    List(Box<ReadOutcome<Page<MemorySummary>>>),
+    List(Box<ReadOutcome<MemoryPage>>),
     Detail(Box<ReadOutcome<MemoryDetail>>),
     Operation(OperationView),
     Update(Box<MemoryUpdateView>),
@@ -314,7 +352,7 @@ impl MemoryReply {
             Self::List(outcome) => outcome.validate_with(|page| {
                 page.validate_with(|item| {
                     check_bytes("preview", &item.preview, MAX_PREVIEW_BYTES, true)?;
-                    check_bytes("id", item.state.id.as_str(), MAX_NAME_BYTES, false)
+                    check_bytes("id", item.state.id.as_str(), MAX_MEMORY_ID_BYTES, false)
                 })
             }),
             Self::Detail(outcome) => outcome.validate_with(MemoryDetail::validate),

@@ -12,9 +12,9 @@ use workbench_protocol::ids::MemoryId;
 use workbench_protocol::management::{ActionState, DenialReason, MemoryAction, MemoryStatus};
 use workbench_protocol::namespaces::diagnostics::{OperationTarget, ReadOutcome};
 use workbench_protocol::namespaces::memory::{GetMemory, ListMemory, MemoryQuery, MemoryReply};
-use workbench_protocol::namespaces::memory::{MemoryDetail, MemorySummary};
+use workbench_protocol::namespaces::memory::{MemoryDetail, MemoryPage};
 use workbench_protocol::queries::{PageRequest, Query, QueryReply};
-use workbench_protocol::views::Page;
+use workbench_protocol::{handshake::WireLimits, ids::PageCursor};
 
 const SLUG: &str = "acme/widgets";
 
@@ -52,7 +52,7 @@ fn list_request(id: &str) -> ListMemory {
     }
 }
 
-fn list(world: &World, request: ListMemory) -> ReadOutcome<Page<MemorySummary>> {
+fn list(world: &World, request: ListMemory) -> ReadOutcome<MemoryPage> {
     match world
         .query(Query::Memory(MemoryQuery::ListMemory(request)))
         .unwrap()
@@ -323,6 +323,135 @@ fn asking_writes_nothing() {
     detail(&w, "no-write-detail", "lesson-a").unwrap();
     w.settle();
     assert_eq!(count(&w), before);
+}
+
+fn settled_list(world: &World, request: ListMemory) -> MemoryPage {
+    let outcome =
+        world.read(|| Ok::<_, workbench_protocol::WorkbenchError>(list(world, request.clone())));
+    assert!(ready(&outcome.operation.state), "{:?}", outcome.operation);
+    outcome.data.unwrap()
+}
+
+/// The reply as a client receives it: through JSON and the wire validation.
+fn over_the_wire(reply: MemoryReply) {
+    let decoded: MemoryReply =
+        serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();
+    decoded.validate(&WireLimits::default()).unwrap();
+    assert_eq!(decoded, reply);
+}
+
+#[test]
+fn lessons_with_ids_longer_than_other_ids_are_listed_and_opened() {
+    let w = memory_world();
+    // The longest template: a goal learning of a slug that is longer than this one.
+    let goal = format!(
+        "{}:goal-learning:{}:{}:op1",
+        "s".repeat(255),
+        "g".repeat(128),
+        u64::MAX
+    );
+    assert_eq!(goal.len(), 423);
+    let mut ids: Vec<String> = [128, 129, 130, 132]
+        .into_iter()
+        .map(|length| "i".repeat(length))
+        .collect();
+    ids.push(goal);
+    // Lessons of the shape that broke the list: 130 and 132 bytes.
+    let task = format!("turtton/evorch:boundary-learning:run-{}", "0".repeat(26));
+    for (suffix, length) in [(":3", 130), (":op1", 132)] {
+        let id = format!(
+            "{task}{}{suffix}",
+            "b".repeat(length - task.len() - suffix.len())
+        );
+        assert_eq!(id.len(), length);
+        ids.push(id);
+    }
+    for id in &ids {
+        w.store
+            .handle()
+            .append_lesson(&lesson(id, SLUG, "a long id"))
+            .unwrap();
+    }
+
+    let page = settled_list(&w, list_request("long"));
+    let mut listed: Vec<String> = page
+        .items
+        .iter()
+        .map(|item| item.state.id.as_str().to_owned())
+        .collect();
+    listed.sort();
+    ids.sort();
+    assert_eq!(listed, ids);
+    assert_eq!(page.unreadable_lessons, 0);
+    over_the_wire(MemoryReply::List(Box::new(list(&w, list_request("long")))));
+
+    for (index, id) in ids.iter().enumerate() {
+        let operation = format!("long-detail-{index}");
+        let found = w.read(|| detail(&w, &operation, id).map_err(error));
+        over_the_wire(MemoryReply::Detail(Box::new(found.clone())));
+        assert_eq!(found.data.unwrap().state.id.as_str(), id);
+    }
+}
+
+#[test]
+fn lessons_that_cannot_be_shown_are_counted_and_never_hide_the_others() {
+    let w = memory_world();
+    let too_long = "x".repeat(513);
+    for id in ["good-1", "good-2", "damaged", "control\nid", &too_long] {
+        w.store
+            .handle()
+            .append_lesson(&lesson(id, SLUG, "kept"))
+            .unwrap();
+    }
+    // The only validated lesson is one that cannot be shown.
+    w.store
+        .handle()
+        .validate_lesson(&too_long, &format!("evidence for {too_long}"))
+        .unwrap();
+    rusqlite::Connection::open(w.dir.path().join("host.db"))
+        .unwrap()
+        .execute(
+            "UPDATE memory_entries SET task_id = X'FF00FE' WHERE id = 'damaged'",
+            [],
+        )
+        .unwrap();
+
+    let page = settled_list(&w, list_request("mixed"));
+    let mut listed: Vec<_> = page.items.iter().map(|m| m.state.id.as_str()).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, ["good-1", "good-2"]);
+    assert_eq!(page.unreadable_lessons, 3);
+
+    // Every page of one operation carries the same total.
+    let mut cursor: Option<PageCursor> = None;
+    let mut seen = 0;
+    loop {
+        let request = ListMemory {
+            page: PageRequest {
+                cursor: cursor.clone(),
+                limit: 1,
+            },
+            ..list_request("mixed")
+        };
+        let page = list(&w, request).data.unwrap();
+        assert_eq!(page.unreadable_lessons, 3);
+        seen += page.items.len();
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, 2);
+
+    let page = settled_list(
+        &w,
+        ListMemory {
+            status: Some(MemoryStatus::Validated),
+            ..list_request("only-unshown")
+        },
+    );
+    assert!(page.items.is_empty());
+    assert_eq!(page.unreadable_lessons, 1);
 }
 
 #[test]

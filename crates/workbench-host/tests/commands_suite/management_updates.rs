@@ -212,7 +212,8 @@ fn memory_update(w: &World, operation_id: &str) -> Result<MemoryUpdateView, Work
 }
 
 fn memory_detail(w: &World, id: &str) -> MemoryDetail {
-    let name = format!("read-{id}-{}", names());
+    // Not from the lesson id: an operation id is shorter than a lesson id may be.
+    let name = format!("read-{}", names());
     w.read(|| {
         match w.query(Query::Memory(MemoryQuery::GetMemory(GetMemory {
             operation_id: operation(&name),
@@ -248,6 +249,52 @@ fn failed(view: &MemoryUpdateView) -> ErrorCode {
 
 fn is_ready(state: &OperationState) -> bool {
     *state == OperationState::Ready
+}
+
+/// `value` as the other side receives it: through JSON.
+fn resent<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
+    serde_json::from_str(&serde_json::to_string(value).unwrap()).unwrap()
+}
+
+#[test]
+fn every_update_reaches_a_lesson_whose_id_is_longer_than_other_ids() {
+    let mut w = setup(None, false);
+    for length in [132, 512] {
+        let kept = "k".repeat(length);
+        let rejected = "r".repeat(length);
+        seed(&w, &kept);
+        seed(&w, &rejected);
+        for (make, id) in [
+            (MemoryCommand::SetMemoryFavorite as fn(_) -> _, &kept),
+            (MemoryCommand::ClearMemoryFavorite as fn(_) -> _, &kept),
+            (MemoryCommand::ValidateMemory as fn(_) -> _, &kept),
+            (MemoryCommand::PromoteMemory as fn(_) -> _, &kept),
+            (MemoryCommand::RejectMemory as fn(_) -> _, &rejected),
+        ] {
+            let name = format!("long-{}", names());
+            let revision = memory_detail(&w, id).state.revision.0;
+            let command = resent(&Command::Memory(memory_command(make, &name, id, revision)));
+            command.validate().unwrap();
+            w.host.handle_command(command, local_desktop()).unwrap();
+            w.settle();
+
+            let view = resent(&memory_update(&w, &name).unwrap());
+            view.validate().unwrap();
+            assert!(is_ready(&view.operation.state), "{view:?}");
+            assert_eq!(view.id.as_str(), id);
+            assert_eq!(view.changed, Some(true));
+            let (entry, revision) = stored_lesson(&w, id);
+            assert_eq!(view.revision, Some(Revision(revision)));
+            let expected = match view.action {
+                MemoryAction::SetFavorite => (true, StoredMemoryStatus::Candidate),
+                MemoryAction::ClearFavorite => (false, StoredMemoryStatus::Candidate),
+                MemoryAction::Validate => (false, StoredMemoryStatus::Validated),
+                MemoryAction::Promote => (false, StoredMemoryStatus::Promoted),
+                MemoryAction::Reject => (false, StoredMemoryStatus::Rejected),
+            };
+            assert_eq!((entry.favorite, entry.status), expected);
+        }
+    }
 }
 
 #[test]

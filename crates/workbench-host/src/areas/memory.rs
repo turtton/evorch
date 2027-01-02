@@ -46,18 +46,21 @@ use workbench_protocol::{
         diagnostics::ReadOutcome,
         memory::{
             GetMemory, ListMemory, MAX_PREVIEW_BYTES, MemoryCommand, MemoryDetail, MemoryEvent,
-            MemoryScope, MemorySummary, MemoryUpdateView,
+            MemoryPage, MemoryScope, MemorySummary, MemoryUpdateView,
         },
     },
     operation::OperationView,
-    views::Page,
     wire::Revision,
 };
 
 /// What a finished read holds, before it is cut into pages.
 #[derive(Clone)]
 pub enum MemoryRead {
-    List(Vec<MemorySummary>),
+    /// `unreadable` counts the lessons of the read that are not in `items`.
+    List {
+        items: Vec<MemorySummary>,
+        unreadable: u32,
+    },
     Detail(Box<MemoryDetail>),
 }
 
@@ -193,7 +196,7 @@ impl MemoryArea {
         &self,
         root: PathBuf,
         list: &ListMemory,
-    ) -> Result<ReadOutcome<Page<MemorySummary>>, WorkbenchError> {
+    ) -> Result<ReadOutcome<MemoryPage>, WorkbenchError> {
         let wired = self.wired()?.clone();
         let mut identity = list.clone();
         identity.page = Default::default();
@@ -208,23 +211,30 @@ impl MemoryArea {
             move || {
                 let slug = (wired.slug)(&root);
                 let database = open(&wired.database)?;
-                let entries = database
-                    .search_memory_filtered(&slug, &words, filter)
+                // A list only shows lessons: one that cannot be shown is counted, not
+                // allowed to hide the others.
+                let read = database
+                    .search_memory_filtered_lenient(&slug, &words, filter)
                     .map_err(storage_error)?;
-                entries
-                    .iter()
-                    .map(|entry| summary(&database, entry))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(MemoryRead::List)
+                let mut unreadable = read.skipped;
+                let mut items = Vec::with_capacity(read.value.len());
+                for entry in &read.value {
+                    match summary(&database, entry)? {
+                        Some(item) => items.push(item),
+                        None => unreadable = unreadable.saturating_add(1),
+                    }
+                }
+                Ok(MemoryRead::List { items, unreadable })
             },
         )?;
         let data = match snapshot.data {
-            Some(MemoryRead::List(items)) => Some(page_of(
-                &self.pager,
-                &list.operation_id,
-                &items,
-                &list.page,
-            )?),
+            Some(MemoryRead::List { items, unreadable }) => {
+                let page = page_of(&self.pager, &list.operation_id, &items, &list.page)?;
+                Some(MemoryPage {
+                    unreadable_lessons: unreadable,
+                    ..page.into()
+                })
+            }
             _ => None,
         };
         Ok(ReadOutcome {
@@ -256,7 +266,10 @@ impl MemoryArea {
                     // A lesson of another project is not this project's to read.
                     .filter(|entry| entry.lesson.project == slug)
                     .ok_or_else(|| error(ErrorCode::NotFound, "unknown lesson"))?;
-                Ok(MemoryRead::Detail(Box::new(detail(&database, &entry)?)))
+                let id = MemoryId::new(&entry.lesson.id).map_err(|_| {
+                    error(ErrorCode::Internal, "a lesson id is not valid on the wire")
+                })?;
+                Ok(MemoryRead::Detail(Box::new(detail(&database, &entry, id)?)))
             },
         )?;
         Ok(ReadOutcome {
@@ -486,11 +499,14 @@ fn revision(database: &Database, id: &str) -> Result<Revision, WorkbenchError> {
         .map_err(storage_error)
 }
 
-fn state(database: &Database, entry: &MemoryEntry) -> Result<MemoryState, WorkbenchError> {
+fn state(
+    database: &Database,
+    entry: &MemoryEntry,
+    id: MemoryId,
+) -> Result<MemoryState, WorkbenchError> {
     let status = wire_status(entry.status);
     Ok(MemoryState {
-        id: MemoryId::new(&entry.lesson.id)
-            .map_err(|_| error(ErrorCode::Internal, "a lesson id is not valid on the wire"))?,
+        id,
         status,
         favorite: entry.favorite,
         revision: revision(database, &entry.lesson.id)?,
@@ -498,17 +514,28 @@ fn state(database: &Database, entry: &MemoryEntry) -> Result<MemoryState, Workbe
     })
 }
 
-fn summary(database: &Database, entry: &MemoryEntry) -> Result<MemorySummary, WorkbenchError> {
-    Ok(MemorySummary {
-        state: state(database, entry)?,
+/// `None` for a lesson whose id cannot be carried on the wire.
+fn summary(
+    database: &Database,
+    entry: &MemoryEntry,
+) -> Result<Option<MemorySummary>, WorkbenchError> {
+    let Ok(id) = MemoryId::new(&entry.lesson.id) else {
+        return Ok(None);
+    };
+    Ok(Some(MemorySummary {
+        state: state(database, entry, id)?,
         scope: wire_scope(entry.lesson.scope),
         preview: first_line(&entry.lesson.content, MAX_PREVIEW_BYTES),
-    })
+    }))
 }
 
-fn detail(database: &Database, entry: &MemoryEntry) -> Result<MemoryDetail, WorkbenchError> {
+fn detail(
+    database: &Database,
+    entry: &MemoryEntry,
+    id: MemoryId,
+) -> Result<MemoryDetail, WorkbenchError> {
     Ok(MemoryDetail {
-        state: state(database, entry)?,
+        state: state(database, entry, id)?,
         scope: wire_scope(entry.lesson.scope),
         task_id: first_line(&entry.lesson.task_id, 512),
         content: bounded(&entry.lesson.content),

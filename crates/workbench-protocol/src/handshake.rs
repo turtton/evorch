@@ -208,7 +208,9 @@ impl ProtocolVersion {
     /// Version 85 adds `LanesQuery::ListLaneRecordIssues`, `LanesReply::LaneRecordIssues`
     /// (`LaneRecordIssue`, `LaneRecordIssueKind`) and `LaneManagementResult::withdrawn_instructions`; an
     /// earlier peer cannot decode them (it denies unknown variants and fields).
-    pub const CURRENT: Self = Self(85);
+    /// Version 86 adds `MemoryPage::unreadable_lessons` and allows a `MemoryId` of up to 512 bytes;
+    /// an earlier peer refuses both.
+    pub const CURRENT: Self = Self(86);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
