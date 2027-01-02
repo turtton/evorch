@@ -602,3 +602,71 @@ fn scratch_only_writes_confines_every_write_to_the_scratch() {
     assert_eq!(fs::read_to_string(later.join("seed")).unwrap(), "seed\n");
     assert!(!later.join("new").exists());
 }
+
+// Given: a project that is not approved, under HOME inside a writable allowed directory
+// When: real commands write through its host path, its HOME alias, its `.git` and elsewhere,
+//       and then again after it is approved
+// Then: every spelling of the project is read-only, the scratch and the rest of the allowed
+//       directory stay writable, no host process is visible, and approval reaches the next wrap
+// Linux-only: hiding host processes needs bubblewrap.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs the platform sandbox backend"]
+fn an_unapproved_project_is_read_only_through_every_spelling() {
+    let Some(home) = fixture_home("an_unapproved_project_is_read_only_through_every_spelling")
+    else {
+        return;
+    };
+    let parent = home.join("work");
+    let project = parent.join("project");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::write(project.join("tracked.txt"), "tracked\n").unwrap();
+    fs::write(project.join(".git/HEAD"), "ref: main\n").unwrap();
+    let scratch = tempdir().unwrap();
+    let flag = sandbox::LiveFlag::new(true);
+    let sandbox = platform::detect(SandboxConfig::from_boundary(
+        SandboxBoundary::new(project.clone())
+            .with_allowed(LivePaths::new(vec![parent.clone()]), PathAccess::ReadWrite)
+            .with_scratch(scratch.path())
+            .with_read_only_project(flag.clone()),
+    ));
+    let host_pid = std::process::id();
+    let root = project.display();
+    for target in [
+        format!("'{root}/new'"),
+        format!("'{root}/tracked.txt'"),
+        format!("'{root}/.git/HEAD'"),
+        "\"$HOME/work/project/new\"".to_owned(),
+        "\"$HOME/work/project/.git/new\"".to_owned(),
+    ] {
+        let output = sh(sandbox.as_ref(), &format!("echo forbidden > {target}"));
+        assert!(!output.status.success(), "{target}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Read-only file system"),
+            "{target}: {output:?}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(project.join("tracked.txt")).unwrap(),
+        "tracked\n"
+    );
+    assert!(!project.join("new").exists());
+    success(sh(
+        sandbox.as_ref(),
+        &format!(
+            "set -eu
+             test ! -e /proc/{host_pid}/root
+             echo ok > \"$TMPDIR/written\"
+             echo ok > '{}/beside'
+             echo ok > \"$HOME/work/beside-alias\"",
+            parent.display()
+        ),
+    ));
+
+    flag.set(false);
+    success(sh(
+        sandbox.as_ref(),
+        &format!("echo ok > '{root}/new' && echo ok > \"$HOME/work/project/.git/new\""),
+    ));
+    assert_eq!(fs::read_to_string(project.join("new")).unwrap(), "ok\n");
+}

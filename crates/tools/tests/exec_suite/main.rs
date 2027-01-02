@@ -16,3 +16,4 @@ mod shell_escalation;
 mod shell_extra_env;
 mod tool_specs;
 mod two_layer;
+mod untrusted_waits;

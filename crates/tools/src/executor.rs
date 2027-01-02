@@ -145,6 +145,10 @@ pub struct ToolExecutionContext {
     /// Set for a call of an executor confined by [`ToolExecutor::deny_host_access`]; the
     /// executor overwrites it on every call. Not compared by `PartialEq`.
     pub host_access_denied: bool,
+    /// The project of the executor's file boundary and its live read-only flag, which the
+    /// shell and its jobs follow; the executor overwrites it on every call. Not compared
+    /// by `PartialEq`.
+    pub project_read_only: Option<crate::untrusted::ProjectWrites>,
     /// Which destinations `web_fetch` and `web_search` refuse. Only
     /// [`PreparedToolCall::with_web_destination_checks`] can relax it; every other entry
     /// point of the executor puts it back to `Enforced`. Not compared by `PartialEq`.
@@ -152,6 +156,21 @@ pub struct ToolExecutionContext {
 }
 
 pub use crate::tools::browser::BrowserUploadApproval;
+
+impl ToolExecutionContext {
+    /// Whether the run's project is read-only because it is not approved, as of now.
+    pub fn project_read_only_now(&self) -> bool {
+        self.unapproved_project().is_some()
+    }
+
+    /// The run's project root, while it is not approved.
+    pub(crate) fn unapproved_project(&self) -> Option<&std::path::Path> {
+        self.project_read_only
+            .as_ref()
+            .filter(|project| project.read_only.get())
+            .map(|project| project.root.as_path())
+    }
+}
 
 /// The video access a call may use: only a plain `read`, not one a `run_js` program
 /// started.
@@ -1232,6 +1251,10 @@ impl ToolExecutor {
             }
             return self.execute_remote(ctx, tool_name, call_id, args).await;
         }
+        // Read before the boundary judges the call: a revocation after this point, while
+        // the call waits for approval, must not let it use the scope chosen now.
+        let project = self.project_writes();
+        let seen = project.as_ref().map(|project| project.read_only.observe());
         let mut file_scope = crate::file_scope::FileScope::Unrestricted;
         if action != Action::Deny {
             match self.enforce_file_boundary(ctx, tool_name, &args).await {
@@ -1246,7 +1269,15 @@ impl ToolExecutor {
         let host_access_denied = self
             .host_access_denied
             .load(std::sync::atomic::Ordering::SeqCst);
+        let bounded = matches!(file_scope, crate::file_scope::FileScope::Bounded(_));
+        // The project root, when a bounded scope may no longer be used.
+        let revoked = || {
+            let project = project.as_ref().filter(|_| bounded)?;
+            let now = project.read_only.observe();
+            (now.value && Some(now) != seen).then_some(project.root.as_path())
+        };
         let call_ctx = ToolExecutionContext {
+            project_read_only: project.clone(),
             file_scope,
             video: video_for_call(ctx, tool_name),
             refuse_video: refuse_video_for_call(ctx, tool_name),
@@ -1298,7 +1329,13 @@ impl ToolExecutor {
                     })
                     .await
                 {
-                    ApprovalOutcome::Approved => execute(args).await,
+                    ApprovalOutcome::Approved => {
+                        if let Some(root) = revoked() {
+                            let reason = crate::untrusted::recheck(root);
+                            return self.deny(ctx, tool_name, call_id, &reason);
+                        }
+                        execute(args).await
+                    }
                     ApprovalOutcome::Denied | ApprovalOutcome::Cancelled => {
                         return self.deny(ctx, tool_name, call_id, "承認要求が拒否されました");
                     }
@@ -1318,12 +1355,14 @@ impl ToolExecutor {
                 if !is_failure(&first) || matches!(first, Err(ToolError::ApprovalShutdown(_))) {
                     first
                 } else if let Some(gate) = &self.gate {
-                    let first_with_interruption =
-                        |first: Result<ToolResult, ToolError>, interruption| {
-                            first
-                                .unwrap_or_else(|error| ToolResult::error(error.agent_message()))
-                                .with_retry_interruption(interruption)
-                        };
+                    let keep_first = |first: Result<ToolResult, ToolError>| {
+                        first.unwrap_or_else(|error| ToolResult::error(error.agent_message()))
+                    };
+                    let first_with_interruption = |first, interruption| {
+                        keep_first(first).with_retry_interruption(interruption)
+                    };
+                    let first_with_untrusted_retry =
+                        |first| keep_first(first).with_untrusted_retry_refusal();
                     match gate
                         .request_for(sandbox::approval::ApprovalRequest {
                             kind: sandbox::approval::ApprovalWaitKind::Retry,
@@ -1336,14 +1375,21 @@ impl ToolExecutor {
                         .await
                     {
                         ApprovalOutcome::Approved => {
-                            let retry = execute(args).await;
-                            if matches!(retry, Err(ToolError::ApprovalShutdown(_))) {
-                                Ok(first_with_interruption(
-                                    first,
-                                    RetryInterruption::DuringRetry,
-                                ))
+                            if revoked().is_some() {
+                                Ok(first_with_untrusted_retry(first))
                             } else {
-                                retry
+                                match execute(args).await {
+                                    Err(ToolError::ApprovalShutdown(_)) => {
+                                        Ok(first_with_interruption(
+                                            first,
+                                            RetryInterruption::DuringRetry,
+                                        ))
+                                    }
+                                    Ok(retry) if retry.is_trust_refusal() => {
+                                        Ok(first_with_untrusted_retry(first))
+                                    }
+                                    retry => retry,
+                                }
                             }
                         }
                         ApprovalOutcome::Denied
@@ -1375,6 +1421,14 @@ impl ToolExecutor {
                     derive_content_origin(&permissions)
                 };
                 result = crate::output::limit_result(result);
+                if tool_name == "shell"
+                    && !result.has_untrusted_mark()
+                    && crate::untrusted::shows_refused_write(&result.content)
+                    && let Some(root) = ctx.unapproved_project()
+                {
+                    let hint = crate::untrusted::shell_hint(root);
+                    result.content = crate::output::with_retry_notice(&result.content, &hint);
+                }
                 if let Err(error) = self.isolate_output_artifact(&mut result) {
                     self.emit_completed(ctx, tool_name, call_id, Err(&error));
                     return Err(error);

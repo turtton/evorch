@@ -509,3 +509,89 @@ fn scratch_only_writes_makes_a_project_root_containing_the_scratch_win_read_only
         Some(PathAccess::ReadOnly)
     );
 }
+
+// Given: a project under HOME inside an allowed directory, and a read-write bind
+// When: the project flag is off, and then on
+// Then: off plans exactly what no flag plans; on, the project and its HOME alias are read-only,
+//       the allowed directory and the bind keep their access, and the project wins where they
+//       overlap
+#[test]
+fn a_read_only_project_changes_only_the_project_mounts() {
+    use crate::boundary::LiveFlag;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let parent = home.join("work");
+    let project = parent.join("project");
+    let bind = home.join("bind");
+    for directory in [&project, &bind] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let mut plain = boundary(&home)
+        .with_allowed(LivePaths::new(vec![parent.clone()]), PathAccess::ReadWrite)
+        .read_write(&bind);
+    plain.workspace_root = project.clone();
+    let flag = LiveFlag::new(false);
+    let flagged = plain.clone().with_read_only_project(flag.clone());
+    assert_eq!(flagged.regions(), plain.regions());
+    assert_eq!(aliases(&flagged), aliases(&plain));
+    assert!(!flagged.mount_plan(None, false).read_only_project);
+    assert!(!flagged.snapshot().read_only_project());
+
+    flag.set(true);
+    let plan = flagged.mount_plan(None, false);
+    assert!(plan.read_only_project);
+    assert!(flagged.snapshot().read_only_project());
+    let effective = |sandbox: &Path| {
+        plan.mounts
+            .iter()
+            .rev()
+            .find(|mount| sandbox.starts_with(&mount.sandbox))
+            .map(|mount| mount.access)
+    };
+    for read_only in [
+        project.join(".git"),
+        Path::new("/tmp/home/work/project/.git").to_path_buf(),
+    ] {
+        assert_eq!(
+            effective(&read_only),
+            Some(PathAccess::ReadOnly),
+            "{read_only:?}"
+        );
+    }
+    for writable in [
+        parent.join("other"),
+        Path::new("/tmp/home/work/other").to_path_buf(),
+        bind.join("file"),
+    ] {
+        assert_eq!(
+            effective(&writable),
+            Some(PathAccess::ReadWrite),
+            "{writable:?}"
+        );
+    }
+    assert_eq!(
+        flagged.access(&project.join("file")),
+        Some(PathAccess::ReadOnly)
+    );
+    assert_eq!(
+        flagged.access(&bind.join("file")),
+        Some(PathAccess::ReadWrite)
+    );
+}
+
+// Given: a live flag / When: its value changes, changes back, and is set to itself
+// Then: the generation advances only on a change, so a change and back is visible
+#[test]
+fn a_live_flag_observation_sees_every_change() {
+    use crate::boundary::LiveFlag;
+    let flag = LiveFlag::new(false);
+    let shared = flag.clone();
+    let first = flag.observe();
+    shared.set(false);
+    assert_eq!(flag.observe(), first);
+    shared.set(true);
+    assert!(flag.get());
+    shared.set(false);
+    assert!(!flag.get());
+    assert_ne!(flag.observe(), first);
+}

@@ -36,6 +36,7 @@ mod test_fifo;
 pub use shell_jobs::{ShellJobIdentity, ShellJobResult, ShellJobSnapshot, ShellJobState};
 pub mod tool;
 pub mod tools;
+pub mod untrusted;
 pub mod video;
 
 pub use error::ToolError;

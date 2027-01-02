@@ -29,9 +29,18 @@ pub struct SnapshotRegion {
 pub struct BoundarySnapshot {
     regions: Vec<SnapshotRegion>,
     missing: Vec<PathBuf>,
+    read_only_project: bool,
 }
 
 impl BoundarySnapshot {
+    /// Whether this snapshot was taken with the project root read-only (see
+    /// [`SandboxBoundary::with_read_only_project`]). A missing root leaves no
+    /// region, so a caller that creates paths needs this beside
+    /// [`BoundarySnapshot::missing_required`].
+    pub fn read_only_project(&self) -> bool {
+        self.read_only_project
+    }
+
     /// The regions that resolved, in mount order: a later region wins where two overlap.
     pub fn regions(&self) -> &[SnapshotRegion] {
         &self.regions
@@ -79,6 +88,7 @@ impl BoundarySnapshot {
         Self {
             regions,
             missing: Vec::new(),
+            read_only_project: false,
         }
     }
 }
@@ -86,7 +96,10 @@ impl BoundarySnapshot {
 impl BoundarySnapshot {
     /// Validates the host regions of `plan`, keeping the roots it already resolved.
     pub(crate) fn from_plan(plan: MountPlan) -> Self {
-        let mut snapshot = Self::default();
+        let mut snapshot = Self {
+            read_only_project: plan.read_only_project,
+            ..Self::default()
+        };
         for mount in plan.mounts.into_iter().filter(|mount| mount.host_region) {
             match resolve_root(&mount.host, mount.identity, mount.fixed_root) {
                 Some(root) => snapshot.regions.push(SnapshotRegion {

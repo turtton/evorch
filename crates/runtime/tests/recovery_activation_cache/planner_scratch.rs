@@ -103,7 +103,7 @@ fn tool_description(request: &Value, name: &str) -> String {
 }
 
 /// The text of the ToolResult of `call_id` in `request`, whatever the wire.
-fn result_text(request: &Value, call_id: &str) -> String {
+pub(super) fn result_text(request: &Value, call_id: &str) -> String {
     let history = request
         .get("messages")
         .or_else(|| request.get("input"))
@@ -139,7 +139,7 @@ fn stable(wire: Wire, request: &Value) -> serde_json::Map<String, Value> {
     object
 }
 
-fn bodies(h: &Harness) -> Vec<Value> {
+pub(super) fn bodies(h: &Harness) -> Vec<Value> {
     h.mock
         .recorded_requests()
         .into_iter()
@@ -244,7 +244,7 @@ fn assert_history_extends(wire: Wire, previous: &Value, next: &Value, label: &st
     assert_eq!(&new[..old.len()], old.as_slice(), "{label}: history kept");
 }
 
-fn assert_one_prefix(wire: Wire, requests: &[Value], label: &str) {
+pub(super) fn assert_one_prefix(wire: Wire, requests: &[Value], label: &str) {
     for request in requests {
         assert_eq!(request["tools"], requests[0]["tools"], "{label}: catalog");
         assert_eq!(
@@ -301,7 +301,7 @@ fn saved_flags(db: &storage::Database, run: RunId) -> (bool, bool, bool) {
 
 /// The run's model requests in the order they started, each matched by its request id with its
 /// completion (what the input-derived mock reported): none without the other, none twice.
-fn request_trace(events: &[Event], run: RunId) -> Vec<(String, u64, u64)> {
+pub(super) fn request_trace(events: &[Event], run: RunId) -> Vec<(String, u64, u64)> {
     let mut starts = Vec::new();
     let mut completed = std::collections::HashMap::new();
     for event in events {
@@ -349,7 +349,7 @@ fn request_trace(events: &[Event], run: RunId) -> Vec<(String, u64, u64)> {
 
 /// Every request read its input (`cache_read <= input`, `input > 0`), and each one after the first
 /// read at least the whole input of the one before it.
-fn assert_cache_chain(trace: &[(String, u64, u64)], label: &str) {
+pub(super) fn assert_cache_chain(trace: &[(String, u64, u64)], label: &str) {
     eprintln!(
         "TRACE {label}: (input, cache_read) {:?}",
         trace.iter().map(|(_, i, c)| (*i, *c)).collect::<Vec<_>>()

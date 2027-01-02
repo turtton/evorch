@@ -10,7 +10,9 @@ use config::EscalationApproval;
 use event_bus::{AgentRunPhase, EventBus, EventKind, ToolEvent};
 use providers::{ContentBlock, FinishReason, Message, ToolResultContent};
 use runtime::scratch::ThreadScratch;
-use runtime::{AgentRuntime, ExecutionPolicy, RunConfig, SandboxFactory, WorkspaceMounts};
+use runtime::{
+    AgentRuntime, ExecutionPolicy, ProjectTrust, RunConfig, SandboxFactory, WorkspaceMounts,
+};
 use sandbox::{CommandSpec, DirectSandbox, Sandbox, SandboxError, WrappedCommand};
 use serde_json::json;
 use support::{ScriptedModel, init_git_repo, text_response, tool_response};
@@ -389,4 +391,144 @@ async fn yolo_mode_allows_outside_reads_without_review_or_approval_request() {
             event_bus::event::ESCALATION_VERDICT_YOLO.to_owned()
         ))
     );
+}
+
+const NOT_APPROVED: &str = "is read-only: the project";
+
+// Given: a Worker in a project that is not approved / When: the project is approved, and then
+// revoked, between its file writes / Then: each write follows the approval of that moment in
+// the same run
+#[tokio::test]
+async fn approval_and_revocation_reach_a_running_worker() {
+    let paths = Paths::new();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let write = |id: &str, name: &str| {
+        Ok(tool_response(
+            id,
+            "write",
+            json!({"path": name, "content": "x"}),
+        ))
+    };
+    let model = Arc::new(ScriptedModel::gated(
+        [
+            write("unapproved", "first.txt"),
+            write("approved", "second.txt"),
+            write("revoked", "third.txt"),
+            Ok(text_response("done", FinishReason::Stop)),
+        ],
+        Arc::clone(&gate),
+    ));
+    let (runtime, _) = paths.runtime(model.clone(), EscalationApproval::Auto);
+    runtime.set_project_trust(paths.repo.clone(), ProjectTrust::Unapproved);
+    let run = runtime
+        .delegate_chat(
+            "thread-a",
+            Role::Worker,
+            "WORK".into(),
+            RunConfig::default(),
+        )
+        .unwrap();
+
+    for (request, declared) in [
+        None,
+        Some(ProjectTrust::Approved),
+        Some(ProjectTrust::Unapproved),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        model.wait_for_request(request).await;
+        if let Some(trust) = declared {
+            runtime.set_project_trust(paths.repo.clone(), trust);
+        }
+        gate.notify_one();
+    }
+
+    assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Done);
+    let observed = model.observed().await;
+    assert!(tool_output(&observed, "unapproved").contains(NOT_APPROVED));
+    assert!(tool_output(&observed, "revoked").contains(NOT_APPROVED));
+    assert!(!paths.repo.join("first.txt").exists());
+    assert!(paths.repo.join("second.txt").exists());
+    assert!(!paths.repo.join("third.txt").exists());
+}
+
+// Given: a project that is not approved / When: an Orchestrator delegates a Worker that
+// writes / Then: the child is refused too, and its sandbox follows the same approval as its
+// parent's
+#[tokio::test]
+async fn a_delegated_child_shares_the_project_approval() {
+    let paths = Paths::new();
+    let bus = Arc::new(EventBus::new(512));
+    let model = Arc::new(ScriptedModel::new([]));
+    model
+        .add_keyed(
+            "ORCH",
+            [
+                Ok(tool_response(
+                    "delegate",
+                    "delegate",
+                    json!({"target": {"role": "worker"}, "prompt": "CHILD"}),
+                )),
+                Ok(text_response("parent done", FinishReason::Stop)),
+            ],
+        )
+        .await;
+    model
+        .add_keyed(
+            "CHILD",
+            [
+                Ok(tool_response(
+                    "child-write",
+                    "write",
+                    json!({"path": "child.txt", "content": "x"}),
+                )),
+                Ok(text_response("child done", FinishReason::Stop)),
+            ],
+        )
+        .await;
+    let (factory, mounts) = support::recording_factory();
+    let runtime = AgentRuntime::with_sandbox_factory(
+        Arc::clone(&bus),
+        Arc::new(ToolExecutor::with_standard_tools(
+            Arc::clone(&bus),
+            Arc::new(DirectSandbox::new_unchecked()),
+        )),
+        model.clone(),
+        factory,
+    )
+    .with_sequential_run_ids()
+    .with_sandbox_root(paths.repo.clone());
+    runtime.set_thread_scratch(Arc::clone(&paths.scratch));
+    runtime.set_project_trust(paths.repo.clone(), ProjectTrust::Unapproved);
+
+    let parent =
+        runtime.delegate_background(Role::Orchestrator, "ORCH".into(), RunConfig::default());
+    assert_eq!(runtime.wait(parent).await.unwrap(), AgentRunPhase::Done);
+    let child = runtime
+        .list_agents()
+        .into_iter()
+        .map(|agent| agent.run_id)
+        .find(|run| *run != parent)
+        .expect("a child run");
+    assert_eq!(runtime.wait(child).await.unwrap(), AgentRunPhase::Done);
+
+    let observed = model.observed().await;
+    assert!(tool_output(&observed, "child-write").contains(NOT_APPROVED));
+    assert!(!paths.repo.join("child.txt").exists());
+    let flags: Vec<_> = mounts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|mounts| mounts.read_only_project.clone().expect("a project flag"))
+        .collect();
+    assert_eq!(flags.len(), 2);
+    for (trust, read_only) in [
+        (ProjectTrust::Approved, false),
+        (ProjectTrust::Unapproved, true),
+    ] {
+        runtime.set_project_trust(paths.repo.clone(), trust);
+        assert!(flags.iter().all(|flag| flag.get() == read_only));
+    }
 }

@@ -106,6 +106,9 @@ pub(super) struct JobLaunch {
     pub pinned_env: Option<PinnedEnv>,
     pub sandbox: Arc<dyn Sandbox>,
     pub cpu: Option<sandbox::ShellCpuPlacement>,
+    /// The launch could not write the project: it was started without host access while
+    /// the project was read-only.
+    pub confined_at_launch: bool,
 }
 
 pub(super) struct EscalatedInput {
@@ -203,6 +206,8 @@ struct Job {
     cancel: watch::Sender<bool>,
     input: mpsc::Sender<Input>,
     escalated: Option<EscalatedInput>,
+    /// See [`JobLaunch::confined_at_launch`].
+    confined_at_launch: bool,
 }
 
 struct State {
@@ -268,6 +273,7 @@ impl JobRegistry {
             pinned_env,
             sandbox,
             cpu,
+            confined_at_launch,
         } = launch;
         if interactive && pinned_env.is_some() {
             return Err(ToolError::InvalidArgs {
@@ -356,6 +362,7 @@ impl JobRegistry {
                     cancel,
                     input,
                     escalated,
+                    confined_at_launch,
                 });
                 jobs.insert(job.id.clone(), Arc::clone(&job));
                 by_handle.insert(job.handle.clone(), Arc::clone(&job));
@@ -546,6 +553,15 @@ impl JobRegistry {
                         "confined executor cannot send input to a host job",
                     ));
                 }
+                // A job that could write the project when it started still can, so an
+                // unapproved project's job takes no new input.
+                if let Some(root) = ctx.unapproved_project()
+                    && !job.confined_at_launch
+                {
+                    return Ok(
+                        ToolResult::error(crate::untrusted::stdin(root)).into_trust_refusal()
+                    );
+                }
                 // Approval for launching a program is not approval for arbitrary
                 // future commands fed to an unsandboxed interactive interpreter.
                 if let Some(escalated) = &job.escalated {
@@ -577,6 +593,12 @@ impl JobRegistry {
                             let (reason, guidance) = decision.denial().expect("denial");
                             return Ok(ToolResult::error(format!("{reason}\n{guidance}")));
                         }
+                    }
+                    // The project may have been revoked while the review ran.
+                    if let Some(root) = ctx.unapproved_project() {
+                        return Ok(
+                            ToolResult::error(crate::untrusted::recheck(root)).into_trust_refusal()
+                        );
                     }
                 }
                 let (result, received) = oneshot::channel();

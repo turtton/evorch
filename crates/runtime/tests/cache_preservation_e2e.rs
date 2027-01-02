@@ -9221,3 +9221,124 @@ async fn interactive_delegate_turn_output_preserves_parent_wire_prefix() {
         harness.runtime.wait(child.run_id).await.unwrap();
     }
 }
+
+// Given: an interactive Worker in a project that is not approved
+// When: it writes a file in each of three turns, and the project is approved and then revoked
+//       between them
+// Then: each write follows the approval of that turn, and the system message, tools, settings
+//       and affinity stay the same while every request only appends and the mock cache reuses
+//       the whole previous input
+#[tokio::test]
+async fn project_approval_changes_keep_the_wire_prefix() {
+    let review_storage = support::ReviewStorage::new();
+    let write = |id: &str| {
+        ScriptedResponse::tool_call(
+            id,
+            MODEL,
+            0,
+            id,
+            "write",
+            [json!({"path": format!("{id}.txt"), "content": "x"}).to_string()],
+        )
+    };
+    let mut harness = harness(
+        vec![
+            write("unapproved"),
+            text_response("refused"),
+            write("approved"),
+            text_response("written"),
+            write("revoked"),
+            text_response("refused again"),
+        ],
+        1_000_000,
+    );
+    let root = harness._directory.path();
+    let config = Config::load(&LoadOptions {
+        project_dir: Some(root.into()),
+        user_config_dir: Some(root.join(config::PROJECT_CONFIG_DIR)),
+        read_env: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let bus = Arc::new(EventBus::new(1024));
+    harness.receiver = bus.subscribe();
+    let model = runtime::compose::compose_routed_model(
+        &config,
+        routing::ComposeDeps {
+            credential_store: Arc::new(
+                FileCredentialStore::open(root.join("credentials")).unwrap(),
+            ),
+            event_bus: Some(bus.clone()),
+            env: Arc::new(MapEnv::from_iter([(KEY_ENV, "offline-test-key")])),
+            catalog: model::ModelCatalog::new(),
+            factory: routing::factory::FactoryOptions::default(),
+        },
+        Some(test_support::model_catalog_dir()),
+    )
+    .unwrap();
+    let (_repo_guard, repo) = support::init_git_repo();
+    harness.runtime = AgentRuntime::with_sandbox_factory(
+        bus.clone(),
+        Arc::new(ToolExecutor::with_standard_tools(
+            bus,
+            Arc::new(sandbox::DirectSandbox::new_unchecked()),
+        )),
+        model,
+        Arc::new(DirectFactory),
+    )
+    .with_sequential_run_ids()
+    .with_system_prompts(contract_prompts())
+    .with_sandbox_root(repo.clone());
+    harness
+        .runtime
+        .set_project_trust(repo.clone(), runtime::ProjectTrust::Unapproved);
+
+    review_storage.attach(&harness.runtime);
+    let run = harness.runtime.delegate_background(
+        Role::Worker,
+        "Write the first file".into(),
+        RunConfig {
+            interactive: true,
+            keep_alive: true,
+            ..Default::default()
+        },
+    );
+    let mut events = through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await;
+    for (trust, prompt) in [
+        (runtime::ProjectTrust::Approved, "Write the second file"),
+        (runtime::ProjectTrust::Unapproved, "Write the third file"),
+    ] {
+        harness.runtime.set_project_trust(repo.clone(), trust);
+        harness.runtime.send_message(run, prompt.into()).unwrap();
+        events.extend(through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await);
+    }
+    harness.runtime.cancel(run).unwrap();
+    harness.runtime.wait(run).await.unwrap();
+
+    assert!(!repo.join("unapproved.txt").exists());
+    assert!(repo.join("approved.txt").exists());
+    assert!(!repo.join("revoked.txt").exists());
+    verify_trace(&harness, run, &events, 0);
+    let requests = chat_requests(&harness);
+    assert_eq!(requests.len(), 6);
+    let results = wire_texts(&requests[5], "tool");
+    assert_eq!(results.len(), 3);
+    for (result, refused) in results.iter().zip([true, false, true]) {
+        assert_eq!(
+            result.contains("is not approved (untrusted)"),
+            refused,
+            "{result}"
+        );
+    }
+    let settings = |body: &Value| {
+        let mut settings = body.as_object().unwrap().clone();
+        settings.remove("messages");
+        settings
+    };
+    let systems = wire_texts(&requests[0], "system");
+    for request in &requests {
+        assert_eq!(wire_texts(request, "system"), systems);
+        assert_eq!(request["tools"], requests[0]["tools"]);
+        assert_eq!(settings(request), settings(&requests[0]));
+    }
+}

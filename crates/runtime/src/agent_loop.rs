@@ -1015,6 +1015,13 @@ pub(crate) async fn run_agent(
                     .iter()
                     .map(|dir| dir.path().to_path_buf())
                     .collect();
+                // Held by the sandbox and the file tools alike, and shared with later
+                // trust declarations.
+                let read_only_project = state
+                    .shared
+                    .runtime
+                    .upgrade()
+                    .map(|runtime| runtime.project_read_only(&root));
                 // Production's factory has the same fail-closed base config as build_sandbox.
                 let mounts = crate::WorkspaceMounts {
                     workspace_root: root.clone(),
@@ -1025,6 +1032,7 @@ pub(crate) async fn run_agent(
                     scratch: state.scratch_dir().map(std::path::Path::to_path_buf),
                     allowed: state.allowed_directories.clone(),
                     scratch_only_writes: state.task.config.planner_scratch,
+                    read_only_project,
                 };
                 let sandbox = match state
                     .shared

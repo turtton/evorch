@@ -52,6 +52,8 @@ pub(crate) fn sandbox_boundary(mounts: &WorkspaceMounts) -> Result<SandboxBounda
     }
     if mounts.scratch_only_writes {
         boundary = boundary.scratch_only_writes();
+    } else if let Some(flag) = &mounts.read_only_project {
+        boundary = boundary.with_read_only_project(flag.clone());
     }
     Ok(boundary)
 }
@@ -185,6 +187,7 @@ mod tests {
                 access: sandbox::PathAccess::ReadOnly,
             }),
             scratch_only_writes: false,
+            read_only_project: None,
         };
         let boundary = sandbox_boundary(&mounts).unwrap();
         let regions = boundary.regions();

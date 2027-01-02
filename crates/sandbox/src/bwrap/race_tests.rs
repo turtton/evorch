@@ -47,7 +47,7 @@ impl Fixture {
             cwd: None,
             extra_env: Vec::new(),
         };
-        let (args, fds) = self.sandbox.argv_with_pins(&spec, &mounts, opened)?;
+        let (args, fds) = self.sandbox.argv_with_pins(&spec, &mounts, false, opened)?;
         Ok(WrappedCommand {
             program: String::new(),
             args,

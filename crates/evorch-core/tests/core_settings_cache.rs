@@ -1149,6 +1149,8 @@ async fn saving_escalation_changes_a_live_thread_without_resetting_its_provider_
         .sidebar
         .add_project(StateProject::new("p"), "repo", &root)
         .unwrap();
+    // Escalation exists only in an approved project.
+    document.sidebar.projects[0].trust = workspace_state::TrustState::Approved;
     for thread in ["t1", "t2"] {
         document.sidebar.threads.push(ThreadRecord::new(
             StateThread::new(thread),
@@ -1426,6 +1428,8 @@ async fn pinning_a_threads_review_setting_changes_its_next_call_without_resettin
         .sidebar
         .add_project(StateProject::new("p"), "repo", &root)
         .unwrap();
+    // Escalation exists only in an approved project.
+    document.sidebar.projects[0].trust = workspace_state::TrustState::Approved;
     for thread in ["t1", "t2"] {
         document.sidebar.threads.push(ThreadRecord::new(
             StateThread::new(thread),

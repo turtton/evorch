@@ -14,7 +14,7 @@ use std::{
 };
 
 use crate::{
-    boundary::BoundaryMount,
+    boundary::{BoundaryMount, MountPlan},
     config::SandboxConfig,
     error::SandboxError,
     exec::{CommandSpec, InheritedFds, Sandbox, WrappedCommand, merge_environment},
@@ -81,19 +81,30 @@ impl BwrapSandbox {
     /// Every source appears as `--bind-fd`/`--ro-bind-fd` with the slot its
     /// descriptor would take; the descriptors themselves are not kept.
     pub fn build_argv(&self, spec: &CommandSpec) -> Result<Vec<String>, SandboxError> {
-        let plan = self
-            .config
-            .boundary
-            .mount_plan(Some(&self.scratch), self.config.isolate_processes);
-        Ok(self.argv_for_mounts(spec, &plan.mounts)?.0)
+        let (plan, isolate) = self.plan();
+        Ok(self.argv_for_mounts(spec, &plan.mounts, isolate)?.0)
+    }
+
+    /// The mount plan of one launch and whether it hides host processes, from
+    /// one read of the project flag: a read-only project would otherwise stay
+    /// writable through `/proc/<pid>/root` of a host process.
+    fn plan(&self) -> (MountPlan, bool) {
+        let boundary = &self.config.boundary;
+        let project_ro = boundary.plan_project_read_only();
+        let isolate = self.config.isolate_processes || project_ro;
+        (
+            boundary.mount_plan_with(Some(&self.scratch), isolate, project_ro),
+            isolate,
+        )
     }
 
     fn argv_for_mounts(
         &self,
         spec: &CommandSpec,
         mounts: &[BoundaryMount],
+        isolate: bool,
     ) -> Result<(Vec<String>, InheritedFds), SandboxError> {
-        self.argv_with_pins(spec, mounts, &mut |_| {})
+        self.argv_with_pins(spec, mounts, isolate, &mut |_| {})
     }
 
     /// The arguments, and the descriptors they name as 3, 4, ... in order.
@@ -131,6 +142,7 @@ impl BwrapSandbox {
         &self,
         spec: &CommandSpec,
         mounts: &[BoundaryMount],
+        isolate: bool,
         opened: &mut dyn FnMut(&Path),
     ) -> Result<(Vec<String>, InheritedFds), SandboxError> {
         use crate::boundary::PathAccess;
@@ -142,7 +154,7 @@ impl BwrapSandbox {
             .map(|mount| mount.host.clone())
             .collect();
         let mut tree = SourceTree::new(opened);
-        if self.config.isolate_processes {
+        if isolate {
             args.push("--unshare-pid".to_owned());
         }
         let boundary = &self.config.boundary;
@@ -492,12 +504,9 @@ impl Sandbox for BwrapSandbox {
                 detail: format!("/var/tmp の作業領域を作成できません: {error}"),
             }
         })?;
-        let plan = self
-            .config
-            .boundary
-            .mount_plan(Some(&self.scratch), self.config.isolate_processes);
+        let (plan, isolate) = self.plan();
         prepare_home_aliases(&plan, &self.scratch)?;
-        let (args, fds) = self.argv_for_mounts(&spec, &plan.mounts)?;
+        let (args, fds) = self.argv_for_mounts(&spec, &plan.mounts, isolate)?;
         let mut env = merge_environment(spec.extra_env);
         env.retain(|(key, _)| {
             !matches!(
@@ -523,7 +532,7 @@ impl Sandbox for BwrapSandbox {
             ));
         }
         let mut fallback = "/tmp/home/.cargo/bin".to_owned();
-        if self.config.isolate_processes {
+        if isolate {
             fallback.push_str(":/usr/bin:/bin");
             // Nix system profiles live under unmounted /run. Their canonical
             // store paths are already read-only mounted, including bash needed
@@ -540,7 +549,7 @@ impl Sandbox for BwrapSandbox {
             // Rustup and mounted system binaries supply missing host paths.
             path.push(':');
             path.push_str(&fallback);
-        } else if self.config.isolate_processes {
+        } else if isolate {
             env.push(("PATH".to_owned(), fallback));
         }
         Ok(WrappedCommand {
@@ -794,11 +803,10 @@ mod tests {
 
     /// The mounts `sandbox` would pass for `spec`, with pinned sources resolved.
     pub(super) fn planned_mounts(sandbox: &BwrapSandbox, spec: &CommandSpec) -> Vec<[String; 3]> {
-        let plan = sandbox
-            .config
-            .boundary
-            .mount_plan(Some(&sandbox.scratch), sandbox.config.isolate_processes);
-        let (args, fds) = sandbox.argv_for_mounts(spec, &plan.mounts).unwrap();
+        let (plan, isolate) = sandbox.plan();
+        let (args, fds) = sandbox
+            .argv_for_mounts(spec, &plan.mounts, isolate)
+            .unwrap();
         mounts(&args, &fds)
     }
 
@@ -853,6 +861,68 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    // Given: a project flag / When: a command is wrapped with it off and on
+    // Then: off changes nothing; on mounts the project read-only and hides host processes, both
+    // decided by one read of the flag
+    #[test]
+    fn a_read_only_project_hides_host_processes() {
+        let (_dir, root) = real_dir();
+        let workspace = made(&root, "workspace");
+        let mut config = SandboxConfig::new(workspace.clone());
+        let plain = sandbox(config.clone());
+        let flag = crate::boundary::LiveFlag::new(false);
+        config.boundary = config.boundary.with_read_only_project(flag.clone());
+        let flagged = BwrapSandbox {
+            config,
+            ..plain.clone()
+        };
+        let path = |wrapped: &WrappedCommand| {
+            wrapped
+                .env
+                .iter()
+                .find(|(key, _)| key == "PATH")
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(
+            flagged.build_argv(&spec(None)).unwrap(),
+            plain.build_argv(&spec(None)).unwrap()
+        );
+        assert_eq!(
+            path(&flagged.wrap(spec(None)).unwrap()),
+            path(&plain.wrap(spec(None)).unwrap())
+        );
+        assert!(has(
+            &planned_mounts(&flagged, &spec(None)),
+            "--bind",
+            &workspace,
+            &workspace
+        ));
+
+        flag.set(true);
+        let wrapped = flagged.wrap(spec(None)).unwrap();
+        assert!(wrapped.args.iter().any(|arg| arg == "--unshare-pid"));
+        assert!(path(&wrapped).unwrap().contains(":/usr/bin:/bin"));
+        assert!(has(
+            &mounts(&wrapped.args, &wrapped.fds),
+            "--ro-bind",
+            &workspace,
+            &workspace
+        ));
+
+        let (plan, isolate) = flagged.plan();
+        flag.set(false);
+        let (args, fds) = flagged
+            .argv_for_mounts(&spec(None), &plan.mounts, isolate)
+            .unwrap();
+        assert!(args.iter().any(|arg| arg == "--unshare-pid"));
+        assert!(has(
+            &mounts(&args, &fds),
+            "--ro-bind",
+            &workspace,
+            &workspace
+        ));
     }
 
     // Given: ネットワーク許可構成 / When: 引数を構築 / Then: ネットワーク分離を指定しない
@@ -1497,7 +1567,9 @@ mod tests {
             .mount_plan(Some(&sandbox.scratch), false);
         let destination = Path::new("/tmp/home/.cargo/registry/src");
 
-        let (args, fds) = sandbox.argv_for_mounts(&spec(None), &plan.mounts).unwrap();
+        let (args, fds) = sandbox
+            .argv_for_mounts(&spec(None), &plan.mounts, false)
+            .unwrap();
         let pinned = bound(&args, &fds, "--bind", destination);
         assert!(!args.iter().any(|arg| Path::new(arg) == source));
 
@@ -1506,7 +1578,9 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &source).unwrap();
 
         assert_eq!(identity(pinned), identity_of(&moved));
-        let (args, fds) = sandbox.argv_for_mounts(&spec(None), &plan.mounts).unwrap();
+        let (args, fds) = sandbox
+            .argv_for_mounts(&spec(None), &plan.mounts, false)
+            .unwrap();
         let mounted = mounts(&args, &fds);
         assert!(
             !mounted.iter().any(|m| m[2] == text(destination)),
@@ -1538,7 +1612,7 @@ mod tests {
         ];
         let mut opened = 0;
         let (args, fds) = sandbox
-            .argv_with_pins(&spec(None), &mounts, &mut |path| {
+            .argv_with_pins(&spec(None), &mounts, false, &mut |path| {
                 if path == source {
                     opened += 1;
                     std::fs::rename(&source, &moved).unwrap();
@@ -1577,8 +1651,9 @@ mod tests {
         std::os::unix::fs::symlink(&open, &linked).unwrap();
         let sandbox = sandbox(SandboxConfig::new(made(&root, "project")));
         let (w, inside) = (Path::new("/w"), Path::new("/w/locked"));
-        let wrap =
-            |mounts: &[BoundaryMount]| sandbox.argv_with_pins(&spec(None), mounts, &mut |_| {});
+        let wrap = |mounts: &[BoundaryMount]| {
+            sandbox.argv_with_pins(&spec(None), mounts, false, &mut |_| {})
+        };
         let refused = |mounts: &[BoundaryMount], what: &Path| {
             let error = wrap(mounts).unwrap_err();
             assert!(matches!(error, SandboxError::InvalidSpec { .. }), "{error}");
@@ -1646,7 +1721,7 @@ mod tests {
             declared(&locked, &destination.join("locked"), PathAccess::ReadOnly),
         ];
         let (args, fds) = sandbox
-            .argv_with_pins(&spec(None), &mounts, &mut |path| {
+            .argv_with_pins(&spec(None), &mounts, false, &mut |path| {
                 if path == source {
                     std::fs::rename(&source, &moved).unwrap();
                     std::fs::create_dir(&source).unwrap();
@@ -1675,6 +1750,7 @@ mod tests {
                 .argv_with_pins(
                     &spec(None),
                     &[declared(link, Path::new("/bin"), PathAccess::ReadOnly)],
+                    false,
                     &mut |_| {},
                 )
                 .unwrap();
@@ -1685,6 +1761,7 @@ mod tests {
                     .argv_with_pins(
                         &spec(None),
                         &[fixed(link, Path::new("/bin"), PathAccess::ReadOnly)],
+                        false,
                         &mut |_| {},
                     )
                     .is_err()
@@ -1734,7 +1811,7 @@ mod tests {
             })
             .collect();
         let error = sandbox
-            .argv_with_pins(&spec(None), &mounts, &mut |_| {})
+            .argv_with_pins(&spec(None), &mounts, false, &mut |_| {})
             .unwrap_err();
         assert!(error.to_string().contains("at most"), "{error}");
     }
