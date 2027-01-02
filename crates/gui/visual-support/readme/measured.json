@@ -4922,6 +4922,205 @@
             }
           ]
         }
+      },
+      "history": {
+        "requested_at": "2027-01-02T10:05:12.009Z",
+        "received_at": "2027-01-02T10:05:12.011Z",
+        "value": {
+          "revision": "397",
+          "entries": [
+            {
+              "revision": "388",
+              "updated_at_unix_ms": 1798850445782,
+              "change": {
+                "cause": "runtime_link",
+                "changes": [
+                  {
+                    "change": "updated",
+                    "task_id": "t024",
+                    "title": null,
+                    "description": null,
+                    "result": null,
+                    "blocker": null,
+                    "weight": null,
+                    "status": "completed"
+                  }
+                ]
+              }
+            },
+            {
+              "revision": "389",
+              "updated_at_unix_ms": 1798854458701,
+              "change": {
+                "cause": "runtime_link",
+                "changes": [
+                  {
+                    "change": "added",
+                    "task_id": "t040",
+                    "parent_id": null,
+                    "position": 39,
+                    "title": "",
+                    "description": "",
+                    "weight": 1,
+                    "status": "completed"
+                  }
+                ]
+              }
+            },
+            {
+              "revision": "390",
+              "updated_at_unix_ms": 1798854459390,
+              "change": {
+                "cause": "runtime_link",
+                "changes": [
+                  {
+                    "change": "updated",
+                    "task_id": "t040",
+                    "title": null,
+                    "description": null,
+                    "result": null,
+                    "blocker": null,
+                    "weight": null,
+                    "status": "in_progress"
+                  }
+                ]
+              }
+            },
+            {
+              "revision": "391",
+              "updated_at_unix_ms": 1798858298942,
+              "change": {
+                "cause": "runtime_link",
+                "changes": [
+                  {
+                    "change": "updated",
+                    "task_id": "t040",
+                    "title": null,
+                    "description": null,
+                    "result": null,
+                    "blocker": null,
+                    "weight": null,
+                    "status": "completed"
+                  }
+                ]
+              }
+            },
+            {
+              "revision": "392",
+              "updated_at_unix_ms": 1798858306123,
+              "change": {
+                "cause": "runtime_link",
+                "changes": [
+                  {
+                    "change": "updated",
+                    "task_id": "t040",
+                    "title": null,
+                    "description": null,
+                    "result": null,
+                    "blocker": null,
+                    "weight": null,
+                    "status": "completed"
+                  }
+                ]
+              }
+            },
+            {
+              "revision": "393",
+              "updated_at_unix_ms": 1798861278430,
+              "change": {
+                "cause": "runtime_link",
+                "changes": [
+                  {
+                    "change": "updated",
+                    "task_id": "t024",
+                    "title": null,
+                    "description": null,
+                    "result": null,
+                    "blocker": null,
+                    "weight": null,
+                    "status": "in_progress"
+                  }
+                ]
+              }
+            },
+            {
+              "revision": "394",
+              "updated_at_unix_ms": 1798863439709,
+              "change": {
+                "cause": "runtime_link",
+                "changes": [
+                  {
+                    "change": "added",
+                    "task_id": "t041",
+                    "parent_id": null,
+                    "position": 40,
+                    "title": "",
+                    "description": "",
+                    "weight": 1,
+                    "status": "completed"
+                  }
+                ]
+              }
+            },
+            {
+              "revision": "395",
+              "updated_at_unix_ms": 1798863441044,
+              "change": {
+                "cause": "runtime_link",
+                "changes": [
+                  {
+                    "change": "updated",
+                    "task_id": "t041",
+                    "title": null,
+                    "description": null,
+                    "result": null,
+                    "blocker": null,
+                    "weight": null,
+                    "status": "in_progress"
+                  }
+                ]
+              }
+            },
+            {
+              "revision": "396",
+              "updated_at_unix_ms": 1798863483698,
+              "change": {
+                "cause": "runtime_link",
+                "changes": [
+                  {
+                    "change": "updated",
+                    "task_id": "t041",
+                    "title": null,
+                    "description": null,
+                    "result": null,
+                    "blocker": null,
+                    "weight": null,
+                    "status": "completed"
+                  }
+                ]
+              }
+            },
+            {
+              "revision": "397",
+              "updated_at_unix_ms": 1798863731373,
+              "change": {
+                "cause": "runtime_link",
+                "changes": [
+                  {
+                    "change": "updated",
+                    "task_id": "t041",
+                    "title": null,
+                    "description": null,
+                    "result": null,
+                    "blocker": null,
+                    "weight": null,
+                    "status": "in_progress"
+                  }
+                ]
+              }
+            }
+          ]
+        }
       }
     }
   },

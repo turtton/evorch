@@ -647,6 +647,43 @@ fn the_readme_fixture_meets_the_conditions_of_its_shots() {
             node.task_id
         );
     }
+    // The history under the tree ends at the tree's revision, keeps no free text and shows the
+    // same two states.
+    use workbench_protocol::namespaces::execution::plan::PlanChange;
+    let history = &plan.history.as_ref().expect("a measured history").value;
+    assert_eq!(history.revision, plan.tree.value.revision);
+    for change in history.entries.iter().filter_map(|e| e.change.as_ref()) {
+        for item in &change.changes {
+            let status = match item {
+                PlanChange::Added {
+                    title,
+                    description,
+                    status,
+                    ..
+                } => {
+                    assert!(title.is_empty() && description.is_empty());
+                    Some(*status)
+                }
+                PlanChange::Updated {
+                    title,
+                    description,
+                    result,
+                    blocker,
+                    status,
+                    ..
+                } => {
+                    assert!(title.as_ref().is_none_or(String::is_empty));
+                    assert!(description.is_none() && result.is_none() && blocker.is_none());
+                    *status
+                }
+                _ => None,
+            };
+            assert!(matches!(
+                status,
+                None | Some(PlanTaskStatus::Completed | PlanTaskStatus::InProgress)
+            ));
+        }
+    }
 
     for run in measured
         .runs
@@ -755,7 +792,7 @@ fn every_readme_scenario_builds_and_shows_its_content() {
         let expected: &[&str] = match spec.id {
             "subagents-and-lanes" => &["Total cost", "Lane · "],
             "cache-tps-ttft" => &["cache ", "tok/s (avg ", "TTFT "],
-            "plan" => &["Plan ", "complete"],
+            "plan" => &["Plan ", "complete", "Revision 397, Updated"],
             "role-agents" => &[
                 "Orchestrator",
                 "Explorer",

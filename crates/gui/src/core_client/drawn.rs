@@ -18,6 +18,8 @@ pub enum Part<'a> {
     Footer,
     /// The provider quotas of the footer.
     Quota,
+    /// The footer of the Model Settings modal.
+    ModalFooter,
 }
 
 fn id(part: Part<'_>) -> Id {

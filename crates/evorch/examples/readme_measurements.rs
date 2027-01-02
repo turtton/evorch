@@ -4,6 +4,7 @@
 //! readme_measurements --ids <ids.local.json> --out <measured.json> --titles-out <plan-titles.local.json>
 //!                     [--user-config <dir>] [--cache-thread <key>] [--plan-thread <key>]
 //!                     [--tool-commit <sha>] [--settings-out <roles.local.json>]
+//!                     [--history-to <revision>]
 //! ```
 //!
 //! This is a development tool, not part of the product. It connects once to the core of the user's
@@ -11,7 +12,9 @@
 //! GUI sends (see [`allowed`]). It never starts, stops or reconfigures a core and reaches nothing
 //! outside the core. Real ids stay in `--ids` (kept out of the repository): the output carries the
 //! keys of that file, as synthetic ids (`thr-<key>`, `run-<key>`), and no free text of the
-//! session. Plan titles go to `--titles-out` only. `--settings-out` writes the provider names,
+//! session. Plan titles go to `--titles-out` only. The plan history read is that of the plan
+//! thread (`--plan-thread`, else the one selected): the page the Plan tab shows at the revision of
+//! the tree, or at `--history-to` for a tree measured earlier. `--settings-out` writes the provider names,
 //! kinds and model names, the routes and the role chains of the current settings, from which the
 //! fixture's `settings` are written with neutral profile names; it is kept out of the repository.
 //!
@@ -53,8 +56,8 @@ use workbench_protocol::{
         execution::{
             RunDetail, RunRef, RunSource,
             plan::{
-                PlanProgress, PlanStatusValues, PlanSummary, PlanTaskStatus, PlanTreePage,
-                PlanTreeQuery,
+                PlanChange, PlanChangeCause, PlanHistoryPage, PlanHistoryQuery, PlanProgress,
+                PlanStatusValues, PlanSummary, PlanTaskStatus, PlanTreePage, PlanTreeQuery,
             },
         },
         settings::{ChainEntry, SettingsQuery, SettingsReply},
@@ -70,6 +73,8 @@ const SCHEMA: u32 = 1;
 const POLLS: u32 = 150;
 /// The plan nodes the Plan tab shows without scrolling, as the capture checks them.
 const PLAN_VISIBLE: usize = 8;
+/// The revisions of one page of the plan history, as the Plan tab reads it.
+const HISTORY_PAGE: u32 = 10;
 const EXAMPLE_PATH: &str = "crates/evorch/examples/readme_measurements.rs";
 
 // ------------------------------------------------------------------ failures
@@ -137,6 +142,7 @@ struct Args {
     plan_thread: Option<String>,
     tool_commit: Option<String>,
     settings_out: Option<PathBuf>,
+    history_to: Option<u64>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, Fail> {
@@ -156,6 +162,7 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
                 | "plan-thread"
                 | "tool-commit"
                 | "settings-out"
+                | "history-to"
         ) {
             return Err(Fail::Args(format!("unknown option --{name}")));
         }
@@ -181,6 +188,11 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
         plan_thread: values.get("plan-thread").cloned(),
         tool_commit: values.get("tool-commit").cloned(),
         settings_out: values.get("settings-out").map(PathBuf::from),
+        history_to: values
+            .get("history-to")
+            .map(|v| v.parse())
+            .transpose()
+            .map_err(|_| Fail::Args("--history-to needs a revision number".into()))?,
     })
 }
 
@@ -403,6 +415,135 @@ struct PeriodUsage {
 struct PlanRecord {
     summary: Stamped<PlanSummary>,
     tree: Stamped<PlanTree>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<Stamped<PlanHistory>>,
+}
+
+/// One page of the plan history, without its free text and run ids.
+#[derive(Debug, Serialize)]
+struct PlanHistory {
+    revision: Revision,
+    entries: Vec<HistoryEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct HistoryEntry {
+    revision: Revision,
+    updated_at_unix_ms: Option<i64>,
+    change: Option<HistoryChange>,
+}
+
+#[derive(Debug, Serialize)]
+struct HistoryChange {
+    cause: PlanChangeCause,
+    changes: Vec<PlanChange>,
+}
+
+/// `change` with its task ids replaced by `id`. Titles become empty strings, which only say that
+/// the change set one; descriptions, results and blockers are left out.
+fn sanitize_change(change: &PlanChange, id: &mut impl FnMut(&str) -> String) -> PlanChange {
+    match change {
+        PlanChange::Added {
+            task_id,
+            parent_id,
+            position,
+            weight,
+            status,
+            ..
+        } => PlanChange::Added {
+            task_id: id(task_id),
+            parent_id: parent_id.as_deref().map(id),
+            position: *position,
+            title: String::new(),
+            description: String::new(),
+            weight: *weight,
+            status: *status,
+        },
+        PlanChange::Updated {
+            task_id,
+            title,
+            weight,
+            status,
+            ..
+        } => PlanChange::Updated {
+            task_id: id(task_id),
+            title: title.as_ref().map(|_| String::new()),
+            description: None,
+            result: None,
+            blocker: None,
+            weight: *weight,
+            status: *status,
+        },
+        PlanChange::Moved {
+            task_id,
+            parent_id,
+            position,
+        } => PlanChange::Moved {
+            task_id: id(task_id),
+            parent_id: parent_id.as_deref().map(id),
+            position: *position,
+        },
+        PlanChange::SubtreeRemoved { task_id, task_ids } => PlanChange::SubtreeRemoved {
+            task_id: id(task_id),
+            task_ids: task_ids.iter().map(|task| id(task)).collect(),
+        },
+        PlanChange::Cleared { removed } => PlanChange::Cleared { removed: *removed },
+    }
+}
+
+/// The history of one plan, its tasks named as the tree's are. A task the tree no longer has gets
+/// an id after the tree's and the title the page gave it.
+fn sanitize_history(
+    page: &PlanHistoryPage,
+    to: u64,
+    task_ids: &mut BTreeMap<String, String>,
+    titles: &mut BTreeMap<String, String>,
+) -> PlanHistory {
+    let mut id = |real: &str| {
+        let next = task_ids.len() + 1;
+        task_ids
+            .entry(real.to_owned())
+            .or_insert_with(|| format!("t{next:03}"))
+            .clone()
+    };
+    let mut removed: BTreeMap<String, String> = BTreeMap::new();
+    let entries = page
+        .entries
+        .iter()
+        .filter(|entry| entry.revision.0 <= to)
+        .map(|entry| HistoryEntry {
+            revision: entry.revision,
+            updated_at_unix_ms: entry.updated_at_unix_ms,
+            change: entry.change.as_ref().map(|change| HistoryChange {
+                cause: change.cause,
+                changes: change
+                    .changes
+                    .iter()
+                    .map(|item| {
+                        let clean = sanitize_change(item, &mut id);
+                        if let (
+                            PlanChange::Added { title, .. }
+                            | PlanChange::Updated {
+                                title: Some(title), ..
+                            },
+                            PlanChange::Added { task_id, .. } | PlanChange::Updated { task_id, .. },
+                        ) = (item, &clean)
+                        {
+                            removed.insert(task_id.clone(), title.clone());
+                        }
+                        clean
+                    })
+                    .collect(),
+            }),
+        })
+        .collect();
+    for (task, title) in removed {
+        titles.entry(task).or_insert(title);
+    }
+    PlanHistory {
+        revision: Revision(to),
+        entries,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -519,6 +660,7 @@ fn allowed(query: &Query) -> bool {
                 | ExecutionQuery::GetRun(_)
                 | ExecutionQuery::GetConversationPlan(_)
                 | ExecutionQuery::ReadConversationPlanTree(_)
+                | ExecutionQuery::ReadConversationPlanHistory(_)
         ),
         Query::Settings(inner) => matches!(inner, SettingsQuery::GetBindingSettings { .. }),
         _ => false,
@@ -769,6 +911,32 @@ impl Core {
             requested_at,
             received_at: iso(now_ms()),
             value: *summary,
+        })
+    }
+
+    /// The page of the history that ends at revision `to`.
+    async fn plan_history(
+        &self,
+        thread: &ThreadId,
+        to: u64,
+    ) -> Result<Stamped<PlanHistoryPage>, Fail> {
+        let requested_at = iso(now_ms());
+        let reply = self
+            .ask(Query::Execution(
+                ExecutionQuery::ReadConversationPlanHistory(PlanHistoryQuery {
+                    thread: thread.clone(),
+                    after_revision: Some(Revision(to.saturating_sub(u64::from(HISTORY_PAGE)))),
+                    limit: Some(HISTORY_PAGE),
+                }),
+            ))
+            .await?;
+        let QueryReply::Execution(ExecutionReply::ConversationPlanHistory(page)) = reply else {
+            return Err(Fail::Query("a reply of another kind".into()));
+        };
+        Ok(Stamped {
+            requested_at,
+            received_at: iso(now_ms()),
+            value: *page,
         })
     }
 
@@ -1108,6 +1276,15 @@ async fn run(args: Args) -> Result<(), Fail> {
     }
     selections.plan_thread = plan_pick.clone();
 
+    let mut history: Option<(String, u64, Stamped<PlanHistoryPage>)> = None;
+    if let Some(key) = args.plan_thread.as_ref().or(plan_pick.as_ref())
+        && let Some((_, Some(tree))) = plan_data.get(key)
+    {
+        let to = args.history_to.unwrap_or(tree.value.revision.0);
+        let page = core.plan_history(&keys.real_thread(key)?, to).await?;
+        history = Some((key.clone(), to, page));
+    }
+
     // --------------------------------------------------------- plausibility
     let mut checks = Checks(Vec::new());
     checks.push(
@@ -1287,7 +1464,7 @@ async fn run(args: Args) -> Result<(), Fail> {
     let mut titles: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (key, (summary, tree)) in plan_data {
         let Some(tree) = tree else { continue };
-        let task_ids: BTreeMap<String, String> = tree
+        let mut task_ids: BTreeMap<String, String> = tree
             .value
             .nodes
             .iter()
@@ -1313,6 +1490,14 @@ async fn run(args: Args) -> Result<(), Fail> {
                 progress_ppm: node.progress_ppm,
             });
         }
+        let history = history
+            .as_ref()
+            .filter(|(of, ..)| *of == key)
+            .map(|(_, to, page)| Stamped {
+                requested_at: page.requested_at.clone(),
+                received_at: page.received_at.clone(),
+                value: sanitize_history(&page.value, *to, &mut task_ids, &mut plan_titles),
+            });
         titles.insert(key.clone(), plan_titles);
         let mut summary_value = summary.value;
         summary_value.thread = synthetic_thread(&key);
@@ -1334,6 +1519,7 @@ async fn run(args: Args) -> Result<(), Fail> {
                         nodes,
                     },
                 },
+                history,
             },
         );
     }

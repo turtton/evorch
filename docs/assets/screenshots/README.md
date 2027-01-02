@@ -15,8 +15,10 @@ quota bars are the value the user gave, with the time it was recorded. Provider 
 replaced by neutral ones. A value the core did not return stays a dash. The subagent transcripts are
 short English paraphrases. The role chains and routes are the author's settings, read from the
 running core's read-only settings query. One exception to the measured values: blocked and other
-non-in-progress plan nodes are shown as completed at the user's request; in-progress nodes are
-unchanged. The plan is a dummy plan, and its titles are from the real plan. Its in-progress tasks
+non-in-progress plan nodes, and the states in the plan history, are shown as completed at the user's
+request; in-progress states are unchanged. The plan history is real: one page of it ending at the
+revision of the committed tree, read later than the other values, without descriptions, results,
+blockers or run ids. Its times of day are drawn in UTC. The plan is a dummy plan, and its titles are from the real plan. Its in-progress tasks
 are listed first, so that one screenful shows all of them (they are spread over the real order).
 
 Every shot draws the same 1280×800 window at twice the pixel density (2560×1600) in the
@@ -29,17 +31,18 @@ one above the other on the canvas colour with a 24 px gap. The crop is code in
 Before drawing, the scenarios arrange the window as a person could: they fold leaves the shot does
 not need, drag the Agents list until two subagent cards are whole (`subagents-and-lanes`,
 `overview`) and widen the Plan pane (`plan`). `subagents-and-lanes` also drops the blank rows under
-the longer pane, `plan` ends below a whole task row, `role-agents` ends above the role's Advanced fold
-(so the modal's footer is not in the shot) and `usage` ends above the Request health chart, which does
-not fit the window.
+the longer pane. `plan` keeps the tree down to a whole task row and, under it, the History heading
+with its five newest rows. `role-agents` leaves out the strip where the role's Advanced fold is half
+scrolled out of view and puts the modal's footer right below the rest. `usage` ends above the Request
+health chart, which does not fit the window.
 
 | File | Size (px) | What the shot must show | Scenario (`--set readme`) |
 | --- | --- | --- | --- |
 | `overview.png` | 2560×1600 | The whole window: the lead thread with several lanes in the sidebar, its conversation and plan band, and the Agents tab with two whole subagent cards. The lower left leaf is folded. | `overview` |
 | `subagents-and-lanes.png` | 1311×1237 | The sidebar, with the lead thread and its lanes, beside the Agents pane with two whole subagent cards, each with its status, and a transcript pane. | `subagents-and-lanes` |
 | `cache-tps-ttft.png` | 1158×358 | A finished subagent card with cost, cache hit rate, TPS, TTFT and wall time, above the status line with the cache hit rate, TPS and TTFT of the latest request next to their averages. No minimum value is required. | `cache-tps-ttft` |
-| `plan.png` | 1007×856 | The plan band above the Plan tab, of a dummy plan with its original in-progress tasks retained and other tasks shown as completed at the user's request: all in-progress tasks and the first completed ones. The history below the list is cut off; the fixture does not load it. | `plan` |
-| `role-agents.png` | 2212×1393 | The Model Settings modal on the Agent Roles tab, down to the Advanced fold, with every role (core agents, specialists and system roles) and its model chain from the author's settings. | `role-agents` |
+| `plan.png` | 1007×1243 | The plan band above the Plan tab, of a dummy plan with its original in-progress tasks retained and other tasks shown as completed at the user's request: all in-progress tasks, the first completed ones and the five newest rows of the plan history, with states replaced the same way. | `plan` |
+| `role-agents.png` | 2212×1485 | The Model Settings modal on the Agent Roles tab, with its footer and without the Advanced fold, with every role (core agents, specialists and system roles) and its model chain from the author's settings. | `role-agents` |
 | `usage.png` | 1545×1421 | The Usage tab, Overview over the last 7 days down to the Token activity chart, above the footer with the cost of today and the remaining quota: Codex 7d, OpenCode Go 5h, Weekly and Monthly, all at 100% (the value the user asked for on 2027-01-02). | `usage` |
 
 ## How the shots are made
@@ -50,7 +53,11 @@ not fit the window.
    as `user-provided quota reading`. The local table and every other real id stay out of commits.
 2. Build `crates/evorch/examples/readme_measurements.rs` and run it against the core that is
    already running (it never starts or stops a core, changes settings or calls a provider). It
-   writes `measured.json` and, outside the repository, the plan titles to translate.
+   writes `measured.json` and, outside the repository, the plan titles to translate. The plan history
+   is that of the plan thread at the revision of the tree; `--history-to <revision>` reads it for a
+   tree measured earlier. The history of the committed fixture was added that way: check that the
+   task ids of the new run name the same titles, then copy `plans.lead.history` into
+   `measured.json`, and apply the completed states of the dummy plan to it.
 3. Translate the plan titles into `inputs.json`.
 4. Spot-check representative numbers in the events database with a read-only
    `sqlite3 'file:<db>?mode=ro'` and explain every difference. The criterion is no implausible

@@ -116,6 +116,11 @@ impl SettingsFeature {
                 }
             }
             ModalPart::Footer => {
+                crate::core_client::drawn::record(
+                    ui,
+                    crate::core_client::drawn::Part::ModalFooter,
+                    ui.max_rect(),
+                );
                 if tab == SettingsTab::Providers && self.showing_initial_review() {
                     initial_action = self.initial_review_footer(ui, ctx, busy);
                     return;
