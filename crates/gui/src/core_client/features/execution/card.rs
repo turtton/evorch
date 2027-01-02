@@ -175,6 +175,11 @@ pub(super) fn run_card(
             action
         })
     });
+    crate::core_client::drawn::record(
+        ui,
+        crate::core_client::drawn::Part::RunCard(id),
+        row.response.rect,
+    );
     let visible = ui.is_visible() && ui.clip_rect().intersect(row.response.rect).is_positive();
     if visible && wall.is_some_and(|wall| wall.running()) {
         ui.ctx().request_repaint_after(WALL_REPAINT);

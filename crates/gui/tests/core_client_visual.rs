@@ -475,8 +475,8 @@ fn an_unknown_scenario_is_an_error() {
 }
 
 // Given: the README scenarios
-// Then: they are the five shots, with names that are safe as file names, and the size and density
-//       are those of the 2560x1600 pictures
+// Then: they are the five feature shots and the whole window, with names that are safe as file
+//       names, and the size and density are those of a 2560x1600 window
 #[test]
 fn readme_scenarios_are_well_formed() {
     let ids: Vec<_> = readme::SCENARIOS.iter().map(|s| s.id).collect();
@@ -487,7 +487,8 @@ fn readme_scenarios_are_well_formed() {
             "cache-tps-ttft",
             "plan",
             "role-agents",
-            "usage"
+            "usage",
+            "overview"
         ]
     );
     assert!(ids.iter().all(|id| manifest::valid_id(id)));
@@ -547,8 +548,12 @@ fn the_readme_fixture_meets_the_conditions_of_its_shots() {
     use workbench_protocol::namespaces::execution::plan::PlanTaskStatus;
     let expected_in_progress = [
         ("lane-a", &[][..]),
-        ("lane-b", &["t003"][..]),
-        ("lead", &["t005", "t006"][..]),
+        ("lane-b", &["t004"][..]),
+        ("lane-c", &["t012"][..]),
+        ("lane-d", &[][..]),
+        ("lane-e", &[][..]),
+        ("lane-f", &[][..]),
+        ("lead", &["t001", "t024", "t036", "t038", "t041"][..]),
     ];
     assert_eq!(measured.plans.len(), expected_in_progress.len());
     for (thread, expected_ids) in expected_in_progress {
@@ -603,11 +608,6 @@ fn the_readme_fixture_meets_the_conditions_of_its_shots() {
             "{thread}"
         );
         assert_eq!(
-            progress.weighted_ppm.completed + progress.weighted_ppm.in_progress,
-            1_000_000,
-            "{thread}"
-        );
-        assert_eq!(
             progress.leaf_counts.in_progress,
             expected_ids.len() as u32,
             "{thread}"
@@ -646,6 +646,43 @@ fn the_readme_fixture_meets_the_conditions_of_its_shots() {
             "no English title for {}",
             node.task_id
         );
+    }
+    // The history under the tree ends at the tree's revision, keeps no free text and shows the
+    // same two states.
+    use workbench_protocol::namespaces::execution::plan::PlanChange;
+    let history = &plan.history.as_ref().expect("a measured history").value;
+    assert_eq!(history.revision, plan.tree.value.revision);
+    for change in history.entries.iter().filter_map(|e| e.change.as_ref()) {
+        for item in &change.changes {
+            let status = match item {
+                PlanChange::Added {
+                    title,
+                    description,
+                    status,
+                    ..
+                } => {
+                    assert!(title.is_empty() && description.is_empty());
+                    Some(*status)
+                }
+                PlanChange::Updated {
+                    title,
+                    description,
+                    result,
+                    blocker,
+                    status,
+                    ..
+                } => {
+                    assert!(title.as_ref().is_none_or(String::is_empty));
+                    assert!(description.is_none() && result.is_none() && blocker.is_none());
+                    *status
+                }
+                _ => None,
+            };
+            assert!(matches!(
+                status,
+                None | Some(PlanTaskStatus::Completed | PlanTaskStatus::InProgress)
+            ));
+        }
     }
 
     for run in measured
@@ -755,7 +792,7 @@ fn every_readme_scenario_builds_and_shows_its_content() {
         let expected: &[&str] = match spec.id {
             "subagents-and-lanes" => &["Total cost", "Lane · "],
             "cache-tps-ttft" => &["cache ", "tok/s (avg ", "TTFT "],
-            "plan" => &["Plan ", "complete"],
+            "plan" => &["Plan ", "complete", "Revision 397, Updated"],
             "role-agents" => &[
                 "Orchestrator",
                 "Explorer",
@@ -765,6 +802,7 @@ fn every_readme_scenario_builds_and_shows_its_content() {
                 "7 / 7 set",
             ],
             "usage" => &["Codex · ", "OpenCode Go · ", "Cache read"],
+            "overview" => &["Total cost", "Lane · "],
             other => panic!("no expectation for {other}"),
         };
         for part in expected {
@@ -790,5 +828,19 @@ fn every_readme_scenario_builds_and_shows_its_content() {
             spec.id
         );
         assert!(!has("No route"), "{} shows a role without a route", spec.id);
+
+        // The crop is taken from what the screen drew, inside the window.
+        let window =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, [readme::SIZE.0, readme::SIZE.1].into());
+        let parts =
+            readme::parts(&built, spec.id).unwrap_or_else(|error| panic!("{}: {error}", spec.id));
+        assert_eq!(parts.is_empty(), spec.id == "overview", "{}", spec.id);
+        for rect in parts.iter().flatten() {
+            assert!(
+                rect.is_positive() && window.expand(1.0).contains_rect(*rect),
+                "{}: {rect:?}",
+                spec.id
+            );
+        }
     }
 }

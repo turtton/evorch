@@ -3,6 +3,8 @@
 evorch is an agent harness and workbench written in Rust. It runs several agents in parallel,
 from an Orchestrator that delegates to subagents and lanes, and shows what each agent is doing.
 
+![The evorch workbench](docs/assets/screenshots/overview.png)
+
 ## Getting Started
 
 Requirements: x86_64 Linux with [Nix](https://nixos.org/) (flakes enabled).

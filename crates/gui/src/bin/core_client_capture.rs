@@ -80,6 +80,13 @@ impl Set {
         }
     }
 
+    fn render(self, built: &mut scenarios::Built, id: &str) -> Result<image::RgbaImage, String> {
+        match self {
+            Self::Ci => built.render(),
+            Self::Readme => readme::render(built, id),
+        }
+    }
+
     fn dpi(self) -> f32 {
         match self {
             Self::Ci => scenarios::DPI,
@@ -166,7 +173,7 @@ fn capture(options: &mut Options) -> Result<(), String> {
     let mut records = Vec::new();
     for id in &ids {
         let mut built = set.build(id, &forbidden)?;
-        let image = built.render()?;
+        let image = set.render(&mut built, id)?;
         let file = format!("{id}.png");
         manifest::write_png(&out.join(&file), &image)?;
         records.push(ScenarioRecord {

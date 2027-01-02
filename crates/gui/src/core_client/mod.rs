@@ -16,6 +16,7 @@ mod composing;
 mod conversation_links;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod disconnect_log;
+pub mod drawn;
 mod find;
 mod follow_end;
 mod ref_chips;
@@ -929,6 +930,15 @@ impl CoreClientScreen {
     ) -> Self {
         self.theme = theme::ThemePicker::new(Some(path), preset);
         self
+    }
+
+    /// Where the dock drew the leaf with `tab` in front in the last frame, its tab bar
+    /// included. For the crops of the README screenshots.
+    pub fn pane_rect(&self, tab: shell::CoreTab) -> Option<egui::Rect> {
+        self.dock
+            .iter_leaves()
+            .find(|(_, leaf)| leaf.tabs.get(leaf.active.0) == Some(&tab))
+            .map(|(_, leaf)| leaf.rect)
     }
 
     /// The chords from the UI settings; without this, the default ones.
@@ -2255,7 +2265,7 @@ impl CoreClientScreen {
             {
                 web_shell::reload_banner(ui, notice);
             }
-            egui::Panel::bottom("core-footer")
+            let footer = egui::Panel::bottom("core-footer")
                 .resizable(false)
                 .frame(egui::Frame::NONE.inner_margin(egui::vec2(6.0, 3.0)))
                 .show(ui, |ui| {
@@ -2281,6 +2291,7 @@ impl CoreClientScreen {
                         &mut effects,
                     );
                 });
+            drawn::record(ui, drawn::Part::Footer, footer.response.rect);
         }
         let mut save_now = false;
         // Ctrl+K, and while the search is open every key belongs to it, not to the chords.
