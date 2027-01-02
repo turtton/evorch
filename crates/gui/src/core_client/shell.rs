@@ -299,10 +299,96 @@ pub fn focus(dock: &mut DockState<CoreTab>, tab: CoreTab) {
     }
     if let Some(path) = dock.find_tab(&tab) {
         let _ = dock.set_active_tab(path);
+        // egui_dock 0.23 also caches collapse on the Tree. Only its toggle
+        // updates that private bit. Keep the whole leaf (including sibling
+        // tabs), but give it an expanded tree when revealing a floating View.
+        if !path.surface.is_main()
+            && path.node == NodeIndex::root()
+            && let Ok(leaf) = dock.leaf_mut(path.node_path())
+            && leaf.collapsed
+            && leaf.tabs.contains(&CoreTab::Feature(FeatureId::Browser))
+        {
+            let mut tree = egui_dock::Tree::new(Vec::new());
+            std::mem::swap(&mut tree[NodeIndex::root()], &mut dock[path.node_path()]);
+            dock[path.surface] = tree;
+        }
         dock.set_focused_node_and_surface(path.node_path());
         if let Ok(leaf) = dock.leaf_mut(path.node_path()) {
             leaf.collapsed = false;
         }
+    }
+}
+
+/// Only a floating tab group containing View may shrink: a split window
+/// shares its width with other panes. Sizes include the window frame.
+pub struct FoldedView {
+    surface: egui_dock::SurfaceIndex,
+    open: egui::Vec2,
+    compact: egui::Vec2,
+}
+
+fn floating_view(
+    dock: &DockState<CoreTab>,
+) -> Option<(egui_dock::SurfaceIndex, &egui_dock::LeafNode<CoreTab>)> {
+    dock.iter_surfaces_indexed().find_map(|(surface, content)| {
+        let egui_dock::Surface::Window(tree, _) = content else {
+            return None;
+        };
+        let leaf = tree.root_node()?.get_leaf()?;
+        leaf.tabs
+            .contains(&CoreTab::Feature(FeatureId::Browser))
+            .then_some((surface, leaf))
+    })
+}
+
+impl FoldedView {
+    /// Apply the measured width while collapsed, and restore both dimensions
+    /// once on expansion (whether by toggle or focus), then allow resizing.
+    pub fn prepare(dock: &mut DockState<CoreTab>, folded: &mut Option<Self>) -> Option<CoreTab> {
+        let previous = folded.take();
+        let (surface, leaf) = floating_view(dock)?;
+        let last = leaf.tabs.last().copied();
+        if let Some(previous) = previous.filter(|state| state.surface == surface) {
+            let collapsed = leaf.collapsed;
+            dock.get_window_state_mut(surface)?.set_size(if collapsed {
+                previous.compact
+            } else {
+                previous.open
+            });
+            *folded = collapsed.then_some(previous);
+        }
+        last
+    }
+
+    pub fn measure(
+        previous: Option<Self>,
+        dock: &DockState<CoreTab>,
+        ui: &Ui,
+        right: f32,
+        bar: &egui_dock::TabBarStyle,
+    ) -> Option<Self> {
+        let (surface, leaf) = floating_view(dock)?;
+        let previous = previous.filter(|state| state.surface == surface);
+        if !leaf.collapsed {
+            // The toggle can expand during drawing. Keep the open size for prepare.
+            return previous;
+        }
+        let frame = egui::Frame::window(ui.style()).total_margin().sum();
+        let open = previous
+            .as_ref()
+            .map_or(leaf.rect.size() + frame, |state| state.open);
+        // The last button's unclipped edge includes the toggle and all gaps.
+        // egui_dock clips tabs short of the shared end margin even in windows.
+        let width = right - leaf.rect.left() + leaf.scroll + bar.inner_margin.rightf();
+        let compact = egui::vec2(width.ceil(), bar.height) + frame;
+        if previous.is_none_or(|state| state.compact != compact) {
+            ui.ctx().request_repaint();
+        }
+        Some(Self {
+            surface,
+            open,
+            compact,
+        })
     }
 }
 
@@ -490,6 +576,8 @@ pub struct Viewer<'v, 'p> {
     pub subagents: &'v mut SubagentPanes,
     /// The tab in front of each leaf of the dock, read before it is drawn.
     pub fronts: &'v [CoreTab],
+    pub last_view_tab: Option<CoreTab>,
+    pub view_tabs_right: Option<f32>,
     /// The tabs a tab menu's Close asked to close in this pass, which the window closes once
     /// the docks are drawn.
     pub closes: Vec<CoreTab>,
@@ -816,6 +904,9 @@ impl TabViewer for Viewer<'_, '_> {
     }
 
     fn on_tab_button(&mut self, tab: &mut CoreTab, response: &egui::Response) {
+        if self.last_view_tab == Some(*tab) {
+            self.view_tabs_right = Some(response.rect.right());
+        }
         super::side_panes::note_tab(&response.ctx, response.interact_rect);
         // egui_dock paints the title without a widget, so the tab needs its own name.
         let name = self.name(*tab);
