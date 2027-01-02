@@ -18,6 +18,7 @@ const UNDO_V43: &str = include_str!("../../undo/undo_v43.sql");
 const UNDO_V46: &str = concat!(
     concat!(
         include_str!("../../undo/undo_v_withdrawals.sql"),
+        include_str!("../../undo/undo_v135.sql"),
         include_str!("../../undo/undo_v134.sql"),
         include_str!("../../undo/undo_v133.sql"),
         include_str!("../../undo/undo_v132.sql"),

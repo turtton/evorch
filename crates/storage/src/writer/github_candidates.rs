@@ -43,6 +43,18 @@ impl StorageHandle {
         self.lane_job(true, move |c| repo::accept(c, &accept, snapshot, now_ns))
     }
 
+    /// Records what the lead run that took a candidate answers and queues it for the intake.
+    ///
+    /// # Errors
+    /// Returns an error if an instruction is empty or holds a secret, SQLite access fails or
+    /// the writer is closed; nothing is committed then.
+    pub fn record_github_reply(
+        &self,
+        record: GithubReplyRecord,
+    ) -> Result<GithubReplyRecorded, StorageError> {
+        self.lane_job(true, move |c| repo::record_reply(c, &record))
+    }
+
     /// Lets a reserved candidate wait again. With `hold` it waits for the owner and its room stays
     /// spent. `true` when this core had it reserved.
     pub fn release_github_candidate(

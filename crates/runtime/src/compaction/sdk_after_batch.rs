@@ -20,7 +20,7 @@
 //! and not the raw batch; one that is not is drawn when it completes, and checked again.
 
 use super::CompactionError;
-use super::sdk_result_correspondence::correspondence_values;
+use super::sdk_result_correspondence::{ReplyRoutes, correspondence_values};
 use super::sdk_result_section::{ResultSectionError, match_batch, render_result_section};
 use crate::agent_loop::LoopState;
 use crate::tool_input_secret::{Boundary, check_messages};
@@ -73,7 +73,7 @@ pub(super) fn reserve(
     first: usize,
     limit: usize,
     checkpoint_id: &str,
-    candidate_route: bool,
+    routes: ReplyRoutes,
 ) -> Result<Reserve, CompactionError> {
     let share = limit / UNMEASURED_RESERVE_DIVISOR;
     let matched = match match_batch(messages, first) {
@@ -91,7 +91,7 @@ pub(super) fn reserve(
         .map(|found| found.message)
         .max()
         .unwrap_or(first);
-    let values = correspondence_values(messages, first, candidate_route)
+    let values = correspondence_values(messages, first, routes)
         .map_err(|error| drawing_failed(checkpoint_id, &error.to_string()))?;
     let heading = heading(first, last).len();
     let measured = |budget: usize| match render_result_section(messages, first, &values, budget) {
@@ -115,7 +115,7 @@ pub(crate) fn draw_column(
     first: usize,
     room: usize,
     checkpoint_id: &str,
-    candidate_route: bool,
+    routes: ReplyRoutes,
 ) -> Result<Option<Column>, CompactionError> {
     let matched = match match_batch(messages, first) {
         Ok(matched) => matched,
@@ -141,7 +141,7 @@ pub(crate) fn draw_column(
             ),
         )
     })?;
-    let values = correspondence_values(messages, first, candidate_route)
+    let values = correspondence_values(messages, first, routes)
         .map_err(|error| drawing_failed(checkpoint_id, &error.to_string()))?;
     let section = render_result_section(messages, first, &values, section_room)
         .map_err(|error| drawing_failed(checkpoint_id, &error.to_string()))?;
@@ -167,7 +167,7 @@ pub(crate) fn draw_after_batch(state: &mut LoopState) -> Result<bool, Compaction
         first,
         room,
         &checkpoint_id,
-        state.candidate_route(),
+        state.reply_routes(),
     )?
     else {
         return Ok(false);

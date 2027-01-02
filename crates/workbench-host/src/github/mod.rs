@@ -2,6 +2,8 @@
 //! threads are only reserved, so that they are never used as ordinary conversations.
 
 pub(crate) mod authority;
+#[cfg_attr(not(test), allow(dead_code))]
+mod delivery;
 pub(crate) mod designation;
 #[cfg_attr(not(test), allow(dead_code))]
 mod gh;
@@ -13,5 +15,7 @@ mod host_tests;
 #[cfg(test)]
 mod ingress_tests;
 mod observe;
+#[cfg_attr(not(test), allow(dead_code))]
+mod poll;
 #[cfg_attr(not(test), allow(dead_code))]
 mod read;

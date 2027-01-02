@@ -1321,6 +1321,7 @@ fn take_lane_rows(tx: &Transaction<'_>, thread: &str) -> Result<Work, StorageErr
         ("discord_intake_attention", "destination_thread_id"),
         ("github_notices", "intake_thread"),
         ("github_candidates", "intake_thread"),
+        ("github_intake_inbox", "intake_thread"),
     ] {
         let present: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",

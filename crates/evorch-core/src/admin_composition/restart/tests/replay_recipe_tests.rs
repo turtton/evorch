@@ -463,3 +463,247 @@ async fn public_restart_with_revoked_root(with_goal: bool) {
         "recipe host shutdown failed"
     );
 }
+
+#[tokio::test]
+async fn revoked_goal_is_finished_at_quiesce_and_cancel_resumes_the_healthy_run() {
+    quiesce_with_revoked_root(true).await;
+}
+
+#[tokio::test]
+async fn revoked_root_is_finished_at_quiesce_with_a_healthy_descendant_checkpointed() {
+    quiesce_with_revoked_root(false).await;
+}
+
+async fn quiesce_with_revoked_root(with_goal: bool) {
+    const CHILD: &str = "EVORCH_1154_RECIPE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Known-value registration happens only before this fresh child's entry.
+        // Do not inherit credentials, or print its request, database, or output.
+        let name = std::thread::current()
+            .name()
+            .expect("named test")
+            .to_owned();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .env_clear()
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .env("EVORCH_MASKED_TEST_CHILD", "1")
+            .env("GH_TOKEN", sample())
+            .kill_on_drop(true);
+        for key in [
+            "PATH",
+            "LD_LIBRARY_PATH",
+            "EVORCH_PROCESS_GUARD_BUNDLE",
+            "TMPDIR",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                child.env(key, value);
+            }
+        }
+        let output = child.output().await.expect("isolated recipe child");
+        if !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("quiesce failed")
+        {
+            eprintln!("quiesce failed");
+        }
+        assert!(
+            output.status.success(),
+            "public restart recipe scenario failed"
+        );
+        return;
+    }
+    let probe = storage::resume_intent::ResumeIntentRecord {
+        run_id: "probe".into(), incarnation: "probe".into(),
+        payload: serde_json::json!({"provider_input":{"request":{"messages":[{"role":"assistant","content":sample()}]}}}).to_string(),
+    };
+    assert!(
+        storage::resume_intent::validate_replay(&probe).ok() == Some(false),
+        "artificial replay probe was not rejected"
+    );
+    let model = Arc::new(Model::default());
+    let mut core = ComposedCore::with_model(model.clone()).await;
+    assert!(model.1.set(core.host.storage_config().clone()).is_ok());
+    use workbench_host::commands::ComposerRole;
+    let revoked = chat(
+        &core,
+        "revoked",
+        "revoked-first",
+        ComposerRole::Orchestrator,
+    )
+    .await;
+    let healthy = chat(&core, "healthy", "healthy-first", ComposerRole::Worker).await;
+    let first_input = model
+        .0
+        .1
+        .lock()
+        .unwrap()
+        .get(&healthy.to_string())
+        .cloned()
+        .expect("healthy input");
+    let healthy_incarnation = intent(&core, healthy).incarnation;
+    let mut runtime_changes = core.host.runtime.subscribe_restart_state();
+    assert!(
+        intent(&core, revoked).replay_secret_detected,
+        "guard did not revoke the persisted provider input"
+    );
+    let descendant = if with_goal {
+        let goal = core.host.runtime.create_thread_goal(
+            "revoked",
+            revoked,
+            "verify local work".into(),
+            vec!["local verification complete".into()],
+        );
+        assert!(goal.is_ok(), "revoked goal setup failed");
+        None
+    } else {
+        let mut events = core.host.runtime.event_bus().subscribe();
+        let child = core
+            .host
+            .runtime
+            .delegate_background_as_child(
+                revoked,
+                runtime::Role::Worker,
+                "healthy descendant",
+                runtime::RunConfig {
+                    interactive: true,
+                    keep_alive: true,
+                    ..Default::default()
+                },
+            )
+            .expect("healthy descendant was not registered");
+        wait_for_turn(&mut events, child).await;
+        Some(child)
+    };
+    assert!(
+        core.host
+            .runtime
+            .restart_recipe_diagnostic_members()
+            .ok()
+            .is_some_and(|members| members.iter().any(|member| member.run == revoked)),
+        "revoked goal was absent from live graph accounting"
+    );
+    // Wait for actual snapshot commit completion, never for an elapsed interval.
+    loop {
+        match core.host.runtime.restart_recipe_inventory() {
+            Ok(members) => {
+                assert!(
+                    members.iter().any(|member| member.run == revoked
+                        && member.active
+                        && member.goal == with_goal
+                        && member.replay_secret_detected),
+                    "revoked goal classification lost its live metadata"
+                );
+                assert!(
+                    descendant.is_none_or(|child| members.iter().any(|member| member.run == child
+                        && member.parent == Some(revoked)
+                        && member.root == revoked
+                        && member.active
+                        && !member.replay_secret_detected)),
+                    "healthy descendant lost its original root in the inventory"
+                );
+                break;
+            }
+            Err(runtime::RuntimeError::RestartObservationChanged) => {
+                runtime_changes.changed().await.unwrap();
+            }
+            Err(_) => panic!("live inventory was unavailable"),
+        }
+    }
+    let gate = core.host.host.lock().unwrap().service().restart_gate();
+    let quiesce = crate::restart::tests::host_quiesce::HostQuiesce::begin(
+        &core.host.runtime,
+        &gate,
+        core.host.restart_producers(),
+        1,
+    )
+    .expect("quiesce begins with a revoked run");
+    assert!(
+        core.host.runtime.wait_quiesced().await.is_ok(),
+        "quiesce failed"
+    );
+    assert!(
+        matches!(
+            core.host.runtime.wait(revoked).await,
+            Ok(event_bus::AgentRunPhase::Error)
+        ),
+        "revoked run did not end as Error"
+    );
+    assert!(
+        intent(&core, healthy).incarnation == healthy_incarnation,
+        "healthy parked run changed incarnation"
+    );
+    assert!(
+        !intent(&core, revoked).active,
+        "revoked run remained active after finalization"
+    );
+    assert!(
+        descendant.is_none_or(|child| {
+            let saved = intent(&core, child);
+            saved.active && saved.checkpoint.is_some() && !saved.replay_secret_detected
+        }),
+        "healthy descendant did not checkpoint under the terminal root"
+    );
+    assert!(
+        quiesce.cancel().is_ok(),
+        "reversible quiesce could not be cancelled"
+    );
+    assert_eq!(gate.phase(), runtime::quiesce::HostRestartPhase::Open);
+    let mut events = core.host.runtime.event_bus().subscribe();
+    let continued = core.host.runtime.continue_goal_with_model_update(
+        healthy,
+        "Continue the ordinary conversation.".into(),
+        runtime::RunConfig::default(),
+        runtime::ModelPreferenceUpdate::Keep,
+    );
+    assert!(
+        continued.ok() == Some(healthy),
+        "healthy loop did not resume"
+    );
+    wait_for_turn(&mut events, healthy).await;
+    let second_input = model
+        .0
+        .1
+        .lock()
+        .unwrap()
+        .get(&healthy.to_string())
+        .cloned()
+        .expect("resumed healthy input");
+    assert!(
+        second_input
+            .request
+            .messages
+            .starts_with(&first_input.request.messages)
+            && second_input.affinity_key == first_input.affinity_key,
+        "healthy resume changed its sent prefix or affinity"
+    );
+    assert!(
+        intent(&core, healthy).incarnation == healthy_incarnation,
+        "healthy resume minted an incarnation"
+    );
+    assert!(
+        intent(&core, revoked).replay_secret_detected && !intent(&core, revoked).active,
+        "cancelled restart revived the revoked run"
+    );
+    // The resumed healthy run still accepts goal authority.
+    assert!(
+        core.host
+            .runtime
+            .create_thread_goal(
+                "healthy",
+                healthy,
+                "retain goal authority".into(),
+                vec!["verify authority".into()]
+            )
+            .is_ok(),
+        "healthy goal setup failed"
+    );
+    if let Some(child) = descendant {
+        core.host.runtime.cancel(child).unwrap();
+        core.host.runtime.wait(child).await.unwrap();
+    }
+    assert!(
+        core.host.shutdown().await.is_ok(),
+        "recipe host shutdown failed"
+    );
+}

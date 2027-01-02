@@ -169,6 +169,8 @@ async fn a_chat_root_a_waiting_child_and_a_lane_resume_over_a_database_without_a
             "../../../../storage/undo/undo_v_withdrawals.sql"
         ))
         .unwrap();
+        db.execute_batch(include_str!("../../../../storage/undo/undo_v135.sql"))
+            .unwrap();
         db.execute_batch(include_str!("../../../../storage/undo/undo_v134.sql"))
             .unwrap();
         db.execute_batch(include_str!("../../../../storage/undo/undo_v133.sql"))

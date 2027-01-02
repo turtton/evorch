@@ -2,6 +2,7 @@ use providers::{ContentBlock, Message, Role};
 use serde_json::json;
 
 use super::*;
+use crate::compaction::sdk_result_correspondence::BOTH_ROUTES;
 use crate::context::CompactionCheckpoint;
 
 fn text(role: Role, text: &str) -> Message {
@@ -50,7 +51,7 @@ fn inputs<'a>(
         previous,
         budget,
         counted: 0,
-        candidate_route: true,
+        routes: BOTH_ROUTES,
         finished: None,
     }
 }
@@ -1352,7 +1353,7 @@ fn folded_history() -> (Vec<Message>, CompactionCheckpoint) {
 fn a_finished_run_builds_within_the_larger_of_the_budget_and_the_floor() {
     let (messages, previous) = folded_history();
     let index = messages.len() - 121;
-    let floor = required_part(&messages, Some((index, messages.len() - 1)), true).unwrap()
+    let floor = required_part(&messages, Some((index, messages.len() - 1)), BOTH_ROUTES).unwrap()
         + fold_row((messages.len(), messages.len())).len();
     for budget in [0, 1, floor - 1, floor, 16_384] {
         let built = run(&finished_inputs(&messages, Some(&previous), budget))

@@ -41,6 +41,9 @@ pub(super) fn send(
     if let Some(recorded) = runtime.candidate_reply(state, &input) {
         return recorded;
     }
+    if let Some(recorded) = runtime.github_candidate_reply(state, &input) {
+        return recorded;
+    }
     let args = match parse::<SendArgs>(input) {
         Ok(args) => args,
         Err(message) => return error(message),

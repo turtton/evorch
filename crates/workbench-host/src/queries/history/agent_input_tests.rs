@@ -263,6 +263,8 @@ fn live_indexed_and_legacy_reads_agree_across_restart_upgrade_and_compaction() {
             "../../../../storage/undo/undo_v_withdrawals.sql"
         ))
         .unwrap();
+        sql.execute_batch(include_str!("../../../../storage/undo/undo_v135.sql"))
+            .unwrap();
         sql.execute_batch(include_str!("../../../../storage/undo/undo_v134.sql"))
             .unwrap();
         sql.execute_batch(include_str!("../../../../storage/undo/undo_v133.sql"))

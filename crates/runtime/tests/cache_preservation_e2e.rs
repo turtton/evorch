@@ -216,6 +216,7 @@ impl Tool for GatedRead {
 }
 
 /// Logs in again as the account of the given id token and reloads the model.
+#[cfg(feature = "idle-test-support")]
 type CodexRelogin = Box<dyn Fn(&str)>;
 
 struct Harness {
@@ -226,6 +227,7 @@ struct Harness {
     wire: Wire,
     /// The routed model a Codex harness runs on, to read the run's pins back.
     fixed_model: Option<Arc<dyn runtime::AgentModel>>,
+    #[cfg(feature = "idle-test-support")]
     /// Logs a Codex harness in again as the account whose id token is given, under the same
     /// credential reference, and reloads the model as a settings reload does.
     codex_relogin: Option<CodexRelogin>,
@@ -552,6 +554,7 @@ summarizer = "structural"
             ),
         ))
     });
+    #[cfg(feature = "idle-test-support")]
     let codex_relogin = live.clone().map(|live| {
         let (config, store, bus) = (config.clone(), credential_store.clone(), bus.clone());
         let (base_url, cache) = (mock.codex_base_url(), catalog_cache.clone());
@@ -596,6 +599,7 @@ summarizer = "structural"
         mock,
         wire,
         fixed_model,
+        #[cfg(feature = "idle-test-support")]
         codex_relogin,
     }
 }

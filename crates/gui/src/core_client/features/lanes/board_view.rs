@@ -6,7 +6,8 @@
 use std::collections::BTreeSet;
 
 use egui::{
-    Align, Button, CornerRadius, Label, Layout, RichText, Sense, Ui, text::LayoutJob, vec2,
+    Align, AsIdSalt, Button, CornerRadius, Label, Layout, RichText, Sense, Ui, UiBuilder,
+    text::LayoutJob, vec2,
 };
 use workbench_protocol::{
     commands::Command,
@@ -302,7 +303,10 @@ impl Draw<'_> {
         let wide = ui.available_width() >= WIDE;
         self.header(ui, &board);
         self.warnings(ui, &board);
-        self.record_issues(ui);
+        // A list known to be empty draws nothing, and takes no room either.
+        if !feature.record_issues.known_empty() {
+            keep_ids(ui, "lanes-notices", |ui| self.record_issues(ui));
+        }
         let mut rows: Vec<(&RowView<'_>, LaneEntries)> = board
             .rows
             .iter()
@@ -311,7 +315,7 @@ impl Draw<'_> {
         // The lanes with something for the person come first, each group as listed.
         rows.sort_by_key(|(_, entries)| entries.entries().is_empty());
         if !rows.is_empty() {
-            self.filters(ui, &board);
+            keep_ids(ui, "lanes-filters", |ui| self.filters(ui, &board));
         }
         let filter = feature.view.filter;
         let mut shown = 0;
@@ -343,11 +347,17 @@ impl Draw<'_> {
                     spinner(ui);
                     ui.label(muted("Loading…"));
                 });
-            } else if ui.button("Show more").clicked() {
-                self.acts.push(Act::MoreLanes);
+            } else {
+                keep_ids(ui, "lanes-more", |ui| {
+                    if ui.button("Show more").clicked() {
+                        self.acts.push(Act::MoreLanes);
+                    }
+                });
             }
         }
-        self.detached(ui, window);
+        if !feature.detached.is_empty() {
+            keep_ids(ui, "lanes-detached", |ui| self.detached(ui, window));
+        }
     }
 
     fn header(&mut self, ui: &mut Ui, board: &BoardView<'_>) {
@@ -421,13 +431,15 @@ impl Draw<'_> {
             let Some(reason) = failure else {
                 continue;
             };
-            ui.horizontal_wrapped(|ui| {
-                if !empty {
-                    ui.label(muted(reason));
-                }
-                if ui.button(retry).clicked() {
-                    self.acts.push(act);
-                }
+            keep_ids(ui, retry, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if !empty {
+                        ui.label(muted(reason));
+                    }
+                    if ui.button(retry).clicked() {
+                        self.acts.push(act);
+                    }
+                });
             });
         }
         if let Some(reason) = board.attention.failure {
@@ -470,7 +482,7 @@ impl Draw<'_> {
         entries: &LaneEntries,
         wide: bool,
     ) {
-        ui.push_id(row.lane.lane_id.as_str(), |ui| {
+        keep_ids(ui, ("lane", row.lane.lane_id.as_str()), |ui| {
             soft_frame(palette().SURFACE).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if wide {
@@ -487,7 +499,9 @@ impl Draw<'_> {
                         });
                     } else {
                         self.progress(ui, row);
-                        self.lane(ui, board.lead, row, entries);
+                        keep_ids(ui, "lanes-card", |ui| {
+                            self.lane(ui, board.lead, row, entries);
+                        });
                     }
                 }
             });
@@ -849,23 +863,25 @@ impl Draw<'_> {
                     root,
                 });
             }
-            ui.horizontal_wrapped(|ui| {
-                if let Some(project) = lane_project
-                    && ui.add(ghost("Open lane")).clicked()
-                {
-                    self.acts.push(Act::OpenLane {
-                        project,
-                        thread: summary.thread_id.clone(),
-                    });
-                }
-                let waits = match entries {
-                    LaneEntries::Exact(entries) => !entries.is_empty(),
-                    LaneEntries::Partial { .. } => true,
-                    LaneEntries::Unknown => false,
-                };
-                if waits && ui.add(ghost("Show in Decisions")).clicked() {
-                    self.acts.push(Act::Jump(lane.lane_id.clone()));
-                }
+            keep_ids(ui, "lanes-links", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(project) = lane_project
+                        && ui.add(ghost("Open lane")).clicked()
+                    {
+                        self.acts.push(Act::OpenLane {
+                            project,
+                            thread: summary.thread_id.clone(),
+                        });
+                    }
+                    let waits = match entries {
+                        LaneEntries::Exact(entries) => !entries.is_empty(),
+                        LaneEntries::Partial { .. } => true,
+                        LaneEntries::Unknown => false,
+                    };
+                    if waits && ui.add(ghost("Show in Decisions")).clicked() {
+                        self.acts.push(Act::Jump(lane.lane_id.clone()));
+                    }
+                });
             });
         });
     }
@@ -1052,6 +1068,14 @@ impl Draw<'_> {
             });
         });
     }
+}
+
+/// Draws `contents` with ids that do not depend on what is drawn above it. egui numbers widgets
+/// in the order they are drawn and drops a press whose widget has another id at the release, so
+/// a row that a read adds or takes away would swallow the clicks on what is below it.
+fn keep_ids(ui: &mut Ui, salt: impl AsIdSalt, contents: impl FnOnce(&mut Ui)) {
+    let id = ui.scope_id().with(salt);
+    ui.scope_builder(UiBuilder::new().scope_id(id), contents);
 }
 
 fn loading(ui: &mut Ui) {

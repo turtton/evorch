@@ -231,7 +231,7 @@ enum Standing {
 
 /// The name an author is listed and shown under: the login, with `[bot]` for a bot. `None`
 /// for an author that cannot be told.
-fn author_key(typename: Option<&str>, login: Option<&str>) -> Option<String> {
+pub(super) fn author_key(typename: Option<&str>, login: Option<&str>) -> Option<String> {
     let login = login?;
     let marked = login.strip_suffix("[bot]");
     let account = marked.unwrap_or(login);
@@ -410,12 +410,16 @@ fn next_page(page: PageInfo, current: Option<&str>) -> Option<Option<String>> {
         return Some(None);
     }
     let cursor = page.end_cursor?;
-    let usable = (1..=CURSOR_MAX).contains(&cursor.len())
+    usable_cursor(&cursor, current).then_some(Some(cursor))
+}
+
+/// Whether `cursor` has the shape of a GitHub cursor and moves on from `current`.
+pub(super) fn usable_cursor(cursor: &str, current: Option<&str>) -> bool {
+    (1..=CURSOR_MAX).contains(&cursor.len())
         && cursor
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
-        && current != Some(cursor.as_str());
-    usable.then_some(Some(cursor))
+        && current != Some(cursor)
 }
 
 /// Outside text made safe to show and then cut to `max` characters; the flag says it was cut.

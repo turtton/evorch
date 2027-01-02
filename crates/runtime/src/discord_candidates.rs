@@ -31,6 +31,7 @@ use storage::discord_candidate::{
 };
 use tokio::sync::oneshot;
 
+use crate::compaction::sdk_result_correspondence::ReplyRoutes;
 use crate::lane_delivery::{LaneDeliveryHost, LaneDeliveryTarget};
 use crate::lanes::LaneError;
 use crate::{AgentRuntime, Role, RunConfig, RunId, RunPurpose, discord_intake::DISCORD_READ};
@@ -1038,10 +1039,13 @@ impl AgentRuntime {
 }
 
 impl crate::agent_loop::LoopState {
-    /// Whether a `send` into the candidate name space is the candidate route's in this core.
-    pub(crate) fn candidate_route(&self) -> bool {
+    /// Which `send` replies into a candidate name space are that route's in this core.
+    pub(crate) fn reply_routes(&self) -> ReplyRoutes {
         self.runtime()
-            .is_some_and(|runtime| runtime.shared.lanes.delivery.candidates.outcomes_enabled())
+            .map_or_else(ReplyRoutes::default, |runtime| ReplyRoutes {
+                discord: runtime.shared.lanes.delivery.candidates.outcomes_enabled(),
+                github: runtime.shared.github_delivery.get().is_some(),
+            })
     }
 
     /// Called at the same safe boundaries as the other deliveries. The candidate enters the history

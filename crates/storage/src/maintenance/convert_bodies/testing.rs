@@ -65,6 +65,7 @@ pub fn downgrade_to_v39(path: &Path) -> Result<(), StorageError> {
     conn.execute_batch(concat!(
         concat!(
             include_str!("../../../undo/undo_v_withdrawals.sql"),
+            include_str!("../../../undo/undo_v135.sql"),
             include_str!("../../../undo/undo_v134.sql"),
             include_str!("../../../undo/undo_v133.sql"),
             include_str!("../../../undo/undo_v132.sql"),
@@ -269,6 +270,7 @@ pub fn downgrade_to_v43(path: &Path) -> Result<(), StorageError> {
     conn.execute_batch(concat!(
         concat!(
             include_str!("../../../undo/undo_v_withdrawals.sql"),
+            include_str!("../../../undo/undo_v135.sql"),
             include_str!("../../../undo/undo_v134.sql"),
             include_str!("../../../undo/undo_v133.sql"),
             include_str!("../../../undo/undo_v132.sql"),

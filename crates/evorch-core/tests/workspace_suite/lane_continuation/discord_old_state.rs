@@ -64,6 +64,7 @@ async fn a_core_over_what_an_earlier_discord_build_left_restores_its_threads_and
         // migration.
         db.execute_batch(concat!(
             include_str!("../../../../storage/undo/undo_v_withdrawals.sql"),
+            include_str!("../../../../storage/undo/undo_v135.sql"),
             include_str!("../../../../storage/undo/undo_v134.sql"),
             include_str!("../../../../storage/undo/undo_v133.sql"),
             include_str!("../../../../storage/undo/undo_v132.sql"),

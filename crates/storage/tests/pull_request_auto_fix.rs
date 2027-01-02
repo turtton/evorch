@@ -37,6 +37,7 @@ impl Fixture {
         conn.pragma_update(None, "foreign_keys", true).unwrap();
         conn.execute_batch(concat!(
             include_str!("../undo/undo_v_withdrawals.sql"),
+            include_str!("../undo/undo_v135.sql"),
             include_str!("../undo/undo_v134.sql"),
             include_str!("../undo/undo_v133.sql"),
             include_str!("../undo/undo_v132.sql"),
@@ -931,6 +932,7 @@ fn v50_outbox_upgrade_preserves_lane_wire_ids_and_title() {
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     let management_undo = std::fs::read_to_string(root.join("undo/undo_v_withdrawals.sql"))
         .unwrap()
+        + &std::fs::read_to_string(root.join("undo/undo_v135.sql")).unwrap()
         + &std::fs::read_to_string(root.join("undo/undo_v134.sql")).unwrap()
         + &std::fs::read_to_string(root.join("undo/undo_v133.sql")).unwrap()
         + &std::fs::read_to_string(root.join("undo/undo_v132.sql")).unwrap()
@@ -1283,6 +1285,7 @@ fn v51_upgrade_preserves_a_ready_notice_and_its_outbox_with_an_initial_generatio
     f.sql()
         .execute_batch(concat!(
             include_str!("../undo/undo_v_withdrawals.sql"),
+            include_str!("../undo/undo_v135.sql"),
             include_str!("../undo/undo_v134.sql"),
             include_str!("../undo/undo_v133.sql"),
             include_str!("../undo/undo_v132.sql"),

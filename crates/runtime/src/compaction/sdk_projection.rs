@@ -35,7 +35,7 @@ use std::collections::HashSet;
 
 use providers::{ContentBlock, Message, Role, ToolResultContent};
 
-use super::sdk_result_correspondence::{CorrespondenceError, correspondence_values};
+use super::sdk_result_correspondence::{CorrespondenceError, ReplyRoutes, correspondence_values};
 use super::sdk_result_section::{
     QUOTED_RECORD_NOTICE, ResultSectionError, evidence_offsets, json_str, marker_row, match_batch,
     quote_encode, render_result_section,
@@ -123,7 +123,7 @@ pub(super) struct Inputs<'a> {
     /// Bytes of the checkpoint line and the attachment, only for the failure report.
     pub(super) counted: usize,
     /// Whether a `send` into the candidate name space is the candidate route's in this core.
-    pub(super) candidate_route: bool,
+    pub(super) routes: ReplyRoutes,
     /// Set for the summary that continues a finished run, whose required parts the budget
     /// does not bound.
     pub(super) finished: Option<FinishedBuild>,
@@ -240,7 +240,7 @@ pub(super) fn build(inputs: &Inputs<'_>, located: &Located) -> Result<Built, Pro
     let (budget, max_fold) = match inputs.finished {
         Some(_) => {
             let max_fold = fold_row((messages.len(), messages.len())).len();
-            let required = required_part(messages, batch, inputs.candidate_route)?;
+            let required = required_part(messages, batch, inputs.routes)?;
             (inputs.budget.max(required + max_fold), max_fold)
         }
         None => (inputs.budget, 0),
@@ -263,7 +263,7 @@ pub(super) fn build(inputs: &Inputs<'_>, located: &Located) -> Result<Built, Pro
             let room = budget.saturating_sub(fold_len.max(max_fold) + reserve);
             let results = match batch {
                 Some((index, _)) => {
-                    let values = correspondence_values(messages, index, inputs.candidate_route)?;
+                    let values = correspondence_values(messages, index, inputs.routes)?;
                     match render_result_section(messages, index, &values, room) {
                         Ok(section) => section.text,
                         Err(ResultSectionError::RequiredOverflow { required, .. }) => {
@@ -341,12 +341,12 @@ pub(super) fn build(inputs: &Inputs<'_>, located: &Located) -> Result<Built, Pro
 fn required_part(
     messages: &[Message],
     batch: Option<(usize, usize)>,
-    candidate_route: bool,
+    routes: ReplyRoutes,
 ) -> Result<usize, ProjectionError> {
     let Some((index, _)) = batch else {
         return Ok(QUOTED_RECORD_NOTICE.len() + 1);
     };
-    let values = correspondence_values(messages, index, candidate_route)?;
+    let values = correspondence_values(messages, index, routes)?;
     match render_result_section(messages, index, &values, 0) {
         Ok(section) => Ok(section.text.len()),
         Err(ResultSectionError::RequiredOverflow { required, .. }) => Ok(required),
