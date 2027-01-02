@@ -11,8 +11,16 @@
 
 use std::{collections::BTreeMap, rc::Rc};
 
+use egui::Rect;
 use egui_kittest::kittest::Queryable;
-use gui::core_client::{Shared, features::FeatureId};
+use gui::core_client::{
+    Shared,
+    drawn::{self, Part},
+    features::FeatureId,
+    shell::CoreTab,
+};
+use gui::theme::tokens::palette;
+use image::RgbaImage;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use workbench_protocol::{
@@ -25,7 +33,7 @@ use workbench_protocol::{
             UsageDay, UsageRange, UsageSummary, UsageTotals,
         },
         execution::{
-            RunDetail, RunScope, ThreadExecution,
+            RunDetail, RunLifecycle, RunScope, ThreadExecution,
             plan::{
                 PlanNodeView, PlanProgress, PlanStatusValues, PlanSummary, PlanTaskStatus,
                 PlanTreePage,
@@ -68,6 +76,10 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
     },
     ScenarioSpec {
         id: "usage",
+        required: &[],
+    },
+    ScenarioSpec {
+        id: "overview",
         required: &[],
     },
 ];
@@ -1226,22 +1238,28 @@ fn click_containing(built: &mut Built, part: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Folds the lower right leaf (Artifacts) so the Agents list has the column.
-fn collapse_artifacts(built: &mut Built) -> Result<(), String> {
+/// Folds the lowest leaf whose fold button `in_column` picks by its left edge, so the leaf
+/// above it has the column.
+fn collapse_lowest(built: &mut Built, in_column: fn(f32) -> bool) -> Result<(), String> {
     let nodes: Vec<_> = built
         .harness
         .query_all_by_label("Collapse leaf")
-        .filter(|node| node.rect().min.x > SIZE.0 / 2.0)
+        .filter(|node| in_column(node.rect().min.x))
         .collect();
     let lowest = nodes
         .iter()
         .max_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
-        .ok_or("the right column has no leaf to fold")?;
+        .ok_or("the column has no leaf to fold")?;
     lowest.click();
     built.harness.run_steps(3);
     built.settle()?;
     built.harness.run_steps(4);
     Ok(())
+}
+
+/// Folds the lower right leaf (Artifacts) so the Agents list has the column.
+fn collapse_artifacts(built: &mut Built) -> Result<(), String> {
+    collapse_lowest(built, |x| x > SIZE.0 / 2.0)
 }
 
 /// The screen of `id`, settled and ready to be drawn or inspected.
@@ -1270,7 +1288,12 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     built.harness.run_steps(4);
     match id {
         // The conversation stays in front: the sidebar lists the lanes and Agents the subagents.
-        "subagents-and-lanes" => collapse_artifacts(&mut built)?,
+        "subagents-and-lanes" => {
+            collapse_artifacts(&mut built)?;
+            // The projects list gets its whole column too, so both crops are as tall.
+            collapse_lowest(&mut built, |x| x < SIZE.0 / 8.0)?;
+        }
+        "overview" => collapse_artifacts(&mut built)?,
         "cache-tps-ttft" => {
             collapse_artifacts(&mut built)?;
             click(&mut built, "Agents scope: This thread")?;
@@ -1291,4 +1314,116 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     built.harness.run_steps(2);
     built.check_ready(spec, forbidden)?;
     Ok(built)
+}
+
+// ------------------------------------------------------------------- crops
+
+/// The space between the parts of a cropped shot and around them, in pixels.
+const GAP: u32 = 24;
+
+/// What the shot `id` keeps of the screen, as rows of parts that sit side by side, in logical
+/// points as the screen drew them. No rows means the whole window.
+pub fn parts(built: &Built, id: &str) -> Result<Vec<Vec<Rect>>, String> {
+    let screen = built.harness.state();
+    let ctx = &built.harness.ctx;
+    let pane = |tab: CoreTab| {
+        screen
+            .pane_rect(tab)
+            .ok_or_else(|| format!("{id}: no pane with {tab:?} in front"))
+    };
+    let part = |part: Part<'_>| {
+        drawn::rect(ctx, part).ok_or_else(|| format!("{id}: {part:?} is not drawn whole"))
+    };
+    Ok(match id {
+        "subagents-and-lanes" => vec![vec![
+            pane(CoreTab::Projects)?,
+            pane(CoreTab::Feature(FeatureId::Execution))?,
+        ]],
+        "cache-tps-ttft" => vec![
+            vec![finished_card(built)?],
+            vec![part(Part::StatusLine)?.expand2(egui::vec2(4.0, 0.0))],
+        ],
+        "plan" => vec![vec![part(Part::Band)?], vec![pane(CoreTab::Plan)?]],
+        "role-agents" => {
+            let centre = egui::pos2(SIZE.0 / 2.0, SIZE.1 / 2.0);
+            let modal = ctx
+                .layer_id_at(centre)
+                .and_then(|layer| ctx.memory(|memory| memory.area_rect(layer.id)))
+                .ok_or_else(|| format!("{id}: no modal is open"))?;
+            vec![vec![modal]]
+        }
+        "usage" => {
+            // The footer up to the end of the quotas: today's cost and what is left.
+            let footer = part(Part::Footer)?;
+            let quota = part(Part::Quota)?;
+            let left = Rect::from_min_max(
+                footer.min,
+                egui::pos2(quota.max.x + footer.min.x + 8.0, footer.max.y),
+            );
+            vec![
+                vec![pane(CoreTab::Feature(FeatureId::Diagnostics))?],
+                vec![left],
+            ]
+        }
+        "overview" => Vec::new(),
+        other => return Err(format!("no crop for {other}")),
+    })
+}
+
+/// The topmost card of a finished subagent that the Agents list shows whole.
+fn finished_card(built: &Built) -> Result<Rect, String> {
+    Fixture::load()?
+        .measured
+        .runs
+        .values()
+        .map(|record| &record.view.value)
+        .filter(|run| run.summary.parent_run.is_some() && run.lifecycle == RunLifecycle::Terminal)
+        .filter_map(|run| drawn::rect(&built.harness.ctx, Part::RunCard(run.summary.id.as_str())))
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .ok_or_else(|| "no card of a finished subagent is shown whole".to_owned())
+}
+
+/// The picture of the shot `id`: the drawn window, or its [`parts`] put on the canvas colour.
+pub fn render(built: &mut Built, id: &str) -> Result<RgbaImage, String> {
+    let rows = parts(built, id)?;
+    let full = built.render()?;
+    if rows.is_empty() {
+        return Ok(full);
+    }
+    let rows: Vec<Vec<RgbaImage>> = rows
+        .iter()
+        .map(|row| row.iter().map(|rect| crop(&full, *rect)).collect())
+        .collect();
+    let sizes: Vec<(u32, u32)> = rows
+        .iter()
+        .map(|row| {
+            let width: u32 = row.iter().map(|part| part.width() + GAP).sum();
+            let height = row.iter().map(RgbaImage::height).max().unwrap_or(0);
+            (width + GAP, height)
+        })
+        .collect();
+    let width = sizes.iter().map(|(width, _)| *width).max().unwrap_or(0);
+    let height = sizes.iter().map(|(_, height)| height + GAP).sum::<u32>() + GAP;
+    let background = image::Rgba(palette().CANVAS.to_array());
+    let mut canvas = RgbaImage::from_pixel(width, height, background);
+    let mut y = GAP;
+    for (row, (row_width, row_height)) in rows.iter().zip(&sizes) {
+        // A narrower row sits in the middle of the widest one.
+        let mut x = GAP + (width - row_width) / 2;
+        for part in row {
+            image::imageops::replace(&mut canvas, part, x.into(), y.into());
+            x += part.width() + GAP;
+        }
+        y += row_height + GAP;
+    }
+    Ok(canvas)
+}
+
+/// The pixels of `image` under `rect`, which is in logical points at [`DPI`].
+fn crop(image: &RgbaImage, rect: Rect) -> RgbaImage {
+    let x = (rect.min.x * DPI).floor().max(0.0) as u32;
+    let y = (rect.min.y * DPI).floor().max(0.0) as u32;
+    let right = ((rect.max.x * DPI).ceil() as u32).min(image.width());
+    let bottom = ((rect.max.y * DPI).ceil() as u32).min(image.height());
+    image::imageops::crop_imm(image, x, y, right - x, bottom - y).to_image()
 }

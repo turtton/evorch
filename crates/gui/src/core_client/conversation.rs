@@ -799,6 +799,7 @@ pub fn show(
                             });
                     });
                 layout_probe::record(ui.ctx(), layout_probe::Slot::Band, band_panel.response.rect);
+                super::drawn::record(ui, super::drawn::Part::Band, band_panel.response.rect);
                 // The panel is placed by last pass's height, which clips a queue line that just
                 // appeared: its words would be drawn nowhere, as their bubble is already hidden.
                 let key = composer_id.with("progress-height");
@@ -2006,7 +2007,7 @@ fn status_strip(
     let current = current_root(cache, thread, root).filter(|run| &run.thread == thread);
     // The three named metrics make the row longer than the unnamed rates they replaced; a
     // tighter gap between items keeps them on the row the unnamed rates shared.
-    ui.scope(|ui| {
+    let row = ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.horizontal_wrapped(|ui| {
             ui.add_space(SP_2);
@@ -2033,6 +2034,7 @@ fn status_strip(
             }
         });
     });
+    super::drawn::record(ui, super::drawn::Part::StatusLine, row.response.rect);
 }
 
 fn status_metrics(

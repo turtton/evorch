@@ -25,7 +25,7 @@ set -euo pipefail
 
 # SHA-256 of the pinned font file (ipafont's ipag.ttf).
 IPAG_SHA256=503af4a8b84d1079b8e2e358dc7f7a7fb8cb7a1f212f35eaef6782dbfc75a55e
-EXPECTED_IDS=(subagents-and-lanes cache-tps-ttft plan role-agents usage)
+EXPECTED_IDS=(subagents-and-lanes cache-tps-ttft plan role-agents usage overview)
 
 check=false
 case "${1:-}" in
@@ -125,15 +125,17 @@ listed=$("$bin" list --set readme | sort | paste -sd,)
 [[ "$listed" == "$expected" ]] || { echo "scenarios are $listed, expected $expected" >&2; exit 1; }
 actual=$("$JQ" -r '[.scenarios[].id] | sort | join(",")' "$tmp/run1/manifest.json")
 [[ "$actual" == "$expected" ]] || { echo "manifest has $actual, expected $expected" >&2; exit 1; }
-"$JQ" -e '.dpi == 2 and (.scenarios | all(.width == 2560 and .height == 1600))' \
-  "$tmp/run1/manifest.json" >/dev/null || { echo "the shots are not 2560x1600 at DPI 2" >&2; exit 1; }
+# overview is the whole window; the others are crops of it.
+"$JQ" -e '.dpi == 2 and (.scenarios | all(.width <= 2560 and .height <= 1600))
+  and (.scenarios[] | select(.id == "overview") | .width == 2560 and .height == 1600)' \
+  "$tmp/run1/manifest.json" >/dev/null || { echo "the shots are not a 2560x1600 window at DPI 2 or crops of it" >&2; exit 1; }
 
 shots=docs/assets/screenshots
 if "$check"; then
   for id in "${EXPECTED_IDS[@]}"; do
     cmp "$tmp/run1/$id.png" "$shots/$id.png" || { echo "$id.png differs from the committed shot" >&2; exit 1; }
   done
-  echo "the five committed shots are what the fixtures draw"
+  echo "the committed shots are what the fixtures draw"
 else
   for id in "${EXPECTED_IDS[@]}"; do cp "$tmp/run1/$id.png" "$shots/$id.png"; done
   echo "font sha256: $font_sha"

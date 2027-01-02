@@ -1644,6 +1644,10 @@ fn quota_strip(ui: &mut Ui, state: &FooterState<'_>) {
             super::features::diagnostics::quota::footer(ui, state.quotas);
         });
     });
+    // The area may be wider than the bars in it; only the bars are the quotas' place.
+    let mut bars = output.inner_rect;
+    bars.set_width(bars.width().min(output.content_size.x));
+    super::drawn::record(ui, super::drawn::Part::Quota, bars);
     let shown = output.state.unclamped_offset().x;
     // What the offered place becomes once the width and content just measured have cut it: if
     // that is what is shown, nothing moved it, and the place chosen before stays. Whatever else

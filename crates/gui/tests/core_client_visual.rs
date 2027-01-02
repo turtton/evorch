@@ -475,8 +475,8 @@ fn an_unknown_scenario_is_an_error() {
 }
 
 // Given: the README scenarios
-// Then: they are the five shots, with names that are safe as file names, and the size and density
-//       are those of the 2560x1600 pictures
+// Then: they are the five feature shots and the whole window, with names that are safe as file
+//       names, and the size and density are those of a 2560x1600 window
 #[test]
 fn readme_scenarios_are_well_formed() {
     let ids: Vec<_> = readme::SCENARIOS.iter().map(|s| s.id).collect();
@@ -487,7 +487,8 @@ fn readme_scenarios_are_well_formed() {
             "cache-tps-ttft",
             "plan",
             "role-agents",
-            "usage"
+            "usage",
+            "overview"
         ]
     );
     assert!(ids.iter().all(|id| manifest::valid_id(id)));
@@ -765,6 +766,7 @@ fn every_readme_scenario_builds_and_shows_its_content() {
                 "7 / 7 set",
             ],
             "usage" => &["Codex · ", "OpenCode Go · ", "Cache read"],
+            "overview" => &["Total cost", "Lane · "],
             other => panic!("no expectation for {other}"),
         };
         for part in expected {
@@ -790,5 +792,19 @@ fn every_readme_scenario_builds_and_shows_its_content() {
             spec.id
         );
         assert!(!has("No route"), "{} shows a role without a route", spec.id);
+
+        // The crop is taken from what the screen drew, inside the window.
+        let window =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, [readme::SIZE.0, readme::SIZE.1].into());
+        let parts =
+            readme::parts(&built, spec.id).unwrap_or_else(|error| panic!("{}: {error}", spec.id));
+        assert_eq!(parts.is_empty(), spec.id == "overview", "{}", spec.id);
+        for rect in parts.iter().flatten() {
+            assert!(
+                rect.is_positive() && window.expand(1.0).contains_rect(*rect),
+                "{}: {rect:?}",
+                spec.id
+            );
+        }
     }
 }
