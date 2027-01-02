@@ -468,26 +468,46 @@ async fn a_notice_waiting_through_a_restart_keeps_the_sent_prefix() {
 
     let (mut core, mut provider_events) = boot.open(&project).await;
     let mut receiver = core.runtime.event_bus().subscribe();
-    // Resuming gives the conversation the held notice and the user's message, one request each.
-    provider.enqueue(vec![cache::answer()]);
-    provider.enqueue(vec![cache::answer()]);
+    // The held notice can join Resume, or trigger its own request (even before
+    // the run first enters Waiting). Script enough answers for either order.
+    provider.enqueue(vec![cache::answer(), cache::answer()]);
     let run = send_chat(
         &core,
         "00000000-0000-4000-8000-00000000000a",
         "Resume",
         false,
     );
-    usage.extend(completions(&mut provider_events, 2).await);
-    let events = cache::through(&mut receiver, run, AgentRunPhase::Waiting).await;
+    let mut events = cache::through(&mut receiver, run, AgentRunPhase::Waiting).await;
+    if !events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            EventKind::Lifecycle(LifecycleEvent::HarnessNoticeDelivered { run_id, .. })
+                if run_id == &run.to_string()
+        )
+    }) {
+        events.extend(cache::through(&mut receiver, run, AgentRunPhase::Waiting).await);
+    }
+
+    // At Waiting after delivery, reuse any spare answer for an ordinary follow-up.
+    let resumed = provider.requests();
+    assert!(matches!(resumed.len(), 2 | 3));
+    assert_eq!(count(&resumed[1], "Resume"), 1);
+    assert_eq!(count(resumed.last().unwrap(), FIRST), 1);
+    if resumed.len() == 3 {
+        provider.enqueue(vec![cache::answer()]);
+    }
+    const FOLLOW_UP: &str = "Continue after the held notice";
+    core.runtime.send_message(run, FOLLOW_UP.into()).unwrap();
+    events.extend(cache::through(&mut receiver, run, AgentRunPhase::Waiting).await);
 
     let requests = provider.requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), resumed.len() + 1);
+    usage.extend(completions(&mut provider_events, requests.len() - 1).await);
+    assert_eq!(count(requests.last().unwrap(), FOLLOW_UP), 1);
     let seen: Vec<usize> = requests.iter().map(|r| count(r, FIRST)).collect();
-    assert!(seen.iter().all(|n| *n <= 1), "{seen:?}");
-    assert_eq!(
-        (seen[0], seen[2]),
-        (0, 1),
-        "the notice is in the conversation once, however many requests follow: {seen:?}"
+    assert!(
+        matches!(seen.as_slice(), [0, 1, 1] | [0, 0, 1, 1]),
+        "the notice appears once with Resume or separately, and stays in the prefix: {seen:?}"
     );
     cache::assert_frozen(&provider, &requests);
     for pair in requests.windows(2) {
@@ -495,7 +515,7 @@ async fn a_notice_waiting_through_a_restart_keeps_the_sent_prefix() {
             assert_eq!(pair[0][field], pair[1][field], "{field}");
         }
     }
-    cache::assert_usage_reuse(&usage, 3);
+    cache::assert_usage_reuse(&usage, requests.len());
 
     let storage = core.storage_writer().clone();
     let received: Vec<String> = events
