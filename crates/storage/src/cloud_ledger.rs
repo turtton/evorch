@@ -598,6 +598,51 @@ pub struct ThreadCloudIncarnations {
     pub unattributed_rows: bool,
 }
 
+/// One environment of a thread as a restore is told of it (ADR 0056 §10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryEnvironment {
+    /// The provider's identifier of the environment: cloud lanes name every environment by
+    /// its name (`cloud::EnvironmentId::new(env_name)`). The provider is the thread's binding's.
+    pub env_name: String,
+    /// The incarnation number, widened without loss (`u64::from(u32)`).
+    pub incarnation: u64,
+    pub state: CloudIncarnationState,
+}
+
+/// Why the environments of a thread cannot be told, which is not the same as none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvironmentsUnknown {
+    /// An incarnation row whose thread ID is not text may be of this thread.
+    UnattributedRows,
+    /// An incarnation row of this thread whose number or environment cannot be read.
+    UnidentifiedRow,
+}
+
+impl ThreadCloudIncarnations {
+    /// The environments in the order of their incarnations. What the binding ledger holds does
+    /// not change which environments there are.
+    ///
+    /// # Errors
+    /// `UnattributedRows` first, then `UnidentifiedRow`: one such row makes the whole answer
+    /// unknown. A readable row in an unknown state is known (its state is `Unknown`).
+    pub fn recovery_environments(&self) -> Result<Vec<RecoveryEnvironment>, EnvironmentsUnknown> {
+        if self.unattributed_rows {
+            return Err(EnvironmentsUnknown::UnattributedRows);
+        }
+        self.incarnations
+            .iter()
+            .map(|entry| match (entry.incarnation, &entry.env) {
+                (Some(incarnation), Some((_, env_name))) => Ok(RecoveryEnvironment {
+                    env_name: env_name.clone(),
+                    incarnation: u64::from(incarnation),
+                    state: entry.state,
+                }),
+                _ => Err(EnvironmentsUnknown::UnidentifiedRow),
+            })
+            .collect()
+    }
+}
+
 /// One remote tool call of the dispatch journal (ADR 0056 §10), to be recorded before its
 /// call frame is sent.
 #[derive(Debug, Clone, PartialEq, Eq)]

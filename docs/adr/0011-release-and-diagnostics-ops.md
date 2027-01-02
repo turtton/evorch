@@ -26,7 +26,7 @@ grill backlog の「リリース・更新形態」「Diagnostics の Issue 化�
 
 ## Consequences
 
-- 自己改善 loop（ADR 0006 系）からの Issue 化にも `[issue_submission].mode` と上記の内容制約を適用する
+- 自己改善 loop（self-improvement loop）からの Issue 化にも `[issue_submission].mode` と上記の内容制約を適用する
 
 ## 改訂履歴
 

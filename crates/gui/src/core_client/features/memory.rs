@@ -89,6 +89,8 @@ pub struct MemoryFeature {
     list_request: Option<ListMemory>,
     items: Vec<MemorySummary>,
     next_cursor: Option<PageCursor>,
+    /// Lessons the list left out, as the last page of it said.
+    unreadable: u32,
     list_due: bool,
     /// Whether the last pass drew the lessons: showing them again reads them again.
     shown: bool,
@@ -309,6 +311,7 @@ impl MemoryFeature {
         self.items.clear();
         self.window.reset();
         self.next_cursor = None;
+        self.unreadable = 0;
         self.selected = None;
         self.detail = None;
         self.confirm_reject = None;
@@ -320,6 +323,7 @@ impl MemoryFeature {
         self.items.clear();
         self.window.reset();
         self.next_cursor = None;
+        self.unreadable = 0;
         let request = ListMemory {
             operation_id: self.list_read.begin("memory-list"),
             project,
@@ -405,6 +409,7 @@ impl Feature for MemoryFeature {
         self.items.clear();
         self.window.reset();
         self.next_cursor = None;
+        self.unreadable = 0;
         self.detail = None;
         self.list_due = self.project.is_some();
         self.detail_due = self.selected.is_some();
@@ -538,6 +543,8 @@ impl Feature for MemoryFeature {
                         self.items = page.items;
                     }
                     self.next_cursor = page.next_cursor;
+                    // Every page of a list carries the same total.
+                    self.unreadable = page.unreadable_lessons;
                 }
             }
             (Pending::Detail { generation }, MemoryReply::Detail(outcome)) => {
@@ -622,15 +629,24 @@ impl Feature for MemoryFeature {
             self.list_due = true;
         }
         if self.list_read.phase() == &Phase::Ready {
-            if self.items.is_empty() {
-                ui.label(EMPTY);
-            } else {
+            if !self.items.is_empty() {
                 let more = if self.next_cursor.is_some() {
                     " (more available)"
                 } else {
                     ""
                 };
                 ui.label(muted(format!("{} lessons{more}", self.items.len())));
+            } else if self.unreadable == 0 {
+                ui.label(EMPTY);
+            }
+            if self.unreadable > 0 {
+                ui.colored_label(
+                    palette().WARNING_FG,
+                    format!(
+                        "Some lessons could not be read or displayed ({}).",
+                        self.unreadable
+                    ),
+                );
             }
         }
         let followed = self.selected.is_some() || !self.update_line.is_empty();

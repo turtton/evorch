@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Extends ADR 0044 with a lead on another core and ADR 0045 with a link between two cores. Scope of S2a: open a lane in a registered cluster project, receive its notices, send instructions, answer its lead-addressed questions, and close it. The cluster side (C) is implemented first; the local side (L) follows. S2b (§10) is agreed scope only. Out of scope: S3, S4, a pod-as-boundary mode, a human `rebind`, and other lane management (detach, revise, policy, verify, stop).
+Accepted (status confirmed 2027-01-02). Extends ADR 0044 with a lead on another core and ADR 0045 with a link between two cores. Scope of S2a: open a lane in a registered cluster project, receive its notices, send instructions, answer its lead-addressed questions, and close it. The cluster side (C) is implemented first; the local side (L) follows. S2b (§10) is agreed scope only. Out of scope: S3, S4, a pod-as-boundary mode, a human `rebind`, and other lane management (detach, revise, policy, verify, stop).
 
 ## Context
 

@@ -14,7 +14,7 @@ use event_bus::RecvError;
 use event_bus::lane::{
     LaneAttentionAction as StoredAction, LaneAttentionItem as StoredItem,
     LaneAttentionKind as StoredKind, LaneCloseKind as StoredCloseKind, LaneOperationError,
-    LanePolicy, LaneReadyState as StoredReady, LaneStatus, QuestionResponder,
+    LanePolicy, LaneReadyState as StoredReady, LaneStatus, QuestionResponder, WithdrawalCause,
 };
 use event_bus::{AgentRunPhase, EventKind, LedgerEvent};
 use runtime::AgentRuntime;
@@ -44,10 +44,11 @@ use workbench_protocol::namespaces::lanes::{
     LaneDeliveryView, LaneDetail, LaneNoticeIssue, LaneNoticeProblem, LaneNoticeReceipt,
     LaneNoticeState, LanePage, LaneReadyView, LaneRecordIssue, LaneRecordIssueKind,
     LaneReportRefView, LaneReportStatus, LaneReportView, LaneStartState, LaneSummary,
-    ListLaneRecordIssues, ListLanes, ListLeadAttention, MAX_CLOSE_PREVIEW_ARTIFACT_REFS,
-    MAX_CLOSE_PREVIEW_CRITERIA, MAX_CLOSE_PREVIEW_ITEM_BYTES, MAX_CLOSE_PREVIEW_OBJECTIVE_BYTES,
-    MAX_LANE_EVENT_THREADS, MAX_LANE_REPORT_REF_BYTES, MAX_LATEST_REPORT_PREVIEW_BYTES,
-    MAX_UNREADABLE_LANES, ResumeLaneDeliveries, UnreadableLanes,
+    LaneWithdrawalCause, LaneWithdrawalNotice, LaneWithdrawalRecord, ListLaneRecordIssues,
+    ListLanes, ListLeadAttention, MAX_CLOSE_PREVIEW_ARTIFACT_REFS, MAX_CLOSE_PREVIEW_CRITERIA,
+    MAX_CLOSE_PREVIEW_ITEM_BYTES, MAX_CLOSE_PREVIEW_OBJECTIVE_BYTES, MAX_LANE_EVENT_THREADS,
+    MAX_LANE_REPORT_REF_BYTES, MAX_LATEST_REPORT_PREVIEW_BYTES, MAX_UNREADABLE_LANES,
+    ResumeLaneDeliveries, UnreadableLaneWithdrawalRecord, UnreadableLanes,
 };
 use workbench_protocol::namespaces::{LanesEvent, LanesQuery, LanesReply};
 use workbench_protocol::queries::{Query, QueryReply};
@@ -236,7 +237,8 @@ impl LanesArea {
         Ok(page)
     }
 
-    /// The records of one thread that have a problem, read from one snapshot. The revision is
+    /// The notices of one thread that have a problem, then its withdrawal records, read from
+    /// one snapshot. The revision is
     /// that of the whole listing, so a cursor goes stale when any item changes.
     fn record_issues(
         &self,
@@ -245,8 +247,15 @@ impl LanesArea {
         list: &ListLaneRecordIssues,
     ) -> Result<Page<LaneRecordIssue>, WorkbenchError> {
         let thread = list.thread.as_str();
-        let rows = runtime
-            .with_storage_reader(|db| db.read_snapshot(|db| db.lane_record_issues(thread)))
+        let (rows, withdrawals) = runtime
+            .with_storage_reader(|db| {
+                db.read_snapshot(|db| {
+                    Ok((
+                        db.lane_record_issues(thread)?,
+                        db.lane_withdrawal_records(thread)?,
+                    ))
+                })
+            })
             .map_err(storage_error)?
             .ok_or_else(|| error(ErrorCode::StorageUnavailable, "storage is unavailable"))?;
         let mut reasons = BTreeMap::new();
@@ -256,8 +265,17 @@ impl LanesArea {
                 .or_insert(0_usize) += 1;
         }
         // Counts only: a damaged record's values never reach a log.
-        tracing::debug!(issues = rows.len(), ?reasons, "lane records listed");
-        let items: Vec<_> = rows.into_iter().map(record_issue).collect();
+        tracing::debug!(
+            issues = rows.len(),
+            withdrawals = withdrawals.len(),
+            ?reasons,
+            "lane records listed"
+        );
+        let items: Vec<_> = rows
+            .into_iter()
+            .map(record_issue)
+            .chain(withdrawals.into_iter().map(withdrawal_issue))
+            .collect();
         let mut key = query.clone();
         if let Query::Lanes(LanesQuery::ListLaneRecordIssues(list)) = &mut key {
             list.page.cursor = None;
@@ -269,6 +287,49 @@ impl LanesArea {
             &list.page,
             revision,
         )
+    }
+}
+
+/// One withdrawal record as the protocol carries it.
+fn withdrawal_issue(row: stored::LaneWithdrawalRow) -> LaneRecordIssue {
+    let (lane_id, issue) = match row {
+        stored::LaneWithdrawalRow::Record {
+            lane_id,
+            withdrawn_instructions,
+            cause,
+            change_revision,
+            recorded_at_ns,
+            notice,
+        } => (
+            lane_id,
+            LaneRecordIssueKind::InstructionsWithdrawn(LaneWithdrawalRecord {
+                withdrawn_instructions: u32::try_from(withdrawn_instructions).unwrap_or(u32::MAX),
+                cause: match cause {
+                    WithdrawalCause::ManagementChange => LaneWithdrawalCause::ManagementChange,
+                    WithdrawalCause::UpdateClosedLane => LaneWithdrawalCause::UpdateClosedLane,
+                    WithdrawalCause::UpdateEarlierManagement => {
+                        LaneWithdrawalCause::UpdateEarlierManagement
+                    }
+                },
+                change_revision: Revision(change_revision),
+                recorded_at: millis(recorded_at_ns),
+                notice: match notice {
+                    stored::LaneWithdrawalRowNotice::NotYet => LaneWithdrawalNotice::NotYet,
+                    stored::LaneWithdrawalRowNotice::Sent => LaneWithdrawalNotice::Sent,
+                    stored::LaneWithdrawalRowNotice::Unreachable { reason } => {
+                        LaneWithdrawalNotice::Unreachable { reason }
+                    }
+                },
+            }),
+        ),
+        stored::LaneWithdrawalRow::Unreadable { lane_id } => (
+            lane_id,
+            LaneRecordIssueKind::UnreadableWithdrawalRecord(UnreadableLaneWithdrawalRecord {}),
+        ),
+    };
+    LaneRecordIssue {
+        lane_id: lane_id.and_then(|id| LaneId::new(id).ok()),
+        issue,
     }
 }
 

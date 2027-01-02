@@ -226,7 +226,6 @@ The rest is the ordinary reply path, with these specifics:
 - The root binding lookup may return generation 0 for ordinary roots, and resolving it may publish changes, so it does not authorise a destination by itself. Wake registration and adoption both recheck the user's settings version, owner, archive state, stop, and epoch. A lost lease or ACK is resolved by its receipt, and an unknown side effect is never re-executed. Results do not create new candidates or delivery confirmations, so the exchange is finite. P5 delivery creates no lane records, reports, reminders, PR records, or ordinary parent-child messages.
 - **Catalogue.** The intake has the six tools of section 5. No new tool name is added to ordinary roots. The only change is the P6 static description of `send` in ordinary roots (section 7.3). The effective catalogue is built by the same specification for live runs and for restore previews. Other roles, lanes, children, and `send_message` are unchanged. The system prompt of an ordinary root is unchanged.
 - **Cache.** Normal turns keep the system message, model and settings, catalogue order, sent conversation and results, and the affinity key. Notices and results are appended only. A change to the description of `send` is an effective catalogue change. In P6, only runs whose effective catalogue actually differs use the one-request tools-only boundary of a verified handoff or restart, and their old and new builds and fingerprints are recorded. History, affinity, purpose, and permissions are not replaced. The next normal turn reuses the new prefix. Candidates and results are not grounds for compaction or model switches. The resident Claude Agent SDK backend follows the rules in ADR 0048.
-- **Publication order.** Answer to question 3 → this ADR (main) → P5a (records) → P5b (outbound path and the lead's wake) → P5c (result recording, delivery to the intake, and result replies) → P6 (settings, GUI, protocol, and catalogue, published together). P5a to P5c are internal and limited to mock composition. No environment variable, CLI flag, or ordinary dispatch enables them. Before P6, `send` with a candidate-shaped `reply_to` behaves exactly as it does today in production.
 - **Pre-v1.** No old decoder, compatibility shim, or lead inference from old settings is created. An unreadable guard is not treated as an unused slot. A broken receipt is not treated as undelivered. An unreadable post mapping is not a reason to re-resolve to another post. Only the affected candidate or route is stopped or quarantined. Other valid rows and ordinary restores continue. The user and lead are given the fixed reason and the choice to resume or reconfigure. Nothing is woken just to produce diagnostics. An old intake is not recreated with ordinary permissions. If the problem cannot be localised, it returns to the user before merge.
 
 #### 7.8 Scope, shared boundaries, and undecided values
@@ -234,12 +233,14 @@ The rest is the ordinary reply path, with these specifics:
 - **Shared with other services:** the delivery exclusion, pending slot, stop gate, receipts and ACKs, the intake key, the candidate ID and state enumeration, and the destination, provenance, and budget model. Fetching the original post, public visibility, and external writes are specific to Discord. GitHub subscriptions, tools, schemas, and credentials are not added. No pull-request-to-candidate table, no tool that accepts a URL, no free-text send addressed to the intake, and no new lane kind, scheduler, or resident model are created.
 - The removal of child listings, the quarantine role, and the limits of P2 to P4b (sections 4 and 6) are unchanged.
 
-**Undecided values.** Two items were undecided when this ADR was written. Each must be recorded in this ADR before the PR that introduces it is merged. Until then the implementation must not treat them as decided, and nothing is merged without a recorded value.
+**Undecided values.** Two items were undecided when this ADR was written, and they stay undecided until this ADR records a value. Each must be recorded in this ADR before the PR that introduces it is merged. Until then the implementation must not treat them as decided, and nothing is merged without a recorded value.
 
 | Item | State |
 |---|---|
 | Upper bound on Discord HTTP requests for rechecks (before adoption, and before delivering a result) | **Undecided.** To be recorded before merge. |
 | Expiry of held candidates and unsent results, and retention and scope of deduplication rows of delivered items | **Undecided.** To be recorded before merge. |
+
+The implementation as it stands, without deciding the values: a recheck has no cap of its own. It uses the thread-standing judgment with a fresh budget per call (150 requests and 50 member lookups, as for an explicit read), and at most two requests for a post in a parent channel. Budget exhaustion, a `429`, or a communication failure leaves the candidate unchanged for a later retry. Held candidates have no time-based expiry. A candidate ends only by a state transition (route change, author suppressed, recheck returns gone, or an unreadable row), and an unsent result stays until the intake takes it. Delivered rows have no defined retention: candidates, receipts, and outcomes are kept with the candidate, and the post mapping and source rows are removed when the candidate is retired. At most one live candidate exists per post. The time a post stays on the user's screen is display-only (section 8.3), not a candidate expiry. When either value is decided, this section must be updated.
 
 The fixed values are the budgets in section 7.4 (lead: 5 held, 5 unattended presentations, 1 candidate per wake; intake: 20 per batch, 5 batches). A test checks that the implemented constants match this ADR.
 
@@ -262,16 +263,6 @@ Display names for guilds, channels, threads, roles, and posters are shown to the
 - They are shown only in the user's own GUI views. No extra request is made for a name. A name not yet seen is shown as "unknown", never replaced by an ID.
 - They never reach the agent, logs, ledgers, notices, tool results, digests, or the System prompt. Authorisation, matching, and digests use IDs only.
 - The title of a thread from a `blocked` origin is not recorded. A poster who later becomes `blocked` disappears from the list, with their name.
-
-#### 8.4 Status of the two undecided values in 7.8
-
-For the two items in 7.8, this records what the implementation of P5 to P6b-2b actually has. It does not decide new values. Where the code has no value, this says so.
-
-- **HTTP request count for rechecks.** There is no cap specific to rechecks. A recheck of a post in a thread uses the thread-standing judgment, which gets a fresh budget per call (150 requests and 50 member lookups, the same as an explicit read). The fetch of the post itself and the author's member lookup are not counted. The number of calls is fixed by structure: at most two requests for a post in a parent channel. Exhausting the budget, a `429`, or a communication failure gives `Undecided`. The candidate is left unchanged and retried later.
-- **Expiry of held candidates and unsent results.** There is no time-based expiry. A candidate ends only through a state transition: the lead's route changes, the author's notices are suppressed (the author becomes quiet under the isolation or suppression rules in section 4), the recheck returns gone, or the row cannot be read. An unsent result stays until the intake takes it.
-- **Retention of delivered deduplication rows.** No retention period is defined. Candidates, receipts, and outcomes are kept with the candidate. The post mapping and source rows are removed when the candidate is retired. At most one live candidate exists per post.
-
-The time a post remains on the user's screen after its last confirmed visibility check is a display-only value, not a candidate expiry (section 8.3). **Whether to set an expiry for held candidates and results, and when to remove delivered rows, remains undecided.** When it is decided, this section must be updated.
 
 ## Alternatives and consequences
 

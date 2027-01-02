@@ -47,6 +47,16 @@ fn through_writer(f: &Fixture, thread_id: &str) -> ThreadCloudIncarnations {
     listing
 }
 
+fn without_writer(f: &Fixture, thread_id: &str) -> ThreadCloudIncarnations {
+    let storage = Storage::open(f.config.clone()).unwrap();
+    let listing = storage
+        .handle()
+        .read_cloud_thread_incarnations(thread_id)
+        .unwrap();
+    storage.close();
+    listing
+}
+
 /// A later incarnation, which no build can record yet. `name` is an SQL expression.
 fn add_incarnation(db: &Database, lane: u32, incarnation: u32, name: &str) {
     let at = epoch(db).0;
@@ -438,6 +448,8 @@ fn an_unshowable_text_thread_id_of_an_incarnation_is_of_no_other_thread() {
     );
     assert_eq!(listed(&db, &thread(1)), before);
     assert_eq!(through_writer(&f, &thread(1)), before);
+    assert_eq!(without_writer(&f, &thread(1)), before);
+    assert!(before.recovery_environments().is_ok());
     assert_eq!(state_at(&db, &thread(1), 1), State::Live);
     // The intended difference from reading every row.
     assert_eq!(
@@ -476,6 +488,10 @@ fn an_unshowable_text_thread_id_of_an_incarnation_is_of_no_other_thread() {
     ] {
         assert!(listing.unattributed_rows);
     }
+    assert_eq!(
+        without_writer(&f, &thread(1)),
+        through_writer(&f, &thread(1))
+    );
 }
 
 // T9, L6 (1)
@@ -510,9 +526,11 @@ fn a_nameless_destroy_of_an_unshowable_thread_id_is_of_that_thread_only() {
     assert_eq!(state_at(&db, UNSHOWABLE, 1), State::Unknown);
     assert_eq!(states(&listed(&db, UNSHOWABLE)), [State::Unknown]);
     assert_eq!(through_writer(&f, UNSHOWABLE), listed(&db, UNSHOWABLE));
+    assert_eq!(without_writer(&f, UNSHOWABLE), listed(&db, UNSHOWABLE));
     for (lane, before) in (1..).zip(&others) {
         assert_eq!(&listed(&db, &thread(lane)), before);
         assert_eq!(&through_writer(&f, &thread(lane)), before);
+        assert_eq!(&without_writer(&f, &thread(lane)), before);
         assert_eq!(state_at(&db, &thread(lane), 1), State::Live);
         // The intended difference from reading every row.
         assert_eq!(states(&scanned(&db, &thread(lane))), [State::Unknown]);
@@ -624,6 +642,7 @@ fn a_nameless_destroy_of_a_blob_thread_id_may_be_of_any_thread() {
         assert_eq!(state(&db, lane), expected, "lane {lane}");
         assert_eq!(listing(&db, lane), scanned(&db, &thread(lane)));
         assert_eq!(listing(&db, lane), through_writer(&f, &thread(lane)));
+        assert_eq!(listing(&db, lane), without_writer(&f, &thread(lane)));
     }
 }
 

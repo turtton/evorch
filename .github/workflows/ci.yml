@@ -243,6 +243,11 @@ jobs:
         env:
           CARGO_TARGET_DIR: target/ci-shared
         run: cargo clippy -p event-bus --all-targets --features otel-exporter --locked -- -D warnings
+      # The development-only disk dist (#2397) is off in every other selection.
+      - name: Clippy (workbench-web with dev-dist)
+        env:
+          CARGO_TARGET_DIR: target/ci-shared
+        run: cargo clippy -p workbench-web --all-targets --features dev-dist --locked -- -D warnings
       - name: Non-Linux sandbox adapter compiles (aarch64-apple-darwin)
         env:
           CARGO_TARGET_DIR: target/ci-shared
@@ -784,6 +789,12 @@ jobs:
         run: |
           scripts/guard-cargo.sh run -p core-instance --features recovery-test-support --locked --no-tests fail
           scripts/guard-cargo.sh run -p core-launcher --test handoff --test preflight_regression --features handoff-test-support,core-instance/recovery-test-support --locked --no-tests fail
+      # The group builds above leave the feature off, which is the product behaviour.
+      - name: Development-only Web UI disk dist
+        if: matrix.group == 'support'
+        env:
+          CARGO_TARGET_DIR: target/ci-shared
+        run: scripts/guard-cargo.sh run -p workbench-web --features dev-dist --test dev_dist --locked --no-tests fail
       # The pinned bwrap source regressions (the integration test and the race tests
       # in the library) need a bubblewrap that binds descriptors (--bind-fd), which
       # the apt bubblewrap may lack, and the user namespaces allowed above. They run
@@ -962,6 +973,7 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets --locked
           cargo clippy -p event-bus --all-targets --features otel-exporter --locked
+          cargo clippy -p workbench-web --all-targets --features dev-dist --locked
           cargo clippy -p core-instance -p core-launcher --all-targets --features core-instance/recovery-test-support,core-launcher/handoff-test-support --locked
           rustup target add aarch64-apple-darwin
           cargo check --target aarch64-apple-darwin -p sandbox --lib --locked
@@ -1005,6 +1017,7 @@ jobs:
           test -n "$HOST_LIFECYCLE_TEST"
           scripts/guard-cargo.sh prepare "$warm/support-1" -p core-instance --features recovery-test-support --locked
           scripts/guard-cargo.sh prepare "$warm/support-2" -p core-launcher --test handoff --test preflight_regression --features handoff-test-support,core-instance/recovery-test-support --locked
+          scripts/guard-cargo.sh prepare "$warm/support-3" -p workbench-web --features dev-dist --test dev_dist --locked
           scripts/guard-cargo.sh prepare "$warm/browser-1" -p browser --test agent_chromium --test agent_observation
           scripts/guard-cargo.sh prepare "$warm/browser-2" -p workbench-host --test "$HOST_LIFECYCLE_TEST"
           scripts/guard-cargo.sh prepare "$warm/browser-3" -p evorch-core --test agent_observation_chromium

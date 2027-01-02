@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (2026-08-30). Partly amended on 2026-10-27 and 2026-11-16 (see Consequences). The
+Accepted (2026-08-30). Partly amended on 2026-10-27 and 2026-11-16 (see ADR 0042 and ADR 0049 section 7). The
 wait timeout and the reply-only wait mentioned there are removed by [ADR 0042](0042-event-driven-waits.md).
 
 ## Context
@@ -40,10 +40,3 @@ Orchestrator, so a Worker may call subagents. Conditions:
   This keeps authorization, audit, and retry simple.
 - Nesting to any depth adds no new sibling access path, so the topology stays safe. Mutual waiting cannot
   form a cycle under this tree rule.
-- Amendment (2026-10-27): the wait timeout was removed by ADR 0042. The tree rule still prevents mutual
-  waits.
-- Amendment (2026-11-16): the reply-only wait was removed. Ordinary sends, replies, lanes, the parent, and
-  the shell are observed through one event-driven wait.
-- Amendment (2026-12-09, [ADR 0049](0049-project-discord-multi-source-intake.md) §7): a `send` that
-  records a result on a Discord intake candidate is not a delegation-tree message. It delivers no mailbox
-  message and does not make the intake a route target. The parent-child rule for messages is unchanged.

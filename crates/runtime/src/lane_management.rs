@@ -344,13 +344,16 @@ impl AgentRuntime {
         drop(completion);
         self.sync_lane_plan(&operation.lane.lane_id);
         // The new lead of a lane that was just given one finds its notices (the hand-over,
-        // the questions that are now its to answer). The old lead is told nothing. Only a
-        // committed operation of its own schedules: a replay did not create anything new.
-        if gives_a_lead
-            && operation.changed
-            && !operation.replayed
-            && let Some(lead) = operation.lane.lead_thread_id.as_deref()
-        {
+        // the questions that are now its to answer), and a lead told of a withdrawal finds
+        // that notice. The old lead is told nothing. Only a committed operation of its own
+        // schedules: a replay did not create anything new.
+        if let Some(lead) = lead_to_schedule(
+            operation.lane.lead_thread_id.as_deref(),
+            operation.changed,
+            operation.replayed,
+            gives_a_lead,
+            operation.local_withdrawal_notice,
+        ) {
             self.schedule_lane_deliveries(lead);
         }
         // Otherwise a UI re-query hint only: no mailbox, conversation input, delivery
@@ -368,3 +371,18 @@ impl AgentRuntime {
         })
     }
 }
+
+/// The lead whose deliveries a committed management operation has something new for: only a
+/// change made by this call, that gave a lead or wrote it a notice.
+fn lead_to_schedule(
+    lead: Option<&str>,
+    changed: bool,
+    replayed: bool,
+    gives_a_lead: bool,
+    local_withdrawal_notice: bool,
+) -> Option<&str> {
+    lead.filter(|_| changed && !replayed && (gives_a_lead || local_withdrawal_notice))
+}
+
+#[cfg(test)]
+mod tests;

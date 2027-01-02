@@ -24,12 +24,10 @@ documents in this directory.
 Architecture decision records are in [adr/](adr/). They keep their original numbers; numbers
 that are missing belong to removed ADRs.
 
-- [0001](adr/0001-no-fixed-workflow.md) No fixed workflow
 - [0002](adr/0002-role-capability-boundaries.md) Roles are capability boundaries enforced by permissions, not prompt discipline
 - [0003](adr/0003-cache-first-context-engine.md) Cache-first context engine
 - [0004](adr/0004-provider-routing-separation.md) Separate provider type, provider profile, logical model, and API protocol
 - [0005](adr/0005-headless-kernel-and-gui-separation.md) Headless agent kernel and GUI separation
-- [0006](adr/0006-self-improvement-and-diagnostics.md) Diagnostics and self-improvement of the harness itself
 - [0007](adr/0007-gui-framework-egui-first.md) GUI framework: egui + egui_dock first, Floem limited to prototypes
 - [0008](adr/0008-threat-model-phased-adoption.md) Threat model — phased adoption of countermeasures
 - [0009](adr/0009-platform-linux-first-gui-only.md) v0.1 platform: Linux first; client form
@@ -41,12 +39,9 @@ that are missing belong to removed ADRs.
 - [0015](adr/0015-verification-two-layer.md) Verification operations — two layers: CI mock contract tests and periodic live API verification
 - [0017](adr/0017-event-bus-transport.md) Event bus transport fixed to in-process tokio broadcast
 - [0019](adr/0019-runtime-reload-semantics.md) Runtime reload semantics
-- [0020](adr/0020-canonical-message-normalization.md) Canonical message normalization and conversion for OpenAI, Anthropic, and OpenAI-compatible
 - [0021](adr/0021-bwrap-linux-sandbox.md) Adopt bubblewrap (bwrap) as the first Linux v0.1 sandbox implementation
 - [0022](adr/0022-parent-child-tree-addressing-and-nested-delegation.md) Parent-child tree addressing and opening can_delegate to other roles
 - [0023](adr/0023-otel-attribute-conventions.md) OTel attribute conventions: partial gen-ai semantic conventions, evorch.* extensions, mapping layer
-- [0025](adr/0025-agent-experience-evaluation.md) Feature direction based on experience evaluation of the agent environment (2026-09-12)
-- [0026](adr/0026-durable-execution-substrate.md) Durable execution substrate for interruptible, resumable, verifiable long-running agent work
 - [0027](adr/0027-restore-contract.md) Restore contract and separation of execution state
 - [0028](adr/0028-thread-goals-and-completion-checks.md) General thread goals and completion checks
 - [0029](adr/0029-conversation-artifacts.md) Presenting artifacts in a conversation (images and HTML mockups)
@@ -74,6 +69,8 @@ that are missing belong to removed ADRs.
 - [0052](adr/0052-macos-seatbelt-tool-sandbox.md) Add a Seatbelt (sandbox-exec) tool sandbox backend for macOS
 - [0053](adr/0053-claude-agent-sdk-child-on-macos.md) Run the Claude Agent SDK child on macOS (Apple Silicon) under Seatbelt
 - [0054](adr/0054-core-restart-stop-and-update-on-macos.md) Planned restart, clean stop, Update and management for the core on macOS (Apple Silicon)
+- [0055](adr/0055-yolo-without-sandbox-and-destination-checks.md) `yolo` runs the agent shell without the sandbox and Web tools without destination checks
+- [0056](adr/0056-cloud-lanes-on-fly-sprites.md) Run cloud lanes in a Fly.io Sprites environment
 
 ## Developing evorch
 

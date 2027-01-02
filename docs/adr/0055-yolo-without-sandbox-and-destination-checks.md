@@ -3,8 +3,8 @@
 ## Status
 
 **Accepted** (2026-12-26). It changes what `sandbox.escalation_approval = "yolo"` means. It amends
-[ADR 0021](0021-sandbox-and-credential-isolation.md), [ADR 0033](0033-file-tool-path-boundary.md),
-[ADR 0039](0039-code-execution-tool.md) and [ADR 0052](0052-macos-seatbelt-tool-sandbox.md) for
+[ADR 0021](0021-bwrap-linux-sandbox.md), [ADR 0033](0033-file-tool-path-boundary.md),
+[ADR 0039](0039-js-code-mode-tool.md) and [ADR 0052](0052-macos-seatbelt-tool-sandbox.md) for
 `yolo` only. `auto`, `user` and `off` are unchanged.
 
 ## Context
