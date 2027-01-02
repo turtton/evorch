@@ -202,10 +202,10 @@ fn the_update_collects_leftovers_of_closed_and_earlier_management_lanes() {
 fn the_migration_is_additive_and_removable() {
     assert!(WITHDRAWAL_COLLECT.contains(queued_head!("n")));
     let db = Connection::open_in_memory().unwrap();
-    apply_up_to(&db, MIGRATIONS.len() - 1);
+    apply_up_to(&db, 136);
     let before = objects(&db);
 
-    apply_up_to(&db, MIGRATIONS.len());
+    apply_up_to(&db, 137);
     let (added, kept): (Vec<_>, Vec<_>) = objects(&db)
         .into_iter()
         .partition(|(_, _, table, _)| table == TABLE);
@@ -218,7 +218,7 @@ fn the_migration_is_additive_and_removable() {
         .unwrap();
     assert_eq!(rows, 0);
 
-    db.execute_batch(include_str!("../../undo/undo_v_withdrawals.sql"))
+    db.execute_batch(include_str!("../../undo/undo_v137.sql"))
         .unwrap();
     assert_eq!(objects(&db), before);
 }

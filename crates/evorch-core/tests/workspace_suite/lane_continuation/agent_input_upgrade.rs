@@ -165,10 +165,8 @@ async fn a_chat_root_a_waiting_child_and_a_lane_resume_over_a_database_without_a
     // build; only its schema and index have to be put back.
     {
         let db = sql(&config_dir);
-        db.execute_batch(include_str!(
-            "../../../../storage/undo/undo_v_withdrawals.sql"
-        ))
-        .unwrap();
+        db.execute_batch(include_str!("../../../../storage/undo/undo_v137.sql"))
+            .unwrap();
         db.execute_batch(include_str!("../../../../storage/undo/undo_v135.sql"))
             .unwrap();
         db.execute_batch(include_str!("../../../../storage/undo/undo_v134.sql"))

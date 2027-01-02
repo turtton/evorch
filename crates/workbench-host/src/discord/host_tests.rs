@@ -376,7 +376,7 @@ visibility = "ignore"
                 .close();
             let db = rusqlite::Connection::open(&storage_config.db_path).unwrap();
             db.execute_batch(concat!(
-                include_str!("../../../storage/undo/undo_v_withdrawals.sql"),
+                include_str!("../../../storage/undo/undo_v137.sql"),
                 include_str!("../../../storage/undo/undo_v135.sql"),
                 include_str!("../../../storage/undo/undo_v134.sql"),
                 include_str!("../../../storage/undo/undo_v133.sql"),
