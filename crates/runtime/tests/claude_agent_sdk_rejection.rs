@@ -1247,6 +1247,7 @@ async fn a_batch_outside_the_catalog_on_a_moved_session_is_held_and_released_onc
         dir,
         work_base,
         db: None,
+        reader: None,
         bundle: observed_bundle_dir(),
     }
     .with_storage();

@@ -4,10 +4,10 @@
 
 use super::resume::wait_for_waiting;
 use super::sdk_finished::{fixture_with, save_pins, saved, sdk_answered};
-use super::stop_confirmation::host_services;
 use super::*;
 use crate::sdk_entry::{SPENT_LANE, UnattendedEntry, unattended_refusal};
 use crate::sdk_finished::Basis;
+use crate::sdk_test_support::host_services;
 use providers::provider::claude_agent_sdk::pending_of;
 
 /// A model whose requests succeed until told to fail, so that no later turn completes.

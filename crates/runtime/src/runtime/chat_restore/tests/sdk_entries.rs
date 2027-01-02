@@ -7,12 +7,12 @@ use super::sdk_finished::{
     fixture_with, intent_file, leave_unanswered, pin, save_pins, saved, sdk_answered,
     set_mark_field, write_mark,
 };
-use super::stop_confirmation::host_services;
 use super::*;
 use crate::restore::{RestoredState, SdkUnsentFirst};
 use crate::runtime::child_renewal::ChildEntry;
 use crate::sdk_entry::{UnattendedEntry, unattended_refusal};
 use crate::sdk_finished::{self as finished, Basis};
+use crate::sdk_test_support::{host_services, record_session};
 use providers::provider::claude_agent_sdk::{
     AcceptedInput, hold_run_end_for_tests, pending_of, run_copy_dir,
 };
@@ -108,12 +108,6 @@ fn assert_every_entry(
         );
     }
     assert_eq!(&shown(fixture, parent, child), expected, "{what}");
-}
-
-fn record_session(run: RunId) {
-    let dir = run_copy_dir(&run.to_string()).unwrap();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("binding.json"), "{}").unwrap();
 }
 
 fn forget_session(run: RunId) {
@@ -465,6 +459,36 @@ async fn a_lead_input_needs_a_proven_done_end_and_the_users_entries_do_not() {
                 assert_eq!(plan.unknown, !proven, "{what} {basis:?}");
                 forget();
             }
+        }
+    }
+}
+
+// Given: a finished root the SDK answered whose end is proven, without and with a saved mark of
+//        a batch restored without proof
+// When: the continuation is planned for a message of the user and a Continue
+// Then: only the marked one is planned as a possible duplicate
+#[tokio::test]
+async fn a_saved_batch_mark_makes_the_users_continuation_unknown() {
+    host_services();
+    let (fixture, _) = fixture_with(|_, _| true);
+    let run = fixture.terminal().await;
+    save_pins(&fixture, run, sdk_answered());
+
+    for mark in [None, Some(vec!["call-1".to_owned()])] {
+        rewrite(&fixture, run, |record, descriptor| {
+            let history = history(Proof::Text);
+            record.terminal_phase = "Done".into();
+            record.messages_json = serde_json::to_string(&history).unwrap();
+            record.host_inputs_json = "[]".into();
+            descriptor.completed_turn_end = Some(history.len());
+            descriptor.sdk_batch_return_unknown.clone_from(&mark);
+        });
+
+        for basis in [Basis::Input, Basis::Continue] {
+            std::fs::remove_file(intent_file(run)).ok();
+            let plan = planned(&fixture, run, basis).unwrap();
+            assert!(plan.completed.is_some(), "{mark:?} {basis:?}");
+            assert_eq!(plan.unknown, mark.is_some(), "{mark:?} {basis:?}");
         }
     }
 }

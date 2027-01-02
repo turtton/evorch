@@ -691,9 +691,19 @@ pub(crate) async fn run_agent(
         Some(state) => (state.sdk_wake, state.sdk_safe_stop),
         None => (crate::sdk_entry::Wake::Other, None),
     };
+    // #2358: only a restore of this very run carries its saved mark and its stop proof; a new run
+    // that inherits the history (a seeded chat, an escalation) starts without either.
     let sdk_batch_return_unknown = match &restored {
-        Some(state) => state.sdk_batch_return_unknown.clone(),
-        None => None,
+        Some(state) if state.saved_run_id.as_deref() == Some(task.run_id.to_string().as_str()) => {
+            state.sdk_batch_return_unknown.clone()
+        }
+        _ => None,
+    };
+    let sdk_restore_proof = match &restored {
+        Some(state) if state.saved_run_id.as_deref() == Some(task.run_id.to_string().as_str()) => {
+            Some(state.sdk_stop_proven)
+        }
+        _ => None,
     };
     let (sdk_unattended_boundary, sdk_user_origin) = match &restored {
         Some(state) => (state.sdk_unattended_boundary, state.sdk_user_origin),
@@ -866,7 +876,7 @@ pub(crate) async fn run_agent(
     state.sdk_batch_return_unknown = sdk_batch_return_unknown;
     state.sdk_unattended_boundary = sdk_unattended_boundary;
     state.sdk_user_origin = sdk_user_origin;
-    state.declare_restored_sdk_boundary();
+    state.declare_restored_sdk_boundary(sdk_restore_proof);
     state.resumed = is_restored;
     state.completed_turn_end = completed_turn_end;
     state.previous_end_cause = previous_end_cause;

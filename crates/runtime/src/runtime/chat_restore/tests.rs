@@ -21,6 +21,7 @@ mod sdk_budget;
 mod sdk_checkpoint_child;
 mod sdk_entries;
 mod sdk_finished;
+mod sdk_root_evidence;
 mod shell_handles;
 mod skill_mention_paths;
 mod skill_mentions;

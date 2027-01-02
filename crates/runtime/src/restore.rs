@@ -101,9 +101,12 @@ pub(crate) struct RestoredState {
     /// both let a completed tool batch be summarized ([`crate::sdk_entry`]). Never saved.
     pub(crate) sdk_wake: crate::sdk_entry::Wake,
     pub(crate) sdk_safe_stop: Option<providers::sdk_boundary::StopPoint>,
-    /// The saved mark of a batch summarized without proof
+    /// The saved mark of a batch summarized or restored without proof
     /// ([`RunRestoreDescriptor::sdk_batch_return_unknown`]).
     pub(crate) sdk_batch_return_unknown: Option<Vec<String>>,
+    /// Whether the restart intent this restore consumed proves `ToolsApplied` for the snapshot
+    /// restored (#2358). Without that proof a completed batch is marked. Never saved.
+    pub(crate) sdk_stop_proven: bool,
     /// The saved non-human recovery allowance, used up (see
     /// [`RunRestoreDescriptor::sdk_unattended_boundary`]).
     pub(crate) sdk_unattended_boundary: bool,
@@ -258,6 +261,7 @@ impl RestoredState {
             sdk_wake: Default::default(),
             sdk_safe_stop: None,
             sdk_batch_return_unknown: descriptor.sdk_batch_return_unknown,
+            sdk_stop_proven: false,
             sdk_unattended_boundary: descriptor.sdk_unattended_boundary,
             sdk_user_origin: false,
             previous_end_cause: descriptor
@@ -452,9 +456,10 @@ pub struct RunRestoreDescriptor {
     /// record without it holds none used, which does not prove that none was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sdk_unattended_boundary: bool,
-    /// The calls of a tool batch a host summary continued without proof that its results never
-    /// reached the old SDK session (ADR 0048, case (2)). Held while that batch is still the last
-    /// step of the saved history, so that a restart activation never summarizes it.
+    /// The calls of a tool batch a host summary continued, or a restore of the same run carried
+    /// on (#2358), without proof that its results never reached the old SDK session (ADR 0048,
+    /// case (2)). Held while that batch is still the last step of the saved history, so that a
+    /// restart activation never summarizes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdk_batch_return_unknown: Option<Vec<String>>,
     /// Role chain pins at the last snapshot; restore seeds them back (ADR 0030).

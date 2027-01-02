@@ -3,28 +3,51 @@
 //! until the admission, and what every other child keeps.
 
 use super::sdk_finished::{pin, save_pins, saved, sdk_answered};
-use super::stop_confirmation::host_services;
 use super::*;
 use crate::checkpoint::{CheckpointBoundary, RunCheckpoint, SnapshotReference};
+use crate::escalation_review::support::SingleQuestion as _;
 use crate::restore::revision::conflict_support::drain;
 use crate::runtime::cancellation::HookPoint;
 use crate::runtime::child_renewal::{ChildContinuation, ChildEntry};
 use crate::sdk_boundary::{Activation, RestartOrigin};
+use crate::sdk_test_support::{host_services, record_session};
 use event_bus::{EventKind, LifecycleEvent};
 use providers::provider::claude_agent_sdk::{
     current_refusal, hold_run_end_for_tests, refuse_stop_for_tests, run_copy_dir,
     stop_hold_for_tests,
 };
+use providers::sdk_boundary::BoundaryFactKind;
 use providers::{ContentBlock, Message, Role as MessageRole, ToolResultContent};
 use std::sync::Mutex;
 
-const CALL: &str = "call-1";
+pub(super) const CALL: &str = "call-1";
 
-/// The parent (its prompt is `ROOT`) never answers; every other request is recorded and answered
-/// at once. A continuation goes to the SDK backend when the run's pins name it.
+/// How the child's first run ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ChildEnd {
+    #[default]
+    Done,
+    Error,
+}
+
+/// The parent (its prompt is `ROOT`) never answers. Every other request is recorded and answered
+/// at once (or fails, for a child that is to end in Error) until [`Self::hold`]: the request
+/// after it is recorded, signalled on `reached` and left pending. A continuation goes to the SDK
+/// backend when the run's pins name it, and every question about a restart summary is recorded
+/// and finds nothing.
 #[derive(Default)]
-struct HeldParent {
+pub(super) struct HeldParent {
     asked: Mutex<Vec<Vec<Message>>>,
+    end: ChildEnd,
+    held: AtomicBool,
+    pub(super) reached: tokio::sync::Notify,
+    pub(super) questions: Mutex<Vec<Vec<BoundaryFactKind>>>,
+}
+
+impl HeldParent {
+    pub(super) fn hold(&self) {
+        self.held.store(true, Ordering::SeqCst);
+    }
 }
 
 #[async_trait::async_trait]
@@ -44,6 +67,15 @@ impl AgentModel for HeldParent {
             return std::future::pending().await;
         }
         self.asked.lock().unwrap().push(messages.to_vec());
+        if self.held.load(Ordering::SeqCst) {
+            self.reached.notify_one();
+            return std::future::pending().await;
+        }
+        if self.end == ChildEnd::Error {
+            return Err(RuntimeError::Model {
+                reason: "the child's run fails".into(),
+            });
+        }
         CompletingModel
             .complete(context, role, messages, tools)
             .await
@@ -61,6 +93,151 @@ impl AgentModel for HeldParent {
     ) -> Result<bool, RuntimeError> {
         Ok(pins.iter().any(|pin| pin.model == "agent-sdk"))
     }
+
+    async fn restart_summary_finding(
+        &self,
+        request: crate::SdkBoundaryRequest<'_>,
+    ) -> Result<Option<providers::sdk_boundary::Finding>, crate::SdkBoundaryRefusal> {
+        self.questions
+            .lock()
+            .unwrap()
+            .push(request.boundary.kinds());
+        Ok(None)
+    }
+}
+
+/// Saves `run` as stopped mid-run after an answered tool call, with the restart intent naming
+/// `boundary` (none: nothing of the stop is proven).
+fn stop_mid_run(fixture: &Fixture, run: RunId, boundary: Option<CheckpointBoundary>) {
+    let runtime = &fixture.runtime;
+    let mut record = saved(fixture, run).0;
+    let mut messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
+    if messages
+        .last()
+        .is_some_and(|message| message.role == MessageRole::Assistant)
+    {
+        messages.pop();
+    }
+    messages.push(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: CALL.into(),
+            name: "read".into(),
+            input: serde_json::json!({}),
+        }],
+    });
+    messages.push(Message {
+        role: MessageRole::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_call_id: CALL.into(),
+            content: vec![ToolResultContent::Text {
+                text: "read it".into(),
+            }],
+            is_error: false,
+        }],
+    });
+    record.messages_json = serde_json::to_string(&messages).unwrap();
+    record.terminal_phase = "Checkpoint".into();
+    fixture
+        .storage
+        .handle()
+        .upsert_run_context(&record)
+        .unwrap();
+    let record = saved(fixture, run).0;
+    let messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
+    let snapshot = SnapshotReference::RunContext {
+        receipt: storage::RunContextReceipt {
+            updated_at_ns: record.updated_at_ns,
+            messages_end: messages.len(),
+            sha256: {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(record.messages_json.as_bytes()))
+            },
+        },
+    };
+    let incarnation = intent_of(fixture, run).incarnation;
+    runtime
+        .shared
+        .quiesce
+        .update(
+            run,
+            &incarnation,
+            runtime.shared.run_store.get(),
+            |intent| {
+                intent.checkpoint = boundary.map(|boundary| RunCheckpoint {
+                    snapshot: snapshot.clone(),
+                    boundary,
+                    checkpointed_at_ms: 1,
+                });
+                intent.snapshot = Some(snapshot);
+            },
+        )
+        .unwrap();
+}
+
+/// The restart intent stored for `run`.
+pub(super) fn intent_of(fixture: &Fixture, run: RunId) -> crate::quiesce::ResumeIntent {
+    fixture
+        .runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == run)
+        .unwrap()
+}
+
+/// What the restart intent of a run saved mid-run proves of the record a restore then finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Evidence {
+    Applied,
+    Absent,
+    BeforeModelRequest,
+    /// `ToolsApplied` was proven of a snapshot the record has since moved past.
+    Stale,
+}
+
+impl Evidence {
+    /// Saves `run` as stopped mid-run with this evidence.
+    pub(super) fn plant(self, fixture: &Fixture, run: RunId) {
+        let boundary = match self {
+            Self::Applied | Self::Stale => Some(CheckpointBoundary::ToolsApplied),
+            Self::BeforeModelRequest => Some(CheckpointBoundary::BeforeModelRequest),
+            Self::Absent => None,
+        };
+        stop_mid_run(fixture, run, boundary);
+        if self == Self::Stale {
+            append_message(fixture, run);
+        }
+    }
+
+    /// The mark a restore without a restart activation leaves.
+    pub(super) fn mark(self) -> Option<Vec<String>> {
+        (self != Self::Applied).then(|| vec![CALL.to_owned()])
+    }
+}
+
+/// Writes the saved record of `run` again with one more message after its batch.
+fn append_message(fixture: &Fixture, run: RunId) {
+    let mut record = saved(fixture, run).0;
+    let mut messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
+    messages.push(Message {
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "saved later".into(),
+        }],
+    });
+    record.messages_json = serde_json::to_string(&messages).unwrap();
+    fixture
+        .storage
+        .handle()
+        .upsert_run_context(&record)
+        .unwrap();
+}
+
+/// Stops a run whose request is held.
+pub(super) async fn stop_held(runtime: &AgentRuntime, run: RunId) {
+    runtime.stop(run, StopScope::SelfOnly).unwrap();
+    assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Stopped);
 }
 
 /// A live parent and its finished child.
@@ -73,8 +250,15 @@ struct Lab {
 
 impl Lab {
     async fn new(pins: Vec<crate::RoutePinRecord>) -> Self {
+        Self::with_child_end(pins, ChildEnd::Done).await
+    }
+
+    async fn with_child_end(pins: Vec<crate::RoutePinRecord>, end: ChildEnd) -> Self {
         host_services();
-        let model = Arc::new(HeldParent::default());
+        let model = Arc::new(HeldParent {
+            end,
+            ..Default::default()
+        });
         let fixture = Fixture::with_model(model.clone());
         let runtime = &fixture.runtime;
         let parent =
@@ -82,7 +266,11 @@ impl Lab {
         let child = runtime
             .delegate_background_as_child(parent, Role::Worker, "CHILD", RunConfig::default())
             .unwrap();
-        assert_eq!(runtime.wait(child).await.unwrap(), AgentRunPhase::Done);
+        let phase = match end {
+            ChildEnd::Done => AgentRunPhase::Done,
+            ChildEnd::Error => AgentRunPhase::Error,
+        };
+        assert_eq!(runtime.wait(child).await.unwrap(), phase);
         save_pins(&fixture, child, pins);
         Self {
             fixture,
@@ -101,74 +289,16 @@ impl Lab {
     }
 
     fn intent(&self) -> crate::quiesce::ResumeIntent {
-        self.runtime()
-            .resume_intents()
-            .unwrap()
-            .into_iter()
-            .find(|intent| intent.run_id == self.child)
-            .unwrap()
+        intent_of(&self.fixture, self.child)
     }
 
     fn record(&self) -> storage::RunContextRecord {
         saved(&self.fixture, self.child).0
     }
 
-    /// Saves the child as stopped mid-run after an answered tool call, with the restart intent
-    /// naming `boundary` (none: nothing of the stop is proven).
+    /// [`stop_mid_run`] of the child.
     fn stopped_mid_run(&self, boundary: Option<CheckpointBoundary>) {
-        let mut record = self.record();
-        let mut messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
-        messages.truncate(messages.len() - 1);
-        messages.push(Message {
-            role: MessageRole::Assistant,
-            content: vec![ContentBlock::ToolUse {
-                id: CALL.into(),
-                name: "read".into(),
-                input: serde_json::json!({}),
-            }],
-        });
-        messages.push(Message {
-            role: MessageRole::User,
-            content: vec![ContentBlock::ToolResult {
-                tool_call_id: CALL.into(),
-                content: vec![ToolResultContent::Text {
-                    text: "read it".into(),
-                }],
-                is_error: false,
-            }],
-        });
-        record.messages_json = serde_json::to_string(&messages).unwrap();
-        record.terminal_phase = "Checkpoint".into();
-        self.fixture
-            .storage
-            .handle()
-            .upsert_run_context(&record)
-            .unwrap();
-        let record = self.record();
-        let messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
-        let snapshot = SnapshotReference::RunContext {
-            receipt: storage::RunContextReceipt {
-                updated_at_ns: record.updated_at_ns,
-                messages_end: messages.len(),
-                sha256: {
-                    use sha2::{Digest, Sha256};
-                    format!("{:x}", Sha256::digest(record.messages_json.as_bytes()))
-                },
-            },
-        };
-        let incarnation = self.intent().incarnation;
-        self.runtime()
-            .shared
-            .quiesce
-            .update(self.child, &incarnation, Some(self.store()), |intent| {
-                intent.checkpoint = boundary.map(|boundary| RunCheckpoint {
-                    snapshot: snapshot.clone(),
-                    boundary,
-                    checkpointed_at_ms: 1,
-                });
-                intent.snapshot = Some(snapshot);
-            })
-            .unwrap();
+        stop_mid_run(&self.fixture, self.child, boundary);
     }
 
     /// Saves the child as stopped mid-run after a turn that ended in its reply.
@@ -256,12 +386,6 @@ impl Lab {
 
 fn native() -> Vec<crate::RoutePinRecord> {
     vec![pin("@backend", 0, "native")]
-}
-
-fn record_session(run: RunId) {
-    let dir = run_copy_dir(&run.to_string()).unwrap();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("binding.json"), "{}").unwrap();
 }
 
 // Given: a child saved mid-run, in each state of its pins, session record, run end and route
@@ -646,4 +770,149 @@ async fn a_parents_send_takes_no_restart_activation() {
     );
     assert_ne!(lab.runtime().run_incarnation(lab.child).unwrap(), old);
     assert_eq!(lab.runtime().take_activated_restart(lab.child), None);
+}
+
+// Given: a child saved mid-run after a batch, admitted with the proof asked of the admission,
+//        with each evidence its intent can hold and with a record saved again after it was read
+// When: the admission replaces the intent
+// Then: only a committed admission of an intent that proves `ToolsApplied` for the record read
+//       reports it, and it consumes that intent; a refused one reports nothing and keeps it
+#[tokio::test]
+async fn an_admission_proves_tools_applied_only_for_the_intent_it_replaces() {
+    for (evidence, lost_to_a_newer_save) in [
+        (Evidence::Applied, false),
+        (Evidence::Absent, false),
+        (Evidence::BeforeModelRequest, false),
+        (Evidence::Stale, false),
+        (Evidence::Applied, true),
+    ] {
+        let what = format!("{evidence:?} {lost_to_a_newer_save}");
+        let lab = Lab::new(sdk_answered()).await;
+        evidence.plant(&lab.fixture, lab.child);
+        let bundle = lab.store().restore_bundle(lab.child).unwrap().unwrap();
+        let write = crate::restore::RestoredState::for_conversation_bundle(&bundle)
+            .unwrap()
+            .provenance
+            .write(bundle.record.clone(), bundle.snapshot_revision)
+            .unwrap();
+        if lost_to_a_newer_save {
+            append_message(&lab.fixture, lab.child);
+        }
+        let tools_applied = std::cell::Cell::new(false);
+        let admitted = lab.runtime().admit_intent_with_snapshot(
+            lab.child,
+            lab.runtime().reserve_run_id().to_string(),
+            Some(lab.parent),
+            Role::Worker,
+            "",
+            &RunConfig::default(),
+            true,
+            false,
+            Some(crate::quiesce::SnapshotAdmission {
+                write: &write,
+                predecessor: None,
+                stop_proof: Some(crate::quiesce::StopProof {
+                    record: &bundle.record,
+                    tools_applied: &tools_applied,
+                }),
+            }),
+        );
+
+        assert_eq!(admitted.is_ok(), !lost_to_a_newer_save, "{what}");
+        assert_eq!(
+            tools_applied.get(),
+            evidence == Evidence::Applied && !lost_to_a_newer_save,
+            "{what}"
+        );
+        assert_eq!(
+            lab.intent().checkpoint.is_some(),
+            lost_to_a_newer_save,
+            "{what}"
+        );
+    }
+}
+
+// Given: an SDK child saved mid-run after a batch, with each evidence, and one without a session
+//        record
+// When: a delivery that is not its parent's own send restores it
+// Then: its batch is marked unless its admission proves it applied or it holds no session record;
+//       the intent is consumed and the only question asked is the catalog's
+#[tokio::test]
+async fn an_other_delivery_marks_a_childs_batch_unless_its_admission_proves_it_applied() {
+    for (evidence, session) in [
+        (Evidence::Applied, true),
+        (Evidence::Absent, true),
+        (Evidence::BeforeModelRequest, true),
+        (Evidence::Stale, true),
+        (Evidence::Absent, false),
+    ] {
+        let what = format!("{evidence:?} session {session}");
+        let lab = Lab::new(sdk_answered()).await;
+        evidence.plant(&lab.fixture, lab.child);
+        if session {
+            record_session(lab.child);
+        }
+        lab.model.hold();
+
+        lab.runtime()
+            .send_agent_message(
+                lab.parent,
+                lab.child,
+                event_bus::AgentMessageKind::Send,
+                "x",
+                None,
+            )
+            .unwrap();
+        lab.model.reached.notified().await;
+        stop_held(lab.runtime(), lab.child).await;
+
+        assert_eq!(
+            saved(&lab.fixture, lab.child).1.sdk_batch_return_unknown,
+            evidence.mark().filter(|_| session),
+            "{what}"
+        );
+        assert_eq!(
+            *lab.model.questions.lock().unwrap(),
+            [vec![BoundaryFactKind::Unactivated]],
+            "{what}"
+        );
+        assert_eq!(lab.intent().checkpoint, None, "{what}");
+    }
+}
+
+// Given: an SDK child that ended in Error, asked a question, saved mid-run after a batch with
+//        each evidence
+// When: its parent's answer restores it
+// Then: its batch is marked unless its admission proves it applied
+#[tokio::test]
+async fn an_answered_question_marks_a_childs_batch_only_without_its_stop_evidence() {
+    for evidence in [Evidence::Applied, Evidence::Absent, Evidence::Stale] {
+        let what = format!("{evidence:?}");
+        let lab = Lab::with_child_end(sdk_answered(), ChildEnd::Error).await;
+        let question = lab
+            .runtime()
+            .request_user_question(lab.child, "Which one?".into(), vec![], false)
+            .unwrap();
+        evidence.plant(&lab.fixture, lab.child);
+        record_session(lab.child);
+        lab.model.hold();
+
+        lab.runtime()
+            .answer_subagent_question(lab.parent, &question.id, "A")
+            .await
+            .unwrap();
+        lab.model.reached.notified().await;
+        stop_held(lab.runtime(), lab.child).await;
+
+        assert_eq!(
+            saved(&lab.fixture, lab.child).1.sdk_batch_return_unknown,
+            evidence.mark(),
+            "{what}"
+        );
+        assert_eq!(
+            *lab.model.questions.lock().unwrap(),
+            [vec![BoundaryFactKind::Unactivated]],
+            "{what}"
+        );
+    }
 }
