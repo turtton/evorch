@@ -397,6 +397,85 @@ fn provider_drained(provider: &StreamingMockOpenAi) {
     );
 }
 
+/// A candidate's replacement of the Worker's prompt body reaches its replay
+/// alone, and that replay keeps the sent prefix from its first request on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_prompt_reaches_the_candidates_replay_and_keeps_its_prefix() {
+    const MARKER: &str = "EVAL-CANDIDATE-MARKER: answer with care.";
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let config_dir = root.join("config");
+    let database = root.join("events.db");
+    record_thread(&root, &database);
+    // The baseline ends after one turn; the candidate is asked to go on once.
+    let provider = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        vec![
+            text("agent-1", "I looked at the bug."),
+            text("user-1", FINISH),
+            text("agent-2", "I looked at the bug."),
+            text("user-2", REPLY),
+            text("agent-3", "I fixed the bug."),
+            text("user-3", FINISH),
+        ],
+        vec![MODEL.into()],
+    );
+    configure(&config_dir, &provider.base_url());
+    let (mut host, tasks) = job_host(&root, &config_dir, &database);
+    let mut events = subscribe(&host);
+    let mut start = run_of("replaced-prompt", THREAD);
+    start.candidate = Some(format!(
+        "[eval_candidate.roles.worker]\nprompt = '{MARKER}'\n"
+    ));
+    start.output = Some("prompt-run".into());
+
+    host.handle_command(
+        Command::Evaluation(EvaluationCommand::StartEvaluationRun(Box::new(start))),
+        local_desktop(),
+    )
+    .unwrap();
+    let done = settled(&mut events, "replaced-prompt").await;
+    assert_eq!(done.operation.state, OperationState::Ready, "{done:?}");
+    assert_eq!(done.runs.len(), 2, "{done:?}");
+    provider_drained(&provider);
+
+    let agent: Vec<Value> = provider
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.method == "POST" && request.path == AGENT_PATH)
+        .map(|request| request.body)
+        .filter(|body| !is_structured(body))
+        .collect();
+    let [baseline, first, second] = agent.as_slice() else {
+        panic!("one baseline and two candidate agent requests: {agent:?}");
+    };
+    let system = |request: &Value| request["messages"][0].to_string();
+    assert!(!baseline.to_string().contains(MARKER), "{baseline}");
+    for request in [first, second] {
+        assert!(system(request).contains(MARKER), "{request}");
+    }
+    assert_eq!(baseline["tools"], first["tools"], "only the text differs");
+    assert_append_only(CacheProtocol::OpenAi, first, second)
+        .expect("the candidate's second turn keeps the sent prefix and the settings");
+    for field in ["model", "prompt_cache_key", "tools"] {
+        assert_eq!(first[field], second[field], "{field}");
+    }
+    // The cache derived from the input agrees: the second turn reads all of the first.
+    let record = eval::metrics::RunRecord::load(
+        &config_dir
+            .join("eval/prompt-run/runs/candidate-1")
+            .join(eval::output::DATABASE_FILE),
+    )
+    .unwrap();
+    let usage: Vec<_> = record
+        .requests
+        .iter()
+        .filter(|request| request.purpose.as_deref() == Some("agent"))
+        .collect();
+    assert_eq!(usage.len(), 2, "{:?}", record.requests);
+    assert_eq!(usage[1].cache_read_tokens, usage[0].input_tokens);
+    idle(&tasks).await;
+}
+
 /// The production composition of the core wires the evaluation area: a job it
 /// is asked for ends with its own reason instead of being refused as unsupported.
 #[tokio::test(flavor = "multi_thread")]

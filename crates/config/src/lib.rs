@@ -17,6 +17,7 @@ pub mod discord_trust;
 mod editor_catalog;
 mod env;
 pub mod error;
+pub mod eval_candidate;
 mod github_generation;
 mod github_read;
 mod include;
@@ -29,6 +30,7 @@ mod migrate;
 pub mod model_capabilities;
 pub mod model_tool_descriptions;
 pub mod presets;
+pub mod prompt_overrides;
 pub mod prompt_sources;
 mod route_append_edit;
 pub mod save;
@@ -65,6 +67,7 @@ pub use discord_trust::{
 };
 pub use editor_catalog::editor_catalog_json;
 pub use error::ConfigError;
+pub use eval_candidate::EvalCandidate;
 pub use github_generation::GithubGeneration;
 pub use github_read::{
     GithubRead, GithubUnobservable, parse_github_text, read_github, read_main_text,
@@ -77,6 +80,9 @@ pub use load::{
 };
 pub use main_file_identity::MainFileIdentity;
 pub use presets::{PresetOrigin, PresetStore};
+pub use prompt_overrides::{
+    PROMPT_ROLE_KEYS, PromptBody, PromptOverrides, PromptSource, role_baseline_key,
+};
 pub use prompt_sources::{AgentPromptSources, resolve_prompt_sources};
 pub use route_append_edit::{append_new_routes, append_route_candidate, is_single_insertion};
 pub use save::{

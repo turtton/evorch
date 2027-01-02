@@ -117,11 +117,22 @@ pub struct EffectiveDescription {
     pub not_applied_in: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectivePrompt {
+    /// `role:<config key>` or `category:<name>`.
+    pub target: String,
+    /// Candidate replays in which a run was sent the replaced prompt.
+    pub used_in: Vec<String>,
+    pub not_used_in: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectiveChanges {
     pub bindings: Vec<String>,
     pub affected_roles: Vec<String>,
     pub tool_descriptions: Vec<EffectiveDescription>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<EffectivePrompt>,
     /// Requests of an affected role that went to a model the changed
     /// descriptions are not for.
     pub fallbacks: Vec<String>,
@@ -536,6 +547,30 @@ pub fn build(input: &Inputs<'_>) -> Breakdown {
                 }
             })
             .collect(),
+        prompts: changes
+            .prompts
+            .iter()
+            .enumerate()
+            .map(|(at, change)| {
+                let named = |used: bool| -> Vec<String> {
+                    candidates
+                        .iter()
+                        .filter(|(run, _)| {
+                            run.prompt_use
+                                .as_ref()
+                                .is_some_and(|prompt_use| prompt_use.runs(at).is_some())
+                                == used
+                        })
+                        .map(|(run, _)| run.summary.name())
+                        .collect()
+                };
+                EffectivePrompt {
+                    target: change.target.clone(),
+                    used_in: named(true),
+                    not_used_in: named(false),
+                }
+            })
+            .collect(),
         fallbacks: effects
             .iter()
             .flat_map(|(run, effect)| {
@@ -636,6 +671,26 @@ pub fn build(input: &Inputs<'_>) -> Breakdown {
                     grading.validity.issues.join("; ")
                 ),
             });
+        }
+    }
+    // A replaced prompt no candidate run was sent says nothing yet, like an unused
+    // description.
+    for (run, _) in &candidates {
+        let Some(prompt_use) = &run.prompt_use else {
+            continue;
+        };
+        for (at, change) in changes.prompts.iter().enumerate() {
+            if prompt_use.runs(at).is_none() {
+                pending.push(Pending {
+                    kind: PendingKind::NotApplied,
+                    subject: run.summary.name(),
+                    reason: format!(
+                        "the replaced prompt of `{}` is not shown as used: {}",
+                        change.target,
+                        prompt_use.unused_reason(&change.target)
+                    ),
+                });
+            }
         }
     }
     if !changes.tool_descriptions.is_empty() {
@@ -864,7 +919,10 @@ pub fn markdown(breakdown: &Breakdown) -> String {
 
     let effective = &breakdown.effective_changes;
     out.push_str("\n## Effective changes\n\n");
-    if effective.bindings.is_empty() && effective.tool_descriptions.is_empty() {
+    if effective.bindings.is_empty()
+        && effective.tool_descriptions.is_empty()
+        && effective.prompts.is_empty()
+    {
         out.push_str("None recorded.\n");
     }
     if !effective.bindings.is_empty() {
@@ -890,6 +948,19 @@ pub fn markdown(breakdown: &Breakdown) -> String {
                 "none".to_owned()
             } else {
                 change.not_applied_in.join(", ")
+            }
+        ));
+    }
+    for prompt in &effective.prompts {
+        let replays = prompt.used_in.len() + prompt.not_used_in.len();
+        out.push_str(&format!(
+            "- Replaced prompt of `{}`: used in {} of {replays} candidate replay(s){}\n",
+            prompt.target,
+            prompt.used_in.len(),
+            if prompt.used_in.is_empty() {
+                "; pending"
+            } else {
+                ""
             }
         ));
     }

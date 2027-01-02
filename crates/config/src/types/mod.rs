@@ -188,6 +188,11 @@ pub struct Config {
     #[serde(skip)]
     #[schemars(skip)]
     pub auto_review_prompt_source: Option<crate::main_file_identity::MainFileIdentity>,
+    /// What an evaluation replaces on its candidate side (ADR 0036). Never read from a
+    /// configuration: only the evaluation sets it.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub eval_candidate: Option<std::sync::Arc<crate::eval_candidate::EvalCandidate>>,
     /// Core federation (ADR 0050). Trusted user configuration only, and off by default.
     pub federation: FederationConfig,
     /// Cloud lanes (ADR 0056). Trusted user configuration only; a project may only narrow it.
@@ -226,6 +231,7 @@ impl Default for Config {
             discord: DiscordConfig::default(),
             discord_closed: Vec::new(),
             auto_review_prompt_source: None,
+            eval_candidate: None,
             federation: FederationConfig::default(),
             cloud: CloudConfig::default(),
         }

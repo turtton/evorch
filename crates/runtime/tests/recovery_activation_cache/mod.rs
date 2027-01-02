@@ -34,6 +34,7 @@ mod decision_ledger_preset;
 mod delegate_plan_omit;
 mod evaluation_wait;
 mod evaluator_report;
+mod evaluator_start_candidate;
 mod evaluator_start_description;
 mod image_targets_cache;
 mod investigator_catalog;

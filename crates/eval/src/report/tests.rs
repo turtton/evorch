@@ -10,6 +10,8 @@ use crate::roles::ModelRef;
 use crate::source::{UserTurn, UserTurnKind};
 use crate::test_support::{ScriptedModel, Step, catalog, text, usage, write_run_db};
 
+mod prompts;
+
 const CONFIG: &str = r#"version = 3
 
 [providers.claude]
@@ -677,6 +679,7 @@ fn focus(roles: &[String]) -> Focus<'_> {
         roles,
         bindings: &[],
         applied: None,
+        prompted: None,
     }
 }
 
@@ -1081,6 +1084,7 @@ fn describe_tool(fixture: &Fixture, tool: &str, observed: Option<Observed>) {
                 baseline_hash: READ_BASELINE.into(),
                 candidate_hash: READ_CANDIDATE.into(),
             }],
+            prompts: Vec::new(),
             affected_roles: vec!["worker".into()],
         };
         for entry in &mut manifest.runs {
@@ -1935,6 +1939,7 @@ fn describe_read_for_two_models(fixture: &Fixture, baseline: Observed, candidate
                     candidate_hash: READ_CANDIDATE.into(),
                 })
                 .collect(),
+            prompts: Vec::new(),
             affected_roles: vec!["reviewer".into(), "worker".into()],
         };
         for entry in &mut manifest.runs {

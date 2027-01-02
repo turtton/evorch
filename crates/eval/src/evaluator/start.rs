@@ -238,14 +238,24 @@ fn check_and_pin(
     let builtin = runtime::tool_descriptions::BuiltinCatalog::for_evaluation()
         .map_err(|error| error.to_string())?;
     let mut first = None;
+    // Per thread, the prompt texts its change summary was made from.
+    let mut prompt_diffs = Vec::new();
     for side in &checking {
-        let changes =
-            changes::derive(&side.baseline, &side.candidate, &builtin).map_err(|reason| {
-                format!(
-                    "the comparison is not valid for thread {}'s project: {reason}",
-                    side.thread_id
-                )
-            })?;
+        let prompt_diff =
+            changes::prompt_changes(&side.baseline, &side.candidate, Some(user_config_dir))?;
+        let changes = changes::derive(
+            &side.baseline,
+            &side.candidate,
+            &builtin,
+            prompt_diff.as_ref(),
+        )
+        .map_err(|reason| {
+            format!(
+                "the comparison is not valid for thread {}'s project: {reason}",
+                side.thread_id
+            )
+        })?;
+        prompt_diffs.push(prompt_diff);
         first.get_or_insert(changes);
     }
     let access = match host.model_access() {
@@ -277,9 +287,11 @@ fn check_and_pin(
     drop(samples);
     let pinned = checking
         .into_iter()
-        .map(|side| {
+        .zip(prompt_diffs)
+        .map(|(side, prompt_diff)| {
             let thread_id = side.thread_id;
-            pins::collect_from(
+            let failed = |error| format!("cannot pin the inputs of {thread_id}: {error}");
+            let inputs = pins::collect_from(
                 Some(user_config_dir),
                 Some(side.sample_hash),
                 common,
@@ -287,16 +299,27 @@ fn check_and_pin(
                 &side.baseline,
                 Some(&side.candidate),
             )
-            .and_then(|inputs| {
-                PinnedRun::new(
-                    thread_id.clone(),
-                    inputs,
-                    own.clone(),
-                    side.baseline,
-                    Some(side.candidate),
-                )
-            })
-            .map_err(|error| format!("cannot pin the inputs of {thread_id}: {error}"))
+            .map_err(failed)?;
+            // A preset edited since the change summary was made would pin texts the
+            // record of the change does not describe.
+            if let Some(stale) = prompt_diff
+                .as_ref()
+                .and_then(|diff| diff.stale_side(&inputs))
+            {
+                return Err(format!(
+                    "the prompt texts changed while this evaluation was being checked ({stale} \
+                     prompts differ between the change summary and the pinned inputs); call \
+                     eval_start again"
+                ));
+            }
+            PinnedRun::new(
+                thread_id.clone(),
+                inputs,
+                own.clone(),
+                side.baseline,
+                Some(side.candidate),
+            )
+            .map_err(failed)
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok((first.unwrap_or_default(), pinned))
@@ -403,7 +426,7 @@ impl Tool for StartEvaluation {
             "type": "object",
             "properties": {
                 "thread_id": {"type": "string", "minLength": 1, "description": "The pinned sample the evaluation is about."},
-                "candidate": {"type": "string", "minLength": 1, "description": "The candidate overlay as TOML, merged over the user's configuration and the common overlay. With a role_profile active, change role_profiles.<name> rather than agents or routing; eval, tools and comment_checker cannot change. A candidate must change something both sides do not share, and cannot change a role's model together with a tool description."},
+                "candidate": {"type": "string", "minLength": 1, "description": "The candidate overlay as TOML, merged over the user's configuration and the common overlay. With a role_profile active, change role_profiles.<name> rather than agents or routing; eval, tools and comment_checker cannot change. A candidate must change something both sides do not share, and cannot change a role's model together with a tool description. An `[eval_candidate]` table can replace prompt bodies of existing roles (`roles.<role>`) and categories (`categories.<category>`) with inline `prompt` text; other `[eval_candidate]` keys are not supported yet."},
                 "common": {"type": "string", "minLength": 1, "description": "An overlay both the baseline and the candidate run under, as TOML: only agents, routing, role_profile and role_profiles. Use it to fix the model under evaluation on both sides."},
                 "regression_thread_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "description": "Other pinned samples the candidate must not make worse."},
                 "repeat": {"type": "integer", "minimum": 1},
@@ -436,21 +459,32 @@ impl Tool for StartEvaluation {
         }
         let args: StartArgs = parse(args)?;
         let user = self.0.context.user_config_dir.clone();
-        let candidate = match runner::parse_overlay(&args.candidate, Some(&user)) {
-            Ok(value) => Overlay {
-                text: args.candidate.clone(),
-                value,
+        let unusable = |error| {
+            Ok(ToolResult::error(format!(
+                "the candidate overlay is unusable: {error}"
+            )))
+        };
+        let (value, section) = match runner::parse_overlay(&args.candidate, Some(&user)) {
+            Ok(parsed) => parsed,
+            Err(error) => return unusable(error),
+        };
+        let eval_candidate = match section {
+            Some(section) => match crate::candidate::resolve_blocking(section).await {
+                Ok(resolved) => Some(resolved),
+                Err(error) => return unusable(error),
             },
-            Err(error) => {
-                return Ok(ToolResult::error(format!(
-                    "the candidate overlay is unusable: {error}"
-                )));
-            }
+            None => None,
+        };
+        let candidate = Overlay {
+            text: args.candidate.clone(),
+            value,
+            eval_candidate,
         };
         let common = match args.common.as_deref().map(|text| {
             runner::parse_common(text, Some(&user)).map(|value| Overlay {
                 text: text.to_owned(),
                 value,
+                eval_candidate: None,
             })
         }) {
             Some(Ok(overlay)) => Some(overlay),
@@ -474,7 +508,12 @@ impl Tool for StartEvaluation {
             let project = Some(planned.project_root.as_path());
             match (
                 runner::load_config(Some(&user), project, baseline_overlay.as_ref()),
-                runner::load_config(Some(&user), project, candidate_overlay.as_ref()),
+                runner::load_candidate_config(
+                    Some(&user),
+                    project,
+                    candidate_overlay.as_ref(),
+                    candidate.eval_candidate.as_ref(),
+                ),
             ) {
                 (Ok(baseline), Ok(candidate)) => sides.push((baseline, candidate)),
                 (Err(error), _) | (_, Err(error)) => {

@@ -232,8 +232,17 @@ fn fingerprint(config: &Config, address: &str) -> serde_json::Value {
 
 /// Every model the role's chains name, through their routes and profiles.
 pub fn role_models(config: &Config, address: &str) -> Vec<ModelRef> {
-    let mut models: Vec<ModelRef> = chains(config, address)
-        .routes
+    route_models(config, &chains(config, address).routes)
+}
+
+/// Every model the entries of one chain name, through their routes and profiles.
+pub fn chain_entry_models(config: &Config, entries: &[ChainEntryConfig]) -> Vec<ModelRef> {
+    let routes: Vec<String> = entries.iter().map(|entry| entry.route.clone()).collect();
+    route_models(config, &routes)
+}
+
+fn route_models(config: &Config, routes: &[String]) -> Vec<ModelRef> {
+    let mut models: Vec<ModelRef> = routes
         .iter()
         .filter_map(|route| config.routing.routes.get(route))
         .flatten()
@@ -251,6 +260,12 @@ pub fn role_models(config: &Config, address: &str) -> Vec<ModelRef> {
             }
         })
         .collect();
+    sort_models(&mut models);
+    models
+}
+
+/// Put `models` in their canonical order, each once.
+pub(crate) fn sort_models(models: &mut Vec<ModelRef>) {
     models.sort_by(|left, right| {
         (&left.profile, &left.model, left.attributes).cmp(&(
             &right.profile,
@@ -259,7 +274,6 @@ pub fn role_models(config: &Config, address: &str) -> Vec<ModelRef> {
         ))
     });
     models.dedup();
-    models
 }
 
 /// models.dev's family when the catalog knows the model, otherwise the

@@ -1389,6 +1389,7 @@ async fn the_approval_follows_the_simulators_binding_when_both_sides_hide_it() {
         let overlay = |text: &str| Overlay {
             text: text.into(),
             value: toml::from_str(text).unwrap(),
+            eval_candidate: None,
         };
         crate::pins::collect(
             Some(fixture.user.path()),

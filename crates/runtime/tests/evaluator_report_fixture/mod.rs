@@ -198,6 +198,17 @@ pub struct OldWords {
     schema: Value,
 }
 
+impl OldWords {
+    /// `inner` offered with another build's words.
+    pub fn new(inner: Arc<dyn Tool>, description: String, schema: Value) -> Self {
+        Self {
+            inner,
+            description,
+            schema,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Tool for OldWords {
     fn name(&self) -> &str {

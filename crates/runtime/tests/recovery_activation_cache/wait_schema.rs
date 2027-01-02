@@ -56,6 +56,8 @@ pub(super) struct PredecessorCatalog {
     pub shell_poll: bool,
     pub shell_wake: bool,
     pub evaluator_start_description: bool,
+    /// The build before `eval_start` told of `[eval_candidate]`.
+    pub evaluator_start_candidate: bool,
     pub evaluator_report: bool,
     pub plan_description: bool,
     pub plan_link: bool,
@@ -112,6 +114,7 @@ impl PredecessorCatalog {
             || self.ask_user_refs
             || self.lane_detach
             || self.candidate_send
+            || self.evaluator_start_candidate
             || self.module_fix.is_some()
             || self.plan_omit.is_some()
         {
@@ -145,6 +148,9 @@ impl PredecessorCatalog {
         }
         if self.evaluator_start_description {
             return super::evaluator_start_description::old_tools(successor);
+        }
+        if self.evaluator_start_candidate {
+            return crate::evaluator_start_candidate_fixture::old_tools(successor);
         }
         if self.evaluator_report {
             return super::evaluator_report::old_tools(successor);

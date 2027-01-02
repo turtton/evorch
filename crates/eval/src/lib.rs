@@ -3,6 +3,7 @@
 //! keep each run's database, diff, conversation and outcome, then reprice,
 //! judge and report the runs.
 
+mod candidate;
 pub mod changes;
 pub mod checks;
 pub mod cleanup;

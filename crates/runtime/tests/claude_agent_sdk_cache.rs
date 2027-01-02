@@ -13,9 +13,13 @@ mod claude_agent_sdk_support;
 #[path = "../../providers/tests/claude_agent_sdk_bridge/profile.rs"]
 mod profile;
 
+use claude_agent_sdk_support::continuity::{
+    assert_next_turn_reuses_with, catalog, instruction_blocks,
+};
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
 use claude_agent_sdk_support::*;
 use event_bus::AgentRunPhase;
+use std::sync::Arc;
 
 /// The counting tolerance of ADR 0048: a follow-up may read this many tokens less than
 /// the previous turn's whole input. The mock counts one token per `BYTES_PER_TOKEN`
@@ -902,4 +906,114 @@ async fn a_question_that_stores_its_wake_source_keeps_the_wire_prefix() {
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
     rig.settle().await;
+}
+
+/// The runtime's own prompt catalog for a configuration that is, or is not, an evaluation
+/// candidate that replaces the Worker's prompt body.
+fn catalog_of_configuration(replaced: Option<&str>) -> Arc<runtime::SystemPromptCatalog> {
+    let mut config = config::Config::default();
+    config.eval_candidate = replaced.map(|body| {
+        let body = config::PromptBody::new(body.into(), config::PromptSource::Inline);
+        Arc::new(config::EvalCandidate {
+            prompts: config::PromptOverrides {
+                roles: [("worker".into(), body)].into(),
+                ..Default::default()
+            },
+        })
+    });
+    Arc::new(
+        runtime::build_catalog(&runtime::CatalogBuildInput {
+            config: &config,
+            user_presets_dir: None,
+            available_agents: &[],
+            available_skills: &[],
+        })
+        .unwrap(),
+    )
+}
+
+/// A chat over `prompts` that has answered its first turn, which calls a read-only tool.
+async fn chat_with_a_tool_call(
+    prompts: Arc<runtime::SystemPromptCatalog>,
+) -> (Rig, event_bus::EventReceiver, runtime::RunId) {
+    let rig = Rig::start_observing_mcp_wrapped(|model| model, prompts)
+        .await
+        .with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat(
+        "sdk-candidate",
+        &format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    );
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    (rig, events, run)
+}
+
+async fn stop(rig: Rig, mut events: event_bus::EventReceiver, run: runtime::RunId) {
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_prompt_body_reaches_the_host_instructions_and_keeps_the_prefix() {
+    // The phrase the fixture's helpers know the host's instructions by, then the candidate's.
+    const BODY: &str = "You are the worker of the SDK backend E2E. Evaluation candidate body.";
+    let (plain, events, run) = chat_with_a_tool_call(catalog_of_configuration(None)).await;
+    let plain_wire = catalog(&plain.mock.requests()[0]);
+    let plain_mcp = mcp_lists(&plain.copy_of(run).unwrap());
+    assert!(!plain.mock.requests()[0].body.to_string().contains(BODY));
+    stop(plain, events, run).await;
+
+    let (rig, mut events, run) = chat_with_a_tool_call(catalog_of_configuration(Some(BODY))).await;
+    rig.runtime
+        .send_message(run, "second question".into())
+        .unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 3);
+
+    // The host's own record holds the replaced body, and so does what the model is sent.
+    let record = rig.runtime.run_context_view(run).unwrap().unwrap();
+    let system = record
+        .messages
+        .iter()
+        .find(|message| message.role == providers::Role::System)
+        .expect("the run's instructions");
+    assert!(
+        system.content.iter().any(|block| matches!(
+            block,
+            providers::ContentBlock::Text { text } if text.contains(BODY)
+        )),
+        "{system:?}"
+    );
+    let instructions = instruction_blocks(&requests[0]);
+    assert_eq!(instructions.len(), 1, "{instructions:?}");
+    assert!(instructions[0].contains(BODY));
+
+    // The catalog is the one the same run has without a candidate.
+    assert_eq!(catalog(&requests[0]), plain_wire);
+    assert_eq!(mcp_lists(&rig.copy_of(run).unwrap()), plain_mcp);
+
+    // The call and its result are paired under one ID, and stay so on the next turn.
+    let pairs = |request: &Recorded| {
+        let messages = request.body["messages"].as_array().unwrap();
+        let ids = |kind: &str, field: &str| {
+            messages
+                .iter()
+                .flat_map(|message| message["content"].as_array().into_iter().flatten())
+                .filter(|block| block["type"] == kind)
+                .map(|block| block[field].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        (ids("tool_use", "id"), ids("tool_result", "tool_use_id"))
+    };
+    let (calls, results) = pairs(&requests[1]);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls, results);
+    assert_eq!(pairs(&requests[2]), (calls, results));
+
+    for pair in requests.windows(2) {
+        assert_next_turn_reuses_with(&pair[0], &pair[1], &instructions);
+    }
+    stop(rig, events, run).await;
 }

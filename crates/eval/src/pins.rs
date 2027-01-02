@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use config::Config;
 use runtime::tool_descriptions::BuiltinCatalog;
@@ -22,7 +23,11 @@ pub mod judge;
 #[derive(Debug, Clone)]
 pub struct Overlay {
     pub text: String,
+    /// The configuration the overlay sets.
     pub value: toml::Value,
+    /// What its `[eval_candidate]` table asks for, resolved once where the
+    /// overlay was read; never set for a common overlay.
+    pub eval_candidate: Option<Arc<config::EvalCandidate>>,
 }
 
 /// The overlays each side loads: the baseline gets the common overlay, the
@@ -127,14 +132,24 @@ pub fn collect(
     candidate: Option<&Overlay>,
 ) -> Result<Inputs, String> {
     let (baseline_overlay, candidate_overlay) = compose(common, candidate);
-    let side = |overlay: Option<&toml::Value>| {
-        runner::load_config(user_config_dir, Some(project_root), overlay)
-            .map_err(|error| error.to_string())
-    };
-    let baseline = side(baseline_overlay.as_ref())?;
+    let eval_candidate = candidate.and_then(|overlay| overlay.eval_candidate.as_ref());
+    let baseline = runner::load_config(
+        user_config_dir,
+        Some(project_root),
+        baseline_overlay.as_ref(),
+    )
+    .map_err(|error| error.to_string())?;
     let candidate_config = candidate_overlay
         .as_ref()
-        .map(|overlay| side(Some(overlay)))
+        .map(|overlay| {
+            runner::load_candidate_config(
+                user_config_dir,
+                Some(project_root),
+                Some(overlay),
+                eval_candidate,
+            )
+            .map_err(|error| error.to_string())
+        })
         .transpose()?;
     collect_from(
         user_config_dir,
@@ -184,7 +199,12 @@ pub fn collect_from(
 pub fn prompts_hash(config: &Config, user_config_dir: Option<&Path>) -> Result<String, String> {
     let sources = config::resolve_prompt_sources(config, user_config_dir)
         .map_err(|error| error.to_string())?;
-    Ok(sha256_hex(format!("{sources:?}").as_bytes()))
+    Ok(sources_hash(&sources))
+}
+
+/// [`prompts_hash`] of sources already resolved.
+pub(crate) fn sources_hash(sources: &config::AgentPromptSources) -> String {
+    sha256_hex(format!("{sources:?}").as_bytes())
 }
 
 /// What an evaluation that `eval_start` checked runs on, held in the core's

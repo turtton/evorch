@@ -69,7 +69,7 @@ pub fn resolve_prompt_sources(
         cache: BTreeMap::new(),
     };
     let appendices = resolve_appendices(config, &mut store)?;
-    Ok(AgentPromptSources {
+    let mut sources = AgentPromptSources {
         role_baselines: resolve_role_baselines(&config.agents, &mut store)?,
         family_sections: resolve_families(&mut store)?,
         role_family_sections: resolve_role_families(&mut store)?,
@@ -82,7 +82,13 @@ pub fn resolve_prompt_sources(
                 matches!(origin, PresetOrigin::User(_)).then_some(name)
             })
             .collect(),
-    })
+    };
+    // Presets are resolved as usual first, so an unreadable one fails the same
+    // with a candidate as without one.
+    if let Some(candidate) = &config.eval_candidate {
+        candidate.prompts.apply(&mut sources);
+    }
+    Ok(sources)
 }
 
 struct Resolver<'a> {
