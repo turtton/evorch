@@ -520,6 +520,8 @@ async fn comment_arguments_refused_before_sink() {
     missing.as_object_mut().unwrap().remove("body");
     let bad = [
         missing,
+        // The fields in order are not the object the schema asks for.
+        json!(["Owner/Name", "issue", 12, "Thanks."]),
         with("extra", json!(true)),
         with("kind", json!("commit")),
         with("number", json!(0)),
