@@ -1,7 +1,6 @@
 //! Register the public adapter over the lifecycle's existing coordinator.
 use super::Inputs;
 pub mod recipes;
-pub mod targets;
 
 pub(super) fn install(inputs: &Inputs<'_>) {
     #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]

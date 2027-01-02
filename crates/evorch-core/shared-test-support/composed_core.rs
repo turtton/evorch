@@ -55,7 +55,7 @@ impl ComposedCore {
             mask,
             signals,
             driver.control_drain(),
-            ProductOptions::new(identity.config_dir().into(), false),
+            ProductOptions::new(identity.config_dir().into()),
         );
         Self {
             dir,

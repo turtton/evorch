@@ -251,7 +251,7 @@ fn predecessor() -> Result<(), BootstrapError> {
                 mask,
                 signals.clone(),
                 driver.control_drain(),
-                ProductOptions::new(config.clone(), false),
+                ProductOptions::new(config.clone()),
             );
             drop(launch);
             let runtime = host.runtime.clone();

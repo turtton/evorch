@@ -1,3 +1,5 @@
+Amended 2027-01-02 (todo 43 BI-6): the planned preparation and its forced interruption are removed from the code; this note is historical.
+
 # Runtime safe points and explicit restart interruption (Linux)
 
 The default is to wait for a natural safe point. At the preparation deadline,
