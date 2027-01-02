@@ -28,7 +28,7 @@ use workbench_protocol::wire::UnixMillis;
 
 const TRIALS: usize = 20;
 const FRAME: f32 = 1.0 / 60.0;
-/// The accessible name of the bubble a sent message waits in.
+/// The accessible name of a sent message that is not yet a row of the conversation.
 const BUBBLE: &str = "Message not yet in the conversation";
 
 struct Instantly;
@@ -262,6 +262,15 @@ fn composer_holds(screen: &Screen, text: &str) -> bool {
         .is_some_and(|value| value.contains(text))
 }
 
+/// The composer holds the words of a message on its way, and takes no input.
+fn locked_on(screen: &Screen, text: &str) -> bool {
+    composer_holds(screen, text)
+        && screen
+            .get_by_label("Message")
+            .accesskit_node()
+            .is_read_only()
+}
+
 /// The message's committed row is in the transcript, and the composer no longer holds it.
 fn message_confirmed(shared: &Mutex<Shared>, screen: &Screen, text: &str) -> bool {
     let committed = shared
@@ -381,7 +390,7 @@ async fn click_to_frame_latency() {
         move |screen: &Screen, text: &str| message_confirmed(&shared_rows, screen, text);
     let states: [Seen; 2] = [&send_off, &confirmed];
     let mut sends = Vec::new();
-    let mut bubbles_in_click_frame = 0;
+    let mut locked_in_click_frame = 0;
     let mut gaps = Vec::new();
     for trial in 0..TRIALS {
         eprintln!("send trial {trial}");
@@ -391,15 +400,14 @@ async fn click_to_frame_latency() {
         desktop.harness.run_steps(2);
         desktop.harness.get_by_label("Message").type_text(&text);
         desktop.until(|d| !off(&d.harness, "Queue")).await;
-        let mut bubble_in_click_frame = false;
+        let mut locked_at_click = false;
         let mut gap_frames = 0;
         let sample = desktop
             .time("Queue", &text, &states, |screen, frame| {
-                let bubble = bubble_shows(screen, &text);
-                bubble_in_click_frame |= frame == 1 && bubble;
-                // The composer holds the words until the core accepts them, where there is no
-                // bubble to take them: a frame that shows them nowhere is in the gap after that.
-                if !bubble
+                locked_at_click |= frame == 1 && locked_on(screen, &text);
+                // The locked composer holds the words until the core accepts them, then a
+                // pending row or their own row does: a frame that shows them nowhere is a gap.
+                if !bubble_shows(screen, &text)
                     && !drawn_outside_bubbles(screen, &text)
                     && !composer_holds(screen, &text)
                 {
@@ -408,11 +416,11 @@ async fn click_to_frame_latency() {
             })
             .await;
         eprintln!(
-            "SEND trial {trial} | bubble_in_click_frame {bubble_in_click_frame} | gap_frames {gap_frames} | send_off_ms {:.1} | click_to_row_ms {:.1}",
+            "SEND trial {trial} | locked_in_click_frame {locked_at_click} | gap_frames {gap_frames} | send_off_ms {:.1} | click_to_row_ms {:.1}",
             sample[0].0.as_secs_f64() * 1000.0,
             sample[1].0.as_secs_f64() * 1000.0,
         );
-        bubbles_in_click_frame += usize::from(bubble_in_click_frame);
+        locked_in_click_frame += usize::from(locked_at_click);
         gaps.push(gap_frames);
         sends.push(sample);
     }
@@ -493,7 +501,7 @@ async fn click_to_frame_latency() {
     );
     gaps.sort_unstable();
     eprintln!(
-        "LATENCY chat send, idle thread | bubble in the click frame {bubbles_in_click_frame}/{TRIALS} | frames showing the message nowhere: median {} range {}..{} | n={}",
+        "LATENCY chat send, idle thread | locked composer in the click frame {locked_in_click_frame}/{TRIALS} | frames showing the message nowhere: median {} range {}..{} | n={}",
         gaps[gaps.len() / 2],
         gaps[0],
         gaps[gaps.len() - 1],

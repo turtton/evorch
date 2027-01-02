@@ -397,9 +397,9 @@ impl Desktop {
             .count()
     }
 
-    /// Sends `text` and follows it to its row: one bubble in the frame of the key press, which
-    /// stays until the row the core committed for this submission is drawn, and one committed row
-    /// in the end.
+    /// Sends `text` and follows it to its row: the locked composer holds it in the frame of the
+    /// key press, until the core takes it in; once the row the core committed for this submission
+    /// is drawn, one committed row is left.
     async fn send_and_follow(&mut self, text: &str) {
         self.harness.get_by_label("Message").focus();
         self.harness.run_steps(2);
@@ -414,9 +414,16 @@ impl Desktop {
         self.harness.step();
         assert_eq!(
             self.bubbles_with(text),
-            1,
+            0,
             "in the frame of the key press: {text}"
         );
+        let composer = self.harness.get_by_label("Message");
+        assert_eq!(
+            composer.accesskit_node().value().as_deref(),
+            Some(text),
+            "in the frame of the key press"
+        );
+        assert!(composer.accesskit_node().is_read_only(), "{text}");
         self.harness.key_up(Key::Enter);
         self.harness.step();
         assert_eq!(self.commands.len(), before);
@@ -455,9 +462,10 @@ impl Desktop {
 
 // Given: a desktop on a core with a project and no thread
 // When: a new conversation's first message is sent, and then a second one to that thread
-// Then: each shows as one bubble in the frame of the key press and ends as one committed row
+// Then: each stays in the locked composer from the frame of the key press and ends as one
+//       committed row
 #[tokio::test(flavor = "multi_thread")]
-async fn a_sent_message_shows_one_bubble_in_the_click_frame_and_ends_with_one_committed_row() {
+async fn a_sent_message_stays_in_the_locked_composer_and_ends_with_one_committed_row() {
     let World {
         mut desktop,
         model: _model,
