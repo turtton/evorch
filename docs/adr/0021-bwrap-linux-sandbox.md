@@ -51,5 +51,5 @@ The sandbox is a platform trait. macOS and Windows implementations can be added 
 
 - The v0.1 security boundary (two-layer approval, credential isolation, egress denial) is enforced in
   code. Without bwrap, dangerous tools cannot run.
-- Seatbelt and ConPTY differ in how egress denial works, so those platforms must be checked again
-  when implemented.
+- Other platforms differ in how egress denial works, so each must be checked again when its sandbox
+  is implemented (macOS: [ADR 0052](0052-macos-seatbelt-tool-sandbox.md)).
