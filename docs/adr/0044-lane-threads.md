@@ -291,18 +291,7 @@ Decisions made by the user for Phase 3 (resolved):
 | re-attachment of a detached lane | user drags it onto a root Orchestrator outside the lane; a lead cannot re-attach it or drop it elsewhere; a pinned or archived lane is refused with a reason until unpinned or unarchived; the default policy after re-attachment is summary, changeable later |
 | pin and archive while detached | free, as for normal threads; a fresh detach starts unpinned and unarchived |
 
-Technical items to settle during implementation (recommended bounds):
-
-| item | recommendation |
-|---|---|
-| management after fork or rewind | keep the scope in which lanes cannot be created; the ledger tracks one current root version; unsupported operations are rejected explicitly |
-| stall and nudge thresholds | configurable, per episode, not a time limit on work |
-| PR and CI evidence | keep the fresh definition of [ADR 0043](0043-pull-request-integration.md), used as information in lanes |
-| scope of human close and discard | explicit close; stopping, deletion, and detach are separate |
-| uncollected threshold | initial 100, measured against 20 (see section 13) |
-| cursor retention | bounded snapshot retention with an explicit stale-cursor error; current permission checks are never skipped |
-| move to a single-core setup | the core-side handling of unstarted-lane recovery, binding, and the wake and NACK processing, when the core is consolidated |
-| timing of introduction | decided by the operator, after checking the state of the old runs |
+Two implementation bounds remain binding: after a fork or rewind, lanes cannot be created and unsupported operations are rejected explicitly; a cursor uses a bounded snapshot with an explicit stale-cursor error, and current permission checks are never skipped. The move of lane handling to the core is tracked in [ADR 0045](0045-single-core-and-client-protocol.md).
 
 ## Validation and limits
 
