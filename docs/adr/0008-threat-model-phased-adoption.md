@@ -22,8 +22,9 @@ Accepted（2026-08-29、grill による全体構想レビューから確定）
 
 1. **sandbox + approval 二層分離**（Codex 方式）: ユーザー承認しても sandbox 外は実行不可。approval policy（on-request/on-failure/never）と OS enforcement（fs allowlist / workspace write scope / network deny）を分離
 2. **credential 隔離**: agent プロセス・子プロセス・環境変数へ credential を渡さない。保存は keychain 優先、未対応環境は 0600 平文 JSON + 権限
-3. **network egress 既定 deny**: provider endpoint のみ allowlist
 4. **制御マーカーのエスケープ**: tool result 内の `<system-reminder>` 等の system 構文を無害化。system message と tool result の構文を物理分離
+
+Item 3 (a provider-only egress allowlist) was removed. It is no longer needed: the sandboxed shell has no network (bwrap `--unshare-net`), the host rather than the agent talks to providers, and Web tools have destination checks (ADR 0055).
 
 ### v0.1 の設計に組み込み、実装は v0.2
 
