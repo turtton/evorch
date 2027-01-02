@@ -135,7 +135,7 @@ is revived from history. The execution-state invariants are in section 7.
   are held (`Held`). Only a notice for a cancelled parent is discarded. A held parent is woken: a root asks the host through a wake event, and the host
   resumes it with the current permission. A non-root parent continues under its own living parent's current permit, or waits until that parent resumes.
   Held items move to the inbox when the run is registered again. Messages that can be restored from disk alone are still delivered from disk. A user-stopped
-  parent is not woken. Automatic wakes without user input are limited to 20 per conversation (`AUTO_WAKE_LIMIT`). When the limit is reached, an
+  parent is not woken. Automatic wakes without user input are limited per conversation by `AUTO_WAKE_LIMIT` (200 as of 2027-01; `crates/runtime/src/runtime/held_messages.rs`). When the limit is reached, an
   `AutoContinuationPaused` event is emitted once, and later held items wait for the user's next input. Only user input and the
   Continue button (with an empty composer) reset the count.
   Automatic wakes do not count as user input.
