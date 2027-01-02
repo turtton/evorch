@@ -453,6 +453,25 @@ impl Fixture {
         assert!(db.restart_transactions().unwrap().is_empty());
         assert_eq!(self.calls(), calls);
         assert!(binding_observation.is_current());
+        // Kept after the planned collection goes (todo 43 BI-5C): every caller holds one graph,
+        // the one refused above. The clean stop collects it with no recipe, no provider call and
+        // no binding change.
+        let cold = self
+            .source
+            .collect_clean_stop()
+            .await
+            .unwrap_or_else(|reason| panic!("clean stop collection for {kind}: {reason}"));
+        assert!(
+            cold.is_empty(),
+            "clean stop kept {:?} for {kind}",
+            cold.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            self.calls(),
+            calls,
+            "clean stop collection must not invoke a provider"
+        );
+        assert!(binding_observation.is_current());
     }
     async fn lane(
         &mut self,
@@ -540,6 +559,10 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
         f.boot.runtime.wait(lead).await.unwrap();
         let waiting = f.source.collect().await.unwrap();
         assert_eq!(
+            f.source.collect_clean_stop().await.unwrap(),
+            waiting.recipes
+        );
+        assert_eq!(
             waiting.recipes[&lane.root_run_id].policy,
             ResumePolicy::CoreOwned
         );
@@ -607,6 +630,8 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
         })
         .collect();
     let observed = f.source.collect().await.unwrap();
+    let cold = f.source.collect_clean_stop().await.unwrap();
+    assert_eq!(cold, observed.recipes);
     if switch_choice {
         assert_eq!(
             observed.recipes[&root]
@@ -805,6 +830,7 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
     let (Ok(recollected), Ok(cold)) = (planned, cold) else {
         panic!("{seen}");
     };
+    assert_eq!(cold, recollected.recipes, "{seen}");
     assert_eq!(recollected.recipes[&root].lane, scope, "{seen}");
     assert!(
         [root, child].iter().all(|run| {
@@ -905,11 +931,13 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
 async fn no_runs_is_empty_but_unavailable_storage_is_not() {
     let mut f = Fixture::new().await;
     assert!(f.source.collect().await.unwrap().recipes.is_empty());
+    assert!(f.source.collect_clean_stop().await.unwrap().is_empty());
     f.source.storage.db_path = f._dir.path().join("does-not-exist");
     assert_eq!(
         f.source.collect().await.err().unwrap().code,
         ErrorCode::Busy
     );
+    assert!(f.source.collect_clean_stop().await.is_err());
     assert!(!f.source.storage.db_path.exists());
     f.shutdown().await;
 }
@@ -945,6 +973,9 @@ async fn missing_binding_never_defaults_to_core_owned() {
         service.publish_lane_bindings();
     }
     assert_eq!(f.source.collect().await.unwrap().recipes.len(), 1);
+    let cold = f.source.collect_clean_stop().await.unwrap();
+    assert_eq!(cold.len(), 1);
+    assert!(cold.contains_key(&root));
     f.shutdown().await;
 }
 
@@ -1555,7 +1586,7 @@ async fn exercise_archive_cancellation(fail_writer: bool) {
 #[tokio::test]
 async fn failed_projection_of_an_unrelated_archive_does_not_block_restart() {
     let mut f = Fixture::new().await;
-    f.registered_chat().await;
+    let root = f.registered_chat().await;
     create_unrelated_family(&f);
     let core = RestartCoordinator::new(&f.boot);
     let observed = f.source.collect().await.unwrap();
@@ -1563,6 +1594,13 @@ async fn failed_projection_of_an_unrelated_archive_does_not_block_restart() {
     f.archive("unrelated", true);
     let db = storage::Database::open(f.boot.storage_config()).unwrap();
     assert!(!db.thread("unrelated").unwrap().unwrap().archived);
+    assert!(
+        f.source
+            .collect_clean_stop()
+            .await
+            .unwrap()
+            .contains_key(&root)
+    );
     let id = request_observed(
         &f,
         &core,
@@ -1572,6 +1610,131 @@ async fn failed_projection_of_an_unrelated_archive_does_not_block_restart() {
     core.wait_sealed(id).await.unwrap();
     core.cancel(id).unwrap();
     f.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_sealed_quiesce_keeps_the_archive_and_the_parked_root_checkpoint_and_a_cancel_keeps_stop_available()
+ {
+    sealed_quiesce_with_an_archived_parked_child(false).await;
+}
+
+#[tokio::test]
+async fn a_failed_cancel_after_the_seal_stays_failed_keeps_stop_available_and_fails_shutdown() {
+    sealed_quiesce_with_an_archived_parked_child(true).await;
+}
+
+async fn sealed_quiesce_with_an_archived_parked_child(fail_cancel: bool) {
+    use crate::restart::tests::host_quiesce::HostQuiesce;
+    use runtime::quiesce::{HostRestartPhase, QuiesceState};
+    use workbench_host::{areas::workspace::WorkspaceArea, bootstrap::restart::CommandAccess};
+    let mut f = Fixture::new().await;
+    // Match cold product composition: lifecycle exists before workers start.
+    let _core = RestartCoordinator::new(&f.boot);
+    let root = f.registered_chat().await;
+    let child = f
+        .boot
+        .runtime
+        .delegate_background_as_child(
+            root,
+            Role::Worker,
+            "unfinished child",
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    f.waiting(child).await;
+    let gate = f.boot.host.lock().unwrap().service().restart_gate().clone();
+    let permit = gate.enter(CommandAccess::NewWork).unwrap();
+    let quiesce =
+        HostQuiesce::begin(&f.boot.runtime, &gate, f.boot.restart_producers(), 1).unwrap();
+    quiesce.sealing().await.unwrap();
+    assert!(gate.enter(CommandAccess::NewWork).is_err());
+
+    // An archive admitted before the seal is applied while its projection fails.
+    let area = WorkspaceArea::with_store(
+        workspace_state::SidebarStore::new(f._dir.path().join("sidebar.json")),
+        None,
+        vec![],
+        None,
+        |_| false,
+    )
+    .with_mirror(f.boot.storage_writer().clone());
+    f.fail_archive_projection();
+    let writer = f.boot.storage_writer().clone();
+    let stamp = writer.observe_thread_ledger().unwrap();
+    assert_archive_applied(
+        area.command(
+            f.archive_command("plain", true),
+            &workbench_host::provenance::local_desktop(),
+        )
+        .unwrap(),
+    );
+    let store = workspace_state::SidebarStore::new(f._dir.path().join("sidebar.json"));
+    let saved = store.read(&store.lock().unwrap()).unwrap();
+    assert!(saved.sidebar.resolve_states()[&workspace_state::ThreadId::new("plain")].archived);
+    assert!(
+        !stamp.is_current() && writer.observe_thread_ledger().is_some(),
+        "the failed projection may invalidate a stamp, but cannot poison later reads"
+    );
+    let db = storage::Database::open(f.boot.storage_config()).unwrap();
+    assert!(!db.thread("plain").unwrap().unwrap().archived);
+
+    drop(permit);
+    let proof = quiesce.seal().await.unwrap();
+    assert_eq!(gate.phase(), HostRestartPhase::Sealed);
+    let db = storage::Database::open_read_only(&f.boot.storage_config().db_path).unwrap();
+    let intent = db.resume_intent(&root.to_string()).unwrap().unwrap();
+    let intent: runtime::quiesce::ResumeIntent = serde_json::from_str(&intent.payload).unwrap();
+    assert!(
+        intent.checkpoint.is_some(),
+        "cancel must invalidate a parked intent"
+    );
+    if fail_cancel {
+        rusqlite::Connection::open(&f.boot.storage_config().db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_restart_cancellation BEFORE UPDATE ON resume_intents \
+                 BEGIN SELECT RAISE(ABORT, 'cancellation fault'); END;",
+            )
+            .unwrap();
+    }
+    drop(proof);
+    let cancelled = quiesce.cancel();
+    if fail_cancel {
+        assert!(cancelled.is_err());
+        assert!(matches!(
+            f.boot.runtime.quiesce_state(),
+            QuiesceState::Failed { .. }
+        ));
+        assert!(f.boot.runtime.producer_gate().try_enter().is_none());
+        rusqlite::Connection::open(&f.boot.storage_config().db_path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_restart_cancellation")
+            .unwrap();
+    } else {
+        assert!(cancelled.is_ok());
+        assert!(matches!(
+            f.boot.runtime.quiesce_state(),
+            QuiesceState::Running
+        ));
+    }
+    f.boot
+        .runtime
+        .stop(root, runtime::StopScope::Subtree)
+        .unwrap();
+    f.boot.runtime.wait(root).await.unwrap();
+    if fail_cancel {
+        let error = f.boot.shutdown().await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<runtime::RuntimeError>(),
+            Some(runtime::RuntimeError::RestartStorage { .. })
+        ));
+    } else {
+        f.shutdown().await;
+    }
 }
 
 fn create_unrelated_family(f: &Fixture) {
@@ -1714,6 +1877,65 @@ async fn deferred_retention_drains_admitted_archive_and_refuses_new_reclaim_befo
 }
 
 #[tokio::test]
+async fn an_admitted_retention_archive_holds_its_producer_through_a_quiesce_and_reclaim_takes_no_lease()
+ {
+    use crate::restart::tests::host_quiesce::HostQuiesce;
+    let mut f = Fixture::new().await;
+    // Match cold product composition: lifecycle exists before workers start.
+    let _core = RestartCoordinator::new(&f.boot);
+    let root = f.registered_chat().await;
+    f.boot.flush_retention_events_for_test().unwrap();
+    assert!(!f.boot.runtime.retention_run_protected(root));
+    let (decision, decided) = tokio::sync::oneshot::channel();
+    let (resume_tick, tick_resumed) = std::sync::mpsc::channel();
+    // Pause after the retention admission stamps have been checked. Checkpoint
+    // events from quiescing may themselves invalidate an earlier decision.
+    f.boot
+        .before_retention_archive_save_for_test(move || {
+            decision.send(()).unwrap();
+            tick_resumed.recv().unwrap();
+        })
+        .unwrap();
+    let producer = f.boot.restart_producers().last().unwrap().clone();
+    let gate = f.boot.host.lock().unwrap().service().restart_gate().clone();
+    let tick = f.boot.begin_retention_tick_for_test(i64::MAX / 2).unwrap();
+    tokio::pin!(decided);
+    let tick = tokio::task::spawn_blocking(move || tick.recv().unwrap());
+    tokio::pin!(tick);
+    tokio::select! {
+        signal = &mut decided => signal.unwrap(),
+        report = &mut tick => panic!("no archive decision was reached: {:?}", report.unwrap()),
+    }
+    let quiesce =
+        HostQuiesce::begin(&f.boot.runtime, &gate, f.boot.restart_producers(), 1).unwrap();
+    assert!(!producer.is_open());
+    assert_eq!(producer.active(), 1);
+    // This is reclaim's first cycle. A paused producer must return before
+    // acquiring its (otherwise unowned) executor lease or writing anything.
+    let refused = f.boot.tick_reclaim_for_test().unwrap();
+    assert_eq!(refused.cycles, 1);
+    assert!(!refused.holds_lease, "{refused:?}");
+    let mut sealing = Box::pin(quiesce.sealing());
+    std::future::poll_fn(|cx| {
+        use std::future::Future;
+        assert!(sealing.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    resume_tick.send(()).unwrap();
+    let report = tick.await.unwrap();
+    assert_eq!(report.published, 1, "{report:?}");
+    sealing.await.unwrap();
+    assert_eq!(producer.active(), 0);
+    let db = storage::Database::open_read_only(&f.boot.storage_config().db_path).unwrap();
+    let archive = f.source.archive.as_ref().unwrap().observe(&db).unwrap();
+    assert!(archive["plain"].is_archived());
+    quiesce.cancel().unwrap();
+    assert!(producer.is_open());
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn one_special_child_rejects_the_whole_graph_without_partial_recipes() {
     let mut f = Fixture::new().await;
     let root = f.chat().await;
@@ -1827,6 +2049,8 @@ async fn unopened_lanes_and_their_children_use_current_ledger_not_chat_bindings(
             .collect::<std::collections::BTreeSet<_>>(),
         expected.iter().copied().collect()
     );
+    let cold = f.source.collect_clean_stop().await.unwrap();
+    assert_eq!(cold, observed.recipes);
     for run in expected {
         let recipe = &observed.recipes[&run];
         assert_eq!(recipe.lane.is_some(), run != lead);
@@ -1856,6 +2080,9 @@ async fn lane_ledger_scope_and_snapshot_refusals_keep_the_cause_run() {
         "{failure:?}"
     );
     assert!(failure.message.contains("ledger mismatch"), "{failure:?}");
+    let cold = f.source.collect_clean_stop().await.unwrap();
+    assert!(!cold.contains_key(&lane.root_run_id));
+    assert!(cold.contains_key(&lead));
     conn.execute(
         "UPDATE lanes SET root_run_id=?1 WHERE lane_id=?2",
         rusqlite::params![lane.root_run_id.to_string(), &lane.lane_id],
@@ -1873,6 +2100,9 @@ async fn lane_ledger_scope_and_snapshot_refusals_keep_the_cause_run() {
             && failure.message.contains("snapshot"),
         "{failure:?}"
     );
+    let cold = f.source.collect_clean_stop().await.unwrap();
+    assert!(!cold.contains_key(&lane.root_run_id));
+    assert!(cold.contains_key(&lead));
     f.shutdown().await;
 }
 
@@ -2033,6 +2263,12 @@ async fn a_child_held_by_a_quota_stop_is_collected_for_a_planned_restart() {
         std::collections::BTreeSet::from([parent, child])
     );
     assert_eq!(f.calls(), calls, "collection sent nothing for the child");
+    assert!(capacity.is_quota_waiting(&child.to_string()));
+    assert_eq!(
+        f.source.collect_clean_stop().await.unwrap(),
+        observed.recipes
+    );
+    assert_eq!(f.calls(), calls);
     assert!(capacity.is_quota_waiting(&child.to_string()));
     f.shutdown().await;
 }
