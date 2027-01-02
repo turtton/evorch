@@ -824,8 +824,9 @@ impl LoopState {
             // run refuses a video `read` the model makes, with a reason.
             video: video_access.clone().filter(|_| self.video.declared),
             refuse_video: !self.video.declared,
-            // The executor sets both on every call.
+            // The executor sets these on every call.
             host_access_denied: false,
+            project_read_only: None,
             web_destination_checks: tools::DestinationChecks::Enforced,
         };
         if self.stop_for_run_js_unconfirmed() {

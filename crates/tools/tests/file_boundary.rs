@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use event_bus::{EventBus, EventKind};
-use sandbox::{DirectSandbox, LivePaths, PathAccess, SandboxBoundary};
+use sandbox::{
+    DirectSandbox, LiveFlag, LivePaths, PathAccess, SandboxBoundary, ThreadReadDirectory,
+};
 use serde_json::json;
 use tools::tool::Tool;
 use tools::tools::shell_escalation::{EscalationDecision, FileAccessRequest, ShellEscalationGate};
@@ -2023,4 +2025,676 @@ async fn confinement_beats_a_yolo_gate_per_executor() {
         "{}",
         whole.content
     );
+}
+
+// ---- A project that is not approved (untrusted mode) -------------------------
+
+const NOT_APPROVED: &str = "is read-only: the project";
+
+fn project_boundary(layout: &Layout, flag: &LiveFlag) -> SandboxBoundary {
+    SandboxBoundary::new(layout.project.clone())
+        .cargo_cache(&layout.cargo)
+        .read_only(&layout.readonly)
+        .with_scratch(&layout.scratch)
+        .with_read_only_project(flag.clone())
+}
+
+/// [`executor`] for a project whose approval `flag` holds (on: not approved).
+fn untrusted_executor(layout: &Layout, flag: &LiveFlag) -> Arc<ToolExecutor> {
+    let (executor, _) = executor(layout);
+    executor.set_file_boundary(&project_boundary(layout, flag));
+    executor
+}
+
+async fn call(
+    executor: &ToolExecutor,
+    tool: &str,
+    args: serde_json::Value,
+) -> Result<tools::ToolResult, ToolError> {
+    executor.execute(&context(), tool, tool, args).await
+}
+
+fn add_file(path: &Path) -> serde_json::Value {
+    json!({"input": format!("*** Begin Patch\n*** Add File: {}\n+added\n*** End Patch", path.display())})
+}
+
+// Given: a project that is not approved, with an allowed directory outside it
+// When: each writing file tool targets the project or its `.git`
+// Then: each is refused with the reason and how to approve, offering no unsandboxed retry,
+//       while the project stays readable and the scratch and allowed directory writable
+#[tokio::test]
+async fn an_unapproved_project_is_read_only_for_file_tools() {
+    let layout = layout();
+    std::fs::create_dir(layout.project.join(".git")).unwrap();
+    let (executor, _) = executor(&layout);
+    executor.set_file_boundary(
+        &project_boundary(&layout, &LiveFlag::new(true)).with_allowed(
+            LivePaths::new(vec![layout.outside.clone()]),
+            PathAccess::ReadWrite,
+        ),
+    );
+    for (tool, args) in [
+        (
+            "write",
+            json!({"path": layout.project.join("new.txt"), "content": "x"}),
+        ),
+        (
+            "write",
+            json!({"path": layout.project.join(".git/config"), "content": "x"}),
+        ),
+        (
+            "edit",
+            json!({"path": layout.project.join("inside.txt"), "old_string": "project", "new_string": "changed"}),
+        ),
+        ("apply_patch", add_file(&layout.project.join("patched.txt"))),
+    ] {
+        let reason = denial(call(&executor, tool, args).await);
+        assert!(reason.contains(NOT_APPROVED), "{tool}: {reason}");
+        assert!(reason.contains("Approve project"), "{tool}: {reason}");
+        assert!(!reason.contains("unsandboxed"), "{tool}: {reason}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(layout.project.join("inside.txt")).unwrap(),
+        "project file"
+    );
+    for absent in ["new.txt", ".git/config", "patched.txt"] {
+        assert!(!layout.project.join(absent).exists(), "{absent}");
+    }
+
+    let shown = read(&executor, &layout.project.join("inside.txt"))
+        .await
+        .unwrap();
+    assert!(shown.content.contains("project file"));
+    for directory in [&layout.scratch, &layout.outside] {
+        let path = directory.join("written.txt");
+        call(&executor, "write", json!({"path": path, "content": "ok"}))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "ok");
+    }
+}
+
+// Given: a project that is not approved
+// When: a write is refused for a reason other than the project (a thread read directory, the
+//       output-like read-only region, outside the boundary)
+// Then: the refusal says no reviewed access is available, not that the project holds the path
+#[tokio::test]
+async fn a_refusal_outside_an_unapproved_project_offers_no_review() {
+    let layout = layout();
+    let thread = tempfile::tempdir().unwrap();
+    let thread = thread.path().canonicalize().unwrap();
+    let (executor, _) = executor(&layout);
+    executor.set_file_boundary(
+        &project_boundary(&layout, &LiveFlag::new(true))
+            .with_thread_read_directory(ThreadReadDirectory::capture(&thread).unwrap()),
+    );
+    for path in [
+        thread.join("new.txt"),
+        layout.readonly.join("new.txt"),
+        layout.outside.join("new.txt"),
+    ] {
+        let reason = denial(call(&executor, "write", json!({"path": path, "content": "x"})).await);
+        assert!(
+            reason.contains("no reviewed access outside the sandbox boundary is available"),
+            "{reason}"
+        );
+        assert!(reason.contains("Approve project"), "{reason}");
+        assert!(!reason.contains(NOT_APPROVED), "{reason}");
+        assert!(!reason.contains("retry with sandbox_access"), "{reason}");
+        assert!(!path.exists());
+    }
+}
+
+// Given: a project that is not approved, and a file gate that would approve everything
+// When: a file tool asks for unsandboxed access, directly or through a fork
+// Then: both reads and writes are refused before any review, and the fork follows the flag
+#[tokio::test]
+async fn an_unapproved_project_refuses_unsandboxed_file_access_without_a_review() {
+    let layout = layout();
+    let flag = LiveFlag::new(true);
+    let executor = untrusted_executor(&layout, &flag);
+    let gate = with_gate(&executor, true);
+    let fork = executor.fork_with_run_tools(std::iter::empty()).unwrap();
+    for executor in [executor.as_ref(), &fork] {
+        for (tool, args) in [
+            (
+                "read",
+                json!({"path": layout.outside.join("secret.txt"), "sandbox_access": "unsandboxed", "justification": "needed"}),
+            ),
+            (
+                "write",
+                json!({"path": layout.project.join("new.txt"), "content": "x", "sandbox_access": "unsandboxed", "justification": "needed"}),
+            ),
+        ] {
+            let reason = denial(call(executor, tool, args).await);
+            assert!(
+                reason.starts_with("sandbox_access \"unsandboxed\" is not available"),
+                "{tool}: {reason}"
+            );
+        }
+    }
+    assert!(gate.requests.lock().unwrap().is_empty());
+
+    flag.set(false);
+    call(
+        &fork,
+        "write",
+        json!({"path": layout.project.join("new.txt"), "content": "x"}),
+    )
+    .await
+    .unwrap();
+}
+
+/// Approves every review after setting the project flag, as a revocation made while the
+/// review runs.
+struct RevokingGate {
+    flag: LiveFlag,
+    at_review: Mutex<Option<bool>>,
+    reviews: AtomicUsize,
+}
+
+impl RevokingGate {
+    fn new(flag: &LiveFlag, at_review: Option<bool>) -> Arc<Self> {
+        Arc::new(Self {
+            flag: flag.clone(),
+            at_review: Mutex::new(at_review),
+            reviews: AtomicUsize::new(0),
+        })
+    }
+
+    fn review(&self) -> EscalationDecision {
+        self.reviews.fetch_add(1, Ordering::SeqCst);
+        if let Some(value) = *self.at_review.lock().unwrap() {
+            self.flag.set(value);
+        }
+        EscalationDecision::Approve
+    }
+}
+
+#[async_trait::async_trait]
+impl ShellEscalationGate for RevokingGate {
+    async fn decide(&self, _: &ToolExecutionContext, _: &str, _: &str) -> EscalationDecision {
+        self.review()
+    }
+
+    async fn decide_file_access(
+        &self,
+        _: &ToolExecutionContext,
+        _: &FileAccessRequest,
+    ) -> EscalationDecision {
+        self.review()
+    }
+}
+
+// Given: an approved project / When: it is revoked while a file review runs, and the review
+// approves / Then: nothing is read or written
+#[tokio::test]
+async fn a_revocation_during_a_file_review_runs_nothing() {
+    let layout = layout();
+    let flag = LiveFlag::new(false);
+    let executor = untrusted_executor(&layout, &flag);
+    let gate = RevokingGate::new(&flag, Some(true));
+    executor.set_shell_escalation(gate.clone(), Arc::new(DirectSandbox::new_unchecked()));
+    let secret = layout.outside.join("secret.txt");
+    for (tool, args) in [
+        (
+            "read",
+            json!({"path": secret, "sandbox_access": "unsandboxed", "justification": "needed"}),
+        ),
+        (
+            "write",
+            json!({"path": secret, "content": "x", "sandbox_access": "unsandboxed", "justification": "needed"}),
+        ),
+    ] {
+        flag.set(false);
+        let reason = denial(call(&executor, tool, args).await);
+        assert!(
+            reason.starts_with("The approved request was not run"),
+            "{tool}: {reason}"
+        );
+        assert!(!reason.contains(SECRET));
+    }
+    assert_eq!(gate.reviews.load(Ordering::SeqCst), 2);
+    assert_eq!(std::fs::read_to_string(secret).unwrap(), SECRET);
+}
+
+/// An allowed directory `a` holding the project `a/p`, and another one `b`.
+struct Nested {
+    _root: tempfile::TempDir,
+    a: PathBuf,
+    project: PathBuf,
+    b: PathBuf,
+    flag: LiveFlag,
+    executor: ToolExecutor,
+}
+
+fn nested() -> Nested {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let (a, b) = (base.join("a"), base.join("b"));
+    let project = a.join("p");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let flag = LiveFlag::new(true);
+    let executor = ToolExecutor::with_standard_tools_in(
+        Arc::new(EventBus::new(256)),
+        Arc::new(DirectSandbox::new_unchecked()),
+        Some(project.clone()),
+    );
+    executor.set_file_boundary(
+        &SandboxBoundary::new(project.clone())
+            .without_tool_caches()
+            .with_allowed(
+                LivePaths::new(vec![a.clone(), b.clone()]),
+                PathAccess::ReadWrite,
+            )
+            .with_read_only_project(flag.clone()),
+    );
+    Nested {
+        _root: root,
+        a,
+        project,
+        b,
+        flag,
+        executor,
+    }
+}
+
+// Given: a project inside a writable allowed directory / When: it is not approved and then
+// approved on the same executor / Then: only the project follows the approval
+#[tokio::test]
+async fn approval_reaches_the_same_executor_and_only_the_project() {
+    let nested = nested();
+    let write = |path: PathBuf| {
+        call(
+            &nested.executor,
+            "write",
+            json!({"path": path, "content": "x"}),
+        )
+    };
+    let reason = denial(write(nested.project.join("x")).await);
+    assert!(reason.contains(NOT_APPROVED), "{reason}");
+    write(nested.a.join("one")).await.unwrap();
+    write(nested.b.join("one")).await.unwrap();
+
+    nested.flag.set(false);
+    write(nested.project.join("x")).await.unwrap();
+    write(nested.a.join("two")).await.unwrap();
+    write(nested.b.join("two")).await.unwrap();
+}
+
+// Given: a project inside a writable allowed directory that was removed
+// When: file tools try to create a file at its place / Then: while it is not approved nothing
+// recreates it, and the rest of the allowed directory stays writable
+#[tokio::test]
+async fn a_removed_unapproved_project_is_not_recreated() {
+    let nested = nested();
+    std::fs::remove_dir(&nested.project).unwrap();
+    for (tool, args) in [
+        ("apply_patch", add_file(&nested.project.join("new.txt"))),
+        (
+            "write",
+            json!({"path": nested.project.join("x"), "content": "x"}),
+        ),
+    ] {
+        let reason = denial(call(&nested.executor, tool, args).await);
+        assert!(reason.contains(NOT_APPROVED), "{tool}: {reason}");
+        assert!(!nested.project.exists(), "{tool}");
+    }
+    call(
+        &nested.executor,
+        "write",
+        json!({"path": nested.a.join("other.txt"), "content": "x"}),
+    )
+    .await
+    .unwrap();
+
+    nested.flag.set(false);
+    let added = call(
+        &nested.executor,
+        "apply_patch",
+        add_file(&nested.project.join("new.txt")),
+    )
+    .await
+    .unwrap();
+    assert!(!added.is_error, "{}", added.content);
+    assert!(nested.project.join("new.txt").exists());
+}
+
+// ---- Shell routes and jobs in a project that is not approved ------------------
+
+/// A sandbox that counts its wraps and can change the project flag while a launch is
+/// being prepared.
+#[derive(Clone)]
+struct FlippingSandbox {
+    flag: LiveFlag,
+    wraps: Arc<AtomicUsize>,
+    /// Set when the network variant is taken.
+    at_network: Option<bool>,
+    /// Applied in order inside each wrap.
+    at_wrap: &'static [bool],
+}
+
+impl FlippingSandbox {
+    fn new(flag: &LiveFlag) -> Self {
+        Self {
+            flag: flag.clone(),
+            wraps: Arc::default(),
+            at_network: None,
+            at_wrap: &[],
+        }
+    }
+
+    fn wraps(&self) -> usize {
+        self.wraps.load(Ordering::SeqCst)
+    }
+}
+
+impl sandbox::Sandbox for FlippingSandbox {
+    fn wrap(
+        &self,
+        spec: sandbox::CommandSpec,
+    ) -> Result<sandbox::WrappedCommand, sandbox::SandboxError> {
+        self.wraps.fetch_add(1, Ordering::SeqCst);
+        for value in self.at_wrap {
+            self.flag.set(*value);
+        }
+        DirectSandbox::new_unchecked().wrap(spec)
+    }
+
+    fn with_network_access(&self) -> Result<Arc<dyn sandbox::Sandbox>, sandbox::SandboxError> {
+        if let Some(value) = self.at_network {
+            self.flag.set(value);
+        }
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+struct UntrustedShell {
+    _layout: Layout,
+    executor: ToolExecutor,
+    run: FlippingSandbox,
+    host: FlippingSandbox,
+}
+
+fn untrusted_shell(
+    flag: &LiveFlag,
+    gate: Arc<dyn ShellEscalationGate>,
+    run: FlippingSandbox,
+) -> UntrustedShell {
+    let layout = layout();
+    let executor = ToolExecutor::with_standard_tools_in(
+        Arc::new(EventBus::new(256)),
+        Arc::new(run.clone()),
+        Some(layout.project.clone()),
+    );
+    executor.set_file_boundary(&project_boundary(&layout, flag));
+    let host = FlippingSandbox::new(flag);
+    executor.set_shell_escalation(gate, Arc::new(host.clone()));
+    UntrustedShell {
+        _layout: layout,
+        executor,
+        run,
+        host,
+    }
+}
+
+impl UntrustedShell {
+    async fn start(&self, args: serde_json::Value) -> (String, tools::ToolResult) {
+        let started = shell_call(&self.executor, args).await;
+        let job = started
+            .detail
+            .as_ref()
+            .and_then(|detail| detail["shell_job"]["job_id"].as_str())
+            .unwrap_or_else(|| panic!("no job: {}", started.content))
+            .to_owned();
+        (job, started)
+    }
+
+    async fn stdin(&self, job: &str) -> tools::ToolResult {
+        shell_call(
+            &self.executor,
+            json!({"action": "stdin", "job_id": job, "input": "typed\n"}),
+        )
+        .await
+    }
+
+    /// Stops the job and waits for its end, so no process outlives the test.
+    async fn stop(&self, job: &str) {
+        shell_call(
+            &self.executor,
+            json!({"action": "stop", "job_id": job, "yield_ms": 60000}),
+        )
+        .await;
+        shell_call(&self.executor, json!({"action": "poll", "job_id": job})).await;
+    }
+}
+
+const NO_INPUT: &str = "takes no more input while the project is not approved";
+const READER: &str = "echo ready; cat";
+
+fn interactive_start(access: &str) -> serde_json::Value {
+    json!({"command": READER, "yield_ms": 0, "sandbox_access": access, "justification": "needed"})
+}
+
+// Given: a project that is not approved, and a yolo gate
+// When: shell asks for network or unsandboxed access, and runs an isolated command
+// Then: the former are refused without a review, and the latter stays in the sandbox
+#[tokio::test]
+async fn an_unapproved_project_keeps_shell_in_the_sandbox() {
+    let flag = LiveFlag::new(true);
+    let gate = Arc::new(YoloGate::default());
+    let shell = untrusted_shell(&flag, gate.clone(), FlippingSandbox::new(&flag));
+    for access in ["network", "unsandboxed"] {
+        let reason = denial(
+            shell
+                .executor
+                .execute(
+                    &context(),
+                    "shell",
+                    "shell",
+                    json!({"command": "true", "sandbox_access": access, "justification": "needed"}),
+                )
+                .await,
+        );
+        assert!(
+            reason.starts_with(&format!("sandbox_access \"{access}\" is not available")),
+            "{reason}"
+        );
+    }
+    shell_call(&shell.executor, json!({"command": "true"})).await;
+    assert_eq!((shell.run.wraps(), shell.host.wraps()), (1, 0));
+    assert_eq!(gate.reviews.load(Ordering::SeqCst), 0);
+}
+
+// Given: a job started while the project was approved / When: the approval is revoked
+// Then: it takes no more input but can be read and stopped, and a job started while the
+// project is not approved still takes input
+#[tokio::test]
+async fn a_job_that_could_write_the_project_takes_no_input_after_revocation() {
+    let flag = LiveFlag::new(false);
+    let shell = untrusted_shell(
+        &flag,
+        Arc::new(RecordingGate::default()),
+        FlippingSandbox::new(&flag),
+    );
+    let (old, _) = shell.start(json!({"command": READER, "yield_ms": 0})).await;
+    flag.set(true);
+    let refused = shell.stdin(&old).await;
+    assert!(refused.is_error);
+    assert!(refused.content.contains(NO_INPUT), "{}", refused.content);
+    let output = shell_call(
+        &shell.executor,
+        json!({"action": "poll", "job_id": old, "cursor": 0, "return_on": "output"}),
+    )
+    .await;
+    assert!(output.content.contains("ready"), "{}", output.content);
+    assert!(!output.content.contains("typed"), "{}", output.content);
+    shell.stop(&old).await;
+
+    let (confined, _) = shell.start(json!({"command": READER, "yield_ms": 0})).await;
+    let sent = shell.stdin(&confined).await;
+    assert!(!sent.is_error, "{}", sent.content);
+    shell.stop(&confined).await;
+}
+
+// Given: a review that revokes the project before approving / When: a network or host start
+// is approved / Then: nothing is launched
+#[tokio::test]
+async fn a_revocation_during_a_shell_review_launches_nothing() {
+    for access in ["network", "unsandboxed"] {
+        let flag = LiveFlag::new(false);
+        let gate = RevokingGate::new(&flag, Some(true));
+        let shell = untrusted_shell(&flag, gate.clone(), FlippingSandbox::new(&flag));
+        let refused = shell_call(&shell.executor, interactive_start(access)).await;
+        assert!(refused.is_error);
+        assert!(
+            refused
+                .content
+                .starts_with("The approved request was not run"),
+            "{access}: {}",
+            refused.content
+        );
+        assert_eq!(gate.reviews.load(Ordering::SeqCst), 1);
+        assert_eq!((shell.run.wraps(), shell.host.wraps()), (0, 0), "{access}");
+    }
+}
+
+/// A yolo gate that revokes the project while it decides to leave the sandbox.
+struct RevokingYoloGate(LiveFlag);
+
+#[async_trait::async_trait]
+impl ShellEscalationGate for RevokingYoloGate {
+    fn runs_without_sandbox(&self, _: &ToolExecutionContext) -> bool {
+        self.0.set(true);
+        true
+    }
+
+    async fn decide(&self, _: &ToolExecutionContext, _: &str, _: &str) -> EscalationDecision {
+        EscalationDecision::ApproveWithoutSandbox
+    }
+}
+
+// Given: a route chosen while the project was approved / When: the approval is revoked
+// before the launch is built / Then: nothing is launched
+#[tokio::test]
+async fn a_revocation_after_the_route_is_chosen_launches_nothing() {
+    let flag = LiveFlag::new(false);
+    let mut run = FlippingSandbox::new(&flag);
+    run.at_network = Some(true);
+    let network = untrusted_shell(&flag, RevokingGate::new(&flag, None), run);
+    let yolo_flag = LiveFlag::new(false);
+    let yolo = untrusted_shell(
+        &yolo_flag,
+        Arc::new(RevokingYoloGate(yolo_flag.clone())),
+        FlippingSandbox::new(&yolo_flag),
+    );
+    for (shell, args) in [
+        (&network, interactive_start("network")),
+        (&yolo, json!({"command": "true"})),
+    ] {
+        let refused = shell_call(&shell.executor, args).await;
+        assert!(
+            refused
+                .content
+                .starts_with("The approved request was not run"),
+            "{}",
+            refused.content
+        );
+        assert_eq!((shell.run.wraps(), shell.host.wraps()), (0, 0));
+    }
+}
+
+// Given: a job on the host / When: the project is revoked, or revoked while the input is
+// reviewed / Then: no input reaches it
+#[tokio::test]
+async fn a_host_job_takes_no_input_from_an_unapproved_project() {
+    let flag = LiveFlag::new(false);
+    let gate = RevokingGate::new(&flag, None);
+    let shell = untrusted_shell(&flag, gate.clone(), FlippingSandbox::new(&flag));
+    let (job, _) = shell.start(interactive_start("unsandboxed")).await;
+    assert_eq!((shell.run.wraps(), shell.host.wraps()), (0, 1));
+
+    flag.set(true);
+    let refused = shell.stdin(&job).await;
+    assert!(refused.content.contains(NO_INPUT), "{}", refused.content);
+    assert_eq!(gate.reviews.load(Ordering::SeqCst), 1);
+
+    flag.set(false);
+    *gate.at_review.lock().unwrap() = Some(true);
+    let refused = shell.stdin(&job).await;
+    assert!(
+        refused
+            .content
+            .starts_with("The approved request was not run"),
+        "{}",
+        refused.content
+    );
+    assert_eq!(gate.reviews.load(Ordering::SeqCst), 2);
+    flag.set(false);
+    let output = shell_call(
+        &shell.executor,
+        json!({"action": "poll", "job_id": job, "cursor": 0, "return_on": "output"}),
+    )
+    .await;
+    assert!(!output.content.contains("typed"), "{}", output.content);
+    shell.stop(&job).await;
+}
+
+// Given: an isolated launch during which the flag changes / When: the project is not
+// approved / Then: only a launch that was read-only throughout takes input
+#[tokio::test]
+async fn only_a_launch_read_only_throughout_takes_input_while_unapproved() {
+    for (initial, at_wrap, accepted) in [
+        (true, &[][..], true),
+        (true, &[false, true][..], false),
+        (false, &[true][..], false),
+    ] {
+        let flag = LiveFlag::new(initial);
+        let mut run = FlippingSandbox::new(&flag);
+        run.at_wrap = at_wrap;
+        let shell = untrusted_shell(&flag, Arc::new(RecordingGate::default()), run);
+        let (job, _) = shell.start(json!({"command": READER, "yield_ms": 0})).await;
+        flag.set(true);
+        let sent = shell.stdin(&job).await;
+        assert_eq!(
+            !sent.is_error, accepted,
+            "{initial} {at_wrap:?}: {}",
+            sent.content
+        );
+        assert_eq!(
+            sent.content.contains(NO_INPUT),
+            !accepted,
+            "{}",
+            sent.content
+        );
+        shell.stop(&job).await;
+    }
+}
+
+// Given: shell output showing a refused write / When: the project is, or is not, approved
+// Then: only an unapproved project's output with that error carries the hint
+#[tokio::test]
+async fn the_read_only_hint_follows_the_error_and_the_approval() {
+    let flag = LiveFlag::new(true);
+    let shell = untrusted_shell(
+        &flag,
+        Arc::new(RecordingGate::default()),
+        FlippingSandbox::new(&flag),
+    );
+    let refused = json!({"command": "echo 'cp: x: Read-only file system' >&2; exit 1"});
+    for (approved, args, hinted) in [
+        (false, refused.clone(), true),
+        (false, json!({"command": "echo fine"}), false),
+        (true, refused, false),
+    ] {
+        flag.set(!approved);
+        let result = shell_call(&shell.executor, args).await;
+        assert_eq!(
+            result.content.contains("[evorch] The project"),
+            hinted,
+            "{}",
+            result.content
+        );
+    }
 }

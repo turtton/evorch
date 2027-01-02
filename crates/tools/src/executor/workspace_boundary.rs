@@ -11,9 +11,30 @@ use crate::file_scope::{
 use crate::tools::browser::{UploadRequest, upload_boundary_denial};
 use crate::tools::file_access::{JUSTIFICATION, SANDBOX_ACCESS};
 use crate::tools::shell_escalation::FileAccessRequest;
+use crate::untrusted::{self, ProjectWrites};
 use crate::{Permissions, ToolError, ToolExecutionContext, ToolResult};
 
 impl ToolExecutor {
+    /// The project of the file boundary, when a live flag governs its writes.
+    pub(super) fn project_writes(&self) -> Option<ProjectWrites> {
+        let boundary = self
+            .file_boundary
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let boundary = boundary.as_ref()?;
+        Some(ProjectWrites {
+            root: boundary.workspace_root().to_path_buf(),
+            read_only: boundary.read_only_project_flag()?.clone(),
+        })
+    }
+
+    /// The project root, while it is not approved.
+    fn unapproved_root(&self) -> Option<PathBuf> {
+        self.project_writes()
+            .filter(|project| project.read_only.get())
+            .map(|project| project.root)
+    }
+
     /// Constrain direct filesystem tools to an existing workspace directory.
     ///
     /// This is opt-in: ordinary executors retain their existing access policy.
@@ -63,6 +84,17 @@ impl ToolExecutor {
             return Err(ToolError::ExecutionDenied {
                 tool_name: name.into(),
                 reason: "this run is confined to its own scratch: only sandbox_access \"isolated\" is available, and nothing outside the sandbox boundary is read or run, with or without review".into(),
+                guidance: None,
+            });
+        }
+        if (name == "shell" || is_file_tool(name))
+            && let Some(access) = args.get(SANDBOX_ACCESS).and_then(serde_json::Value::as_str)
+            && access != "isolated"
+            && let Some(root) = self.unapproved_root()
+        {
+            return Err(ToolError::ExecutionDenied {
+                tool_name: name.into(),
+                reason: untrusted::escalation(access, &root),
                 guidance: None,
             });
         }
@@ -263,12 +295,12 @@ impl ToolExecutor {
                 ResolvedRegions::single(&root, PathAccess::ReadWrite),
             )));
         }
-        let Some(snapshot) = self
+        let Some((snapshot, root)) = self
             .file_boundary
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(SandboxBoundary::snapshot)
+            .map(|boundary| (boundary.snapshot(), boundary.workspace_root().to_path_buf()))
         else {
             return Ok(FileScope::Unrestricted);
         };
@@ -277,6 +309,16 @@ impl ToolExecutor {
         // An unresolvable path never reaches a reviewer: the approval could not
         // be bound to a location that does not exist yet as one.
         let resolved = resolve_targets(targets).map_err(|path| deny(unresolvable_denial(&path)))?;
+        // A missing project root leaves no region to hold its read-only access, so
+        // a writable region above it would create it again.
+        if snapshot.read_only_project()
+            && snapshot.missing_required().contains(&root)
+            && let Some((_, _, _, location)) = resolved.iter().find(|(path, write, _, location)| {
+                *write && (under_root(path, &root) || under_root(location, &root))
+            })
+        {
+            return Err(deny(untrusted::read_only(location, &root)));
+        }
         // The snapshot resolved each region once for this call: every target
         // below, and any location a tool judges later, is selected from its roots.
         let regions = ResolvedRegions::from_snapshot(&snapshot);
@@ -318,6 +360,12 @@ impl ToolExecutor {
                     .load(std::sync::atomic::Ordering::SeqCst)
                 {
                     confined_denial(&path, read_only)
+                } else if let Some(root) = self.unapproved_root() {
+                    if under_root(&path, &root) {
+                        untrusted::read_only(&path, &root)
+                    } else {
+                        untrusted::outside(&denial_problem(&path, read_only), &root)
+                    }
                 } else {
                     boundary_denial(&path, read_only, name != apply_patch::tool_contract::NAME)
                 },
@@ -353,12 +401,21 @@ impl ToolExecutor {
                 .flatten(),
             search: requested_search(name, args),
         };
+        if let Some(root) = self.unapproved_root() {
+            return Err(deny(untrusted::escalation("unsandboxed", &root)));
+        }
         let decision = gate.decide_file_access(ctx, &request).await;
         use crate::tools::shell_escalation::EscalationDecision;
         match decision {
-            EscalationDecision::Approve | EscalationDecision::ApproveWithoutSandbox => Ok(
-                FileScope::Bounded(AuthorizedFileTargets::new(bound, regions)),
-            ),
+            EscalationDecision::Approve | EscalationDecision::ApproveWithoutSandbox => {
+                // The project may have been revoked while the review ran.
+                if let Some(root) = self.unapproved_root() {
+                    return Err(deny(untrusted::recheck(&root)));
+                }
+                Ok(FileScope::Bounded(AuthorizedFileTargets::new(
+                    bound, regions,
+                )))
+            }
             EscalationDecision::Shutdown(shutdown) => Err(shutdown.into()),
             decision @ (EscalationDecision::Deny { .. } | EscalationDecision::Suspended { .. }) => {
                 let (reason, guidance) = decision.denial().expect("denial");
@@ -732,18 +789,28 @@ fn confined_denial(path: &Path, read_only: bool) -> String {
     }
 }
 
-/// Why a direct file tool may not touch `path`, and what to do about it.
-/// `escalation` names the reviewed `sandbox_access` retry only for tools that
-/// accept it; apply_patch does not, so its denial never suggests one.
-fn boundary_denial(path: &Path, read_only: bool, escalation: bool) -> String {
-    let problem = if read_only {
+/// Whether `path` lies in the project at `root`, which may itself be missing.
+fn under_root(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+        || canonical_location(root).is_some_and(|canonical| path.starts_with(canonical))
+}
+
+fn denial_problem(path: &Path, read_only: bool) -> String {
+    if read_only {
         read_only_problem(path)
     } else {
         format!(
             "{} is outside the sandbox boundary (the project root and this thread's $TMPDIR, plus read-only system, tool output and Cargo/rustup cache paths)",
             path.display()
         )
-    };
+    }
+}
+
+/// Why a direct file tool may not touch `path`, and what to do about it.
+/// `escalation` names the reviewed `sandbox_access` retry only for tools that
+/// accept it; apply_patch does not, so its denial never suggests one.
+fn boundary_denial(path: &Path, read_only: bool, escalation: bool) -> String {
+    let problem = denial_problem(path, read_only);
     if !escalation {
         return format!(
             "{problem}. Nothing was changed: apply_patch only writes where the sandbox boundary lets file tools write. If the location is needed, ask the user to register it as an allowed directory of the project."

@@ -70,8 +70,10 @@ fn writable_regions(runtime: &AgentRuntime) -> Vec<PathBuf> {
         .project_trust
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .keys()
-        .cloned()
+        .iter()
+        // An entry no host declared only holds a run's write flag.
+        .filter(|(_, entry)| entry.declared.is_some())
+        .map(|(root, _)| root.clone())
         .collect();
     for (root, live) in shared
         .allowed_directories

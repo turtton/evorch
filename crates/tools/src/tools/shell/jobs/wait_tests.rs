@@ -41,6 +41,7 @@ fn fixture() -> (JobRegistry, Arc<Job>, mpsc::Receiver<Input>) {
         cancel,
         input,
         escalated: None,
+        confined_at_launch: false,
     });
     let registry = JobRegistry::default();
     registry

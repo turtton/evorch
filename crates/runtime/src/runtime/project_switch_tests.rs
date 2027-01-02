@@ -776,3 +776,86 @@ async fn the_initial_system_is_resolved_from_the_model_the_run_was_admitted_with
     assert!(Arc::ptr_eq(&unfixed.model, &current));
     assert!(unfixed.preset_error.is_some());
 }
+
+fn trust_runtime(root: &std::path::Path) -> AgentRuntime {
+    let (factory, _mounts) = support::recording_factory();
+    runtime_on(
+        &Arc::new(EventBus::new(16)),
+        Arc::new(ScriptedModel::new([])),
+        root,
+        factory,
+    )
+}
+
+struct NoSetup;
+
+impl crate::setup::SetupProposalSink for NoSetup {
+    fn prepare(
+        &self,
+        _: crate::setup::SetupCaller<'_>,
+        _: Vec<crate::setup::SetupOverride>,
+    ) -> Result<(), crate::setup::SetupProposalRejected> {
+        Err(crate::setup::SetupProposalRejected)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::setup::SetupGuideSource for NoSetup {
+    async fn initial_reference(&self) -> String {
+        String::new()
+    }
+}
+
+// The write flag a run holds follows later declarations: on while unapproved. A repeated
+// declaration leaves its generation, and the setup workspace is never approved.
+#[tokio::test]
+async fn the_write_flag_follows_the_declared_trust() {
+    let (_temp, repo) = canonical_repo();
+    let (_setup_temp, setup) = canonical_repo();
+    let runtime = trust_runtime(&repo);
+    let flag = runtime.project_read_only(&repo);
+    assert!(!flag.get(), "an undeclared project is writable");
+
+    runtime.set_project_trust(repo.clone(), ProjectTrust::Unapproved);
+    assert!(flag.get());
+    let unapproved = flag.observe();
+    runtime.set_project_trust(repo.clone(), ProjectTrust::Unapproved);
+    assert_eq!(flag.observe(), unapproved);
+    runtime.set_project_trust(repo.clone(), ProjectTrust::Approved);
+    assert!(!flag.get());
+    assert_ne!(flag.observe(), unapproved);
+
+    runtime.declare_setup(setup.clone(), Arc::new(NoSetup), Arc::new(NoSetup));
+    assert!(runtime.project_read_only(&setup).get());
+    runtime.set_project_trust(setup.clone(), ProjectTrust::Approved);
+    assert!(runtime.project_read_only(&setup).get());
+}
+
+// A run started below a project's root follows the nearest declared ancestor; a project
+// declared on its own, and an unrelated root, keep their own flag.
+#[tokio::test]
+async fn a_subdirectory_follows_its_declared_project() {
+    let (_temp, repo) = canonical_repo();
+    let (_other_temp, unrelated) = canonical_repo();
+    let (below, independent) = (repo.join("src"), repo.join("vendor"));
+    std::fs::create_dir_all(&below).unwrap();
+    std::fs::create_dir_all(&independent).unwrap();
+    let runtime = trust_runtime(&repo);
+    runtime.set_project_trust(repo.clone(), ProjectTrust::Unapproved);
+    runtime.set_project_trust(independent.clone(), ProjectTrust::Approved);
+
+    let followed = runtime.project_read_only(&below);
+    assert!(followed.get());
+    assert!(!runtime.project_read_only(&independent).get());
+    let own = runtime.project_read_only(&unrelated);
+    assert!(!own.get());
+    for (trust, read_only) in [
+        (ProjectTrust::Approved, false),
+        (ProjectTrust::Unapproved, true),
+    ] {
+        runtime.set_project_trust(repo.clone(), trust);
+        assert_eq!(followed.get(), read_only);
+        assert!(!runtime.project_read_only(&independent).get());
+        assert!(!own.get());
+    }
+}

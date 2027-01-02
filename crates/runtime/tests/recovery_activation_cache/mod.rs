@@ -68,6 +68,7 @@ mod review_of_schema;
 mod run_js_settings;
 mod shell_poll_schema;
 mod team_removal;
+mod untrusted_project;
 mod video;
 mod wait_liveness;
 mod wait_schema;

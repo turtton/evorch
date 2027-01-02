@@ -331,7 +331,7 @@ pub(crate) struct Shared {
     /// Declared by test builds only.
     pub(crate) github_delivery: OnceLock<Arc<dyn crate::github_delivery::GithubDeliverySink>>,
     pub(crate) setup_guide: OnceLock<Arc<dyn crate::setup::SetupGuideSource>>,
-    pub(crate) project_trust: Mutex<HashMap<PathBuf, crate::rules::ProjectTrust>>,
+    pub(crate) project_trust: Mutex<HashMap<PathBuf, project::ProjectTrustEntry>>,
     /// Allowed directories per canonical project root; runs hold the same live list.
     pub(crate) allowed_directories: Mutex<HashMap<PathBuf, sandbox::LivePaths>>,
     /// Read-only directories per thread id (ADR 0051), read when a run builds its sandbox.
@@ -402,6 +402,9 @@ pub struct WorkspaceMounts {
     /// The scratch is the only writable region; everything else is read-only and
     /// `rw_binds` are ignored (see [`sandbox::SandboxBoundary::scratch_only_writes`]).
     pub scratch_only_writes: bool,
+    /// While on, `workspace_root` is read-only
+    /// (see [`sandbox::SandboxBoundary::with_read_only_project`]).
+    pub read_only_project: Option<sandbox::LiveFlag>,
 }
 
 impl WorkspaceMounts {
@@ -416,6 +419,7 @@ impl WorkspaceMounts {
             scratch: None,
             allowed: None,
             scratch_only_writes: false,
+            read_only_project: None,
         }
     }
 }

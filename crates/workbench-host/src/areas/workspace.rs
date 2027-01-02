@@ -1825,10 +1825,11 @@ impl Service {
         Ok(id)
     }
 
-    /// Redeclares what runs may read or load to the live runtime. Trust and
-    /// directories apply to runs started afterwards (the runtime keeps the
-    /// context a running run began with), and a saved directory that does not
-    /// exist is not declared.
+    /// Redeclares what runs may read, write or load to the live runtime. Project
+    /// instructions apply to runs started afterwards (the runtime keeps the
+    /// context a running run began with); whether the project is writable and
+    /// the directory list reach running runs from their next command or file
+    /// tool call. A saved directory that does not exist is not declared.
     fn declare(&self, document: &SidebarDocument) {
         let Some(runtime) = &self.runtime else {
             return;

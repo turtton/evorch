@@ -37,6 +37,7 @@ fn job() -> (Arc<Job>, mpsc::Receiver<Input>, watch::Receiver<bool>) {
         cancel,
         input,
         escalated: None,
+        confined_at_launch: false,
     });
     (job, received, cancelled)
 }

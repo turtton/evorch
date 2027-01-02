@@ -18,6 +18,20 @@ pub const BEFORE_RETRY: &str =
 pub const DURING_RETRY: &str =
     "The first attempt ran; shutdown interrupted a protected operation during the approved retry.";
 
+/// Follows a first attempt whose approved retry the untrusted-project gate
+/// refused. The first attempt may itself have been refused, so it claims nothing
+/// about what ran then.
+pub const NOT_APPROVED_RETRY: &str = "The result above is from the first attempt. The retry was not run: the project is no longer approved (untrusted), so agents cannot change its files. To let agents change it, ask the user to approve the project in evorch (the project's \"Project settings\" → \"Approve project\").";
+
+/// What the untrusted-project gate did to a result (see [`crate::untrusted`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UntrustedMark {
+    /// The shell refused the operation: nothing of it ran.
+    Refused,
+    /// A first attempt's result: the approved retry was refused.
+    RetryNotRun,
+}
+
 /// In-process outcome. A protected operation being skipped inside an approved
 /// retry does not prove that the original call (which ran once) was skipped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +81,7 @@ pub struct ToolResult {
     // preview, which still uses the shared text redactor.
     agent_capture: Option<Box<ToolResult>>,
     retry_interrupted: Option<RetryInterruption>,
+    untrusted: Option<UntrustedMark>,
     /// Some producers append compact JSON on the final line. Do not try to
     /// parse arbitrary file/command output as JSON.
     structured_line: Option<usize>,
@@ -124,11 +139,32 @@ impl ToolResult {
         self.retry_interrupted.as_ref()
     }
 
+    pub(crate) fn into_trust_refusal(mut self) -> Self {
+        self.untrusted = Some(UntrustedMark::Refused);
+        self
+    }
+
+    pub(crate) fn is_trust_refusal(&self) -> bool {
+        self.untrusted == Some(UntrustedMark::Refused)
+    }
+
+    pub(crate) fn with_untrusted_retry_refusal(mut self) -> Self {
+        self.untrusted = Some(UntrustedMark::RetryNotRun);
+        self
+    }
+
+    /// Whether the untrusted-project gate already explains this result.
+    pub(crate) fn has_untrusted_mark(&self) -> bool {
+        self.untrusted.is_some()
+    }
+
     pub(crate) fn retry_notice(&self) -> Option<&'static str> {
         match &self.retry_interrupted {
             Some(RetryInterruption::BeforeRetry(_)) => Some(BEFORE_RETRY),
             Some(RetryInterruption::DuringRetry) => Some(DURING_RETRY),
-            None => None,
+            None => {
+                (self.untrusted == Some(UntrustedMark::RetryNotRun)).then_some(NOT_APPROVED_RETRY)
+            }
         }
     }
 
@@ -403,6 +439,7 @@ impl ToolResult {
             agent_body_bounded: false,
             agent_capture: None,
             retry_interrupted: None,
+            untrusted: None,
             structured_line: None,
         }
     }

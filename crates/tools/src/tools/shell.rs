@@ -521,6 +521,18 @@ impl Shell {
                 access,
                 operation: super::shell_escalation::ShellOperation::Start,
             };
+            // Before any review: the approval wait ahead of this call may have seen the
+            // project revoked.
+            if let Some(root) = ctx.unapproved_project() {
+                let access = match access {
+                    ShellAccess::Network => "network",
+                    ShellAccess::Host => "unsandboxed",
+                };
+                return Ok(
+                    ToolResult::error(crate::untrusted::escalation(access, root))
+                        .into_trust_refusal(),
+                );
+            }
             let mut hint = None;
             let decision = if access == ShellAccess::Host && !args.interactive {
                 // One snapshot: the gate's checks and the run use these same variables.
@@ -604,7 +616,9 @@ impl Shell {
             let escalation = self.escalation.read().ok().and_then(|slot| slot.clone());
             match escalation.filter(|escalation| {
                 // A confined executor never asks: it shares this shell and its gate.
-                !ctx.host_access_denied && escalation.gate.runs_without_sandbox(ctx)
+                !ctx.host_access_denied
+                    && !ctx.project_read_only_now()
+                    && escalation.gate.runs_without_sandbox(ctx)
             }) {
                 Some(escalation) => {
                     route = Some(ShellAccess::Host);
@@ -630,6 +644,20 @@ impl Shell {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(cpu.is_some());
+        // Read right before the launch is built: it decides both whether the chosen route
+        // may still start and whether this launch is confined.
+        let before = ctx
+            .project_read_only
+            .as_ref()
+            .map(|project| project.read_only.observe());
+        if route.is_some()
+            && before.is_some_and(|before| before.value)
+            && let Some(project) = &ctx.project_read_only
+        {
+            return Ok(
+                ToolResult::error(crate::untrusted::recheck(&project.root)).into_trust_refusal()
+            );
+        }
         let (wrapped, pinned_env) = if let Some((launch, pinned_args)) = pinned {
             // The gate fixed the program, arguments, directory and environment.
             let wrapped = WrappedCommand {
@@ -668,6 +696,15 @@ impl Shell {
                 })?;
             (wrapped, None)
         };
+        // The mounts were chosen between the two reads; an unchanged flag that was on
+        // proves the project is read-only in them.
+        let after = ctx
+            .project_read_only
+            .as_ref()
+            .map(|project| project.read_only.observe());
+        let confined_at_launch = route.is_none()
+            && (ctx.host_access_denied
+                || (before.is_some_and(|before| before.value) && before == after));
         #[cfg_attr(
             dylint_lib = "evorch_lints",
             allow(
@@ -694,6 +731,7 @@ impl Shell {
                     pinned_env,
                     sandbox,
                     cpu,
+                    confined_at_launch,
                 },
             )
             .await

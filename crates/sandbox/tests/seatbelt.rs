@@ -1023,3 +1023,34 @@ fn until_either<'a>(
         }
     }
 }
+
+// Given: a project that is not approved, with a writable allowed directory / When: a sandboxed
+// shell writes in the project, the allowed directory and the scratch / Then: only the project
+// is denied, and approval reaches the next profile.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn an_unapproved_project_is_read_only() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir("w");
+    let allowed = fixture.dir("rw");
+    let flag = sandbox::LiveFlag::new(true);
+    let sandbox = detect(
+        fixture
+            .boundary(&workspace)
+            .with_allowed(LivePaths::new(vec![allowed.clone()]), PathAccess::ReadWrite)
+            .with_read_only_project(flag.clone()),
+    );
+    let scratch = fixture.root.join("scratch");
+    let mut cases = reads("unapproved project", 1, true);
+    cases.extend(writes("unapproved project", 1, false));
+    cases.extend(writes("allowed", 2, true));
+    cases.extend(writes("scratch", 3, true));
+    assert_cases(&sandbox, &[&workspace, &allowed, &scratch], &cases);
+
+    flag.set(false);
+    assert_cases(
+        &sandbox,
+        &[&workspace],
+        &writes("approved project", 1, true),
+    );
+}

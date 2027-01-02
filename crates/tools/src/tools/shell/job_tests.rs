@@ -1130,6 +1130,7 @@ async fn a_pinned_environment_cannot_start_an_interactive_job() {
         pinned_env: Some(crate::tools::shell_escalation::PinnedEnv::new([])),
         sandbox: Arc::new(DirectSandbox::new_unchecked()),
         cpu: None,
+        confined_at_launch: false,
     };
     let error = registry
         .start(&context("owner"), launch)

@@ -67,10 +67,30 @@ impl BoundaryMount {
 
 pub(crate) struct MountPlan {
     pub mounts: Vec<BoundaryMount>,
+    /// The project root is read-only because of the live flag, as read for
+    /// this plan.
+    pub read_only_project: bool,
 }
 
 impl SandboxBoundary {
     pub(crate) fn mount_plan(&self, scratch: Option<&Path>, isolate: bool) -> MountPlan {
+        self.mount_plan_with(scratch, isolate, self.plan_project_read_only())
+    }
+
+    /// One read of the project flag for a plan. A confined boundary is already
+    /// read-only everywhere but the scratch.
+    pub(crate) fn plan_project_read_only(&self) -> bool {
+        !self.scratch_only_writes && self.read_only_project_now()
+    }
+
+    /// [`SandboxBoundary::mount_plan`] with the project flag already read, for
+    /// a caller that decides more than the mounts from the same read.
+    pub(crate) fn mount_plan_with(
+        &self,
+        scratch: Option<&Path>,
+        isolate: bool,
+        project_ro: bool,
+    ) -> MountPlan {
         use PathAccess::{ReadOnly, ReadWrite};
         // Read LivePaths exactly once: originals, mirrors and cache classification
         // must all describe the same declaration, including during a concurrent set.
@@ -281,10 +301,17 @@ impl SandboxBoundary {
             &projections,
             &mirrors,
             &self.workspace_root,
-            if confined { ReadOnly } else { ReadWrite },
+            if confined || project_ro {
+                ReadOnly
+            } else {
+                ReadWrite
+            },
             false,
         );
-        MountPlan { mounts }
+        MountPlan {
+            mounts,
+            read_only_project: project_ro,
+        }
     }
 }
 

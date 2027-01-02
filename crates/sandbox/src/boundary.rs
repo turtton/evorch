@@ -23,6 +23,7 @@ pub(crate) use system::{
 };
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Automatic cache sharing excludes credentials/config; explicit allowed directories may expose them.
@@ -118,6 +119,60 @@ impl PartialEq for LivePaths {
 }
 
 impl Eq for LivePaths {}
+
+/// A flag the host may change while runs use it, with a generation that
+/// advances at each change of value, so a change and back is still visible.
+#[derive(Debug, Clone, Default)]
+pub struct LiveFlag(Arc<AtomicU64>);
+
+/// One read of a [`LiveFlag`]. Two observations are equal only when the value
+/// did not change between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlagObservation {
+    pub value: bool,
+    generation: u64,
+}
+
+impl LiveFlag {
+    pub fn new(value: bool) -> Self {
+        Self(Arc::new(AtomicU64::new(u64::from(value))))
+    }
+
+    pub fn get(&self) -> bool {
+        self.observe().value
+    }
+
+    /// Value (bit 0) and generation (the rest), read together.
+    pub fn observe(&self) -> FlagObservation {
+        let state = self.0.load(Ordering::SeqCst);
+        FlagObservation {
+            value: state & 1 == 1,
+            generation: state >> 1,
+        }
+    }
+
+    pub fn set(&self, value: bool) {
+        let mut state = self.0.load(Ordering::SeqCst);
+        while state & 1 != u64::from(value) {
+            let next = (((state >> 1) + 1) << 1) | u64::from(value);
+            match self
+                .0
+                .compare_exchange(state, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return,
+                Err(current) => state = current,
+            }
+        }
+    }
+}
+
+impl PartialEq for LiveFlag {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.get() == other.get()
+    }
+}
+
+impl Eq for LiveFlag {}
 
 /// Allowed directories with the access the run's role grants them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +336,8 @@ pub struct SandboxBoundary {
     pub(crate) scratch: Option<PathBuf>,
     /// See [`SandboxBoundary::scratch_only_writes`].
     pub(crate) scratch_only_writes: bool,
+    /// See [`SandboxBoundary::with_read_only_project`].
+    pub(crate) read_only_project: Option<LiveFlag>,
     pub(crate) host_home: Option<PathBuf>,
 }
 
@@ -300,6 +357,7 @@ impl SandboxBoundary {
             rustup_home: tool_home("RUSTUP_HOME", ".rustup").map(|home| declare_tool_home(&home)),
             scratch: None,
             scratch_only_writes: false,
+            read_only_project: None,
             host_home: canonical_home(std::env::var_os("HOME").as_deref().map(Path::new)),
         }
     }
@@ -370,6 +428,24 @@ impl SandboxBoundary {
 
     pub const fn is_scratch_only_writes(&self) -> bool {
         self.scratch_only_writes
+    }
+
+    /// While `flag` is on, the project root (with its `.git`) is mounted
+    /// read-only; every other region keeps its access. The flag is read again
+    /// at each use, so a change reaches the next command and file-tool call.
+    #[must_use]
+    pub fn with_read_only_project(mut self, flag: LiveFlag) -> Self {
+        self.read_only_project = Some(flag);
+        self
+    }
+
+    /// The flag given to [`SandboxBoundary::with_read_only_project`].
+    pub fn read_only_project_flag(&self) -> Option<&LiveFlag> {
+        self.read_only_project.as_ref()
+    }
+
+    pub fn read_only_project_now(&self) -> bool {
+        self.read_only_project.as_ref().is_some_and(LiveFlag::get)
     }
 
     #[must_use]

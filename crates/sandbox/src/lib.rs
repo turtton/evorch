@@ -44,8 +44,9 @@ pub mod upload;
 pub use approval::{ApprovalGate, ApprovalOutcome};
 
 pub use boundary::{
-    AllowedRegions, BoundaryRegion, BoundarySnapshot, LivePaths, PathAccess, RegionIdentity,
-    SandboxBoundary, SnapshotRegion, ThreadReadDirectory, set_homebrew_regions,
+    AllowedRegions, BoundaryRegion, BoundarySnapshot, FlagObservation, LiveFlag, LivePaths,
+    PathAccess, RegionIdentity, SandboxBoundary, SnapshotRegion, ThreadReadDirectory,
+    set_homebrew_regions,
 };
 #[cfg(unix)]
 pub use bwrap::BwrapSandbox;

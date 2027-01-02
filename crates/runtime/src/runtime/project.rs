@@ -21,6 +21,16 @@ pub type ProjectModelPeek =
 /// Names a project root for project-partitioned records such as learned memory.
 pub type ProjectSlugResolver = Arc<dyn Fn(&std::path::Path) -> String + Send + Sync>;
 
+/// What the host declared about one project root, with the write flag its runs
+/// hold. One lock keeps the two in step.
+#[derive(Debug, Default)]
+pub(crate) struct ProjectTrustEntry {
+    /// `None` while only a run has asked for the flag.
+    pub(crate) declared: Option<ProjectTrust>,
+    /// On while the project is unapproved: runs mount it read-only.
+    pub(crate) read_only: sandbox::LiveFlag,
+}
+
 /// Project-scoped inputs resolved once per project root and shared by its runs.
 pub(crate) struct ProjectContext {
     /// The canonical root, so every spelling of a project mounts and reads the same path.
@@ -119,7 +129,25 @@ impl Shared {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&canonical_root(root))
-            .copied()
+            .and_then(|entry| entry.declared)
+    }
+
+    /// The write flag of the runs started in `root`: that of its own
+    /// declaration, else of the nearest declared ancestor (a run started below a
+    /// project's root), else the still-off flag of `root` itself.
+    pub(crate) fn project_read_only(&self, root: &std::path::Path) -> sandbox::LiveFlag {
+        let root = canonical_root(root);
+        let mut entries = self
+            .project_trust
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let declared = root.ancestors().find_map(|ancestor| {
+            entries
+                .get(ancestor)
+                .filter(|entry| entry.declared.is_some())
+                .map(|entry| entry.read_only.clone())
+        });
+        declared.unwrap_or_else(|| entries.entry(root).or_default().read_only.clone())
     }
 
     /// The live allowed-directory list of a project. Created empty on first use,
@@ -254,8 +282,11 @@ impl AgentRuntime {
             .remove(&canonical_root(root));
     }
 
-    /// Declares whether a project's own instructions (`AGENTS.md` rules and
-    /// `.agents/evorch/skills`) may reach its runs. Applies to runs started afterwards.
+    /// Declares whether the host trusts a project. Its own instructions
+    /// (`AGENTS.md` rules and `.agents/evorch/skills`) reach only runs started
+    /// after an approval. Write access is live: while the project is unapproved,
+    /// running runs see its root read-only from their next command or file tool
+    /// call (a command already running keeps the mounts it started with).
     pub fn set_project_trust(&self, root: PathBuf, trust: ProjectTrust) {
         let root = canonical_root(&root);
         let trust = if self.setup_workspace() == Some(root.as_path()) {
@@ -263,17 +294,28 @@ impl AgentRuntime {
         } else {
             trust
         };
-        self.shared
-            .project_trust
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(root.clone(), trust);
+        {
+            let mut entries = self
+                .shared
+                .project_trust
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = entries.entry(root.clone()).or_default();
+            entry.declared = Some(trust);
+            entry.read_only.set(trust == ProjectTrust::Unapproved);
+        }
         // Rebuilt on next use; running runs keep the context they started with.
         self.shared
             .projects
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&root);
+    }
+
+    /// The live write flag of the runs started in `root`: on while the project
+    /// that governs `root` is declared unapproved.
+    pub fn project_read_only(&self, root: &std::path::Path) -> sandbox::LiveFlag {
+        self.shared.project_read_only(root)
     }
 
     /// Declares the trusted allowed directories of a project (ADR 0032). Running
