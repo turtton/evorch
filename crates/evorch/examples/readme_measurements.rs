@@ -3,7 +3,7 @@
 //! ```text
 //! readme_measurements --ids <ids.local.json> --out <measured.json> --titles-out <plan-titles.local.json>
 //!                     [--user-config <dir>] [--cache-thread <key>] [--plan-thread <key>]
-//!                     [--tool-commit <sha>]
+//!                     [--tool-commit <sha>] [--settings-out <roles.local.json>]
 //! ```
 //!
 //! This is a development tool, not part of the product. It connects once to the core of the user's
@@ -11,7 +11,9 @@
 //! GUI sends (see [`allowed`]). It never starts, stops or reconfigures a core and reaches nothing
 //! outside the core. Real ids stay in `--ids` (kept out of the repository): the output carries the
 //! keys of that file, as synthetic ids (`thr-<key>`, `run-<key>`), and no free text of the
-//! session. Plan titles go to `--titles-out` only.
+//! session. Plan titles go to `--titles-out` only. `--settings-out` writes the provider names,
+//! kinds and model names, the routes and the role chains of the current settings, from which the
+//! fixture's `settings` are written with neutral profile names; it is kept out of the repository.
 //!
 //! Exit codes: 0 success; 2 arguments or files; 3 no core (not running, not ready, incompatible,
 //! or no configuration directory); 4 a query failed, was cancelled or timed out; 5 no candidate
@@ -34,6 +36,7 @@ use evorch::cli::{
     core_client::{client_config, operation_id},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use workbench_client::WorkbenchClient;
 use workbench_protocol::{
     commands::ThreadTarget,
@@ -54,6 +57,7 @@ use workbench_protocol::{
                 PlanTreeQuery,
             },
         },
+        settings::{ChainEntry, SettingsQuery, SettingsReply},
     },
     operation::OperationState,
     queries::{PageRequest, Query, QueryReply},
@@ -132,6 +136,7 @@ struct Args {
     cache_thread: Option<String>,
     plan_thread: Option<String>,
     tool_commit: Option<String>,
+    settings_out: Option<PathBuf>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, Fail> {
@@ -150,6 +155,7 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
                 | "cache-thread"
                 | "plan-thread"
                 | "tool-commit"
+                | "settings-out"
         ) {
             return Err(Fail::Args(format!("unknown option --{name}")));
         }
@@ -174,6 +180,7 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
         cache_thread: values.get("cache-thread").cloned(),
         plan_thread: values.get("plan-thread").cloned(),
         tool_commit: values.get("tool-commit").cloned(),
+        settings_out: values.get("settings-out").map(PathBuf::from),
     })
 }
 
@@ -495,7 +502,8 @@ fn iso(ms: u64) -> String {
 
 /// The only queries this tool sends: the reads the GUI sends for the values it shows. Anything
 /// else is refused before it leaves this process: no command, no provider quota read (it can
-/// start polling the provider) and no live usage.
+/// start polling the provider) and no live usage. The settings read is the credential-free view
+/// of the role chains.
 fn allowed(query: &Query) -> bool {
     match query {
         Query::Diagnostics(inner) => matches!(
@@ -512,8 +520,16 @@ fn allowed(query: &Query) -> bool {
                 | ExecutionQuery::GetConversationPlan(_)
                 | ExecutionQuery::ReadConversationPlanTree(_)
         ),
+        Query::Settings(inner) => matches!(inner, SettingsQuery::GetBindingSettings { .. }),
         _ => false,
     }
+}
+
+fn chain(entries: &[ChainEntry]) -> Vec<Value> {
+    entries
+        .iter()
+        .map(|entry| json!({"route": entry.route, "reasoning_effort": entry.reasoning_effort}))
+        .collect()
 }
 
 struct Core {
@@ -521,6 +537,61 @@ struct Core {
 }
 
 impl Core {
+    /// Providers, routes and role chains of the current settings; nothing else of the view.
+    async fn role_chains(&self) -> Result<Value, Fail> {
+        let reply = self
+            .ask(Query::Settings(SettingsQuery::GetBindingSettings {
+                profile: None,
+            }))
+            .await?;
+        let QueryReply::Settings(SettingsReply::BindingSettings(view)) = reply else {
+            return Err(Fail::Query("a reply of another kind".into()));
+        };
+        let providers: Vec<Value> = view
+            .providers
+            .iter()
+            .map(|p| {
+                let models: Vec<&str> = p
+                    .models
+                    .iter()
+                    .filter(|m| m.enabled)
+                    .map(|m| m.id.as_str())
+                    .collect();
+                json!({"name": p.name, "kind": p.kind, "models": models,
+                    "default_model": p.default_model})
+            })
+            .collect();
+        let routes: BTreeMap<&str, Vec<Value>> = view
+            .routes
+            .iter()
+            .map(|route| {
+                let candidates = route
+                    .candidates
+                    .iter()
+                    .map(|c| {
+                        json!({"profile": c.provider_profile, "model": c.model,
+                            "speed": c.speed})
+                    })
+                    .collect();
+                (route.name.as_str(), candidates)
+            })
+            .collect();
+        let roles: Vec<Value> = view
+            .roles
+            .iter()
+            .map(|role| {
+                let categories: BTreeMap<&str, Vec<Value>> = role
+                    .categories
+                    .iter()
+                    .map(|c| (c.category.as_str(), chain(&c.binding.models)))
+                    .collect();
+                json!({"role": role.role, "models": chain(&role.binding.models),
+                    "categories": categories})
+            })
+            .collect();
+        Ok(json!({"providers": providers, "routes": routes, "roles": roles}))
+    }
+
     async fn ask(&self, query: Query) -> Result<QueryReply, Fail> {
         if !allowed(&query) {
             return Err(Fail::Query(
@@ -810,23 +881,31 @@ impl Checks {
     }
 }
 
+/// A file with free text or settings of the author is never written inside a repository.
+fn outside_git(option: &str, path: &Path) -> Result<(), Fail> {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir = std::fs::canonicalize(dir)
+        .map_err(|e| Fail::Args(format!("cannot resolve the {option} directory: {e}")))?;
+    if dir.ancestors().any(|d| d.join(".git").exists()) {
+        return Err(Fail::Args(format!(
+            "{option} must not be inside a git repository"
+        )));
+    }
+    Ok(())
+}
+
 async fn run(args: Args) -> Result<(), Fail> {
     let ids: IdsFile = serde_json::from_slice(
         &std::fs::read(&args.ids).map_err(|e| Fail::Args(format!("cannot read --ids: {e}")))?,
     )
     .map_err(|e| Fail::Args(format!("--ids is not valid: {e}")))?;
     let keys = Keys::new(ids)?;
-    let titles_dir = args
-        .titles_out
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let titles_dir = std::fs::canonicalize(titles_dir)
-        .map_err(|e| Fail::Args(format!("cannot resolve the --titles-out directory: {e}")))?;
-    if titles_dir.ancestors().any(|d| d.join(".git").exists()) {
-        return Err(Fail::Args(
-            "--titles-out must not be inside a git repository".into(),
-        ));
+    outside_git("--titles-out", &args.titles_out)?;
+    if let Some(path) = &args.settings_out {
+        outside_git("--settings-out", path)?;
     }
 
     // The configuration directory must already exist: `ConfigIdentity::new` would make one.
@@ -1269,6 +1348,9 @@ async fn run(args: Args) -> Result<(), Fail> {
     };
     write_atomic(&args.out, &measured)?;
     write_atomic(&args.titles_out, &titles)?;
+    if let Some(path) = &args.settings_out {
+        write_atomic(path, &core.role_chains().await?)?;
+    }
     Ok(())
 }
 
