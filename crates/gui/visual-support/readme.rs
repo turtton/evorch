@@ -1428,10 +1428,13 @@ pub fn parts(built: &Built, id: &str) -> Result<Vec<Vec<Rect>>, String> {
         }
         "role-agents" => {
             let centre = egui::pos2(SIZE.0 / 2.0, SIZE.1 / 2.0);
-            let modal = ctx
+            let mut modal = ctx
                 .layer_id_at(centre)
                 .and_then(|layer| ctx.memory(|memory| memory.area_rect(layer.id)))
                 .ok_or_else(|| format!("{id}: no modal is open"))?;
+            // The role's Advanced fold starts where its column scrolls out of view, so the
+            // shot ends above it.
+            modal.max.y = node_rect(built, "ADVANCED")?.min.y - 4.0;
             vec![vec![modal]]
         }
         "usage" => {

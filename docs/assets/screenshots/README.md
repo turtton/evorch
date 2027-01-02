@@ -29,8 +29,9 @@ one above the other on the canvas colour with a 24 px gap. The crop is code in
 Before drawing, the scenarios arrange the window as a person could: they fold leaves the shot does
 not need, drag the Agents list until two subagent cards are whole (`subagents-and-lanes`,
 `overview`) and widen the Plan pane (`plan`). `subagents-and-lanes` also drops the blank rows under
-the longer pane, `plan` ends below a whole task row and `usage` ends above the Request health chart,
-which does not fit the window.
+the longer pane, `plan` ends below a whole task row, `role-agents` ends above the role's Advanced fold
+(so the modal's footer is not in the shot) and `usage` ends above the Request health chart, which does
+not fit the window.
 
 | File | Size (px) | What the shot must show | Scenario (`--set readme`) |
 | --- | --- | --- | --- |
@@ -38,7 +39,7 @@ which does not fit the window.
 | `subagents-and-lanes.png` | 1311×1237 | The sidebar, with the lead thread and its lanes, beside the Agents pane with two whole subagent cards, each with its status, and a transcript pane. | `subagents-and-lanes` |
 | `cache-tps-ttft.png` | 1158×358 | A finished subagent card with cost, cache hit rate, TPS, TTFT and wall time, above the status line with the cache hit rate, TPS and TTFT of the latest request next to their averages. No minimum value is required. | `cache-tps-ttft` |
 | `plan.png` | 1007×856 | The plan band above the Plan tab, of a dummy plan with its original in-progress tasks retained and other tasks shown as completed at the user's request: all in-progress tasks and the first completed ones. The history below the list is cut off; the fixture does not load it. | `plan` |
-| `role-agents.png` | 2212×1556 | The Model Settings modal on the Agent Roles tab with every role (core agents, specialists and system roles) and its model chain from the author's settings. | `role-agents` |
+| `role-agents.png` | 2212×1393 | The Model Settings modal on the Agent Roles tab, down to the Advanced fold, with every role (core agents, specialists and system roles) and its model chain from the author's settings. | `role-agents` |
 | `usage.png` | 1545×1421 | The Usage tab, Overview over the last 7 days down to the Token activity chart, above the footer with the cost of today and the remaining quota: Codex 7d, OpenCode Go 5h, Weekly and Monthly, all at 100% (the value the user asked for on 2027-01-02). | `usage` |
 
 ## How the shots are made
