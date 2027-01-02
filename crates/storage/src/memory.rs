@@ -1,5 +1,6 @@
 //! Append-only lesson history and its searchable current projection.
 
+use crate::lenient::{Lenient, Skipped};
 use crate::{Database, StorageError};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,13 @@ pub struct MemoryFilter {
     pub favorite: Option<bool>,
 }
 
+/// The statement of both filtered searches, so that their row range cannot differ.
+const SEARCH_MEMORY_SQL: &str =
+    "SELECT id, project, task_id, content, evidence, status, scope, favorite FROM memory_entries
+             WHERE project = ?1 AND (?2 IS NULL OR status = ?2) AND (?4 IS NULL OR favorite = ?4)
+             AND (?3 = '' OR rowid IN (SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?3))
+             ORDER BY ledger_seq DESC LIMIT 100";
+
 /// One change of a lesson's favorite flag, oldest first in [`Database::favorite_history`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FavoriteChange {
@@ -138,12 +146,7 @@ impl Database {
         query: &str,
         filter: MemoryFilter,
     ) -> Result<Vec<MemoryEntry>, StorageError> {
-        let mut statement = self.conn.prepare(
-            "SELECT id, project, task_id, content, evidence, status, scope, favorite FROM memory_entries
-             WHERE project = ?1 AND (?2 IS NULL OR status = ?2) AND (?4 IS NULL OR favorite = ?4)
-             AND (?3 = '' OR rowid IN (SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?3))
-             ORDER BY ledger_seq DESC LIMIT 100",
-        )?;
+        let mut statement = self.conn.prepare(SEARCH_MEMORY_SQL)?;
         let rows = statement.query_map(
             params![
                 project,
@@ -154,6 +157,34 @@ impl Database {
             entry_row,
         )?;
         rows.map(|row| decode(row?)).collect()
+    }
+
+    /// [`Database::search_memory_filtered`] for a list that is only shown: a row that does
+    /// not decode is left out and counted instead of failing the read (see
+    /// [`crate::lenient`]). The statement, and so the range of at most 100 rows, is that of
+    /// the strict search; no row is changed and nothing is emitted.
+    pub fn search_memory_filtered_lenient(
+        &self,
+        project: &str,
+        query: &str,
+        filter: MemoryFilter,
+    ) -> Result<Lenient<Vec<MemoryEntry>>, StorageError> {
+        let mut skipped = Skipped::default();
+        let mut statement = self.conn.prepare(SEARCH_MEMORY_SQL)?;
+        let mut rows = statement.query(params![
+            project,
+            filter.status.map(MemoryStatus::as_str),
+            query,
+            filter.favorite
+        ])?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next()? {
+            let decoded = entry_row(row).map_err(StorageError::from).and_then(decode);
+            if let Some(entry) = skipped.row(decoded)? {
+                entries.push(entry);
+            }
+        }
+        Ok(skipped.finish(entries))
     }
 
     /// The current projection of one lesson, or `None` when it does not exist.

@@ -89,7 +89,7 @@ pub fn samples() -> AreaSamples {
                 "list",
                 json!({"operation": view(json!({"type": "ready"})), "data": {
                     "items": [{"state": state(), "scope": "project", "preview": "Prefer the retry budget"}],
-                    "snapshot_revision": "9"}}),
+                    "snapshot_revision": "9", "unreadable_lessons": 1}}),
             ),
             reply(
                 "detail",

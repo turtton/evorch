@@ -354,18 +354,28 @@ fn the_cli_needs_no_bundle_but_the_helper_refuses_to_work_without_a_matching_one
     let db = database(&install.home);
     let db_arg = db.to_str().unwrap();
 
-    // The CLI beside no bundle at all: usage and refused options work.
     let bare = tempfile::tempdir().unwrap();
     let bare_cli = bare.path().join("evorch");
     std::fs::copy(install.cli(), &bare_cli).unwrap();
-    let help = install
+    for flag in ["--help", "-h"] {
+        let help = install.command(&bare_cli, None).arg(flag).output().unwrap();
+        assert_eq!(help.status.code(), Some(0), "{flag}: {help:?}");
+        assert!(
+            String::from_utf8_lossy(&help.stdout).starts_with("usage: evorch <command> [args]\n"),
+            "{flag}: {help:?}"
+        );
+        assert!(help.stderr.is_empty(), "{flag}: {help:?}");
+    }
+    let invalid = install
         .command(&bare_cli, None)
-        .arg("--help")
+        .arg("not-a-command")
         .output()
         .unwrap();
+    assert_eq!(invalid.status.code(), Some(1), "{invalid:?}");
+    assert!(invalid.stdout.is_empty(), "{invalid:?}");
     assert!(
-        String::from_utf8_lossy(&help.stderr).contains("usage: evorch"),
-        "{help:?}"
+        String::from_utf8_lossy(&invalid.stderr).contains("usage: evorch run"),
+        "{invalid:?}"
     );
     let refused = install
         .command(&bare_cli, None)
@@ -374,6 +384,7 @@ fn the_cli_needs_no_bundle_but_the_helper_refuses_to_work_without_a_matching_one
         .output()
         .unwrap();
     assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty(), "{refused:?}");
     assert!(
         String::from_utf8_lossy(&refused.stderr).contains("--db is not accepted"),
         "the CLI parses a command line without a guard bundle: {refused:?}"

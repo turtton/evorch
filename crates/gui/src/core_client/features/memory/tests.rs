@@ -12,9 +12,8 @@ use workbench_protocol::{
     ids::OperationId,
     management::MemoryState,
     namespaces::diagnostics::ReadOutcome,
-    namespaces::memory::MemoryScope,
+    namespaces::memory::{MemoryPage, MemoryScope},
     operation::{OperationState, OperationView},
-    views::Page,
     wire::Revision,
 };
 
@@ -45,10 +44,11 @@ fn list_reply(id: &OperationId, items: Vec<MemorySummary>) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Memory(MemoryReply::List(Box::new(
         ReadOutcome {
             operation: view(id, OperationState::Ready),
-            data: Some(Page {
+            data: Some(MemoryPage {
                 items,
                 next_cursor: None,
                 snapshot_revision: Revision(1),
+                unreadable_lessons: 0,
             }),
         },
     )))))
@@ -460,10 +460,11 @@ fn list_page_reply(id: &OperationId, items: Vec<MemorySummary>, more: bool) -> F
     FeatureReply::Query(Ok(QueryReply::Memory(MemoryReply::List(Box::new(
         ReadOutcome {
             operation: view(id, OperationState::Ready),
-            data: Some(Page {
+            data: Some(MemoryPage {
                 items,
                 next_cursor: more.then(|| PageCursor::new("page-2").unwrap()),
                 snapshot_revision: Revision(1),
+                unreadable_lessons: 0,
             }),
         },
     )))))
@@ -638,6 +639,129 @@ fn a_failed_first_list_offers_retry_and_a_failed_detail_offers_its_own() {
         asked(&mut screen).is_empty(),
         "the list was not asked for again"
     );
+}
+
+fn partial_list_reply(
+    id: &OperationId,
+    items: Vec<MemorySummary>,
+    unreadable_lessons: u32,
+    more: bool,
+) -> FeatureReply {
+    FeatureReply::Query(Ok(QueryReply::Memory(MemoryReply::List(Box::new(
+        ReadOutcome {
+            operation: view(id, OperationState::Ready),
+            data: Some(MemoryPage {
+                items,
+                next_cursor: more.then(|| PageCursor::new("page-2").unwrap()),
+                snapshot_revision: Revision(1),
+                unreadable_lessons,
+            }),
+        },
+    )))))
+}
+
+const TWO_LEFT_OUT: &str = "Some lessons could not be read or displayed (2).";
+const ONE_LEFT_OUT: &str = "Some lessons could not be read or displayed (1).";
+
+#[test]
+fn a_long_lesson_id_is_sent_as_listed_and_left_out_lessons_are_counted() {
+    let long = "l".repeat(132);
+    let mut screen = screen(Box::<MemoryFeature>::default(), None);
+    let first = asked(&mut screen);
+    let list = list_of(&first[0]);
+    answer(
+        &mut screen,
+        first[0].tag,
+        partial_list_reply(&list.operation_id, vec![summary(&long, false)], 2, false),
+    );
+    screen.get_by_label(TWO_LEFT_OUT);
+
+    screen.get_by_label(&long).click();
+    let detail = asked(&mut screen);
+    let Query::Memory(MemoryQuery::GetMemory(get)) = query_of(&detail[0]) else {
+        panic!("a detail was expected");
+    };
+    assert_eq!(get.id.as_str(), long);
+    let mut state = summary(&long, false).state;
+    state.actions = vec![ActionAvailability {
+        action: MemoryAction::Validate,
+        state: ActionState::Allowed,
+    }];
+    let text = BoundedText {
+        text: "text".into(),
+        total_bytes: 4,
+        truncated: false,
+    };
+    answer(
+        &mut screen,
+        detail[0].tag,
+        FeatureReply::Query(Ok(QueryReply::Memory(MemoryReply::Detail(Box::new(
+            ReadOutcome {
+                operation: view(&get.operation_id, OperationState::Ready),
+                data: Some(MemoryDetail {
+                    state,
+                    scope: MemoryScope::Project,
+                    task_id: "task-1".into(),
+                    content: text.clone(),
+                    evidence: text,
+                }),
+            },
+        ))))),
+    );
+    screen.get_by_label("Validate").click();
+    let sent = asked(&mut screen);
+    let Command::Memory(MemoryCommand::ValidateMemory(update)) = command_of(&sent[0]) else {
+        panic!("a validate was expected");
+    };
+    assert_eq!(update.target.id.as_str(), long);
+}
+
+#[test]
+fn a_list_of_only_left_out_lessons_is_not_called_empty_and_the_count_is_not_added_up() {
+    let mut screen = screen(Box::<MemoryFeature>::default(), None);
+    let first = asked(&mut screen);
+    let list = list_of(&first[0]);
+    answer(
+        &mut screen,
+        first[0].tag,
+        partial_list_reply(&list.operation_id, vec![], 1, false),
+    );
+    screen.get_by_label(ONE_LEFT_OUT);
+    assert!(screen.query_by_label(EMPTY).is_none());
+
+    // A new list starts from no count.
+    screen.get_by_label("Approval").click();
+    screen.run();
+    screen.get_by_label("Unconfirmed").click();
+    let next = asked(&mut screen);
+    assert!(screen.query_by_label(ONE_LEFT_OUT).is_none());
+    let filtered = list_of(&next[0]);
+    answer(
+        &mut screen,
+        next[0].tag,
+        partial_list_reply(
+            &filtered.operation_id,
+            vec![summary("lesson-a", false)],
+            1,
+            true,
+        ),
+    );
+    screen.get_by_label(ONE_LEFT_OUT);
+    let more = asked(&mut screen);
+    assert_eq!(more.len(), 1);
+    answer(
+        &mut screen,
+        more[0].tag,
+        partial_list_reply(
+            &filtered.operation_id,
+            vec![summary("lesson-b", false)],
+            1,
+            false,
+        ),
+    );
+    screen.get_by_label("lesson-b");
+    screen.get_by_label(ONE_LEFT_OUT);
+    assert!(screen.query_by_label(TWO_LEFT_OUT).is_none());
 }
 
 #[test]

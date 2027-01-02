@@ -60,6 +60,33 @@ pub struct LaneRecordIssueRow {
     pub holds_back_instructions: bool,
 }
 
+/// The longest reason a withdrawal record is shown with.
+pub const MAX_LANE_WITHDRAWAL_REASON: usize = 256;
+
+/// One withdrawal record of a lane, as [`crate::Database::lane_withdrawal_records`] lists it. A
+/// lane ID that is not safe to show is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaneWithdrawalRow {
+    Record {
+        lane_id: Option<String>,
+        withdrawn_instructions: u64,
+        cause: WithdrawalCause,
+        change_revision: u64,
+        recorded_at_ns: i64,
+        notice: LaneWithdrawalRowNotice,
+    },
+    /// A record with a column this build cannot read or show.
+    Unreadable { lane_id: Option<String> },
+}
+
+/// Whether the lead of a withdrawal record was told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaneWithdrawalRowNotice {
+    NotYet,
+    Sent,
+    Unreachable { reason: String },
+}
+
 /// Why a lane notice is listed. The last three apply to pending notices only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneNoticeProblem {
