@@ -69,7 +69,7 @@ impl NudgeFixture {
             .unwrap()
     }
     pub(super) fn receipts(&self) -> usize {
-        rusqlite::Connection::open(&self.f.config.db_path).unwrap().query_row("SELECT count(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='lane_notification'",[],|r|r.get(0)).unwrap()
+        self.f.store.handle().query_row_for_test("SELECT count(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='lane_notification'").unwrap()
     }
     pub(super) async fn drive(&mut self) -> Result<LaneDeliveryOutcome, runtime::lanes::LaneError> {
         self.f

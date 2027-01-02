@@ -207,7 +207,8 @@
               }
             }
           ],
-          "snapshot_revision": "9"
+          "snapshot_revision": "9",
+          "unreadable_lessons": 1
         },
         "operation": {
           "operation_id": "op-1",

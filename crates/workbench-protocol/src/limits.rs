@@ -10,6 +10,16 @@ pub const MAX_APPROVAL_INPUT_BYTES: usize = 1024 * 1024;
 
 /// Longest identifier, in bytes.
 pub const MAX_ID_BYTES: usize = 128;
+/// Longest lesson id ([`MemoryId`](crate::ids::MemoryId)), in bytes; every other id keeps
+/// [`MAX_ID_BYTES`].
+///
+/// A lesson id is `{repository slug}:{task id}:{slot}` or `…:op{slot}`: the slug and the
+/// task id plus at most 5 bytes. The longest task id is a goal learning's
+/// `goal-learning:{goal id, 128}:{epoch, 20 digits}` (163 bytes), so an id is at most the
+/// slug plus 168 bytes. The slug is not limited where it is made; 255 bytes covers a
+/// directory name. A lesson with a longer id is left out of the memory list and counted.
+pub const MAX_MEMORY_ID_BYTES: usize = 512;
+const _: () = assert!(MAX_MEMORY_ID_BYTES >= 168 + 255);
 /// Longest short name (profile, model, skill, role label, tool name), in bytes.
 pub const MAX_NAME_BYTES: usize = 256;
 /// Longest single-line title or summary, in bytes.

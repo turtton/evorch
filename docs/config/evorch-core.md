@@ -513,7 +513,7 @@ Version migration is applied at startup (`migrate.rs`; an old version is convert
 
 | Key | Type | Description |
 |---|---|---|
-| `provider_type` | enum | anthropic / openai / openai-compatible and so on (the types of ADR 0004) |
+| `provider_type` | enum | anthropic / openai / openai-compatible and so on (the provider types defined in `crates/config`) |
 | `api_protocol` | enum | anthropic-messages / openai-chat and so on (the profile selects the protocol) |
 | `base_url` | string | Endpoint (openai-compatible is switched here) |
 | `credential` | enum | **Reference only. Do not write plaintext values** (ADR 0008) |
@@ -820,7 +820,7 @@ The JSON Schema generated automatically from `Config` by `schemars` is published
 
 ### Related
 
-- [ADR 0004: Separating Provider Type / Profile / Logical Model / API Protocol](../adr/0004-provider-routing-separation.md)
+- [ADR 0030: Per-role model chains and a pool of routes for the same model](../adr/0030-role-model-chains.md)
 - [ADR 0008: Threat model](../adr/0008-threat-model-phased-adoption.md)
 - [ADR 0014: Config architecture](../adr/0014-config-architecture.md)
 - [Design rationale: Provider routing](../dev/design-rationale.md#provider-routing)

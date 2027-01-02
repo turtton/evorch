@@ -1204,6 +1204,28 @@ fn take_lane_rows(tx: &Transaction<'_>, thread: &str) -> Result<Work, StorageErr
             }
         }
     }
+    // Withdrawal records precede their FK owner, in bounded batches.
+    let withdrawals: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='lane_instruction_withdrawals')",
+        [],
+        |r| r.get(0),
+    )?;
+    if withdrawals {
+        let bytes: u64 = tx.query_row(
+            "SELECT COALESCE(SUM(bytes),0) FROM (SELECT OCTET_LENGTH(cause)+OCTET_LENGTH(notice)+OCTET_LENGTH(COALESCE(reason,'')) AS bytes FROM lane_instruction_withdrawals WHERE lane_id IN (SELECT lane_id FROM lanes WHERE thread_id=?1) LIMIT ?2)",
+            params![thread, limit], |r| r.get(0),
+        )?;
+        let rows = tx.execute(
+            "DELETE FROM lane_instruction_withdrawals WHERE rowid IN (SELECT rowid FROM lane_instruction_withdrawals WHERE lane_id IN (SELECT lane_id FROM lanes WHERE thread_id=?1) LIMIT ?2)", params![thread, limit],
+        )?;
+        if rows > 0 {
+            return Ok(Work {
+                rows: rows as u64,
+                bytes,
+                ..Work::default()
+            });
+        }
+    }
     // New Phase 1c tables do not exist during older-format offline conversion.
     let phase2_tables: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='lane_stall_episodes')",
@@ -2208,5 +2230,65 @@ mod lane_delivery_tests {
                 0
             );
         }
+    }
+
+    // Given: a deleted lane thread whose lane holds one withdrawal record more than a page
+    // When: its rows are reclaimed
+    // Then: the records go in two bounded steps with their bytes, and the lane row after them
+    #[test]
+    fn withdrawal_records_are_reclaimed_in_bounded_steps() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::migrations::apply_migrations(&conn).unwrap();
+        crate::repo::lanes::create(
+            &conn,
+            &crate::lanes::NewLane {
+                lane_id: "lane".into(),
+                thread_id: "source".into(),
+                origin_thread_id: "lead".into(),
+                origin_run_id: "root".into(),
+                creation_key: "open".into(),
+                brief: crate::lanes::LaneBrief {
+                    verification_requirements: Default::default(),
+                    objective: "task".into(),
+                    inputs: vec![],
+                    deliverables: vec![],
+                    acceptance_criteria: vec!["test".into()],
+                    constraints: vec![],
+                    workspace: Default::default(),
+                    report_policy: crate::lanes::LanePolicy::Attached,
+                },
+                start_seed: "seed".into(),
+                project_id: None,
+                project_root: None,
+                title: None,
+                at_ns: 1,
+            },
+        )
+        .unwrap();
+        let records = RECLAIM_ROWS + 1;
+        conn.execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{records})
+             INSERT INTO lane_instruction_withdrawals(lane_id,withdrawn_instructions,cause,change_revision,notice,recorded_at_ns)
+             SELECT 'lane',1,'management_change',i,'sent',1 FROM n;
+             INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('source','family',10);"
+        ))
+        .unwrap();
+        let each = ("management_change".len() + "sent".len()) as u64;
+        let step = || {
+            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).unwrap();
+            let work = take_lane_rows(&tx, "source").unwrap();
+            tx.commit().unwrap();
+            let lanes: u64 = conn
+                .query_row("SELECT COUNT(*) FROM lanes", [], |r| r.get(0))
+                .unwrap();
+            (work.rows, work.bytes, lanes)
+        };
+
+        let page = RECLAIM_ROWS as u64;
+        assert_eq!(step(), (page, page * each, 1));
+        assert_eq!(step(), (1, each, 1));
+        while step().0 != 0 {}
+        assert_eq!(step().2, 0);
     }
 }

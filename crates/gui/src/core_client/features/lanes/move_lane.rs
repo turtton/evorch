@@ -251,15 +251,18 @@ impl LanesFeature {
         &mut self,
         tag: u64,
         (generation, label): (u64, &'static str),
-        result: Result<(), FeatureError>,
+        result: Result<String, FeatureError>,
     ) {
         let mine = self
             .moving
             .as_ref()
             .is_some_and(|flow| flow.generation == generation);
         match result {
-            Ok(()) => {
+            Ok(withdrawn) => {
                 self.clear_unknown_notice(tag);
+                if !withdrawn.is_empty() {
+                    self.status = format!("{label}: accepted{withdrawn}");
+                }
                 if mine {
                     self.moving = None;
                 }

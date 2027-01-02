@@ -15,12 +15,8 @@ chose first. A prompt such as "you only investigate" is a weak control.
 
 A role is a capability boundary, not a personality. The runtime restricts tool permissions by role.
 
-- Roles are separated: Orchestrator, Explorer, WebResearcher (formerly Librarian), Advisor
-  (formerly Oracle), Planner, Reviewer, Worker, Multimodal, and later Evaluator.
 - Explorer and read-only roles cannot write, edit, or delegate. Only the Worker writes to the
   workspace. Network access is denied by default for the Worker.
-- The Orchestrator cannot write, edit, apply patches, run arbitrary shell, commit, or search the web.
-  It may fetch a single URL. Open-ended search belongs to WebResearcher only.
 - Generation and independent review use different contexts and roles (Planner → Reviewer,
   Worker → Reviewer).
 - Web fetch is untrusted content: `ContentOrigin::WebUntrusted` is derived from the declared
@@ -38,9 +34,6 @@ A role is a capability boundary, not a personality. The runtime restricts tool p
 - **2026-09-19, shell escalation:** a per-call non-isolated shell escalation, reviewed by a quick
   category model with an opt-in human fallback, is an approved sandbox exception. The role
   capability matrix does not change.
-- **2026-09-23, rename:** Librarian was renamed WebResearcher. Pre-v1, no compatibility layer
-  keeps the old role name. WebResearcher's delegation is allowed a session default of Allowed; an
-  explicit opt-in requires per-call approval.
 - **2026-10-21, Evaluator:** a read-only role for reviewing agent behaviour and configuration. It
   has evaluation tools that only the Evaluator holds. Writing user configuration requires the
   user's approval, and it is limited to the agents, routing, and role-profile sections. Headless
@@ -48,9 +41,6 @@ A role is a capability boundary, not a personality. The runtime restricts tool p
 - **2026-11-12, Reviewer shell:** the Reviewer may run shell for diffs, logs, and targeted tests.
   Read-only operation is enforced by instruction, not by the sandbox. Internal review purposes
   get narrower tool sets without shell.
-- **2026-12-02, `code_symbols`:** a read-only code outline tool for Rust. It is allowed to the same
-  roles as `grep` (not to the read-only MultimodalLooker), does not give the file-read event, and is
-  not exposed to `run_js`. Adding a tool to the catalogue counts as a tools-only cache boundary.
 
 ## Consequences
 

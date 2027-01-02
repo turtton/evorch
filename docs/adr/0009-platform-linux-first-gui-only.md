@@ -8,15 +8,13 @@ Accepted（2026-08-29、grill による全体構想レビューから確定）
 
 grill backlog の「プラットフォーム優先度」「headless/CLI 範囲」の2問に対し、オペレータとの Q&A で以下の議論があった。
 
-- プラットフォーム: macOS / Linux / Windows のいずれを v0.1 の検証基盤にするか。開発環境が Linux のため検証効率が良い点、keychain 連携の成熟度で macOS が有利な点のトレードオフ
-- クライアント形態: 最終ゴールは GUI だが、agent による自己改善のために TUI の方が都合が良いのでは、という仮説があった
+Linux was chosen for validation speed (the development environment is Linux), although macOS has the more mature keychain integration. A TUI was considered as an agent-facing surface for self-improvement; the GUI remains the final goal.
 
 ## Decision
 
 ### プラットフォーム: Linux 先行
 
 - v0.1 の検証・開発基盤は **Linux**。sandbox（Landlock / seccomp / bwrap）と PTY が最初に実装される対象とする
-- macOS（Seatbelt / Keychain）は v0.2 で追従、Windows（ConPTY / job object）は v0.3 以降の候補
 - ただし crate 構成は OS 抽象層を前提とし、Linux 固有実装の分離を v0.1 から徹底する
 
 ### クライアント形態: GUI のみ公式、offscreen 構成、TUI は見送り
@@ -28,6 +26,4 @@ grill backlog の「プラットフォーム優先度」「headless/CLI 範囲�
 
 ## Consequences
 
-- gui-workbench の受け入れ基準に「offscreen レンダリングによるヘッドレス起動」を追加
 - 将来 TUI が必要になった場合は Workspace Model の第二 renderer としての drift コストを支払う前提で再検討する
-- mvp-roadmap の Open questions から「headless/CLI 範囲」が解消

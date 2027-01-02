@@ -2,8 +2,9 @@
 
 ## Status
 
-Accepted (2026-10-12). It makes the fallback order of [ADR 0004](0004-provider-routing-separation.md) concrete in
-configuration and at run time.
+Accepted (2026-10-12). It makes the fallback order concrete in configuration and at run time. The fallback order is: the current provider
+profile first, then the same model with another profile, then an alternative logical model. Session affinity keeps a task
+on the same profile, because that is what makes the prompt cache work.
 
 Amended by [ADR 0046](0046-development-roles-and-review-rounds.md): for the final review, the Reviewer's model
 candidates come from the opposing candidate list in the binding of the Worker under review, not from the Reviewer itself.
@@ -135,8 +136,6 @@ blob silently lost its context when moved to another provider.
   back to standard.
 - A specific Codex access-program refusal on a non-off candidate stops only that member for the run's health lifetime, not the whole profile.
   Rate limits remain per (profile, slug), shared across attributes.
-- Migration from `+fast` is manual. The user moves models to real slugs, adds `speed = "fast"` where wanted, checks per-role differences, and
-  re-selects saved selections and pins.
 
 ### System instructions per model family
 
@@ -171,53 +170,26 @@ blob silently lost its context when moved to another provider.
 
 ## Amendment (2026-12-23): a switch to another model may rebuild the provider request
 
-The user approved a relaxation of the "Role-chain model switch" rule of the AGENTS.md cache gate. It covers fallback and the
-switch that applies a user's new thread model selection.
+The user approved a relaxation of the "Role-chain model switch" rule of the [AGENTS.md cache gate](../../AGENTS.md#cache-correctness-gate).
+It covers fallback and the switch that applies a user's new thread model selection. The gate states the allowed rebuild,
+its exception and the preserved items; this amendment records the approval and does not repeat them.
 
-- A switch is a boundary where the provider cache is not expected to survive. For the first request to the new member, the
-  runtime may rebuild the provider-facing request as that member needs: System sections, the tool catalog (tools the member
-  cannot handle may be omitted), and the projection of history (re-summary/compaction, dropping reasoning or other blocks the
-  member cannot use, rendering tool calls/results as text).
-- It still keeps the canonical host record, every completed tool outcome (a prior call is never redispatched, and a request of
-  unknown outcome is never automatically resent), permissions, and the logical run affinity. Later turns preserve the new prefix.
-- Exception: when the new member has the same provider and resolved model as the previous one (only profile, account, reasoning
-  effort or generation settings differ), the cache may survive, so the earlier stricter rule still applies to that switch. Any
-  required re-summary/compaction is the boundary's single history replacement; only the model-dependent System sections fixed at
-  run start (family baseline and model-specific preset) may be re-selected at the first request to the new member; all other
-  System content, tools (schemas/order/descriptions), sent history, ToolResults and the cache affinity key stay unchanged,
-  except that tools the new member cannot handle may be omitted and any results of those tools included in the history must
-  be sent as text. Already-sent reasoning may also be dropped from the replay at that switch (encrypted reasoning cannot be
-  replayed to another profile, account or endpoint).
 - The rule permits a rebuild; it does not require one. Runtime behaviour does not change with this amendment. The Claude Agent SDK
   host-summary boundaries of [ADR 0048](0048-claude-subscription-agent-sdk.md) are separate and unchanged.
 
 ## Amendment (2026-12-31): automatic additions and generated routes
 
-This specifies "Automatic grouping of the same model" (#1989). Both features use the identity (canonical model ID, tier, model
-kind), where the tier comes from the model ID, and read only the cached models.dev catalog.
+This specifies "Automatic grouping of the same model" (#1989). Both features use the identity (canonical model ID, tier,
+model kind) and read only the cached models.dev catalog. Their exact limits are in the code.
 
-### Additions on provider save
-
-- Only models that the save newly enables trigger an addition. In `default` and every named role profile, each route that some
-  role uses, has the same identity and does not yet have this provider gets the model at its end with `auto = true`. The
-  candidate must be valid for every role that uses the route. Existing candidates keep their order, attributes and comments.
-- Several matching models are judged over all enabled models of the provider: if a match includes a new one, none is added.
-- An addition never fails the provider save, and included files are never written. A matching route is skipped with a reason
-  when an include owns it, another layer changes it, its TOML form cannot be extended, several models match, it has 32
-  candidates, the file or the Routing view would exceed its bound, or an included routing, role profile or agent file changed
-  during the save. No atomicity across files is claimed.
-- Without a cached catalog the provider is saved and the routes are not checked.
-- The GUI notifies the counts and shows the details until dismissed. The report is kept in memory only.
-
-### Generated routes
-
-- Settings → Routing → "Generate from models.dev…" proposes, for one role profile, a route per identity that two or more
-  providers serve, named `{canonical}:{tier}` (`:standard` included). Its candidates are not `auto`.
-- Nothing is written until the user selects proposals. Only those are appended as new tables after the existing file, whose
-  bytes are kept. They may be routes no role uses yet: the rule that such pools are not created applies to automatic changes.
-- A group is not offered, and is counted with its reason, when a route already pools it, its name is taken or shared by two
-  proposals, a provider has several matching models, a name cannot be shown safely, or it exceeds the candidate or preview
-  limit.
-- Nothing is added when a selected route was not shown or is selected twice, the configuration or an included routing, role
-  profile or agent file changed since the preview, an include owns the role profile, the TOML form cannot take new tables, or
-  the result would exceed 256 routes, 128 KiB or the Routing view bound.
+- **Additions on provider save.** Only models that the save newly enables can trigger an addition. A route that a role
+  uses, with the same identity and no candidate from this provider yet, gets the model at its end with `auto = true`, if
+  the candidate is valid for every role using the route. Existing candidates keep their order, attributes and comments. If
+  several enabled models match, none is added. An addition never fails the save, and included files are never written; a
+  skipped route is reported with its reason. No atomicity across files is claimed. Without a cached catalog, no routes are
+  checked. The report is kept in memory only and is shown until dismissed.
+- **Generated routes.** Settings → Routing → "Generate from models.dev…" proposes, for one role profile, a route per identity
+  that two or more providers serve. Its candidates are not `auto`. Nothing is written until the user selects proposals, and
+  only those are appended after the existing file, whose bytes are kept. A generated route may be used by no role yet; the
+  rule that such pools are not created applies to automatic changes only. Nothing is written when the files changed since
+  the preview.

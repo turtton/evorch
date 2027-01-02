@@ -16,6 +16,7 @@ mod lanes;
 mod lesson_batch;
 mod memory;
 mod memory_favorite;
+mod memory_lenient;
 mod pull_requests;
 mod thread_index_contracts;
 mod thread_retention;

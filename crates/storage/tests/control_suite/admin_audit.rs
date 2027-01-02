@@ -738,6 +738,7 @@ fn opening_a_v69_database_adds_the_audit_tables_without_touching_other_data() {
     let conn = Connection::open(&config.db_path).unwrap();
     conn.execute_batch(concat!(
         include_str!("../../undo/undo_v138.sql"),
+        include_str!("../../undo/undo_v137.sql"),
         include_str!("../../undo/undo_v135.sql"),
         include_str!("../../undo/undo_v134.sql"),
         include_str!("../../undo/undo_v133.sql"),
@@ -815,5 +816,8 @@ fn opening_a_v69_database_adds_the_audit_tables_without_touching_other_data() {
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 137);
+    assert_eq!(
+        version,
+        *storage::supported_schema_versions().unwrap().end()
+    );
 }

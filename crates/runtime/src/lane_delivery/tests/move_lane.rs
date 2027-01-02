@@ -47,7 +47,7 @@ impl Fixture {
         source
     }
     fn same_project(&self) {
-        self.sql("UPDATE threads SET project_id='known-project'");
+        self.writer_sql("UPDATE threads SET project_id='known-project'");
     }
     fn lead_of(&self, lane: &crate::lanes::LaneOpened) -> Option<String> {
         self.storage

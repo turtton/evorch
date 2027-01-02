@@ -192,6 +192,48 @@ fn cap_counts_all_bindings_and_states() {
     );
 }
 
+// Given: two attempts half an hour apart under a cap of two
+// Then: each leaves the window an hour after it started, not at a shared boundary
+#[test]
+fn window_rolls_per_attempt() {
+    let f = Fixture::new();
+    let half = HOUR_MS / 2;
+    let attempt = |number: u32, now_ms: i64| {
+        f.outcome(capped(
+            at(f.request("a", number, number, number), now_ms),
+            2,
+        ))
+    };
+    let post = |number: u32, now_ms: i64| {
+        assert_eq!(attempt(number, now_ms), Permitted);
+        f.settle(number, CommentResult::Posted).unwrap();
+    };
+    post(1, NOW_MS);
+    post(2, NOW_MS + half);
+    assert_eq!(attempt(3, NOW_MS + HOUR_MS - 1), CapReached);
+
+    post(4, NOW_MS + HOUR_MS);
+
+    assert_eq!(attempt(5, NOW_MS + HOUR_MS + half - 1), CapReached);
+    post(6, NOW_MS + HOUR_MS + half);
+}
+
+// Given: one row with an unreadable state and an unreadable time
+// Then: the repair reports one row
+#[test]
+fn a_row_damaged_twice_is_repaired_once() {
+    let f = Fixture::new();
+    f.sent("a", 1, 1, 1, CommentResult::Posted);
+    f.corrupt(1, "state", "NULL");
+    f.corrupt(1, "started_at", "NULL");
+
+    let tx = f.permit(f.request("a", 2, 2, 2));
+
+    assert_eq!(tx.diagnostics, repaired(1));
+    assert_eq!(f.states(), [Unknown, Sending]);
+    assert_eq!(f.comments()[0].started_at, Some(NOW_MS));
+}
+
 #[test]
 fn cap_zero_refuses() {
     let f = Fixture::new();
@@ -272,6 +314,11 @@ fn unknown_forbids_same_target_and_body_forever_across_bindings() {
 
     assert_eq!(f.outcome(f.request("b", 2, 1, 1)), Duplicate);
     assert_eq!(f.outcome(at(f.request("b", 3, 1, 1), year)), Duplicate);
+
+    let mut other_repo = at(f.request("b", 7, 1, 1), year);
+    other_repo.target.repo = "o/other".into();
+    assert_eq!(f.outcome(other_repo), Permitted);
+    f.settle(7, CommentResult::Posted).unwrap();
 
     let mut other_kind = at(f.request("b", 4, 1, 1), year);
     other_kind.target.kind = GithubItemKind::PullRequest;
@@ -458,6 +505,7 @@ fn damaged_hash_blocks_only_that_target() {
 fn damaged_target_blocks_only_that_body() {
     for (column, value) in [
         ("repo", "'O/R'"),
+        ("repo", "'o_o/r'"),
         ("repo", "x'00'"),
         ("kind", "'commit'"),
         ("number", "0"),

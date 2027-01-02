@@ -3,7 +3,7 @@
 ## Status
 
 Accepted (2026-10-21). It sets a route for the self-improvement investigation to read drafts without loosening the sandbox,
-within [ADR 0006](0006-self-improvement-and-diagnostics.md).
+within the self-improvement loop (see [design-rationale](../dev/design-rationale.md)).
 
 ## Context
 

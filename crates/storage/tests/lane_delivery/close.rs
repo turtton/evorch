@@ -327,7 +327,7 @@ fn close_and_each_user_report_brief_or_management_commit_revoke_cleanup() {
         assert!(!before.is_current(), "close must revoke the previous probe");
         let observed = writer.observe_close_cleanup().unwrap();
         let retained = writer.observe_thread_ledger().unwrap();
-        let lane = f.db().lane("lane-1").unwrap().unwrap();
+        let lane = writer.lane("lane-1").unwrap().unwrap();
         let receipts = storage::HostInputWrite {
             inserts: vec![user_receipt()],
             ..Default::default()
@@ -543,6 +543,7 @@ fn opening_a_v84_close_backfills_the_archive_reason_without_reclosing() {
         let conn = Connection::open(&config.db_path).unwrap();
         conn.execute_batch(concat!(
             include_str!("../../undo/undo_v138.sql"),
+            include_str!("../../undo/undo_v137.sql"),
             include_str!("../../undo/undo_v135.sql"),
             include_str!("../../undo/undo_v134.sql"),
             include_str!("../../undo/undo_v133.sql"),

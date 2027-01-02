@@ -542,6 +542,24 @@ pub(super) fn change_policy(f: &Fixture, lane: &crate::lanes::LaneOpened) {
         .unwrap();
 }
 
+/// The lane's revision moves on while what is queued stays queued, as an earlier build left it.
+fn leave_behind(f: &Fixture, lane: &crate::lanes::LaneOpened) {
+    f.writer_sql(&format!(
+        "UPDATE lanes SET management_revision=management_revision+1 WHERE lane_id='{}'",
+        lane.lane_id
+    ));
+}
+
+/// [`leave_behind`], with `notice` restamped to the lane's new revision as that build did.
+fn leave_restamped(f: &Fixture, lane: &crate::lanes::LaneOpened, notice: &LaneNotification) {
+    leave_behind(f, lane);
+    let revision = record(f, lane).management_revision;
+    f.writer_sql(&format!(
+        "UPDATE lane_notifications SET management_revision={revision},payload=json_set(payload,'$.management_revision',{revision}) WHERE notification_id='{}'",
+        notice.notification_id
+    ));
+}
+
 fn detach(f: &Fixture, lane: &crate::lanes::LaneOpened) {
     f.runtime
         .detach_lane(
@@ -739,7 +757,7 @@ async fn a_management_change_makes_the_earlier_lead_inputs_stale() {
     let instructed = f.lane(lead, "instructed").await;
     let before = supplement(&f, lead, &instructed, "before");
     assert_eq!(verdict(&f, &instructed, &[&before]), eligible(&before));
-    change_policy(&f, &instructed);
+    leave_restamped(&f, &instructed, &before);
     let restamped = reread(&f, &instructed, &before);
     assert_eq!(
         restamped.management_revision,
@@ -778,23 +796,35 @@ async fn a_management_change_makes_the_earlier_lead_inputs_stale() {
 
 // Given: a current answer in the claim and an instruction of an earlier revision still queued
 // When: the claim is judged
-// Then: it is refused until that instruction is no longer queued
+// Then: it is refused until that instruction is no longer queued, which a policy change sees to
 #[tokio::test]
 async fn a_stale_queued_instruction_outside_the_claim_refuses_a_current_input() {
     let mut f = Fixture::new();
     let (lead, _) = f.lead().await;
     let lane = f.lane(lead, "queued").await;
     let old = supplement(&f, lead, &lane, "old");
-    change_policy(&f, &lane);
+    leave_behind(&f, &lane);
     let (answer, _) = answered_by_lead(&f, lead, &lane, "current");
     assert_eq!(verdict(&f, &lane, &[&answer]), STALE);
 
     // Withdrawn: it does not stand in the way any more.
-    f.sql(&format!(
+    f.writer_sql(&format!(
         "UPDATE lane_notifications SET state='obsolete' WHERE notification_id='{}'",
         old.notification_id
     ));
     assert_eq!(verdict(&f, &lane, &[&answer]), eligible(&answer));
+
+    let changed = f.lane(lead, "changed").await;
+    let leftover = supplement(&f, lead, &changed, "old");
+    leave_behind(&f, &changed);
+    change_policy(&f, &changed);
+    assert!(
+        !notices(&f, &changed)
+            .iter()
+            .any(|notice| notice.notification_id == leftover.notification_id)
+    );
+    let (answer, _) = answered_by_lead(&f, lead, &changed, "afterchange");
+    assert_eq!(verdict(&f, &changed, &[&answer]), eligible(&answer));
 }
 
 /// The lane's thread claims what it may be delivered and gives it back; the claimed IDs.
@@ -853,9 +883,9 @@ async fn a_withdrawn_oldest_instruction_no_longer_refuses_the_next_input() {
 
     let damaged = f.lane(lead, "withdrawn-oldest").await;
     let first = supplement(&f, lead, &damaged, "first");
-    change_policy(&f, &damaged);
+    leave_behind(&f, &damaged);
     let second = supplement(&f, lead, &damaged, "second");
-    f.sql(&format!(
+    f.writer_sql(&format!(
         "UPDATE lane_notifications SET payload='not json' WHERE notification_id='{}'",
         first.notification_id
     ));
@@ -868,7 +898,7 @@ async fn a_withdrawn_oldest_instruction_no_longer_refuses_the_next_input() {
 
     let restamped = f.lane(lead, "restamped-oldest").await;
     let first = supplement(&f, lead, &restamped, "first");
-    change_policy(&f, &restamped);
+    leave_restamped(&f, &restamped, &first);
     let second = supplement(&f, lead, &restamped, "second");
     assert_eq!(
         claim_and_release(&f, &restamped),
@@ -879,7 +909,7 @@ async fn a_withdrawn_oldest_instruction_no_longer_refuses_the_next_input() {
 
 /// Points the notice at a deleted thread, so the tombstone fence forbids updating its row.
 fn fence(f: &Fixture, notice: &LaneNotification, thread: &str) {
-    f.sql(&format!(
+    f.writer_sql(&format!(
         "UPDATE lane_notifications SET destination_thread_id='{thread}' WHERE notification_id='{}';
          INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('{thread}','{thread}',50);",
         notice.notification_id
@@ -897,9 +927,9 @@ async fn a_fenced_oldest_instruction_still_refuses_the_wake_unless_it_is_current
 
     let stale = f.lane(lead, "fenced-stale").await;
     let first = supplement(&f, lead, &stale, "first");
+    fence(&f, &first, "thread-x");
     change_policy(&f, &stale);
     let second = supplement(&f, lead, &stale, "second");
-    fence(&f, &first, "thread-x");
     assert_eq!(verdict(&f, &stale, &[&second]), STALE);
 
     let current = f.lane(lead, "fenced-current").await;
@@ -962,6 +992,12 @@ async fn a_closed_or_detached_lane_refuses_a_lead_input_and_only_a_lead_input() 
     let detached = f.lane(lead, "detached").await;
     let instruction = supplement(&f, lead, &detached, "one");
     detach(&f, &detached);
+    // Still queued and restamped, as a detach of an earlier build left it.
+    let revision = record(&f, &detached).management_revision;
+    f.writer_sql(&format!(
+        "UPDATE lane_notifications SET state='pending',management_revision={revision},payload=json_set(payload,'$.management_revision',{revision}) WHERE notification_id='{}'",
+        instruction.notification_id
+    ));
     let instruction = reread(&f, &detached, &instruction);
     assert_eq!(verdict(&f, &detached, &[&instruction]), STALE);
 }
