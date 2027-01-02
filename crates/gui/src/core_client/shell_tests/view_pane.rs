@@ -188,6 +188,78 @@ fn view_tab_front(screen: &Screen) -> bool {
     screen.harness.query_by_label("Show Preview").is_some()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn floating_view_restores_on_open_and_toggle() {
+    let mut core = Core::new(&[]);
+    let mut screen = window(&mut core);
+    let dock = &mut screen.harness.state_mut().dock;
+    let path = dock
+        .find_tab(&CoreTab::Feature(FeatureId::Browser))
+        .unwrap();
+    let surface = dock.detach_tab(
+        path,
+        egui::Rect::from_min_size(egui::pos2(850., 120.), egui::vec2(660., 590.)),
+    );
+    let leaf = |screen: &Screen| {
+        let root = screen.harness.state().dock[surface].root_node().unwrap();
+        (root.rect().unwrap(), root.is_collapsed())
+    };
+    let toggle = |screen: &mut Screen| {
+        let pos = leaf(screen).0.min + egui::vec2(12., 12.);
+        screen.harness.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            screen.harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        screen.harness.run_steps(6);
+    };
+    screen.harness.run_steps(6);
+    let normal = leaf(&screen).0.size();
+    let tab = screen.harness.get_by_label("View tab").rect();
+    let ctx = &screen.harness.ctx;
+    let bar = crate::theme::dock::dock_style(&ctx.style_of(ctx.theme())).tab_bar;
+    let expected_width = (tab.right() - leaf(&screen).0.left() + bar.inner_margin.rightf()).ceil();
+    toggle(&mut screen);
+    let (small, collapsed) = leaf(&screen);
+    screen.capture("collapsed");
+    assert!(collapsed);
+    assert_eq!(small.size(), egui::vec2(expected_width, bar.height));
+    assert_eq!(
+        screen.harness.get_by_label("View tab").rect().width(),
+        tab.width()
+    );
+    screen
+        .harness
+        .get_by_label("Open Login report in View")
+        .click();
+    core.run(&mut screen);
+    screen.harness.run_steps(6);
+    screen.capture("revealed");
+    let expanded = |screen: &Screen| {
+        let (rect, collapsed) = leaf(screen);
+        assert!(!collapsed);
+        assert_eq!(rect.size(), normal);
+        assert!(view_tab_front(screen));
+    };
+    expanded(&screen);
+    screen.harness.get_by_label("Capture");
+    toggle(&mut screen);
+    assert_eq!(leaf(&screen), (small, true));
+    toggle(&mut screen);
+    expanded(&screen);
+
+    toggle(&mut screen);
+    screen.harness.get_by_label("Open Shot in View").click();
+    core.run_to_the_picture(&mut screen);
+    expanded(&screen);
+    screen.harness.get_by_label("Fit to pane");
+}
+
 fn live_stage(screen: &Screen) -> Option<String> {
     let mut shared = screen.shared.lock().unwrap();
     shared.features.browser_mut().and_then(|browser| {

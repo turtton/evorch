@@ -848,6 +848,7 @@ pub struct CoreClientScreen {
     keymap: crate::keymap::Keymap,
     store: Option<persistence::ClientStateStore>,
     window_rects: persistence::WindowRects,
+    folded_view: Option<shell::FoldedView>,
     /// The file's state, applied when the first frame is drawn.
     restore: Option<persistence::SavedState>,
     /// The file's selection, applied once the first snapshot is in.
@@ -907,6 +908,7 @@ impl CoreClientScreen {
             keymap: core_keymap(&crate::ui_settings::KeybindSettings::default()),
             store: None,
             window_rects: persistence::WindowRects::default(),
+            folded_view: None,
             restore: None,
             pending_selection: None,
             pending_run_tab_prune: false,
@@ -2500,6 +2502,8 @@ impl CoreClientScreen {
                 attention: &mut self.attention,
                 subagents: &mut self.subagents,
                 fronts: &fronts,
+                last_view_tab: None,
+                view_tabs_right: None,
                 closes: Vec::new(),
             };
             // One column, or the page that says management is off (in either layout).
@@ -2547,11 +2551,24 @@ impl CoreClientScreen {
                 self.side.apply(&mut self.dock, side_events.drain(..));
                 let dock_rect = ui.available_rect_before_wrap();
                 let left_edge = side_panes::SidePanes::left_edge(&self.dock);
+                viewer.last_view_tab =
+                    shell::FoldedView::prepare(&mut self.dock, &mut self.folded_view);
+                let style = crate::theme::dock::dock_style(ui.style());
+                let bar = style.tab_bar.clone();
                 egui_dock::DockArea::new(&mut self.dock)
                     .id(egui::Id::unique(side_panes::DOCK_ID))
-                    .style(crate::theme::dock::dock_style(ui.style()))
+                    .style(style)
                     .show_leaf_close_all_buttons(false)
                     .show_inside(ui, &mut viewer);
+                if let Some(right) = viewer.view_tabs_right {
+                    self.folded_view = shell::FoldedView::measure(
+                        self.folded_view.take(),
+                        &self.dock,
+                        ui,
+                        right,
+                        &bar,
+                    );
+                }
                 let closes = std::mem::take(&mut viewer.closes);
                 shell::close_tabs(&mut self.dock, &closes);
                 if !closes.is_empty() {
