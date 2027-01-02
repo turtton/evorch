@@ -1,7 +1,7 @@
 //! `@skill` mentions: the completion offers the skills the core lists for the
 //! project, and a message names the listed skills it mentions.
 use egui::Key;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use workbench_protocol::commands::{Command, SendChat};
 use workbench_protocol::ids::ProjectId;
 use workbench_protocol::namespaces::workspace::SkillSummary;
@@ -245,10 +245,22 @@ fn a_message_names_the_listed_skills_it_mentions() {
     assert_eq!(chat.skills, ["deploy", "review"]);
     assert_eq!(chat.text, text);
     assert_eq!(screen.draft_text("thr-1"), "");
+    // On its way the composer holds the words; once taken in they are a row of the person's.
+    assert_eq!(
+        screen
+            .harness
+            .get_by_label("Message")
+            .accesskit_node()
+            .value()
+            .as_deref(),
+        Some(text)
+    );
+    super::composer::accept_message(&mut screen.shared.lock().unwrap(), "thr-1");
+    screen.harness.run_steps(2);
     screen
         .harness
         .get_by_label("Message not yet in the conversation")
-        .get_by_label(text);
+        .get_by_label(&format!("You: {text}"));
 }
 
 // Given: a draft that arrived by paste rather than by typing
@@ -300,8 +312,9 @@ fn a_mention_waits_for_the_list_and_sends_once_it_has_arrived() {
         panic!("one chat expected, got {sent:?}");
     };
     assert!(chat.skills.is_empty());
-    screen.shared.lock().unwrap().sending.clear();
+    super::composer::accept_message(&mut screen.shared.lock().unwrap(), "thr-1");
     screen.shared.lock().unwrap().drafts.clear();
+    screen.harness.run_steps(2);
 
     screen.write("@review please");
     screen.submit();

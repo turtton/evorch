@@ -24,6 +24,36 @@ mod history;
 pub(in crate::core_client) mod html_artifact;
 #[cfg(test)]
 mod legacy_questions_tests;
+/// The way a queued command of the composer settles, for screen tests outside this module: the
+/// connection's own pending state and reply path, against a core scripted on an in-memory pipe.
+#[cfg(test)]
+pub(in crate::core_client) mod test_paths {
+    use workbench_protocol::envelope::ReplyResult;
+
+    use super::*;
+
+    /// Sends the command as the desktop does and answers it with `reply`.
+    pub(in crate::core_client) async fn settle_queued(
+        shared: &Arc<Mutex<Shared>>,
+        ctx: &egui::Context,
+        command: Command,
+        draft: Option<(String, u64)>,
+        reply: ReplyResult,
+    ) {
+        super::continue_refusal_tests::answer_with(shared, ctx, command, draft, reply, &[]).await;
+    }
+
+    /// Sends the command as the desktop does and drops the connection before it is answered.
+    pub(in crate::core_client) async fn lose_queued(
+        shared: &Arc<Mutex<Shared>>,
+        ctx: &egui::Context,
+        command: Command,
+        draft: Option<(String, u64)>,
+    ) -> RequestId {
+        let mut uncertain = Vec::new();
+        super::continue_refusal_tests::lose_with(shared, ctx, &mut uncertain, command, draft).await
+    }
+}
 mod queue;
 #[cfg(test)]
 mod resync_tests;

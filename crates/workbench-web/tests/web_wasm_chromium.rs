@@ -1936,7 +1936,8 @@ async fn the_composer_is_a_page_element_and_send_and_paste_keep_the_keyboard() {
         "hello from the page"
     );
 
-    // Send: the textarea's words arrive as a message, the textarea is emptied, the keyboard stays.
+    // Send: the textarea's words arrive as a message, the textarea is emptied once the core takes
+    // it in, the keyboard stays.
     click(&page, &button("composer-send")).await;
     fixture
         .until("the message arrives", |backend| {
@@ -1945,9 +1946,10 @@ async fn the_composer_is_a_page_element_and_send_and_paste_keep_the_keyboard() {
         .await;
     until_js(
         &page,
-        "the composer is empty",
+        "the composer is empty and takes input again",
         &format!(
-            r#"document.querySelector('{}').value === ''"#,
+            r#"(() => {{ const e = document.querySelector('{}');
+                return e.value === '' && !e.readOnly; }})()"#,
             field("composer")
         ),
     )
@@ -2374,9 +2376,10 @@ async fn a_message_the_core_took_in_is_forgotten_when_the_receipt_says_so_and_th
 
 // Given: tab A sends a message (the backend holds its reply)
 // When: tab B edits the draft of the same thread, the core then takes the message in, and both tabs
-//       are loaded again (6); and, in a second round, the tab that sent types another draft before
-//       the reply comes (7)
-// Then: the draft typed in B stays (6), and the one typed in the sending tab stays (7)
+//       are loaded again (6); and, in a second round, the tab that sent types before the reply
+//       comes, and again after it (7)
+// Then: the draft typed in B stays (6); the sending tab's field takes nothing while it waits, and
+//       is empty and takes typing once answered (7)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chrome or Chromium and the dist; run with --run-ignored only (CI browser-e2e job)"]
 async fn the_answer_to_a_send_never_overwrites_a_draft_typed_since() {
@@ -2427,7 +2430,7 @@ async fn the_answer_to_a_send_never_overwrites_a_draft_typed_since() {
     until_value(&a, &field("composer"), "edited in B").await;
     assert_eq!(stored(&a, DRAFT).await.as_deref(), Some("edited in B"));
 
-    // 7: the draft typed in the sending tab before the reply comes.
+    // 7: the sending tab's field is locked until the reply comes.
     hold(&fixture, true);
     click(&a, &button("composer-send")).await;
     fixture
@@ -2436,21 +2439,37 @@ async fn the_answer_to_a_send_never_overwrites_a_draft_typed_since() {
         })
         .await;
     until_stored(&a, DRAFT, None).await;
-    click(&a, &field("composer")).await;
-    a.find_element(field("composer"))
+    let composer = field("composer");
+    wait_for_web_state(
+        &a,
+        &format!("document.querySelector('{composer}')?.readOnly === true"),
+    )
+    .await;
+    click(&a, &composer).await;
+    a.find_element(composer.as_str())
         .await
         .unwrap()
         .type_str("typed meanwhile")
         .await
         .unwrap();
-    until_stored(&a, DRAFT, Some("typed meanwhile")).await;
+    assert_eq!(value(&a, &composer).await, "edited in B");
+    assert_eq!(stored(&a, DRAFT).await, None);
     hold(&fixture, false);
-    quiet(2).await;
-    assert_eq!(
-        stored(&a, DRAFT).await.as_deref(),
-        Some("typed meanwhile"),
-        "the answer to the send did not touch the key"
-    );
+    wait_for_web_state(
+        &a,
+        &format!(
+            "(() => {{ const e = document.querySelector('{composer}'); \
+             return e?.value === '' && !e.readOnly; }})()"
+        ),
+    )
+    .await;
+    a.find_element(composer.as_str())
+        .await
+        .unwrap()
+        .type_str("typed after")
+        .await
+        .unwrap();
+    until_stored(&a, DRAFT, Some("typed after")).await;
     assert_eq!(problems(&a).await, json!([]));
     fixture.shutdown().await;
 }
@@ -4792,7 +4811,15 @@ async fn the_first_message_of_a_new_conversation_is_kept_until_the_core_takes_it
         .backend
         .wait_for_requests("command:create_execution", 1)
         .await;
-    wait_for_web_state(&page, &has_words).await;
+    // The locked composer shows the words too, until the refusal is read.
+    wait_for_web_state(
+        &page,
+        &format!(
+            "{has_words} && !document.querySelector('{}').readOnly",
+            field("composer")
+        ),
+    )
+    .await;
     assert_eq!(stored(&page, &draft).await.as_deref(), Some("first words"));
 
     // Reloaded: the same tab finds the same conversation and the words.

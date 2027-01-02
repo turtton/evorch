@@ -1,5 +1,5 @@
-//! The Web's text input: every text goes through an element of the page, the composer empties
-//! when a message goes out and its words wait in a bubble, and a draft is kept in the browser.
+//! The Web's text input: every text goes through an element of the page, the composer holds the
+//! words, locked, while a message is on its way, and a draft is kept in the browser.
 use egui_kittest::kittest::{NodeT, Queryable};
 use workbench_protocol::{commands::Command, ids::RequestId, namespaces::ConversationCommand};
 
@@ -78,6 +78,28 @@ impl Screen {
         }
         sent
     }
+
+    /// The chat message that left the window, as the connection takes it.
+    fn take_chat(&mut self) -> Action {
+        std::iter::from_fn(|| self.actions.try_recv().ok())
+            .find(|action| {
+                matches!(
+                    action,
+                    Action::Command {
+                        command: Command::Conversation(ConversationCommand::SendChat(_)),
+                        ..
+                    }
+                )
+            })
+            .expect("a message was sent")
+    }
+}
+
+/// The element holds `words` and takes no input, as for a message on its way.
+fn assert_locked(dom: &FakeDom, words: &str) {
+    let field = dom.field(COMPOSER).unwrap();
+    assert_eq!(field.value, words);
+    assert!(field.read_only, "{words}");
 }
 
 // Given: a Web window at a desktop's width, on a conversation
@@ -223,10 +245,11 @@ fn a_kept_draft_comes_back_once() {
 
 // Given: words in the composer
 // When: Send is pressed
-// Then: the message is sent, the composer is empty (the element too), the words wait in a
-//       bubble that says Sending, and the key of the draft is not touched by the screen
+// Then: the message is sent, the element keeps the words and takes nothing, Send is busy and
+//       Paste off with neither faded, the draft is empty with no bubble, and the key of the draft
+//       is not touched by the screen
 #[test]
-fn sending_empties_the_composer_and_shows_the_message_as_sending() {
+fn sending_locks_the_composer_on_the_message() {
     let (mut screen, dom, drafts) = typing(DESKTOP);
     dom.type_text(COMPOSER, "hello");
     screen.harness.run_steps(2);
@@ -234,7 +257,12 @@ fn sending_empties_the_composer_and_shows_the_message_as_sending() {
     screen.harness.run_steps(3);
     assert_eq!(screen.sent_chats(), ["hello"]);
     assert_eq!(screen.draft("thr-1"), "");
-    assert_eq!(dom.value(COMPOSER), "");
+    assert_locked(&dom, "hello");
+    assert!(!dom.field(COMPOSER).unwrap().faded);
+    let send = dom.button(COMPOSER_SEND).unwrap();
+    assert!(send.busy && !send.enabled && !send.faded);
+    let paste = dom.button("composer-paste").unwrap();
+    assert!(!paste.enabled && !paste.faded);
     assert_eq!(screen.outbox(), [("hello".to_owned(), State::Sending)]);
     assert!(
         screen.shared.lock().unwrap().web_outbox.entries()[0]
@@ -242,7 +270,7 @@ fn sending_empties_the_composer_and_shows_the_message_as_sending() {
             .is_some(),
         "the bubble is bound to its message's submission from the start"
     );
-    screen.harness.get_by_label("Sending…");
+    assert!(screen.harness.query_by_label("Sending…").is_none());
     assert_eq!(
         drafts.text("thr-1").as_deref(),
         Some("hello"),
@@ -375,7 +403,7 @@ fn paste_during_ime_is_inserted_once_after_the_committed_text() {
     dom.press_submit(COMPOSER);
     screen.harness.run_steps(3);
     assert_eq!(screen.sent_chats(), ["仮名 pasted"]);
-    assert_eq!(dom.value(COMPOSER), "");
+    assert_locked(&dom, "仮名 pasted");
     assert_eq!(screen.draft("thr-1"), "");
 }
 
@@ -429,11 +457,12 @@ fn a_paste_resolved_during_ime_is_saved_when_the_composer_leaves_the_screen() {
             dom.press_submit(COMPOSER);
             screen.harness.run_steps(3);
             assert_eq!(screen.sent_chats(), ["かな pasted"]);
-            assert_eq!(dom.value(COMPOSER), "");
+            assert_locked(&dom, "かな pasted");
             assert_eq!(screen.draft("thr-1"), "");
+            // The message is still on its way when the person comes back to it.
             go(&mut screen, "#/p/proj-1");
             go(&mut screen, "#/t/thr-1");
-            assert_eq!(dom.value(COMPOSER), "");
+            assert_locked(&dom, "かな pasted");
         }
     }
 }
@@ -552,7 +581,7 @@ fn a_message_that_never_left_goes_back_to_the_composer() {
     screen.harness.run_steps(2);
     dom.press_button("composer-send");
     screen.harness.run_steps(3);
-    assert_eq!(dom.value(COMPOSER), "");
+    assert_locked(&dom, "hello");
     {
         let mut shared = screen.shared.lock().unwrap();
         shared.sending.remove("thr-1");
@@ -561,19 +590,25 @@ fn a_message_that_never_left_goes_back_to_the_composer() {
     screen.harness.run_steps(3);
     assert_eq!(screen.draft("thr-1"), "hello");
     assert_eq!(dom.value(COMPOSER), "hello");
+    assert!(!dom.field(COMPOSER).unwrap().read_only);
     assert!(screen.outbox().is_empty());
 
+    // The button is off for a moment after a lock ends; these frames pass it.
+    screen.harness.run_steps(8);
     dom.press_button("composer-send");
     screen.harness.run_steps(3);
-    dom.type_text(COMPOSER, "typed meanwhile");
-    screen.harness.run_steps(2);
+    assert_locked(&dom, "hello");
     {
         let mut shared = screen.shared.lock().unwrap();
+        // The element takes nothing while the message is on its way; a draft that is there
+        // all the same must survive the failure.
+        shared.drafts.entry("thr-1".into()).or_default().text = "typed meanwhile".into();
         shared.sending.remove("thr-1");
         shared.web_unsent("thr-1", "Not sent: the core is disconnected.");
     }
     screen.harness.run_steps(3);
     assert_eq!(screen.draft("thr-1"), "typed meanwhile");
+    assert_eq!(dom.value(COMPOSER), "typed meanwhile");
     assert_eq!(
         screen.outbox(),
         [(
@@ -1140,7 +1175,7 @@ fn a_sheet_edit_that_changes_a_picked_answer_unlights_the_option() {
 }
 
 // Given: a message sent from the page's composer on a conversation whose run works
-// When: the composer is empty again, so that the button is Stop
+// When: the core accepts it, the composer empties and the button becomes Stop
 // Then: the page's button is off for a moment and then on, and pressing it in the moment sends no
 //       stop
 #[test]
@@ -1149,7 +1184,12 @@ fn the_page_button_is_off_for_a_moment_after_a_send() {
     dom.type_text(COMPOSER, "queued");
     dom.press_submit(COMPOSER);
     screen.harness.step();
-    assert_eq!(screen.sent_chats(), ["queued"]);
+    let sent = screen.take_chat();
+    screen.harness.step();
+    let button = dom.button("composer-send").unwrap();
+    assert_eq!(button.label, "Queue");
+    assert!(button.busy && !button.enabled, "on its way");
+    deliver_action(&screen.shared, &screen.harness.ctx, sent, Answer::Accept);
     screen.harness.step();
     let button = dom.button("composer-send").unwrap();
     assert_eq!(button.label, "Stop");
@@ -1165,9 +1205,10 @@ fn the_page_button_is_off_for_a_moment_after_a_send() {
 
 // Given: words in the composer of a conversation whose run works, so that the page's button is
 //        Queue
-// When: the button is pressed, and then pressed again at once and again after the moment
-// Then: the first press sends the words and no stop; the second takes nothing, as the button is
-//       off; the third, on the Stop it has become, sends exactly one stop
+// When: the button is pressed, and again while the message is on its way, right after it was
+//       accepted, and after the moment
+// Then: the first press sends the words and no stop; the next two take nothing, as the button is
+//       off; the last, on the Stop it has become, sends exactly one stop
 #[test]
 fn the_page_button_sends_then_stops_only_after_its_moment() {
     let (mut screen, dom, _) = typing(PHONE);
@@ -1176,7 +1217,14 @@ fn the_page_button_sends_then_stops_only_after_its_moment() {
     assert_eq!(dom.button("composer-send").unwrap().label, "Queue");
     dom.press_button(COMPOSER_SEND);
     screen.harness.step();
-    assert_eq!(screen.sent_chats(), ["queued"]);
+    let sent = screen.take_chat();
+    screen.harness.step();
+    let button = dom.button(COMPOSER_SEND).unwrap();
+    assert!(button.label == "Queue" && button.busy && !button.enabled);
+    dom.press_button(COMPOSER_SEND);
+    screen.harness.step();
+    assert_eq!(screen.stops_sent(), 0);
+    deliver_action(&screen.shared, &screen.harness.ctx, sent, Answer::Accept);
     screen.harness.step();
     let button = dom.button(COMPOSER_SEND).unwrap();
     assert!(button.label == "Stop" && !button.enabled);
@@ -1207,6 +1255,8 @@ fn a_press_on_queue_is_not_read_as_a_press_on_stop() {
     assert_eq!(screen.stops_sent(), 0);
     assert!(screen.sent_chats().is_empty());
 }
+
+mod send_lock;
 
 /// A root that an automatic wake restarted and that failed again, on the Web's page button.
 mod auto_restart {

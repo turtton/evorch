@@ -55,6 +55,8 @@ struct Events {
     live: Cell<bool>,
     mount: Cell<u64>,
     deferred_paste: RefCell<Vec<String>>,
+    /// The element is read-only: nothing that happens in it is an edit or a submit.
+    locked: Cell<bool>,
 }
 
 type Listener = Closure<dyn FnMut(Event)>;
@@ -99,6 +101,13 @@ impl Element {
     /// Pending browser text wins over the pane. A sync on a clean field can send a pane edit
     /// back, but a live IME conversion always owns the value and selection.
     fn sync_text(&self, current: &str, write_clean: bool) -> Option<String> {
+        if self.events.locked.get() {
+            self.events.dirty.set(false);
+            if write_clean && value_of(&self.node) != current {
+                set_value(&self.node, current);
+            }
+            return None;
+        }
         let composing = self.events.composing.get();
         if !composing {
             // Compositionend and its final input can be delivered in either order. Insert only
@@ -122,7 +131,9 @@ impl Element {
     }
 
     fn take_text(&self, current: &str) -> Option<String> {
-        if self.events.live.get() {
+        if self.events.locked.get() {
+            None
+        } else if self.events.live.get() {
             self.sync_text(current, false)
         } else {
             self.edit_on_hide.take().filter(|text| text != current)
@@ -132,6 +143,44 @@ impl Element {
     fn end_composition(&self) {
         let _ = self.node.blur();
         self.events.composing.set(false);
+    }
+
+    /// Forgets what waits to be read from the element; a paste that has started resolves into
+    /// nothing.
+    fn drop_pending(&self) {
+        self.events.mount.update(|mount| mount.wrapping_add(1));
+        self.events.deferred_paste.borrow_mut().clear();
+        self.events.dirty.set(false);
+        self.events.submitted.set(false);
+        self.edit_on_hide.take();
+    }
+
+    /// The element takes no input from now on.
+    fn lock(&self) {
+        if self.events.locked.replace(true) {
+            return;
+        }
+        self.drop_pending();
+        // Only an open conversion is closed by taking the focus away: a field without one keeps
+        // it, and its on-screen keyboard.
+        if self.events.composing.get() {
+            self.end_composition();
+        }
+        let _ = self.node.set_attribute("readonly", "");
+        let _ = self.node.set_attribute("aria-readonly", "true");
+    }
+
+    /// The element takes input again, starting from `value`: nothing of the locked time is an
+    /// edit.
+    fn unlock(&self, value: &str) {
+        if !self.events.locked.replace(false) {
+            return;
+        }
+        self.drop_pending();
+        self.events.composing.set(false);
+        set_value(&self.node, value);
+        let _ = self.node.remove_attribute("readonly");
+        let _ = self.node.remove_attribute("aria-readonly");
     }
 
     fn keep_paste_on_hide(&self) -> bool {
@@ -260,6 +309,9 @@ impl BrowserDom {
         }
         let (for_input, ctx) = (events.clone(), self.ctx.clone());
         listeners.push(listen(target, "input", move |event| {
+            if for_input.locked.get() {
+                return;
+            }
             for_input.dirty.set(true);
             let input = event.dyn_ref::<InputEvent>();
             if for_input.composing.get() || input.is_some_and(InputEvent::is_composing) {
@@ -282,7 +334,9 @@ impl BrowserDom {
         let (for_end, ctx) = (events.clone(), self.ctx.clone());
         listeners.push(listen(target, "compositionend", move |_| {
             for_end.composing.set(false);
-            for_end.dirty.set(true);
+            if !for_end.locked.get() {
+                for_end.dirty.set(true);
+            }
             ctx.request_repaint();
         }));
         let (for_focus, focused, ctx) = (events.clone(), self.focused.clone(), self.ctx.clone());
@@ -318,8 +372,11 @@ impl BrowserDom {
         })
     }
 
-    fn draw_picture(&self, element: &Element, icon: dom::Icon, spec: &ButtonSpec<'_>) {
-        let wanted = (icon, spec.badge, spec.danger);
+    /// Draws `icon` on the button, with the count of `spec` when there is one.
+    fn draw_picture(&self, element: &Element, icon: dom::Icon, spec: Option<&ButtonSpec<'_>>) {
+        let badge = spec.and_then(|spec| spec.badge.map(|count| (count, spec.look)));
+        let danger = spec.is_some_and(|spec| spec.danger);
+        let wanted = (icon, badge.map(|(count, _)| count), danger);
         if *element.picture.borrow() == Some(wanted) {
             return;
         }
@@ -332,7 +389,7 @@ impl BrowserDom {
         if let Some(svg) = icon_svg(&document, icon) {
             let _ = node.append_child(&svg);
         }
-        if let Some(count) = spec.badge
+        if let Some((count, look)) = badge
             && let Ok(badge) = document.create_element("span")
         {
             let text = if count > 9 {
@@ -361,8 +418,8 @@ impl BrowserDom {
                     let _ = style.set_property(name, value);
                 }
                 // The count is drawn in the button's fill, over a disc of its text colour.
-                let _ = style.set_property("background-color", &css(spec.look.text));
-                let _ = style.set_property("color", &css(spec.look.fill));
+                let _ = style.set_property("background-color", &css(look.text));
+                let _ = style.set_property("color", &css(look.fill));
             }
             let _ = node.append_child(&badge);
         }
@@ -418,10 +475,7 @@ impl BrowserDom {
                 let fields = fields.upgrade()?;
                 let fields = fields.try_borrow().ok()?;
                 let element = fields.get(key)?;
-                element
-                    .events
-                    .live
-                    .get()
+                (element.events.live.get() && !element.events.locked.get())
                     .then(|| (element.node.clone(), element.events.clone()))
             });
             if let Some((field, field_events)) = target {
@@ -526,6 +580,24 @@ fn icon_svg(document: &web_sys::Document, icon: dom::Icon) -> Option<web_sys::El
             )?,
             stroke("M96 136h64M96 176h64")?,
         ],
+        dom::Icon::Progress => {
+            let arc = stroke("M128 40a88 88 0 1 1-88 88")?;
+            // Turned by the page itself: no frame is drawn for it, and no style is written.
+            let turn = svg_shape(
+                document,
+                "animateTransform",
+                &[
+                    ("attributeName", "transform"),
+                    ("type", "rotate"),
+                    ("from", "0 128 128"),
+                    ("to", "360 128 128"),
+                    ("dur", "1s"),
+                    ("repeatCount", "indefinite"),
+                ],
+            )?;
+            arc.append_child(&turn).ok()?;
+            vec![arc]
+        }
     };
     for shape in shapes {
         svg.append_child(&shape).ok()?;
@@ -633,6 +705,13 @@ fn declarations(rect: Rect, shown: Rect, look: &Look) -> Vec<(String, String)> {
     out
 }
 
+fn opacity(faded: bool) -> (String, String) {
+    (
+        "opacity".to_owned(),
+        if faded { "0.5" } else { "1" }.to_owned(),
+    )
+}
+
 fn apply(element: &Element, declarations: &[(String, String)]) {
     let signature = format!("{declarations:?}");
     if *element.applied.borrow() == signature {
@@ -688,7 +767,9 @@ fn place_field(element: &Element, spec: &FieldSpec<'_>, compact: bool) {
     } else {
         element.editor_geometry.set(None);
     }
-    apply(element, &declarations(spec.rect, spec.shown, &look));
+    let mut rules = declarations(spec.rect, spec.shown, &look);
+    rules.push(opacity(spec.faded));
+    apply(element, &rules);
     if let Some(area) = follow_end {
         area.set_scroll_top(area.scroll_height());
     } else if let Some((area, delta)) = adjust_scroll {
@@ -751,11 +832,11 @@ fn on_keydown(
     };
     let pressed = match (event.key().as_str(), kind) {
         ("Enter", Kind::Single) => {
-            events.submitted.set(true);
+            events.submitted.set(!events.locked.get());
             Some(egui::Key::Enter)
         }
         ("Enter", Kind::Multiline) if command => {
-            events.submitted.set(true);
+            events.submitted.set(!events.locked.get());
             event.prevent_default();
             ctx.request_repaint();
             return;
@@ -806,7 +887,7 @@ fn paste(field: HtmlElement, events: Rc<Events>, ctx: egui::Context) {
         let Some(text) = text.as_string().filter(|text| !text.is_empty()) else {
             return;
         };
-        if !events.live.get() || events.mount.get() != mount {
+        if !events.live.get() || events.mount.get() != mount || events.locked.get() {
             return;
         }
         if events.composing.get() {
@@ -822,6 +903,10 @@ fn paste(field: HtmlElement, events: Rc<Events>, ctx: egui::Context) {
 }
 
 fn insert_deferred_paste(node: &HtmlElement, events: &Events) {
+    // A read-only element is still written by scripts: a held paste must not be.
+    if events.locked.get() {
+        events.deferred_paste.borrow_mut().clear();
+    }
     for text in events.deferred_paste.take() {
         insert_paste(node, events, &text);
     }
@@ -847,6 +932,23 @@ fn insert_paste(field: &HtmlElement, events: &Events, text: &str) {
 impl DomHost for BrowserDom {
     fn take_text(&self, key: &str, current: &str) -> Option<String> {
         self.fields.borrow().get(key)?.take_text(current)
+    }
+
+    fn hold(&self, field: &str, send: &str, paste: &str) {
+        if let Some(element) = self.fields.borrow().get(field) {
+            element.lock();
+        }
+        let buttons = self.buttons.borrow();
+        if let Some(element) = buttons.get(send) {
+            element.events.pressed.set(false);
+            let _ = element.node.set_attribute("disabled", "");
+            let _ = element.node.set_attribute("aria-busy", "true");
+            self.draw_picture(element, dom::Icon::Progress, None);
+        }
+        if let Some(element) = buttons.get(paste) {
+            element.events.pressed.set(false);
+            let _ = element.node.set_attribute("disabled", "");
+        }
     }
 
     fn release_field(&self, key: &str, submit: &str, current: &str) -> Option<String> {
@@ -884,6 +986,11 @@ impl DomHost for BrowserDom {
         let shown = spec.shown.width() > 0.0 && spec.shown.height() > 0.0;
         element.shown.set(shown);
 
+        if spec.read_only {
+            element.lock();
+        } else {
+            element.unlock(spec.text);
+        }
         // The text: what the person typed since the last frame is the pane's; what the pane
         // changed since is the element's (never in the middle of an IME conversion).
         let text = element.sync_text(spec.text, true);
@@ -944,7 +1051,10 @@ impl DomHost for BrowserDom {
         self.touched.borrow_mut().insert(format!("b:{}", spec.key));
         let node = &element.node;
         match spec.icon {
-            Some(icon) => self.draw_picture(element, icon, spec),
+            Some(icon) => {
+                let icon = if spec.busy { dom::Icon::Progress } else { icon };
+                self.draw_picture(element, icon, Some(spec));
+            }
             None => {
                 *element.picture.borrow_mut() = None;
                 if node.text_content().as_deref() != Some(spec.label) {
@@ -962,9 +1072,14 @@ impl DomHost for BrowserDom {
                 let _ = node.remove_attribute(TARGET_ATTRIBUTE);
             }
         }
-        let _ = node.toggle_attribute_with_force("disabled", !spec.enabled);
+        let _ = node.toggle_attribute_with_force("disabled", !spec.enabled || spec.busy);
+        if spec.busy {
+            let _ = node.set_attribute("aria-busy", "true");
+        } else {
+            let _ = node.remove_attribute("aria-busy");
+        }
         let mut look = spec.look;
-        if spec.primary && spec.enabled {
+        if spec.primary && (spec.enabled || spec.busy) {
             look.fill = look.accent;
             look.text = look.accent_text;
             look.border = look.accent;
@@ -999,10 +1114,7 @@ impl DomHost for BrowserDom {
                 }
             }
         }
-        rules.push((
-            "opacity".to_owned(),
-            if spec.enabled { "1" } else { "0.5" }.to_owned(),
-        ));
+        rules.push(opacity(spec.faded));
         apply(element, &rules);
         let mut target = element.target.borrow_mut();
         if target.as_deref() != spec.paste_into {
@@ -1013,6 +1125,7 @@ impl DomHost for BrowserDom {
         let pressed_target = element.events.pressed_target.take();
         pressed
             && spec.enabled
+            && !spec.busy
             && pressed_as.is_none_or(|name| name == spec.label)
             && pressed_target.as_deref() == spec.target
     }

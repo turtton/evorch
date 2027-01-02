@@ -226,20 +226,22 @@ pub(super) fn reattach_hint(ui: &mut Ui, io: &ConversationIo<'_>, thread: &Threa
 }
 
 /// The rows of the queue, the failure of the last Edit or Restore and a failed read of the
-/// receipts. Returns what was pressed.
+/// receipts. Returns what was pressed. Edit and Restore write into the composer: they are off
+/// while it is locked.
 pub(super) fn queue_rows(
     ui: &mut Ui,
     io: &ConversationIo<'_>,
     receipts: &[&InputReceipt],
     thread: &ThreadId,
     view: &QueueView,
+    composer_locked: bool,
 ) -> Option<Effect> {
     // The band is the raised surface: what is hovered in it lights up in the overlay colour, and
     // its lines have no room between them. The rest of the band keeps its own spacing and look.
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         overlay_hover(ui);
-        queue_lines(ui, io, receipts, thread, view)
+        queue_lines(ui, io, receipts, thread, view, composer_locked)
     })
     .inner
 }
@@ -250,9 +252,10 @@ fn queue_lines(
     receipts: &[&InputReceipt],
     thread: &ThreadId,
     view: &QueueView,
+    composer_locked: bool,
 ) -> Option<Effect> {
     let acts = io.connected && !io.sync_shown;
-    let free = composer_is_free(io, thread) && view.busy.is_none() && acts;
+    let free = !composer_locked && composer_is_free(io, thread) && view.busy.is_none() && acts;
     let guard = unguarded(thread);
     let mut pressed = None;
     if let Some(ReceiptRead::Failed(reason)) = io.cache.receipt_read(thread.as_str()) {

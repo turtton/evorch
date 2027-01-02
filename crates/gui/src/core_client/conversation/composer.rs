@@ -26,6 +26,7 @@ use crate::core_client::click_ops::{self, Kind, Target};
 use crate::core_client::connection::Action;
 use crate::core_client::features::Navigation;
 use crate::core_client::shell::Effect;
+use crate::core_client::web_shell::outbox::{Outbox, Place};
 use crate::panes::attachment_widgets::{
     AttachmentRowStatus, AttachmentRowView, attach_plus_button, attachment_chips, preparing,
     retry_upload_button,
@@ -48,6 +49,12 @@ const SEND_KEY: &str = "composer-send";
 const PASTE_KEY: &str = "composer-paste";
 const WEB_HINT: &str = "Message  (Ctrl+Enter: send)";
 
+/// Locks the page's elements of the composer the moment a message goes out: the next frame comes
+/// after the events the browser delivers meanwhile, which must not edit or send anything.
+pub(in crate::core_client) fn hold_web_composer() {
+    web_dom::hold(INPUT_KEY, SEND_KEY, PASTE_KEY);
+}
+
 fn web_edit(thread: &ThreadId, draft: &mut Draft) {
     crate::core_client::web_shell::drafts::edited(thread, &draft.text);
     draft.revision += 1;
@@ -68,13 +75,17 @@ const SKILLS_UNLISTED: &str =
 
 impl ConversationPane {
     /// The browser can defer a paint after an input event. Read the pending edit for the
-    /// thread that actually owned the field, before the screen follows a new route.
+    /// thread that actually owned the field, before the screen follows a new route. A field
+    /// locked for a send holds no edit of the draft.
     pub(in crate::core_client) fn flush_web_composer(
         &self,
         ctx: &egui::Context,
         drafts: &mut BTreeMap<String, Draft>,
+        outbox: &Outbox,
     ) {
-        if let Some(thread) = &self.web_composer_thread {
+        if let Some(thread) = &self.web_composer_thread
+            && super::locked_text(self.held.as_ref(), outbox, thread).is_none()
+        {
             read_web_edit(drafts, thread, |current| {
                 web_dom::sync_text(ctx, INPUT_KEY, current)
             });
@@ -286,6 +297,24 @@ pub(super) fn composer(
         pane.completion.dismissed_for = None;
         pane.completion.selected = 0;
     }
+    // The words a locked composer shows: those of the message on its way. An existing thread
+    // leaves them out while its row or its queue line draws them; the screen of a new
+    // conversation has neither.
+    let lock_text = super::locked_text(pane.held.as_ref(), io.web_outbox, thread).map(|lock| {
+        let drawn_elsewhere = io.new_conversations.get(project) != Some(thread)
+            && lock.submission.is_some_and(|submission| {
+                matches!(
+                    super::body_place::place(io, thread, submission),
+                    Place::Row | Place::Queue
+                )
+            });
+        if drawn_elsewhere {
+            String::new()
+        } else {
+            lock.text.to_owned()
+        }
+    });
+    let locked = lock_text.is_some();
     // A draft this browser kept (plan v3 §2.3) comes back the first time the thread's composer is
     // drawn with no words of its own.
     if crate::core_client::web_shell::is_web(ui.ctx()) {
@@ -293,16 +322,22 @@ pub(super) fn composer(
             && web_dom::available(ui.ctx())
             && let Some(previous) = pane.web_composer_thread.replace(thread.clone())
         {
-            read_web_edit(io.drafts, &previous, |current| {
-                web_dom::release_field(ui.ctx(), INPUT_KEY, SEND_KEY, current)
-            });
+            if super::locked_text(pane.held.as_ref(), io.web_outbox, &previous).is_some() {
+                // The element and what was pending on it still go.
+                web_dom::release_field(ui.ctx(), INPUT_KEY, SEND_KEY, "");
+            } else {
+                read_web_edit(io.drafts, &previous, |current| {
+                    web_dom::release_field(ui.ctx(), INPUT_KEY, SEND_KEY, current)
+                });
+            }
         }
         let current = io
             .drafts
             .get(thread.as_str())
             .map_or("", |draft| draft.text.as_str());
-        if let Some(saved) =
-            crate::core_client::web_shell::drafts::take_saved(ui.ctx(), thread, current)
+        if !locked
+            && let Some(saved) =
+                crate::core_client::web_shell::drafts::take_saved(ui.ctx(), thread, current)
         {
             let draft = io.drafts.entry(thread.to_string()).or_default();
             draft.text = saved;
@@ -318,9 +353,13 @@ pub(super) fn composer(
             .is_some_and(|view| view.lane)
     {
         let key = format!("full-composer:{}", thread.as_str());
-        if let Some((closed, crate::core_client::web_shell::sheet::Outcome::Done(value))) =
-            crate::core_client::web_shell::take_closed(ui.ctx(), &key)
+        // A sheet closed during a send is dropped. One closed while only the connection is
+        // down waits for it.
+        if (locked || ui.is_enabled())
+            && let Some((closed, crate::core_client::web_shell::sheet::Outcome::Done(value))) =
+                crate::core_client::web_shell::take_closed(ui.ctx(), &key)
             && closed == key
+            && !locked
         {
             let draft = io.drafts.entry(thread.to_string()).or_default();
             if draft.text != value {
@@ -348,10 +387,11 @@ pub(super) fn composer(
     let stored = ui
         .data(|data| data.get_temp::<f32>(measured_id))
         .unwrap_or_else(|| {
-            let text = io
-                .drafts
-                .get(thread.as_str())
-                .map_or("", |d| d.text.as_str());
+            let text = lock_text.as_deref().unwrap_or_else(|| {
+                io.drafts
+                    .get(thread.as_str())
+                    .map_or("", |d| d.text.as_str())
+            });
             let rows = text.split('\n').count().max(1);
             rows as f32 * ui.text_style_height(&egui::TextStyle::Body) + 2.0 * COMPOSER_INPUT_PAD.1
         })
@@ -394,13 +434,22 @@ pub(super) fn composer(
     let frame = frame.show(ui, |ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(SP_1, 2.0);
+            // What is off for a send does not fade. A disconnected pane is dimmed by its
+            // parent all the same.
+            if locked {
+                ui.visuals_mut().disabled_alpha = 1.0;
+            }
             let ime_id = input_id.with("ime-composing");
             let ime = ime_composing(ui, ime_id);
             // Escape clears egui's focus before the frame, so it is matched
             // against the focus the editor held at the end of the last one.
             let was_focused = pane.was_focused;
             let focused = ui.memory(|memory| memory.has_focus(input_id));
-            let items = completions(ui, pane, io, thread, ime, focused);
+            let items = if locked {
+                Vec::new()
+            } else {
+                completions(ui, pane, io, thread, ime, focused)
+            };
             if std::mem::take(&mut pane.skills.refresh_wanted) {
                 effects.push(Effect::RefreshSkills(project.clone()));
             }
@@ -412,6 +461,7 @@ pub(super) fn composer(
             let can_stop = stop.is_some() && (stops_subagents || !completing);
             let picker = PickerAvailability {
                 enabled: !pane.model_saving
+                    && !locked
                     && !io.sending.contains(thread.as_str())
                     && io.connected
                     && !io.sync_shown,
@@ -430,7 +480,7 @@ pub(super) fn composer(
             let shield = super::review::shield_view(pane, io, thread, exists);
             let mut shield_pressed = false;
             let role = activity.role(pane.composer_role);
-            let can_switch_role = !activity.started && presence != Presence::Accepted;
+            let can_switch_role = !locked && !activity.started && presence != Presence::Accepted;
             // Hints about what Send will do belong with the input, not with the scrollable
             // settings. Their full wrapped height takes priority on a very short viewport.
             let top = ui.cursor().top();
@@ -450,7 +500,7 @@ pub(super) fn composer(
                 super::queue::reattach_hint(ui, io, thread);
             }
             if lane {
-                attachments(ui, io, project, thread, effects);
+                attachments(ui, io, project, thread, locked, effects);
             }
             let fixed = ui.cursor().top() - top;
             let request_model_lists = |pane: &ConversationPane, effects: &mut Vec<Effect>| {
@@ -463,6 +513,10 @@ pub(super) fn composer(
                                 pane: &mut ConversationPane,
                                 io: &ConversationIo<'_>,
                                 effects: &mut Vec<Effect>| {
+                // The settings of a compact lane open in a menu of their own.
+                if locked {
+                    ui.visuals_mut().disabled_alpha = 1.0;
+                }
                 if let Some(choice) = selectors(
                     ui,
                     pane,
@@ -471,7 +525,7 @@ pub(super) fn composer(
                     |ui, slot| match slot {
                         Slot::Before => {
                             if !web {
-                                shield_pressed |= super::review::shield(ui, &shield);
+                                shield_pressed |= super::review::shield(ui, &shield, !locked);
                             }
                         }
                         Slot::After => {
@@ -504,7 +558,7 @@ pub(super) fn composer(
                     request_model_lists(pane, effects);
                 }
                 if !lane {
-                    attachments(ui, io, project, thread, effects);
+                    attachments(ui, io, project, thread, locked, effects);
                 }
                 if compact_space.is_none() {
                     super::queue::reattach_hint(ui, io, thread);
@@ -592,16 +646,18 @@ pub(super) fn composer(
                         ui,
                         pane,
                         (io.sending, io.sync_shown, io.syncing),
+                        locked,
                         project,
                         thread,
                         effects,
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(align), |ui| {
-                    let draft_text = io
-                        .drafts
-                        .get(thread.as_str())
-                        .map_or("", |d| d.text.as_str());
+                    let draft_text = lock_text.as_deref().unwrap_or_else(|| {
+                        io.drafts
+                            .get(thread.as_str())
+                            .map_or("", |d| d.text.as_str())
+                    });
                     let has_attachments = io
                         .attachment_drafts
                         .get(thread.as_str())
@@ -609,7 +665,8 @@ pub(super) fn composer(
                     let queues = activity.root_active
                         && !completing
                         && !matches!(parse_input(draft_text), ComposerInput::Command { .. });
-                    let has_content = !draft_text.trim().is_empty() || has_attachments;
+                    // A locked composer keeps the button it sent with, and never turns into Stop.
+                    let has_content = locked || !draft_text.trim().is_empty() || has_attachments;
                     // The header's Continue moved here: the same condition, the same command.
                     // Not for a thread that is only accepted: nothing of its root is known.
                     let continuable = !activity.root_active && presence == Presence::Listed;
@@ -627,7 +684,7 @@ pub(super) fn composer(
                         Primary::Continue => format!("continue:{thread}:{:?}", pane.composer_role),
                         _ => format!("send:{thread}"),
                     };
-                    primary_action::lock_on_change(ui, thread, has_content, primary);
+                    primary_action::lock_on_change(ui, thread, has_content, primary, locked);
                     let dom = web_dom::available(ui.ctx());
                     let round = primary_action::side(ui);
                     let settings_menu = input_id.with(("lane-settings", thread));
@@ -653,6 +710,7 @@ pub(super) fn composer(
                     });
                     let can_send = send_fits
                         && preview.is_none_or(|rect| readable_lane_input(ui, rect, min_input))
+                        && !locked
                         && !pane.model_saving
                         && io.can_send(thread.as_str())
                         && (!draft_text.trim().is_empty() || has_attachments);
@@ -670,7 +728,8 @@ pub(super) fn composer(
                         Primary::Continue => clicks.pending(&Target::Continue(thread.clone())),
                         _ => None,
                     };
-                    let primary_enabled = pending.is_none()
+                    let primary_enabled = !locked
+                        && pending.is_none()
                         && !primary_action::locked(ui, thread)
                         && if primary.stops() || primary == Primary::Continue {
                             !io.sync_shown
@@ -681,12 +740,15 @@ pub(super) fn composer(
                     let primary_pressed = if dom {
                         // The page's own buttons: a press on them does not take the keyboard
                         // from the text input, which a button of the canvas would.
+                        let enabled = primary_enabled && ui.is_enabled();
                         web_dom::button(
                             ui,
                             web_dom::Button {
                                 key: SEND_KEY,
                                 label,
-                                enabled: primary_enabled,
+                                enabled,
+                                busy: locked,
+                                held: false,
                                 primary: !primary.stops(),
                                 paste_into: None,
                                 icon: Some(primary.web_icon()),
@@ -701,6 +763,7 @@ pub(super) fn composer(
                             ui,
                             primary,
                             (primary_enabled, pending.map(Kind::progress)),
+                            locked,
                             round,
                             &target,
                         )
@@ -742,12 +805,15 @@ pub(super) fn composer(
                         }
                     }
                     if dom && inline.is_none_or(|layout| layout.paste) {
+                        let enabled = !locked && ui.is_enabled();
                         web_dom::button(
                             ui,
                             web_dom::Button {
                                 key: PASTE_KEY,
                                 label: "Paste",
-                                enabled: true,
+                                enabled,
+                                busy: false,
+                                held: locked,
                                 primary: false,
                                 paste_into: Some(INPUT_KEY),
                                 icon: Some(web_dom::Icon::Paste),
@@ -760,12 +826,16 @@ pub(super) fn composer(
                     }
                     let expand = lane
                         && inline.is_none_or(|layout| layout.expand)
-                        && compact_lane::control(
-                            ui,
-                            icons::CORNERS_OUT,
-                            "Edit message full screen",
-                        )
-                        .clicked();
+                        && ui
+                            .add_enabled_ui(!locked, |ui| {
+                                compact_lane::control(
+                                    ui,
+                                    icons::CORNERS_OUT,
+                                    "Edit message full screen",
+                                )
+                            })
+                            .inner
+                            .clicked();
                     if lane && inline.is_none_or(|layout| layout.settings) {
                         let settings = compact_lane::control(ui, icons::GEAR, "Message settings");
                         // The settings row owns the model picker's modal. Closing its
@@ -808,7 +878,9 @@ pub(super) fn composer(
                     ui.spacing_mut().scroll.floating_allocated_width = 0.0;
                     let draft = io.drafts.entry(thread.to_string()).or_default();
                     let mut dom_edit = None;
+                    let mut shown = lock_text.clone();
                     let input = if dom {
+                        let enabled = ui.is_enabled();
                         // The page's text input over the space the field takes; the page
                         // reports how tall the text is, and the pass is redone when it grows.
                         let focus = std::mem::take(&mut pane.completion.focus_requested);
@@ -817,7 +889,10 @@ pub(super) fn composer(
                             web_dom::Field::new(INPUT_KEY, web_dom::Kind::Multiline, "Message")
                                 .hint(WEB_HINT)
                                 .focus(focus)
+                                .read_only(locked || !enabled)
+                                .faded(!enabled)
                                 .measure_content();
+                        let text = shown.as_mut().unwrap_or(&mut draft.text);
                         field.look.pad_y = web_dom::COMPOSER_FIELD_PAD_Y;
                         let edit = if lane {
                             // A scrolling opaque textarea can cover unrelated WebGL
@@ -828,9 +903,9 @@ pub(super) fn composer(
                             ui.painter()
                                 .rect_filled(rect, field.look.radius, field.look.fill);
                             field.look.fill = egui::Color32::TRANSPARENT;
-                            field.show_in(ui, &mut draft.text, rect, response)
+                            field.show_in(ui, text, rect, response)
                         } else {
-                            field.show(ui, &mut draft.text, size)
+                            field.show(ui, text, size)
                         };
                         let response = edit.response.clone();
                         dom_edit = Some(edit);
@@ -869,8 +944,16 @@ pub(super) fn composer(
                                                     ));
                                                     state.store(ui.ctx(), input_id);
                                                 }
+                                                // A buffer that cannot be edited keeps the
+                                                // focus and the look, and takes no input.
+                                                let mut sent = shown.as_deref().unwrap_or("");
+                                                let text: &mut dyn egui::TextBuffer = if locked {
+                                                    &mut sent
+                                                } else {
+                                                    &mut draft.text
+                                                };
                                                 ui.add(
-                                    egui::TextEdit::multiline(&mut draft.text)
+                                    egui::TextEdit::multiline(text)
                                         .id(input_id)
                                         .hint_text(
                                             "Message, /command or @file  (Shift+Enter: newline)",
@@ -910,9 +993,10 @@ pub(super) fn composer(
                         });
                     }
                     let dom_changed = dom_edit.as_ref().is_some_and(|edit| edit.changed);
-                    if dom_changed {
+                    // A read-only buffer still reports input as a change: none of it is one.
+                    if !locked && dom_changed {
                         web_edit(thread, draft);
-                    } else if input.changed() {
+                    } else if !locked && input.changed() {
                         draft.revision += 1;
                         // Words that were all deleted take the hint to attach again
                         // with them; a restored image-only input starts empty without
@@ -920,17 +1004,6 @@ pub(super) fn composer(
                         if draft.text.is_empty() {
                             draft.reattach = Default::default();
                         }
-                    }
-                    if expand
-                        && !dom_edit.as_ref().is_some_and(|edit| edit.composing)
-                        && let Some(key) = full_editor.as_deref()
-                    {
-                        crate::core_client::web_shell::ask_fullscreen_edit(
-                            ui.ctx(),
-                            key,
-                            "Edit message",
-                            &draft.text,
-                        );
                     }
                     let input_focused =
                         input.has_focus() || dom_edit.as_ref().is_some_and(|edit| edit.focused);
@@ -950,6 +1023,22 @@ pub(super) fn composer(
                                 })
                         }
                     };
+                    let will_send = (send || enter)
+                        && can_send
+                        && (!lane || readable_lane_input(ui, input.rect, min_input));
+                    // No sheet opens over a message that goes out in this pass.
+                    if expand
+                        && !will_send
+                        && !converting
+                        && let Some(key) = full_editor.as_deref()
+                    {
+                        crate::core_client::web_shell::ask_fullscreen_edit(
+                            ui.ctx(),
+                            key,
+                            "Edit message",
+                            &draft.text,
+                        );
+                    }
                     if !dom && std::mem::take(&mut pane.completion.focus_requested) {
                         input.request_focus();
                     }
@@ -974,10 +1063,7 @@ pub(super) fn composer(
                             ui.ctx().request_discard("show the button as waiting");
                         }
                         input.request_focus();
-                    } else if (send || enter)
-                        && can_send
-                        && (!lane || readable_lane_input(ui, input.rect, min_input))
-                    {
+                    } else if will_send {
                         if submit(pane, io, project, thread, role, effects) {
                             primary_action::lock(ui, thread);
                             draw_held(ui, pane);
@@ -1160,11 +1246,12 @@ fn attach_button(
     ui: &mut Ui,
     pane: &mut ConversationPane,
     (sending, sync_shown, syncing): (&std::collections::BTreeSet<String>, bool, bool),
+    locked: bool,
     project: &ProjectId,
     thread: &ThreadId,
     effects: &mut Vec<Effect>,
 ) {
-    let enabled = !sending.contains(thread.as_str()) && !sync_shown;
+    let enabled = !locked && !sending.contains(thread.as_str()) && !sync_shown;
     let picked = ui
         .add_enabled_ui(enabled, |ui| {
             attach_plus_button(ui)
@@ -1190,9 +1277,10 @@ fn attachments(
     io: &ConversationIo<'_>,
     project: &ProjectId,
     thread: &ThreadId,
+    locked: bool,
     effects: &mut Vec<Effect>,
 ) {
-    let sending = io.sending.contains(thread.as_str());
+    let sending = locked || io.sending.contains(thread.as_str());
     let loading = io
         .loading_attachments
         .get(thread.as_str())

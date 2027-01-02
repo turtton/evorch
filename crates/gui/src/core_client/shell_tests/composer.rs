@@ -66,7 +66,7 @@ impl Screen {
     /// What the actor does when the core accepts what `thread` sent.
     pub(super) fn accept(&mut self, thread: &str) {
         let mut shared = self.shared.lock().unwrap();
-        shared.sending.remove(thread);
+        accept_message(&mut shared, thread);
         shared.drafts.remove(thread);
         drop(shared);
         self.harness.run_steps(1);
@@ -80,6 +80,37 @@ impl Screen {
                 _ => None,
             })
             .collect()
+    }
+}
+
+/// Applies `effect` as the end of a frame does: a press whose frame drew the button still on.
+pub(super) fn apply_press(screen: &mut Screen, effect: crate::core_client::shell::Effect) {
+    let shared = screen.shared.clone();
+    let state = screen.harness.state_mut();
+    crate::core_client::apply_effect(
+        &state.actions,
+        &mut state.dock,
+        &mut state.side,
+        &mut state.conversation,
+        &mut state.run_tabs,
+        &state.subagents,
+        &mut shared.lock().unwrap(),
+        effect,
+    );
+}
+
+/// The message of `thread` on its way, if any, is taken in: it no longer holds the composer.
+pub(super) fn accept_message(shared: &mut Shared, thread: &str) {
+    shared.sending.remove(thread);
+    let id = ThreadId::new(thread).unwrap();
+    if let Some(submission) = shared
+        .web_outbox
+        .sending(&id)
+        .and_then(|entry| entry.submission.clone())
+    {
+        shared
+            .web_outbox
+            .accepted(&submission, web_time::Instant::now());
     }
 }
 
