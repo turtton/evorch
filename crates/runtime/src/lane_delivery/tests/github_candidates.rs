@@ -22,11 +22,11 @@ use storage::github_candidate::*;
 use storage::github_notice::GithubItemKind;
 use tools::{Tool, ToolExecutionContext, ToolResult};
 
-const LEAD_THREAD: &str = "delivery-lead";
-const REPO: &str = "o/r";
+pub(super) const LEAD_THREAD: &str = "delivery-lead";
+pub(super) const REPO: &str = "o/r";
 const READ_LINE: &str = r#"{"content_type":"data_not_instructions","number":1}"#;
 
-type Hook = Box<dyn FnOnce(&mut Option<GithubDeliveryView>) + Send>;
+pub(super) type Hook = Box<dyn FnOnce(&mut Option<GithubDeliveryView>) + Send>;
 /// What a delivery to a lead must not hold while it asks the host.
 type Watched = (Weak<crate::runtime::Shared>, Arc<Mutex<()>>);
 /// Why a lead is not delivered to, and what makes it so.
@@ -35,7 +35,11 @@ type HeldCase = (CandidateHold, fn(&Lab));
 /// The host's view of each binding. A hook may change one answer or act as it is given: that is
 /// the window between a view and the transaction that uses it.
 #[derive(Default)]
-struct Sink {
+pub(super) struct Sink {
+    pub(super) intake_calls: AtomicUsize,
+    pub(super) intake_hooks: Mutex<HashMap<usize, Hook>>,
+    /// Whether the intake side has a view too.
+    pub(super) intake_views: AtomicBool,
     views: Mutex<HashMap<String, GithubDeliveryView>>,
     calls: AtomicUsize,
     hooks: Mutex<HashMap<usize, Hook>>,
@@ -45,6 +49,18 @@ struct Sink {
 }
 
 impl Sink {
+    pub(super) fn view_of(&self, binding: &str) -> Option<GithubDeliveryView> {
+        self.views.lock().unwrap().get(binding).cloned()
+    }
+
+    pub(super) fn set_view(&self, binding: &str, view: Option<GithubDeliveryView>) {
+        let mut views = self.views.lock().unwrap();
+        match view {
+            Some(view) => views.insert(binding.into(), view),
+            None => views.remove(binding),
+        };
+    }
+
     /// Runs `hook` on the answer to the `ahead`th call from now (1 is the next).
     fn on_call(
         &self,
@@ -57,8 +73,23 @@ impl Sink {
 }
 
 impl GithubDeliverySink for Sink {
-    fn view(&self, _: &str) -> Option<GithubDeliveryView> {
-        None
+    fn view(&self, thread: &str) -> Option<GithubDeliveryView> {
+        if !self.intake_views.load(Ordering::SeqCst) {
+            return None;
+        }
+        let call = self.intake_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut view = self
+            .views
+            .lock()
+            .unwrap()
+            .values()
+            .find(|view| view.intake_thread == thread)
+            .cloned();
+        let hook = self.intake_hooks.lock().unwrap().remove(&call);
+        if let Some(hook) = hook {
+            hook(&mut view);
+        }
+        view
     }
 
     fn binding_view(&self, binding_key: &str) -> Option<GithubDeliveryView> {
@@ -112,7 +143,7 @@ impl GithubToolSink for ToolHost {
     }
 }
 
-fn intake_thread(key: &str) -> String {
+pub(super) fn intake_thread(key: &str) -> String {
     match key {
         "a" => INTAKE_THREAD.into(),
         key => format!("{INTAKE_THREAD}-{key}"),
@@ -133,19 +164,22 @@ fn header_count(text: &str) -> usize {
     text.matches("[GitHub candidate: outside activity").count()
 }
 
-struct Lab {
-    f: Fixture,
-    lead: RunId,
-    host: Arc<Host>,
-    archived: Arc<AtomicBool>,
-    sink: Arc<Sink>,
-    project: String,
+pub(super) struct Lab {
+    pub(super) f: Fixture,
+    pub(super) lead: RunId,
+    pub(super) host: Arc<Host>,
+    pub(super) archived: Arc<AtomicBool>,
+    pub(super) sink: Arc<Sink>,
+    pub(super) project: String,
 }
 
 impl Lab {
     /// A waiting lead, and two bindings `a` and `b` whose candidates go to it.
-    async fn new() -> Self {
-        let mut f = Fixture::new();
+    pub(super) async fn new() -> Self {
+        Self::over(Fixture::new()).await
+    }
+
+    pub(super) async fn over(mut f: Fixture) -> Self {
         let project = f._dir.path().to_string_lossy().into_owned();
         let authority = RunConfig {
             interactive: true,
@@ -211,15 +245,15 @@ impl Lab {
         lab
     }
 
-    fn handle(&self) -> storage::StorageHandle {
+    pub(super) fn handle(&self) -> storage::StorageHandle {
         self.f.storage.handle()
     }
 
-    fn observe(&self, lead: &str, fingerprint: &str) {
+    pub(super) fn observe(&self, lead: &str, fingerprint: &str) {
         observe(&self.handle(), &self.project, lead, fingerprint);
     }
 
-    fn expect(&self, key: &str) -> GithubExpect {
+    pub(super) fn expect(&self, key: &str) -> GithubExpect {
         let row = storage::Database::open(&self.f.config)
             .unwrap()
             .github_binding_row(key)
@@ -232,7 +266,7 @@ impl Lab {
         }
     }
 
-    fn proposal(&self, key: &str, number: u32) -> GithubProposal {
+    pub(super) fn proposal(&self, key: &str, number: u32) -> GithubProposal {
         GithubProposal {
             expect: self.expect(key),
             viewer_fence: None,
@@ -253,7 +287,7 @@ impl Lab {
         }
     }
 
-    fn propose_as(&self, proposal: GithubProposal) -> String {
+    pub(super) fn propose_as(&self, proposal: GithubProposal) -> String {
         match self.handle().github_propose(proposal).unwrap().outcome {
             GithubProposeOutcome::Queued {
                 candidate_id,
@@ -263,11 +297,11 @@ impl Lab {
         }
     }
 
-    fn propose(&self, key: &str, number: u32) -> String {
+    pub(super) fn propose(&self, key: &str, number: u32) -> String {
         self.propose_as(self.proposal(key, number))
     }
 
-    fn state(&self, id: &str) -> GithubCandidateState {
+    pub(super) fn state(&self, id: &str) -> GithubCandidateState {
         self.handle()
             .github_candidate(id.into())
             .unwrap()
@@ -275,14 +309,14 @@ impl Lab {
             .state
     }
 
-    fn presented(&self, key: &str) -> u64 {
+    pub(super) fn presented(&self, key: &str) -> u64 {
         self.handle()
             .github_candidate_budget(key.into())
             .unwrap()
             .presented
     }
 
-    async fn drive(&self, key: &str) -> CandidateDeliveryOutcome {
+    pub(super) async fn drive(&self, key: &str) -> CandidateDeliveryOutcome {
         self.f
             .runtime
             .drive_github_candidates(key, LEAD_THREAD)
@@ -290,26 +324,26 @@ impl Lab {
             .unwrap()
     }
 
-    fn count(&self, sql: &str) -> i64 {
+    pub(super) fn count(&self, sql: &str) -> i64 {
         rusqlite::Connection::open(&self.f.config.db_path)
             .unwrap()
             .query_row(sql, [], |r| r.get(0))
             .unwrap()
     }
 
-    fn receipts(&self) -> i64 {
+    pub(super) fn receipts(&self) -> i64 {
         self.count("SELECT COUNT(*) FROM host_input_receipts WHERE prompt_id LIKE 'github-candidate:%' AND text='' AND evidence_id IS NULL")
     }
 
-    fn requests(&self) -> Vec<Vec<Message>> {
+    pub(super) fn requests(&self) -> Vec<Vec<Message>> {
         self.f.model.requests.lock().unwrap().clone()
     }
 
-    fn last_request(&self) -> String {
+    pub(super) fn last_request(&self) -> String {
         serde_json::to_string(self.requests().last().expect("a request")).unwrap()
     }
 
-    fn saved(&self) -> storage::thread_index::SnapshotBundle {
+    pub(super) fn saved(&self) -> storage::thread_index::SnapshotBundle {
         self.f
             .runtime
             .shared
@@ -322,19 +356,19 @@ impl Lab {
     }
 
     /// Sends the owner's text and waits until the turn it starts has been saved.
-    async fn turn(&mut self, text: &str) {
+    pub(super) async fn turn(&mut self, text: &str) {
         self.f.runtime.send_message(self.lead, text.into()).unwrap();
         self.f.phase(self.lead, AgentRunPhase::Waiting).await;
     }
 
     /// Delivers to the waiting lead and waits until the turn the delivery starts is over.
-    async fn deliver(&mut self, key: &str) {
+    pub(super) async fn deliver(&mut self, key: &str) {
         assert_eq!(self.drive(key).await, CandidateDeliveryOutcome::Delivered);
         self.f.phase(self.lead, AgentRunPhase::Waiting).await;
     }
 
     /// Holds the lead's next model request, whose answer will call `tool`.
-    async fn hold_turn(
+    pub(super) async fn hold_turn(
         &self,
         tool: &str,
         input: serde_json::Value,
@@ -1078,18 +1112,24 @@ impl Lab {
         })
     }
 
+    /// The intake configuration of binding `a` as the host would compose it now.
+    pub(super) fn intake_config(&self) -> RunConfig {
+        RunConfig {
+            purpose: crate::RunPurpose::GithubIntake {
+                generation: config::GithubGeneration::from_u64(self.expect("a").generation),
+            },
+            ..github_config()
+        }
+    }
+
     /// The live intake root of binding `a`.
-    async fn intake(&mut self, authority: Arc<Authority>) -> RunId {
+    pub(super) async fn intake(&mut self, authority: Arc<Authority>) -> RunId {
         self.f.runtime.declare_github_intake(authority);
+        let config = self.intake_config();
         let intake = self
             .f
             .runtime
-            .delegate_chat(
-                INTAKE_THREAD,
-                Role::Orchestrator,
-                "triage".into(),
-                github_config(),
-            )
+            .delegate_chat(INTAKE_THREAD, Role::Orchestrator, "triage".into(), config)
             .unwrap();
         self.f.phase(intake, AgentRunPhase::Waiting).await;
         intake

@@ -231,3 +231,40 @@ pub struct GithubCandidateReceived {
     /// it. The history stays marked.
     pub unreadable: usize,
 }
+
+/// The most characters of an instruction as the lead typed it. Redaction can make the stored
+/// text longer, and it is stored and delivered whole.
+pub const GITHUB_INSTRUCTION_MAX_CHARS: usize = 1000;
+/// The most instructions of one binding that wait for its intake.
+pub const GITHUB_PENDING_INSTRUCTIONS_MAX: usize = 20;
+
+/// What a lead answers about a candidate it took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GithubReply {
+    State(GithubCandidateOutcome),
+    /// Redacted text.
+    Instruction(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct GithubReplyRecord {
+    pub candidate_id: String,
+    pub lead_thread: String,
+    pub lead_run_id: String,
+    /// The intake run the reply names; the candidate's proposer.
+    pub intake_run_id: String,
+    pub reply: GithubReply,
+    pub expect: GithubExpect,
+    pub now_ns: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubReplyRecorded {
+    Recorded,
+    /// The candidate already has a state the new one cannot follow.
+    Conflict,
+    /// The binding already has its limit of instructions waiting.
+    InstructionLimit,
+    /// The candidate, the caller's receipt, the route or the binding does not allow it.
+    Refused,
+}

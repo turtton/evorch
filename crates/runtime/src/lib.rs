@@ -67,6 +67,7 @@ pub mod github_candidate_tools;
 pub mod github_candidates;
 pub mod github_delivery;
 pub mod github_intake;
+pub(crate) mod github_replies;
 pub mod github_tools;
 pub mod mailbox;
 pub mod mcp;

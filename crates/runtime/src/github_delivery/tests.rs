@@ -479,7 +479,10 @@ async fn notice_at_tool_boundary_is_one_tail_append() {
     assert_eq!(wire, expected);
     assert_eq!(
         drive.await.unwrap(),
-        GithubDeliveryOutcome::Delivered { notices: 1 }
+        GithubDeliveryOutcome::Delivered {
+            notices: 1,
+            inbox: 0
+        }
     );
     assert_eq!(
         (lab.slots(), lab.in_state("adopted"), lab.receipts()),
@@ -513,7 +516,10 @@ async fn waiting_intake_woken_once_prefix_kept() {
     assert_eq!(wire, expected);
     assert_eq!(
         drive.await.unwrap(),
-        GithubDeliveryOutcome::Delivered { notices: 2 }
+        GithubDeliveryOutcome::Delivered {
+            notices: 2,
+            inbox: 0
+        }
     );
     next.answer(Answer::Text);
     lab.until(run, AgentRunPhase::Waiting).await;
@@ -709,7 +715,10 @@ async fn adoption_view_called_with_no_runtime_lock() {
     first.answer(Answer::Read);
     assert_eq!(
         drive.await.unwrap(),
-        GithubDeliveryOutcome::Delivered { notices: 1 }
+        GithubDeliveryOutcome::Delivered {
+            notices: 1,
+            inbox: 0
+        }
     );
     assert!(free.load(Ordering::SeqCst));
 }
@@ -804,7 +813,10 @@ async fn ack_lost_settles_by_adopted_ids() {
     assert_eq!(next.wire()[sent.len() + 2], notice_message(&lab, &[7]));
     assert_eq!(
         drive.await.unwrap(),
-        GithubDeliveryOutcome::Delivered { notices: 1 }
+        GithubDeliveryOutcome::Delivered {
+            notices: 1,
+            inbox: 0
+        }
     );
     assert_eq!((lab.in_state("adopted"), lab.receipts()), (1, 1));
 }
@@ -838,7 +850,10 @@ async fn owner_input_takes_no_slot_and_schedules() {
     lab.request().await.answer(Answer::Text);
     assert_eq!(
         drive.await.unwrap(),
-        GithubDeliveryOutcome::Delivered { notices: 1 }
+        GithubDeliveryOutcome::Delivered {
+            notices: 1,
+            inbox: 0
+        }
     );
     lab.until(run, AgentRunPhase::Waiting).await;
     bind_without_worker(&lab.runtime);
@@ -902,7 +917,10 @@ async fn claim_diagnostics_emitted_for_every_outcome() {
     lab.request().await.answer(Answer::Text);
     assert_eq!(
         drive.await.unwrap(),
-        GithubDeliveryOutcome::Delivered { notices: 1 }
+        GithubDeliveryOutcome::Delivered {
+            notices: 1,
+            inbox: 0
+        }
     );
     assert_eq!(reported(&lab, &mut events).await, 1);
     lab.until(run, AgentRunPhase::Waiting).await;

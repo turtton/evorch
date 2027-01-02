@@ -801,6 +801,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         Keep,
         "the unattended room of a binding's lead; deleting an intake thread must not reset it",
     ),
+    (
+        "github_intake_inbox",
+        ReclaimThread,
+        "replies and route facts waiting for the deleted intake thread, including a redacted instruction",
+    ),
 ];
 
 #[cfg(test)]

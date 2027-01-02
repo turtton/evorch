@@ -1,13 +1,15 @@
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::github_binding::GithubExpect;
+use crate::github_candidate::GithubCandidateOutcome;
 use crate::github_notice::*;
 use crate::lenient::Skipped;
-use crate::repo::github_binding;
+use crate::repo::{github_binding, github_candidates};
 use crate::thread_index::{SnapshotReceipt, SnapshotWrite};
 use crate::{HostInputProvenance, HostInputReceipt, HostInputStatus, StorageError};
 
 const HOUR_NS: i64 = 3_600_000_000_000;
+const CLAIM_PREFIX: &str = "gclm-";
 /// Slot rows older than this no longer count for any budget.
 const SLOT_KEPT_NS: i64 = 2 * HOUR_NS;
 /// Adopted and obsolete notices older than this are removed.
@@ -465,7 +467,7 @@ fn maintain_slots(
     for (rowid, key, time) in damaged {
         // The row is written anew, so no other damaged column can refuse the repair.
         conn.execute("DELETE FROM github_wake_slots WHERE rowid = ?1", [rowid])?;
-        insert_slot(conn, &new_claim_id()?, key.as_deref(), "", 0, time)?;
+        insert_slot(conn, &random_id(CLAIM_PREFIX)?, key.as_deref(), "", 0, time)?;
         note(
             diagnostics,
             GithubRowDiagnostic::QUARANTINED,
@@ -479,12 +481,13 @@ fn maintain_slots(
     Ok(())
 }
 
-fn new_claim_id() -> Result<String, StorageError> {
+/// `prefix` followed by 32 random hex characters.
+pub(crate) fn random_id(prefix: &str) -> Result<String, StorageError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
         .map_err(|_| StorageError::Io("random source unavailable".into()))?;
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(format!("gclm-{hex}"))
+    Ok(format!("{prefix}{hex}"))
 }
 
 fn insert_slot(
@@ -567,6 +570,139 @@ fn make_obsolete(conn: &Connection, notice_id: &str, now_ns: i64) -> Result<(), 
     Ok(())
 }
 
+/// A pending inbox item as stored.
+struct StoredInbox {
+    item: GithubInboxItem,
+    intake_thread: String,
+    generation: u64,
+    route_revision: u64,
+}
+
+const INBOX_COLUMNS: &str = "item_id, intake_thread, generation, route_revision, kind, \
+                             candidate_id, word, text, lead_set, rowid";
+const INBOX_ROWID: usize = 9;
+
+fn decode_inbox(row: &Row<'_>) -> Result<StoredInbox, StorageError> {
+    let damaged = || StorageError::OutOfRange("github intake inbox");
+    let text = |index: usize| -> Result<String, StorageError> {
+        let value: String = row.get(index)?;
+        (!value.is_empty()).then_some(value).ok_or_else(damaged)
+    };
+    let positive = |index: usize| -> Result<u64, StorageError> {
+        u64::try_from(row.get::<_, i64>(index)?)
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(damaged)
+    };
+    let body = match text(4)?.as_str() {
+        "state" => GithubInboxBody::State {
+            candidate_id: text(5)?,
+            state: GithubCandidateOutcome::parse(&text(6)?).ok_or_else(damaged)?,
+        },
+        "instruction" => GithubInboxBody::Instruction {
+            candidate_id: text(5)?,
+            text: text(7)?,
+        },
+        "route_changed" => GithubInboxBody::RouteChanged {
+            lead_set: match row.get::<_, i64>(8)? {
+                0 => false,
+                1 => true,
+                _ => return Err(damaged()),
+            },
+        },
+        _ => return Err(damaged()),
+    };
+    Ok(StoredInbox {
+        item: GithubInboxItem {
+            item_id: text(0)?,
+            body,
+        },
+        intake_thread: text(1)?,
+        generation: positive(2)?,
+        route_revision: positive(3)?,
+    })
+}
+
+fn candidate_of(body: &GithubInboxBody) -> Option<&str> {
+    match body {
+        GithubInboxBody::State { candidate_id, .. }
+        | GithubInboxBody::Instruction { candidate_id, .. } => Some(candidate_id),
+        GithubInboxBody::RouteChanged { .. } => None,
+    }
+}
+
+fn make_inbox_obsolete(conn: &Connection, item_id: &str, now_ns: i64) -> Result<(), StorageError> {
+    conn.execute(
+        "UPDATE github_intake_inbox SET state = 'obsolete', text = NULL, state_at_ns = ?2 \
+         WHERE item_id = ?1 AND state = 'pending' \
+           AND intake_thread NOT IN (SELECT thread_id FROM thread_tombstones)",
+        params![item_id, now_ns],
+    )?;
+    Ok(())
+}
+
+/// An inbox item that can still be told and, when it is about a candidate, that candidate's
+/// author.
+type CurrentInbox = (GithubInboxItem, Option<Option<String>>);
+
+/// The pending inbox items of the binding that can still be told, oldest first, each with the
+/// author of its candidate. A row that does not decode is removed; an item of another
+/// generation or thread, or about a candidate that is gone, retired, of another route or of an
+/// unlisted repository, is obsolete. Authors are not judged here: who `@me` is may be unknown.
+fn pending_inbox(
+    conn: &Connection,
+    request: &ClaimRequest,
+    diagnostics: &mut Vec<GithubRowDiagnostic>,
+) -> Result<Vec<CurrentInbox>, StorageError> {
+    let key = request.expect.binding_key.as_str();
+    let mut statement = conn.prepare(&format!(
+        "SELECT {INBOX_COLUMNS} FROM github_intake_inbox \
+         WHERE binding_key = ?1 AND state = 'pending' ORDER BY seq"
+    ))?;
+    let mut rows = statement.query([key])?;
+    let (mut found, mut damaged) = (Vec::new(), Vec::new());
+    while let Some(row) = rows.next()? {
+        let rowid: i64 = row.get(INBOX_ROWID)?;
+        match decode_inbox(row) {
+            Ok(stored) => found.push(stored),
+            Err(error) if error.is_data_decode_error() => damaged.push(rowid),
+            Err(error) => return Err(error),
+        }
+    }
+    drop(rows);
+    for rowid in damaged {
+        conn.execute("DELETE FROM github_intake_inbox WHERE rowid = ?1", [rowid])?;
+        note(
+            diagnostics,
+            GithubRowDiagnostic::INBOX_QUARANTINED,
+            Some(key),
+        );
+    }
+    let mut current = Vec::new();
+    for stored in found {
+        let told = stored.generation == request.expect.generation
+            && stored.intake_thread == request.intake_thread;
+        let author = match candidate_of(&stored.item.body) {
+            _ if !told => None,
+            None => Some(None),
+            Some(candidate_id) => github_candidates::inbox_subject(conn, candidate_id)?
+                .filter(|subject| {
+                    subject.route_revision == stored.route_revision
+                        && request
+                            .repos
+                            .iter()
+                            .any(|repo| repo.eq_ignore_ascii_case(&subject.repo))
+                })
+                .map(|subject| Some(subject.author_login)),
+        };
+        match author {
+            Some(author) => current.push((stored.item, author)),
+            None => make_inbox_obsolete(conn, &stored.item.item_id, request.now_ns)?,
+        }
+    }
+    Ok(current)
+}
+
 fn claim_in(
     conn: &Connection,
     request: &ClaimRequest,
@@ -580,9 +716,13 @@ fn claim_in(
     if !fenced(conn, &request.expect, &request.intake_thread)? || viewer_moved {
         return Ok(GithubClaimOutcome::Stale);
     }
+    github_candidates::prune(conn, key, request.now_ns)?;
     let candidates = pending_candidates(conn, request, diagnostics)?;
+    let waiting = pending_inbox(conn, request, diagnostics)?;
     let poll = repaired_poll(conn, key, diagnostics)?;
-    if poll.delivered >= poll.round_seq {
+    // A spent round holds back notices only: inbox items need no round.
+    let round_open = poll.delivered < poll.round_seq;
+    if !round_open && waiting.is_empty() {
         return Ok(GithubClaimOutcome::RoundSpent);
     }
     let cap = request.wakes_per_hour.min(GITHUB_WAKES_PER_HOUR_MAX) as usize;
@@ -611,28 +751,42 @@ fn claim_in(
     if names_me && request.viewer_login.is_none() {
         return Ok(GithubClaimOutcome::Held);
     }
+    let withheld = |author: Option<&str>| {
+        github_author_withheld(
+            author,
+            &request.ignore,
+            &request.blocked,
+            request.viewer_login.as_deref(),
+        )
+    };
+    let mut inbox = Vec::new();
+    for (item, author) in waiting {
+        if author.is_some_and(|author| withheld(author.as_deref())) {
+            make_inbox_obsolete(conn, &item.item_id, request.now_ns)?;
+        } else if inbox.len() < GITHUB_CLAIM_MAX {
+            inbox.push(item);
+        }
+    }
     let mut notices = Vec::new();
-    for stored in candidates {
+    for stored in candidates.into_iter().filter(|_| round_open) {
         let listed = request
             .repos
             .iter()
             .any(|repo| repo.eq_ignore_ascii_case(&stored.notice.repo));
-        let withheld = github_author_withheld(
-            stored.author_login.as_deref(),
-            &request.ignore,
-            &request.blocked,
-            request.viewer_login.as_deref(),
-        );
-        if !listed || withheld {
+        if !listed || withheld(stored.author_login.as_deref()) {
             make_obsolete(conn, &stored.notice.notice_id, request.now_ns)?;
-        } else if notices.len() < GITHUB_CLAIM_MAX {
+        } else if inbox.len() + notices.len() < GITHUB_CLAIM_MAX {
             notices.push(stored.notice);
         }
     }
-    if notices.is_empty() {
-        return Ok(GithubClaimOutcome::Empty);
+    if notices.is_empty() && inbox.is_empty() {
+        return Ok(if round_open {
+            GithubClaimOutcome::Empty
+        } else {
+            GithubClaimOutcome::RoundSpent
+        });
     }
-    let claim_id = new_claim_id()?;
+    let claim_id = random_id(CLAIM_PREFIX)?;
     insert_slot(
         conn,
         &claim_id,
@@ -643,13 +797,57 @@ fn claim_in(
     )?;
     Ok(GithubClaimOutcome::Claimed {
         claim_id,
-        round_seq: poll.round_seq,
+        round_seq: (!notices.is_empty()).then_some(poll.round_seq),
         notices,
+        inbox,
     })
 }
 
-/// Commits the snapshot that holds the notices, their receipts, their adopted state and the
-/// round token together. `None` when every notice was adopted before.
+/// Whether a claimed inbox item still waits (`true`) or was already delivered (`false`).
+/// Anything else, or a candidate that moved on since the claim, is a conflict.
+fn claimed_inbox_waits(
+    conn: &Connection,
+    claim: &GithubNoticeClaim,
+    item: &GithubInboxItem,
+) -> Result<bool, StorageError> {
+    let found = conn
+        .query_row(
+            "SELECT state, route_revision FROM github_intake_inbox \
+             WHERE item_id = ?1 AND binding_key = ?2 AND generation = ?3 \
+               AND intake_thread = ?4",
+            params![
+                item.item_id,
+                claim.expect.binding_key,
+                claim.expect.generation,
+                claim.intake_thread
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1).unwrap_or_default(),
+                ))
+            },
+        )
+        .optional()?;
+    match found {
+        Some((state, _)) if state == "delivered" => Ok(false),
+        Some((state, revision)) if state == "pending" => {
+            let current = match candidate_of(&item.body) {
+                None => true,
+                Some(candidate_id) => github_candidates::inbox_subject(conn, candidate_id)?
+                    .is_some_and(|subject| u64::try_from(revision) == Ok(subject.route_revision)),
+            };
+            current
+                .then_some(true)
+                .ok_or_else(|| conflict("stale_inbox"))
+        }
+        _ => Err(conflict("stale_inbox")),
+    }
+}
+
+/// Commits the snapshot that holds the notices and inbox items, their receipts, their
+/// delivered state and, with notices, the round token together. `None` when all of it was
+/// adopted before.
 pub(crate) fn accept(
     conn: &Connection,
     claim: &GithubNoticeClaim,
@@ -658,7 +856,11 @@ pub(crate) fn accept(
 ) -> Result<Option<SnapshotReceipt>, StorageError> {
     let tx = immediate(conn)?;
     let record = &write.record;
-    if record.run_id != claim.run_id || record.parent_run_id.is_some() || claim.notices.is_empty() {
+    if record.run_id != claim.run_id
+        || record.parent_run_id.is_some()
+        || (claim.notices.is_empty() && claim.inbox.is_empty())
+        || claim.round_seq.is_some() == claim.notices.is_empty()
+    {
         return Err(conflict("snapshot_destination_mismatch"));
     }
     if !fenced(&tx, &claim.expect, &claim.intake_thread)? {
@@ -686,35 +888,54 @@ pub(crate) fn accept(
             _ => return Err(conflict("stale_notice")),
         }
     }
-    if missing.is_empty() {
+    let mut waiting = Vec::new();
+    for item in &claim.inbox {
+        if claimed_inbox_waits(&tx, claim, item)? {
+            waiting.push(item);
+        }
+    }
+    if missing.is_empty() && waiting.is_empty() {
         return Ok(None);
     }
-    // A batch is adopted whole: the snapshot written here holds every notice of the claim.
-    if missing.len() != claim.notices.len() {
+    // A batch is adopted whole: the snapshot written here holds everything of the claim.
+    if missing.len() != claim.notices.len() || waiting.len() != claim.inbox.len() {
         return Err(conflict("stale_notice"));
     }
-    let poll = read_poll(&tx, key)?.map_err(|_| conflict("round_spent"))?;
-    if poll.delivered >= claim.round_seq || claim.round_seq > poll.round_seq {
-        return Err(conflict("round_spent"));
-    }
+    let token = match claim.round_seq {
+        Some(round_seq) => {
+            let poll = read_poll(&tx, key)?.map_err(|_| conflict("round_spent"))?;
+            if poll.delivered >= round_seq || round_seq > poll.round_seq {
+                return Err(conflict("round_spent"));
+            }
+            Some(PollState {
+                delivered: round_seq,
+                ..poll
+            })
+        }
+        None => None,
+    };
     let snapshot =
         crate::repo::thread_index::stage_snapshot(&tx, &write).map_err(StorageError::from)?;
+    let receipt = |prompt_id: String, provenance| HostInputReceipt {
+        prompt_id,
+        run_id: record.run_id.clone(),
+        root_run_id: record.run_id.clone(),
+        text: String::new(),
+        status: HostInputStatus::Delivered,
+        reason: None,
+        accepted_at_ns: now_ns,
+        status_at_ns: now_ns,
+        evidence_id: None,
+        provenance,
+    };
     for notice in missing {
-        let receipt = HostInputReceipt {
-            prompt_id: format!("{GITHUB_NOTICE_RECEIPT_PREFIX}{}", notice.notice_id),
-            run_id: record.run_id.clone(),
-            root_run_id: record.run_id.clone(),
-            text: String::new(),
-            status: HostInputStatus::Delivered,
-            reason: None,
-            accepted_at_ns: now_ns,
-            status_at_ns: now_ns,
-            evidence_id: None,
-            provenance: HostInputProvenance::GithubNotice {
+        let receipt = receipt(
+            format!("{GITHUB_NOTICE_RECEIPT_PREFIX}{}", notice.notice_id),
+            HostInputProvenance::GithubNotice {
                 notification_id: notice.notice_id.clone(),
                 destination_thread_id: claim.intake_thread.clone(),
             },
-        };
+        );
         crate::repo::host_input_receipt::insert(&tx, &receipt)?;
         tx.execute(
             "UPDATE github_notices SET state = 'adopted', receipt_prompt_id = ?2, \
@@ -722,14 +943,24 @@ pub(crate) fn accept(
             params![notice.notice_id, receipt.prompt_id, now_ns],
         )?;
     }
-    write_poll(
-        &tx,
-        key,
-        PollState {
-            delivered: claim.round_seq,
-            ..poll
-        },
-    )?;
+    for item in waiting {
+        let receipt = receipt(
+            format!("{GITHUB_INBOX_RECEIPT_PREFIX}{}", item.item_id),
+            HostInputProvenance::GithubInbox {
+                item_id: item.item_id.clone(),
+                destination_thread_id: claim.intake_thread.clone(),
+            },
+        );
+        crate::repo::host_input_receipt::insert(&tx, &receipt)?;
+        tx.execute(
+            "UPDATE github_intake_inbox SET state = 'delivered', receipt_prompt_id = ?2, \
+             text = NULL, state_at_ns = ?3 WHERE item_id = ?1 AND state = 'pending'",
+            params![item.item_id, receipt.prompt_id, now_ns],
+        )?;
+    }
+    if let Some(poll) = token {
+        write_poll(&tx, key, poll)?;
+    }
     tx.commit()?;
     Ok(Some(snapshot))
 }
@@ -746,13 +977,30 @@ pub(crate) fn adopted_ids(conn: &Connection, ids: &[String]) -> Result<Vec<Strin
         .collect::<Result<_, _>>()?)
 }
 
+/// Which of the inbox items `ids` are delivered.
+pub(crate) fn delivered_inbox_ids(
+    conn: &Connection,
+    ids: &[String],
+) -> Result<Vec<String>, StorageError> {
+    let json = serde_json::Value::from(ids.to_vec()).to_string();
+    let mut statement = conn.prepare(
+        "SELECT item_id FROM github_intake_inbox \
+         WHERE state = 'delivered' AND item_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    Ok(statement
+        .query_map([json], |row| row.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
 pub(crate) fn pending_destinations(
     conn: &Connection,
     after: &str,
 ) -> Result<Vec<String>, StorageError> {
     let mut statement = conn.prepare(
-        "SELECT DISTINCT intake_thread FROM github_notices \
-         WHERE state = 'pending' AND typeof(intake_thread) = 'text' AND intake_thread > ?1 \
+        "SELECT intake_thread FROM (\
+             SELECT intake_thread FROM github_notices WHERE state = 'pending' \
+             UNION SELECT intake_thread FROM github_intake_inbox WHERE state = 'pending') \
+         WHERE typeof(intake_thread) = 'text' AND intake_thread > ?1 \
            AND intake_thread NOT IN (SELECT thread_id FROM thread_tombstones) \
          ORDER BY intake_thread",
     )?;
@@ -770,9 +1018,10 @@ pub(crate) fn pending_destinations(
 
 pub(crate) fn delivery_pending(conn: &Connection, thread: &str) -> Result<bool, StorageError> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM github_notices \
-         WHERE intake_thread = ?1 AND state = 'pending' \
-           AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones))",
+        "SELECT ?1 NOT IN (SELECT thread_id FROM thread_tombstones) AND (\
+           EXISTS(SELECT 1 FROM github_notices WHERE intake_thread = ?1 AND state = 'pending') \
+           OR EXISTS(SELECT 1 FROM github_intake_inbox \
+                     WHERE intake_thread = ?1 AND state = 'pending'))",
         [thread],
         |row| row.get(0),
     )?)
@@ -790,6 +1039,20 @@ pub(crate) fn drop_binding(conn: &Connection, key: &str) -> Result<usize, Storag
         [key],
     )?;
     Ok(notices + scans)
+}
+
+/// A new generation: what waits for an earlier one is dropped with it, so it does not count
+/// against the new one's instructions.
+pub(crate) fn drop_other_generation_inbox(
+    conn: &Connection,
+    key: &str,
+    generation: u64,
+) -> Result<usize, StorageError> {
+    Ok(conn.execute(
+        "DELETE FROM github_intake_inbox \
+         WHERE binding_key = ?1 AND state = 'pending' AND generation IS NOT ?2",
+        params![key, generation],
+    )?)
 }
 
 /// Drops what was read for the repositories a usable binding no longer lists.
