@@ -1,13 +1,14 @@
 //! A person's dispose of an environment picked from a list (T17, T33, T34, T36 and T37 of
-//! U3b-3c; T-D1 to T-D4 of U3b-5). T27, what the ledger alone says afterwards, is asserted
-//! along the way.
+//! U3b-3c; T-D1 to T-D4 and T-W1 to T-W4 of U3b-5). T27, what the ledger alone says
+//! afterwards, is asserted along the way.
 
 use std::pin::pin;
 
 use cloud::{CloudError, CloudProvider as _, CreateSpec, EnvState, EnvironmentName, Op};
 use config::CloudProviderKind;
 use storage::cloud_ledger::{
-    CloudIncarnationState, DestroyOutcomeTag, EndCause, ProviderTag, StartKindTag, StartOutcomeTag,
+    CloudIncarnationState, DestroyOrigin, DestroyOutcomeTag, DestroyRefusal, DestroyTarget,
+    EndCause, NewCloudDestroy, ProviderTag, StartKindTag, StartOutcomeTag,
 };
 use tokio::task::JoinHandle;
 
@@ -90,13 +91,14 @@ async fn restarted(fixture: &Fixture, control: CloudControl) -> CloudControl {
     fixture.open().await
 }
 
-// T17a, K-3c-6
+// T17a, K-3c-6, T-W4
 // Given: a foreign environment, one only a row names, lanes that never opened theirs, have
 // an incarnation row or an end row that cannot be read, and picks that are not what the
 // current observation shows
 // When: a person disposes of each
-// Then: each is refused with nothing recorded and nothing sent, and another lane and the
-// earlier generation of a lane can still be disposed of
+// Then: each but the one only a row names is refused with nothing recorded and nothing
+// sent, and that one, another lane and the earlier generation of a lane can still be
+// disposed of
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dispose_that_is_not_allowed_sends_nothing() {
     let fixture = Fixture::new();
@@ -147,7 +149,6 @@ async fn a_dispose_that_is_not_allowed_sends_nothing() {
     let quarantined = Err(ControlRefusal::Quarantined);
     let cases = [
         (foreign, not_disposable),
-        (row_only, not_disposable),
         (env(2), Err(ControlRefusal::NotOpened)),
         // The unreadable generation and the unreadable end.
         (env(4), quarantined),
@@ -184,7 +185,7 @@ async fn a_dispose_that_is_not_allowed_sends_nothing() {
     assert_eq!(fixture.rows("cloud_destroy_ops"), 0);
     assert_eq!(fixture.provider.count(Op::Destroy), 0);
     assert_eq!(fixture.retired.calls(), [(name(3), 1), (name(4), 1)]);
-    for allowed in [env(3), env(1)] {
+    for allowed in [env(3), env(1), row_only] {
         assert_eq!(
             dispose(&control, picked(&observation, allowed)).await,
             CONFIRMED
@@ -1310,4 +1311,199 @@ async fn a_dispose_of_an_earlier_incarnation_needs_a_current_observation() {
     );
     assert_eq!(fixture.rows(HUMAN_OF_FIRST), 2);
     assert_eq!(fixture.provider.count(Op::Destroy), 2);
+}
+
+/// How many destroys of an orphan a person recorded for the name of `env`.
+fn orphan_rows(fixture: &Fixture, env: &EnvKey) -> u64 {
+    fixture.rows(&format!(
+        "cloud_destroy_ops WHERE form='orphan' AND origin='human' AND env_name='{}'",
+        env.name.as_str()
+    ))
+}
+
+// T-W1, K-10
+// Given: names that no incarnation row holds: one of an end row and one of a destroy row
+// that cannot be read
+// When: a person picks each by a replaced observation, as an orphan, again while its
+// destroy is in flight, by the same observation afterwards and then by a new one
+// Then: only a current observation is accepted while nothing goes on with the environment,
+// each accepted pick records a destroy of an orphan, and the name is listed as disposed,
+// also after a restart
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_only_end_or_destroy_rows_hold_can_be_disposed() {
+    let fixture = Fixture::new();
+    fixture.plant(
+        "cloud_env_ends",
+        "INSERT INTO cloud_env_ends VALUES ('local','env-7','thread-7',1,'absent',1,1)",
+    );
+    fixture.plant(
+        "cloud_destroy_ops",
+        "INSERT INTO cloud_destroy_ops(op_id,form,provider,env_name,thread_id,incarnation,\
+         origin,surface,client_id,epoch,recorded_at_ns) VALUES \
+         (41,'orphan','local','env-8',NULL,NULL,'lane_close',NULL,NULL,1,1)",
+    );
+    let of_an_end = outside(&fixture, "env-7").await;
+    let of_a_destroy = outside(&fixture, "env-8").await;
+    let mut control = fixture.open().await;
+    let stale = Err(ControlRefusal::Stale);
+
+    for (number, row_only) in (1..).zip([of_an_end, of_a_destroy]) {
+        let previous = observe(&control).await;
+        let observation = observe(&control).await;
+        let shown = picked(&observation, row_only.clone());
+        assert_eq!(shown.class, EnvClass::RowOnly);
+        let replaced = picked(&previous, row_only.clone());
+        assert_eq!(dispose(&control, replaced).await, stale);
+        let mut as_an_orphan = shown.clone();
+        as_an_orphan.class = EnvClass::Orphan { ambiguous: false };
+        assert_eq!(dispose(&control, as_an_orphan).await, stale);
+        assert_eq!(orphan_rows(&fixture, &row_only), 0);
+
+        fixture.provider.inject(
+            Op::Destroy,
+            When::Before,
+            CloudError::OutcomeUnknown { op: Op::Destroy },
+        );
+        let held = fixture.provider.hold(Op::Destroy, At::BeforeInner);
+        let answer = disposing(&control, shown.clone());
+        held.entered.await.unwrap();
+        assert_eq!(
+            dispose(&control, shown.clone()).await,
+            Err(ControlRefusal::Busy)
+        );
+        held.release.send(()).unwrap();
+        let outcome = answer.await.unwrap().unwrap();
+        assert_eq!(outcome.result, DestroyOutcomeTag::Unknown);
+        assert_eq!(dispose(&control, shown).await, stale);
+
+        let listed = observe(&control).await;
+        assert_eq!(listed.environments[&row_only].class, EnvClass::Disposed);
+        control = restarted(&fixture, control).await;
+        let listed = observe(&control).await;
+        assert_eq!(listed.environments[&row_only].class, EnvClass::Disposed);
+        assert_eq!(
+            dispose(&control, picked(&listed, row_only.clone())).await,
+            CONFIRMED
+        );
+        assert_eq!(orphan_rows(&fixture, &row_only), 2);
+        assert_eq!(fixture.provider.count(Op::Destroy), 2 * number);
+    }
+    assert!(fixture.local.list().await.unwrap().is_empty());
+}
+
+/// Environments whose names only incarnation rows that cannot be read hold: `env-20`, of a
+/// thread that is a BLOB, and `env-21`, of `thread-21`, with a creation time that is text.
+async fn unreadable_incarnations(fixture: &Fixture) -> [EnvKey; 2] {
+    fixture.plant(
+        "cloud_incarnations",
+        "INSERT INTO cloud_incarnations VALUES (x'00',1,'local','env-20',1,1), \
+         ('thread-21',1,'local','env-21',1,'soon')",
+    );
+    [
+        outside(fixture, "env-20").await,
+        outside(fixture, "env-21").await,
+    ]
+}
+
+// T-W2, K-10, K-11
+// Given: names that incarnation rows hold: a readable row, a BLOB thread, a creation time
+// that is text, and a TEXT thread that is not valid UTF-8
+// When: a person disposes of each, the readable one also as a name only a row holds
+// Then: the unreadable rows do not keep a person from their names, except the one whose
+// thread is TEXT; the ledger refuses a destroy of an orphan of the readable one, which is
+// listed as its lane's
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incarnation_row_keeps_its_name_only_while_its_types_are_right() {
+    let fixture = Fixture::new();
+    fixture.own(1).await;
+    let allowed = unreadable_incarnations(&fixture).await;
+    fixture.plant(
+        "cloud_incarnations",
+        "INSERT INTO cloud_incarnations VALUES (CAST(x'ff' AS TEXT),1,'local','env-22',1,1)",
+    );
+    let not_utf8 = outside(&fixture, "env-22").await;
+    let as_an_orphan = NewCloudDestroy {
+        target: DestroyTarget::Orphan {
+            provider: ProviderTag::Local,
+            env_name: name(1),
+        },
+        origin: DestroyOrigin::Human(human().provenance()),
+        epoch: fixture.epoch(),
+        at_ns: 1,
+    };
+    assert_eq!(
+        fixture.store.record_cloud_destroy(as_an_orphan).unwrap(),
+        Err(DestroyRefusal::NameInLedger)
+    );
+    let control = fixture.open().await;
+    let observation = observe(&control).await;
+
+    assert_eq!(observation.environments[&env(1)].class, lane_class(1));
+    let mut as_row_only = picked(&observation, env(1));
+    as_row_only.class = EnvClass::RowOnly;
+    assert_eq!(
+        dispose(&control, as_row_only).await,
+        Err(ControlRefusal::Stale)
+    );
+    let shown = picked(&observation, not_utf8);
+    assert_eq!(shown.class, EnvClass::RowOnly);
+    assert_eq!(
+        dispose(&control, shown).await,
+        Err(ControlRefusal::NotDisposable)
+    );
+    assert_eq!(fixture.rows("cloud_destroy_ops"), 0);
+    assert_eq!(fixture.provider.count(Op::Destroy), 0);
+
+    for row_only in allowed {
+        let shown = picked(&observation, row_only.clone());
+        assert_eq!(shown.class, EnvClass::RowOnly);
+        assert_eq!(dispose(&control, shown).await, CONFIRMED);
+        assert_eq!(orphan_rows(&fixture, &row_only), 1);
+    }
+    assert_eq!(fixture.provider.count(Op::Destroy), 2);
+}
+
+// T-W3, K-6
+// Given: running environments only rows name, one of them of a thread whose lane is bound
+// When: the lanes are left unused past the deadline, or closed, and the actor is restarted
+// Then: only the environment a lane owns is destroyed
+#[tokio::test(flavor = "multi_thread")]
+async fn the_actor_never_destroys_a_name_only_a_row_holds() {
+    for close in [false, true] {
+        let fixture = Fixture::new();
+        fixture.own(1).await;
+        fixture.bind(21, ProviderTag::Local);
+        let unreadable = unreadable_incarnations(&fixture).await;
+        fixture.plant(
+            "cloud_env_ends",
+            "INSERT INTO cloud_env_ends VALUES ('local','env-7','thread-7',1,'absent',1,1)",
+        );
+        let of_an_end = outside(&fixture, "env-7").await;
+        let control = fixture.open().await;
+        control.reconcile().await.unwrap();
+        if close {
+            fixture.close_lane(1);
+            fixture.close_lane(21);
+            control.reconcile().await.unwrap();
+        } else {
+            fixture.clock.advance_to(THRESHOLD);
+        }
+        control.destroys_settled(1).await;
+
+        let control = restarted(&fixture, control).await;
+        control.reconcile().await.unwrap();
+        fixture.clock.advance(2 * THRESHOLD);
+        answered(&control).await;
+
+        let observation = observe(&control).await;
+        for row_only in unreadable.into_iter().chain([of_an_end]) {
+            let observed = &observation.environments[&row_only];
+            assert_eq!(observed.class, EnvClass::RowOnly, "close: {close}");
+            assert_eq!(observed.state, EnvState::Awake, "close: {close}");
+        }
+        assert_eq!(fixture.destroys_of(1), 1, "close: {close}");
+        assert_eq!(fixture.rows("cloud_destroy_ops"), 1, "close: {close}");
+        assert_eq!(fixture.provider.count(Op::Destroy), 1, "close: {close}");
+        control.stop().await;
+    }
 }

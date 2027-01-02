@@ -1,4 +1,5 @@
-//! SQL and row decoding of the cloud destroy and end records (`v126.sql`, `v133.sql`).
+//! SQL and row decoding of the cloud destroy and end records (`v126.sql`, `v133.sql`,
+//! `v139.sql`).
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -116,9 +117,12 @@ pub(crate) fn record_destroy(
             if !env_name_is_valid(env_name) {
                 return Ok(Err(DestroyRefusal::InvalidName));
             }
+            // The predicate of the admission trigger (v139): a row whose thread or creation
+            // time has the wrong type does not keep a person from the name.
             if exists(
                 &tx,
-                "SELECT 1 FROM cloud_incarnations WHERE provider=?1 AND env_name=?2",
+                "SELECT 1 FROM cloud_incarnations WHERE provider=?1 AND env_name=?2 \
+                 AND typeof(thread_id)='text' AND typeof(created_at_ns)='integer'",
                 params![provider.as_str(), env_name],
             )? {
                 return Ok(Err(DestroyRefusal::NameInLedger));
