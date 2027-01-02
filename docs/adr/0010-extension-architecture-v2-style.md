@@ -18,9 +18,7 @@ A study of pi-mono, OpenCode V2, and omo found the structural causes:
 
 OpenCode V2 shows that "a plugin-based core" means a small typed core plus default plugins. The core
 owns state, schema, events, and hook contracts. Providers, auth, and agents are built-in plugins
-that pass through the same registry and transform API as external plugins. Its failures are also
-instructive: breaking V1→V2 changes, silent plugin failures, and drift between hook types and
-their call sites.
+that pass through the same registry and transform API as external plugins.
 
 ## Decision
 
@@ -32,20 +30,17 @@ their call sites.
 3. Subagent and session lifecycle events are a typed event bus exposed by the core. They are not
    left for extensions to implement, which avoids the pi/omo failure.
 4. The UI is a separate extension boundary: a UI region registry in the workspace model.
+   Not implemented — future plan (as of 2027-01).
 5. Failures are not silent. Plugin load and transform failures go to the diagnostic bus and are
    shown as explicit errors.
 6. Types and runtime do not evolve separately. A test checks that each hook trait is implemented
    where it is called.
 7. Third-party dynamic plugins (WASM or another isolation method) come after v0.3. The design is
    plugin-based from v0.1 so that dynamic loading can be added later. The isolation method needs its
-   own ADR.
+   own ADR. Not implemented — future plan (as of 2027-01).
 
 ## Rejected alternatives
 
 - Extension APIs without lifecycle or UI hooks, which force extensions to use singletons (the omo
   approach).
 - Dynamic plugin loading in v0.1.
-
-## Consequences
-
-- Orchestrator and role definitions are registered externally through a registry.
