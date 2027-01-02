@@ -15,7 +15,7 @@ and finding stores of an ordinary root follow the current caller's permissions a
 A stored ownership permit blocked the continuation of a chat history, even though the GUI could issue a current permit. The first
 version treated ownership as a renewable authority and separated the history from the execution permission. It also rejected
 dynamic teams, memory, and findings at every entry point, so a root whose caller could supply current permissions and destinations
-could not continue its history. The revision keeps the run and task execution state of [ADR 0026](0026-durable-execution-substrate.md)
+could not continue its history. The revision keeps the run and task execution state (see section 7)
 and lets a stopped root reuse its conversation history with current settings. Resuming old workers, processes, leases, or workspace
 branches is not part of the revision.
 
@@ -109,11 +109,16 @@ mean that the current permission or claim check has been done. Absent saves and 
 A new non-restorable field in the run configuration must have its class and its behaviour at each entry point defined before it is merged, and
 tests must fix that behaviour. Adding a setting alone is not a reason to add automatic relaxation or a blanket prohibition.
 
+### 7. Execution-state invariants (moved from the deleted ADR 0026)
+
+- Progress events carry display data only. Conversation history is not copied into them, to limit write volume. The prompt input is recorded only in the first progress event of each run.
+- Resumption uses run checkpoints only. Continuation cursors are not stored.
+
 ## Consequences
 
 The continuation of a root history can cover more cases, because the current caller supplies the permission. No new execution engine and no
 mechanism for resuming old workers are introduced. Blocking and security combinations remain rejected. No permission or unconfirmed side effect
-is revived from history. The execution-state contract is [ADR 0026](0026-durable-execution-substrate.md).
+is revived from history. The execution-state invariants are in section 7.
 
 ## Addenda
 

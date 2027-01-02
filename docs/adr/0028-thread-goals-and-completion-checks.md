@@ -7,7 +7,7 @@ Accepted (2026-10-04).
 ## Context
 
 The existing goal supervisor assumed a PR, CI, reviewer approval, merge, and closeout. The dynamic workflow of
-[ADR 0001](0001-no-fixed-workflow.md) also needs goals for research, design, documentation, and local fixes
+The no-fixed-workflow policy (formerly ADR 0001; see [design-rationale](../dev/design-rationale.md)) also needs goals for research, design, documentation, and local fixes
 that produce no PR. A normal conversational run waits for input after each turn, so the end of a run cannot be
 the only trigger for continuation.
 

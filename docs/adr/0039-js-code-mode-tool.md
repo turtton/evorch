@@ -21,7 +21,7 @@ We measured how the current tools are used. The data came from a read-only aggre
 
 The measurement is older than several shell and edit changes (automatic yield and poll for synchronous shell calls, multi-location `edit`, and `apply_patch`). So its numbers are not a current baseline.
 
-Existing parts used: tools run through the common executor (argument validation, approval, result normalisation, and events); per-role tool permissions; shell runs only inside bwrap (ADR 0021), and out-of-sandbox runs go through per-call review; write paths have boundaries (ADR 0033) and post-edit hooks; shared tools within a turn run concurrently; an interrupted tool call is not re-run, but restored as "result unknown" (ADR 0026, 0027); thread replay evaluation (ADR 0036).
+Existing parts used: tools run through the common executor (argument validation, approval, result normalisation, and events); per-role tool permissions; shell runs only inside bwrap (ADR 0021), and out-of-sandbox runs go through per-call review; write paths have boundaries (ADR 0033) and post-edit hooks; shared tools within a turn run concurrently; an interrupted tool call is not re-run, but restored as "result unknown" (ADR 0027); thread replay evaluation (ADR 0036).
 
 ## Decision
 

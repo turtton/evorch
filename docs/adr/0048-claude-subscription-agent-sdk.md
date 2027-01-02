@@ -78,7 +78,7 @@ Amended 2026-12-31 (todo 43, PR #2335): the Linux product no longer offers or ac
 
 既存の hosted `web_search`、model discovery、reasoning/output 上限、quota 手動更新・追加使用料金表示などは、自動的に SDK 同等機能になるわけではない。SDK で安全に提供できない機能は capability を「利用不可／最終観測のみ」とし、既存の明示された host fallback のみ認める。裏で旧 OAuth Messages や別課金経路を呼ばない。利用者に見える差は既定化前に確認する。
 
-**Related：** ADR 0003、0004、0008、0015、0020、0021、0027、0030、0045。採択時に `docs/claude-compatibility.md` の *deferred* を従来の判断・測定条件として残し、本 ADR を現在の方針としてリンクする。
+**Related：** ADR 0003、0008、0015、0021、0027、0030、0045。採択時に `docs/claude-compatibility.md` の *deferred* を従来の判断・測定条件として残し、本 ADR を現在の方針としてリンクする。
 
 ## Subsequent decisions（2026-12-04）
 
