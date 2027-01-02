@@ -3,8 +3,10 @@
 //! sent path with `read` and reads frames with `video_read`.
 //!
 //! The run's sandbox and ffmpeg are the production ones; a machine without bwrap or ffmpeg skips
-//! these tests unless `EVORCH_REQUIRE_FFMPEG` is set (CI sets it). Every claim about the model is
-//! read off the request bodies the offline mock received.
+//! these tests unless `EVORCH_REQUIRE_FFMPEG` is set. CI installs both and sets it only for the
+//! runtime group, so the gui group that runs this file skips them: run them locally with the
+//! variable set. Every claim about the model is read off the request bodies the offline mock
+//! received.
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
