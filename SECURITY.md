@@ -7,10 +7,6 @@ vulnerability reporting: open this repository's **Security** tab and select
 **Report a vulnerability**. Do not open a public issue for a vulnerability or
 post vulnerability details publicly.
 
-The repository owner will enable private vulnerability reporting in the
-repository settings. If the option is not yet available, do not disclose
-vulnerability details publicly.
-
 ## Supported versions
 
 Only the latest release is supported.

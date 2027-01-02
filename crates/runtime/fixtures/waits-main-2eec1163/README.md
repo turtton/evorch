@@ -61,7 +61,7 @@
 採取worktreeのrootをcwdにして実行し、完了までshell pollで待機した。
 
 ~~~sh
-RUSTC_WRAPPER= WAIT_FIXTURE_OUT=/var/tmp/evo-1000-1b531f2b/thread-9gkyvvvf/wait-fixtures \
+RUSTC_WRAPPER= WAIT_FIXTURE_OUT="${TMPDIR:-/tmp}/wait-fixtures" \
   /path/to/evorch/.agents/skills/sandbox-build/scripts/with-dev-env.sh \
   cargo nextest run --offline -p runtime --lib capture_main_wait_fixtures --no-capture
 ~~~
@@ -70,7 +70,7 @@ RUSTC_WRAPPER= WAIT_FIXTURE_OUT=/var/tmp/evo-1000-1b531f2b/thread-9gkyvvvf/wait-
 - 採取後、以下の独立再読試験を追加し、生成試験を除外して近傍試験とともに実行した。
 
 ~~~sh
-RUSTC_WRAPPER= WAIT_FIXTURE_OUT=/var/tmp/evo-1000-1b531f2b/thread-9gkyvvvf/wait-fixtures \
+RUSTC_WRAPPER= WAIT_FIXTURE_OUT="${TMPDIR:-/tmp}/wait-fixtures" \
   /path/to/evorch/.agents/skills/sandbox-build/scripts/with-dev-env.sh \
   cargo nextest run --offline -p runtime --lib \
   -E '(test(agent_loop::tools_waiting::tests::) | test(restore::waiting::tests::)) & !test(capture_main_wait_fixtures)' --no-capture
