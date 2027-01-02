@@ -14,6 +14,7 @@ use crate::test_support::usage;
 
 mod apply;
 mod checks;
+mod prompts;
 mod replay;
 mod source;
 mod start;
@@ -44,6 +45,8 @@ struct RecordingHost {
     run_refusal: Mutex<Option<String>>,
     /// How often the start check asked for credentials.
     model_accesses: AtomicUsize,
+    /// Runs in the next start check, between the comparison and the pin.
+    on_model_access: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The environment holds no API key.
     keyless: AtomicBool,
 }
@@ -55,6 +58,9 @@ impl EvaluatorHost for RecordingHost {
 
     fn model_access(&self) -> Option<ModelAccess> {
         self.model_accesses.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.on_model_access.lock().unwrap().take() {
+            hook();
+        }
         let keys = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
         let keys = keys
             .into_iter()
@@ -149,6 +155,7 @@ impl Fixture {
             held_in_reload: std::sync::atomic::AtomicBool::new(false),
             run_refusal: Mutex::new(None),
             model_accesses: AtomicUsize::new(0),
+            on_model_access: Mutex::new(None),
             keyless: AtomicBool::new(false),
         });
         let (tools, monitor, service) = tools_with_service(EvaluatorContext {

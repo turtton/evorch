@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use storage::eval_sample::EvalSample;
 
-use crate::changes::Changes;
+use crate::changes::{Changes, PromptChange};
 use crate::checks::{self, Grading};
 use crate::conversation::Entry;
 use crate::cost::{Cost, PriceTable, RequestUsage, Tokens};
@@ -34,8 +34,10 @@ use crate::verify::Verification;
 
 mod breakdown;
 mod checks_only;
+mod prompt_use;
 pub use breakdown::{Breakdown, ComparisonValidity, CostLine, Pending, PendingKind};
 pub use checks_only::{Basis, ChecksReport, RunChecks, checks_only_pinned};
+use prompt_use::PromptUse;
 
 const BUS_CAPACITY: usize = 4_096;
 const DIFF_BYTES: usize = 60_000;
@@ -245,7 +247,7 @@ type ComposedJudge = Result<Arc<dyn runtime::AgentModel>, String>;
 struct Context<'a> {
     rejudge: bool,
     user_config_dir: Option<PathBuf>,
-    table: PriceTable,
+    table: Arc<PriceTable>,
     /// The judge of the current configuration.
     live: (Config, BindingSummary),
     /// The judge of the directory being reported: [`Context::use_judge`].
@@ -406,7 +408,10 @@ pub async fn report_pinned(
     let mut context = Context {
         rejudge,
         user_config_dir,
-        table: PriceTable::new(base.providers.clone(), deps.catalog.clone()),
+        table: Arc::new(PriceTable::new(
+            base.providers.clone(),
+            deps.catalog.clone(),
+        )),
         judge_config: live.0.clone(),
         judge_summary: live.1.clone(),
         live,
@@ -482,6 +487,9 @@ struct LoadedRun {
     /// The replay left no database: its empty record stands for evidence that
     /// could not be read.
     evidence_missing: bool,
+    /// What a candidate replay shows of the replaced prompts; `None` for a
+    /// baseline replay and when none is replaced.
+    prompt_use: Option<PromptUse>,
 }
 
 fn load_run(
@@ -489,6 +497,7 @@ fn load_run(
     entry: &output::RunEntry,
     table: &PriceTable,
     sample: Option<&EvalSample>,
+    prompts: &[PromptChange],
 ) -> Result<LoadedRun, EvalError> {
     let run_dir = dir.open_below(&entry.dir)?;
     let outcome: Outcome =
@@ -499,7 +508,22 @@ fn load_run(
         .read(output::DIFF_FILE)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
-    let (record, evidence_missing) = load_record(&run_dir)?;
+    let prompts = if entry.label == CANDIDATE {
+        prompts
+    } else {
+        &[]
+    };
+    // The saved contexts are read from the same private copy as the record.
+    let (record, observed) = load_record_with(&run_dir, |database, record| {
+        (!prompts.is_empty()).then(|| {
+            prompt_use::observe(prompts, record, |run_ids| {
+                storage::Database::open_read_only(database)?.run_contexts_for(run_ids)
+            })
+        })
+    })?;
+    let evidence_missing = observed.is_none();
+    let prompt_use =
+        observed.unwrap_or_else(|| (!prompts.is_empty()).then_some(PromptUse::Missing));
     let summary = RunSummary {
         label: entry.label.clone(),
         index: entry.index,
@@ -533,6 +557,7 @@ fn load_run(
         record,
         base_context,
         evidence_missing,
+        prompt_use,
     })
 }
 
@@ -551,17 +576,26 @@ fn load_database(run_dir: &output::PinnedDir) -> Result<RunRecord, EvalError> {
 /// then stands for evidence that could not be read, which grading must not
 /// take for a run in which nothing happened.
 pub(crate) fn load_record(run_dir: &output::PinnedDir) -> Result<(RunRecord, bool), EvalError> {
+    load_record_with(run_dir, |_, _| ()).map(|(record, read)| (record, read.is_none()))
+}
+
+/// [`load_record`], with `extra` run on the private copy of the database before
+/// it is removed. Its result is `None` when there was no database.
+fn load_record_with<T>(
+    run_dir: &output::PinnedDir,
+    extra: impl FnOnce(&std::path::Path, &RunRecord) -> T,
+) -> Result<(RunRecord, Option<T>), EvalError> {
     let database = run_dir.join(output::DATABASE_FILE);
     let fail = |source| EvalError::Database {
         path: database.clone(),
         source,
     };
     let Some(snapshot) = DatabaseSnapshot::copy(run_dir)? else {
-        return Ok((RunRecord::default(), true));
+        return Ok((RunRecord::default(), None));
     };
-    RunRecord::load(&snapshot.database())
-        .map(|record| (record, false))
-        .map_err(fail)
+    let record = RunRecord::load(&snapshot.database()).map_err(fail)?;
+    let extra = extra(&snapshot.database(), &record);
+    Ok((record, Some(extra)))
 }
 
 /// A private copy of a run's database, removed when dropped.
@@ -636,16 +670,27 @@ async fn report_dir(
         .iter()
         .filter(|entry| entry.status.is_none())
         .collect();
+    let changes = manifest_changes(&manifest);
+    let prompts: Arc<[PromptChange]> = changes.prompts.clone().into();
     for entry in &manifest.runs {
         if entry.status.is_none() {
             continue;
         }
-        runs.push(load_run(
-            dir,
-            entry,
-            &context.table,
-            manifest.sample.as_ref().map(|pinned| &pinned.sample),
-        )?);
+        // Copying and reading a run's database blocks.
+        let (dir, entry, table, prompts) = (
+            dir.try_clone()?,
+            entry.clone(),
+            Arc::clone(&context.table),
+            Arc::clone(&prompts),
+        );
+        let sample = manifest.sample.as_ref().map(|pinned| pinned.sample.clone());
+        runs.push(
+            tokio::task::spawn_blocking(move || {
+                load_run(&dir, &entry, &table, sample.as_ref(), &prompts)
+            })
+            .await
+            .map_err(|error| std::io::Error::other(error.to_string()))??,
+        );
     }
     let mut overhead = Overhead::default();
     let simulated: Vec<&RequestUsage> = runs
@@ -674,7 +719,6 @@ async fn report_dir(
             .find(|run| run.summary.label == label && run.summary.index == index)
     };
     let aspects = judge::aspects(manifest.problem.is_some());
-    let changes = manifest_changes(&manifest);
     let mut judging = Vec::new();
     let mut pairs = Vec::new();
     for index in 1..=manifest.repeat {
@@ -786,6 +830,15 @@ async fn report_dir(
     }
     for run in &runs {
         let summary = &run.summary;
+        if let Some(PromptUse::Unreadable(error)) = &run.prompt_use {
+            warnings.push(Warning {
+                kind: WarningKind::ComparisonPending,
+                message: format!(
+                    "{}: which of its runs were sent the replaced prompts could not be read: {error}",
+                    summary.name()
+                ),
+            });
+        }
         if summary.status == Status::PrepareFailed {
             warnings.push(Warning {
                 kind: WarningKind::PrepareFailed,
@@ -1036,6 +1089,25 @@ fn self_preference(
                 .map(|model| format!("{} uses {} ({})", role.role, model.model, line(model)))
         })
         .collect();
+    // A replaced prompt is not a model swap, but the judge still rates its own
+    // model family's output under it.
+    for change in &changes.prompts {
+        shared.extend(
+            change
+                .baseline_models
+                .iter()
+                .chain(&change.candidate_models)
+                .filter(|model| judge_lines.contains(&line(model)))
+                .map(|model| {
+                    format!(
+                        "the prompt of `{}` is replaced for {} ({})",
+                        change.target,
+                        model.model,
+                        line(model)
+                    )
+                }),
+        );
+    }
     for change in &changes.tool_descriptions {
         let model = roles::ModelRef {
             profile: change.profile.clone(),
@@ -1119,13 +1191,18 @@ async fn judge_pair(
     // A description that no run of the candidate froze makes no role's output
     // the effect of the change, so only the runs that used it are the focus.
     let applied = (!changes.tool_descriptions.is_empty()).then_some(&effect.applied_runs);
+    // A run that was sent a replaced prompt is in focus also when it used no
+    // changed description.
+    let prompted = candidate.prompt_use.as_ref().map(PromptUse::all_runs);
     let baseline_focus = Focus {
         roles: &changes.affected_roles,
         bindings: &changes.bindings,
         applied: None,
+        prompted: None,
     };
     let candidate_focus = Focus {
         applied,
+        prompted: prompted.as_ref(),
         ..baseline_focus
     };
     let sample = manifest.sample.as_ref().map(|pinned| pinned.hash.as_str());
@@ -1173,7 +1250,7 @@ async fn judge_pair(
         (Some(first), Some(second)) => judge::aggregate(first, second, aspects),
         _ => Vec::new(),
     };
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "problem": manifest.problem,
         "changes": changes,
         "affected_roles": changes.affected_roles,
@@ -1195,6 +1272,20 @@ async fn judge_pair(
         "baseline": process_side(baseline, &baseline_focus),
         "candidate": process_side(candidate, &candidate_focus),
     });
+    if !changes.prompts.is_empty() {
+        payload["prompts_used"] = changes
+            .prompts
+            .iter()
+            .enumerate()
+            .map(|(at, change)| {
+                let used = candidate
+                    .prompt_use
+                    .as_ref()
+                    .is_some_and(|prompt_use| prompt_use.runs(at).is_some());
+                serde_json::json!({ "target": change.target, "used": used })
+            })
+            .collect();
+    }
     let analysis_identity = context.cache_identity(judge::analysis_identity(changes, sample));
     let process = cached_or_judge(
         context,
@@ -1376,6 +1467,8 @@ struct Focus<'a> {
     /// The runs that used a changed description, when one is changed and this
     /// side is the one that carries it.
     applied: Option<&'a BTreeSet<String>>,
+    /// The candidate's runs that were sent a replaced prompt.
+    prompted: Option<&'a BTreeSet<String>>,
 }
 
 impl Focus<'_> {
@@ -1385,7 +1478,9 @@ impl Focus<'_> {
         };
         self.roles.iter().any(|reached| reached == address)
             && self.applied.is_none_or(|applied| {
-                applied.contains(run_id) || self.bindings.iter().any(|bound| bound == address)
+                applied.contains(run_id)
+                    || self.bindings.iter().any(|bound| bound == address)
+                    || self.prompted.is_some_and(|runs| runs.contains(run_id))
             })
     }
 }
@@ -1556,6 +1651,32 @@ pub fn markdown(report: &Report) -> String {
             change.baseline_hash.chars().take(12).collect::<String>(),
             change.candidate_hash.chars().take(12).collect::<String>()
         ));
+    }
+    for change in &report.changes.prompts {
+        let models = |models: &[roles::ModelRef]| {
+            models
+                .iter()
+                .map(|model| model.model.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        out.push_str(&format!(
+            "- Prompt of `{}` replaced ({}): {} → {}, sent to {} → {}\n",
+            change.target,
+            change.source,
+            change.baseline_hash.chars().take(12).collect::<String>(),
+            change.candidate_hash.chars().take(12).collect::<String>(),
+            models(&change.baseline_models),
+            models(&change.candidate_models)
+        ));
+    }
+    if !report.changes.prompts.is_empty()
+        && !(report.changes.bindings.is_empty() && report.changes.tool_descriptions.is_empty())
+    {
+        out.push_str(
+            "- Several kinds of difference changed at once, so a difference between the \
+             configurations cannot be attributed to one of them\n",
+        );
     }
     let budget = &report.budget;
     out.push_str(&format!(

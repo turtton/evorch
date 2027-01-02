@@ -22,6 +22,10 @@ mod delegate_plan_omit;
 mod evaluator_report;
 #[path = "evaluator_report_fixture/mod.rs"]
 mod evaluator_report_fixture;
+#[path = "claude_agent_sdk_restart/evaluator_start_candidate.rs"]
+mod evaluator_start_candidate;
+#[path = "evaluator_start_candidate_fixture/mod.rs"]
+mod evaluator_start_candidate_fixture;
 #[macro_use]
 #[path = "claude_agent_sdk_restart/in_flight.rs"]
 mod in_flight;

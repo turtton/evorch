@@ -7,14 +7,17 @@
 //! is never described as a model swap.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use config::Config;
+use config::agent_categories::{CategoryId, public_worker_categories};
 use runtime::Role;
 use runtime::tool_descriptions::BuiltinCatalog;
 use serde::{Deserialize, Serialize};
 use storage::eval_sample::sha256_hex;
 
-use crate::roles;
+use crate::pins::{self, Inputs};
+use crate::roles::{self, ModelRef};
 
 /// One tool's description for one exact model, baseline against candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +32,162 @@ pub struct ToolDescriptionChange {
     pub candidate_hash: String,
 }
 
+/// One role's or category's prompt body, baseline against candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptChange {
+    /// `role:<config key>` or `category:<name>`.
+    pub target: String,
+    /// `inline`, or `file:<path below the prompt directory>`.
+    pub source: String,
+    /// SHA-256 of the body each side sends.
+    pub baseline_hash: String,
+    pub candidate_hash: String,
+    /// The models that are sent the body on each side.
+    pub baseline_models: Vec<ModelRef>,
+    pub candidate_models: Vec<ModelRef>,
+}
+
+/// The prompt changes, with a hash of all the prompt texts each side resolved to
+/// when they were derived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptDiff {
+    pub changes: Vec<PromptChange>,
+    pub baseline_sources_hash: String,
+    pub candidate_sources_hash: String,
+}
+
+impl PromptDiff {
+    /// The side whose pinned prompt texts are not those this was derived from.
+    pub fn stale_side(&self, inputs: &Inputs) -> Option<&'static str> {
+        if inputs.baseline_prompts_hash != self.baseline_sources_hash {
+            Some("baseline")
+        } else if inputs.candidate_prompts_hash.as_ref() != Some(&self.candidate_sources_hash) {
+            Some("candidate")
+        } else {
+            None
+        }
+    }
+}
+
+/// The prompt bodies a candidate replaces; `None` when it carries no
+/// `[eval_candidate]` table. A body equal to the baseline's is not a change.
+/// Blocking: reads presets.
+///
+/// # Errors
+/// A preset cannot be resolved.
+pub fn prompt_changes(
+    baseline: &Config,
+    candidate: &Config,
+    user_config_dir: Option<&Path>,
+) -> Result<Option<PromptDiff>, String> {
+    let Some(eval_candidate) = &candidate.eval_candidate else {
+        return Ok(None);
+    };
+    let resolve = |config| {
+        config::resolve_prompt_sources(config, user_config_dir).map_err(|error| error.to_string())
+    };
+    let (before, after) = (resolve(baseline)?, resolve(candidate)?);
+    let overrides = &eval_candidate.prompts;
+    let mut changes = Vec::new();
+    for (role, body) in &overrides.roles {
+        let key = config::role_baseline_key(role);
+        let address = roles::address(role).ok_or_else(|| format!("unknown role `{role}`"))?;
+        changes.extend(prompt_change(
+            format!("role:{role}"),
+            body,
+            before.role_baselines.get(&key),
+            || {
+                Ok((
+                    role_prompt_models(baseline, address),
+                    role_prompt_models(candidate, address),
+                ))
+            },
+        )?);
+    }
+    for (category, body) in &overrides.categories {
+        let owner = CategoryId::parse(category)
+            .ok_or_else(|| format!("unknown category `{category}`"))?
+            .role();
+        changes.extend(prompt_change(
+            format!("category:{category}"),
+            body,
+            before.category_overlays.get(category),
+            || {
+                Ok((
+                    category_models(baseline, owner, category)?,
+                    category_models(candidate, owner, category)?,
+                ))
+            },
+        )?);
+    }
+    Ok(Some(PromptDiff {
+        changes,
+        baseline_sources_hash: pins::sources_hash(&before),
+        candidate_sources_hash: pins::sources_hash(&after),
+    }))
+}
+
+fn prompt_change(
+    target: String,
+    body: &config::PromptBody,
+    baseline: Option<&String>,
+    models: impl FnOnce() -> Result<(Vec<ModelRef>, Vec<ModelRef>), String>,
+) -> Result<Option<PromptChange>, String> {
+    let baseline = baseline.ok_or_else(|| format!("`{target}` has no prompt to replace"))?;
+    let baseline_hash = sha256_hex(baseline.as_bytes());
+    if baseline_hash == body.sha256 {
+        return Ok(None);
+    }
+    let (baseline_models, candidate_models) = models()?;
+    Ok(Some(PromptChange {
+        target,
+        source: match &body.source {
+            config::PromptSource::Inline => "inline".into(),
+            config::PromptSource::File { relative } => format!("file:{}", relative.display()),
+        },
+        baseline_hash,
+        candidate_hash: body.sha256.clone(),
+        baseline_models,
+        candidate_models,
+    }))
+}
+
+/// The models that are sent a role's baseline prompt. A final review runs the
+/// Reviewer on the Worker's review chain instead of its own binding.
+fn role_prompt_models(config: &Config, address: &str) -> Vec<ModelRef> {
+    let mut models = roles::role_models(config, address);
+    if address == "reviewer" {
+        let categories = public_worker_categories().map(|category| Some(category.id.as_str()));
+        for category in std::iter::once(None).chain(categories) {
+            let (chain, _) = config.agents.worker.review_chain(category);
+            models.extend(roles::chain_entry_models(config, chain));
+        }
+        roles::sort_models(&mut models);
+    }
+    models
+}
+
+fn category_models(config: &Config, owner: &str, category: &str) -> Result<Vec<ModelRef>, String> {
+    let binding = config
+        .agents
+        .binding_for(owner, Some(category))
+        .map_err(|error| error.to_string())?;
+    Ok(roles::chain_entry_models(config, &binding.models))
+}
+
+/// The role address a changed prompt is sent to, and its category when the
+/// target is one.
+pub(crate) fn prompt_target(target: &str) -> Option<(&'static str, Option<CategoryId>)> {
+    match target.split_once(':')? {
+        ("role", role) => Some((roles::address(role)?, None)),
+        ("category", name) => {
+            let category = CategoryId::parse(name)?;
+            Some((roles::address(category.role())?, Some(category)))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changes {
     /// Role addresses whose binding, categories, routes or presets differ;
@@ -37,15 +196,20 @@ pub struct Changes {
     pub bindings: Vec<String>,
     #[serde(default)]
     pub tool_descriptions: Vec<ToolDescriptionChange>,
-    /// Roles the differences can reach: the swapped roles, and the roles that
-    /// use a model whose description changed and can see the changed tool.
+    /// Replaced prompt bodies. Left out when empty, so that earlier records and
+    /// judge payloads stay as they were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<PromptChange>,
+    /// Roles the differences can reach: the swapped roles, the roles that use a
+    /// model whose description changed and can see the changed tool, and the
+    /// roles that are sent a replaced prompt.
     #[serde(default)]
     pub affected_roles: Vec<String>,
 }
 
-const NO_CHANGE: &str = "the candidate changes nothing: no role binding, route or preset differs \
-and no tool description it sets differs from the baseline's, so both configurations would be the \
-same; with a role_profile active, change role_profiles.<name>";
+const NO_CHANGE: &str = "the candidate changes nothing: no role binding, route or preset differs, \
+no tool description it sets differs from the baseline's and no prompt it sets differs, so both \
+configurations would be the same; with a role_profile active, change role_profiles.<name>";
 
 /// Compare the two configurations and refuse an invalid comparison.
 ///
@@ -63,13 +227,21 @@ pub fn derive(
     baseline: &Config,
     candidate: &Config,
     catalog: &BuiltinCatalog,
+    prompts: Option<&PromptDiff>,
 ) -> Result<Changes, String> {
     let swapped = roles::swapped_roles(baseline, candidate);
     let descriptions = description_changes(baseline, candidate, catalog)?;
-    if swapped.is_empty() && descriptions.is_empty() {
+    let prompts = prompts.map(|diff| diff.changes.clone()).unwrap_or_default();
+    if swapped.is_empty() && descriptions.is_empty() && prompts.is_empty() {
         return Err(NO_CHANGE.into());
     }
     let mut affected: BTreeSet<String> = swapped.iter().map(|role| role.role.clone()).collect();
+    affected.extend(
+        prompts
+            .iter()
+            .filter_map(|change| prompt_target(&change.target))
+            .map(|(address, _)| address.to_owned()),
+    );
     if !descriptions.is_empty() {
         if let Some(role) = swapped.iter().find(|role| {
             roles::model_settings(baseline, &role.role)
@@ -110,6 +282,7 @@ pub fn derive(
     Ok(Changes {
         bindings: swapped.into_iter().map(|role| role.role).collect(),
         tool_descriptions: descriptions,
+        prompts,
         affected_roles: affected.into_iter().collect(),
     })
 }

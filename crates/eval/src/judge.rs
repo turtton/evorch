@@ -44,6 +44,22 @@ const ANALYZE_INSTRUCTION: &str = "You analyse how two replays, baseline and can
 - affected_roles: how the affected roles behaved in each replay, and whether the change showed in their behaviour.
 - difference: the difference between the replays, focused on the affected roles and, when given, on `problem`.";
 
+/// Follows [`COMPARE_INSTRUCTION`] when the payload tells of replaced prompts.
+const COMPARE_PROMPTS_SUPPLEMENT: &str = "This comparison has a third kind of difference besides `role_bindings` and `tool_descriptions`: `prompts`. For the named role (`role:<key>`) or category (`category:<name>`), A and B run with different instruction texts, identified by `prompt_hash_A` / `prompt_hash_B`; the model is not changed by it unless `role_bindings` names the role. `focus` also marks the delegated runs that used a replaced text.";
+
+/// [`COMPARE_PROMPTS_SUPPLEMENT`] for [`ANALYZE_INSTRUCTION`].
+const ANALYZE_PROMPTS_SUPPLEMENT: &str = "This comparison has a third kind of difference besides `role_bindings` and `tool_descriptions`: `prompts`, the roles and categories whose instruction text the candidate replaces (the model is not changed by it). `prompts_used` says, for each, whether a candidate run of that role or category completed a model request with the replaced text; do not infer an effect from a replacement that `prompts_used` does not show as used. `affected_roles` includes the roles that receive a replaced text, and `focus` also marks the runs that used one.";
+
+/// `instruction`, with `supplement` as a paragraph of its own when the payload's
+/// `changes` tell of replaced prompts.
+fn instruction_for(instruction: &str, supplement: &str, payload: &serde_json::Value) -> String {
+    if payload["changes"]["prompts"].is_array() {
+        format!("{instruction}\n\n{supplement}")
+    } else {
+        instruction.to_owned()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Winner {
     A,
@@ -197,11 +213,31 @@ pub fn comparison_changes(changes: &Changes, order: Order) -> serde_json::Value 
             })
         })
         .collect();
-    serde_json::json!({
+    let mut told = serde_json::json!({
         "role_bindings": changes.bindings,
         "tool_descriptions": descriptions,
         "affected_roles": changes.affected_roles,
-    })
+    });
+    if !changes.prompts.is_empty() {
+        // Only the target and the two texts' hashes: their source and models would
+        // tell which side is the candidate.
+        told["prompts"] = changes
+            .prompts
+            .iter()
+            .map(|change| {
+                let (first, second) = match order {
+                    Order::BaselineFirst => (&change.baseline_hash, &change.candidate_hash),
+                    Order::CandidateFirst => (&change.candidate_hash, &change.baseline_hash),
+                };
+                serde_json::json!({
+                    "target": change.target,
+                    "prompt_hash_A": first,
+                    "prompt_hash_B": second,
+                })
+            })
+            .collect();
+    }
+    told
 }
 
 fn identity(parts: &[&str]) -> String {
@@ -211,21 +247,29 @@ fn identity(parts: &[&str]) -> String {
 /// Names the instruction, the payload version, the aspects asked, the
 /// differences told and the sample whose checks were shown, so that a judgment made under any other is not reused.
 pub fn compare_identity(aspects: &[&str], changes: &Changes, sample: Option<&str>) -> String {
-    identity(&[
+    let aspects = aspects.join(",");
+    let told = serde_json::to_string(changes).unwrap_or_default();
+    let mut parts = vec![
         COMPARE_INSTRUCTION,
-        &aspects.join(","),
-        &serde_json::to_string(changes).unwrap_or_default(),
+        &aspects,
+        &told,
         sample.unwrap_or("no sample"),
-    ])
+    ];
+    // Only when it is sent, so that earlier judgments keep their identity.
+    if !changes.prompts.is_empty() {
+        parts.push(COMPARE_PROMPTS_SUPPLEMENT);
+    }
+    identity(&parts)
 }
 
 /// [`compare_identity`] for the process analysis.
 pub fn analysis_identity(changes: &Changes, sample: Option<&str>) -> String {
-    identity(&[
-        ANALYZE_INSTRUCTION,
-        &serde_json::to_string(changes).unwrap_or_default(),
-        sample.unwrap_or("no sample"),
-    ])
+    let told = serde_json::to_string(changes).unwrap_or_default();
+    let mut parts = vec![ANALYZE_INSTRUCTION, &told, sample.unwrap_or("no sample")];
+    if !changes.prompts.is_empty() {
+        parts.push(ANALYZE_PROMPTS_SUPPLEMENT);
+    }
+    identity(&parts)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -262,7 +306,7 @@ impl Judge {
 
     pub async fn compare(&self, payload: &serde_json::Value, aspects: &[&str]) -> Judged<Verdicts> {
         self.ask(
-            COMPARE_INSTRUCTION,
+            &instruction_for(COMPARE_INSTRUCTION, COMPARE_PROMPTS_SUPPLEMENT, payload),
             payload,
             &compare_schema(aspects),
             |verdicts: &Verdicts| match aspects
@@ -278,7 +322,8 @@ impl Judge {
     }
 
     pub async fn analyze(&self, payload: &serde_json::Value) -> Judged<ProcessAnalysis> {
-        self.ask(ANALYZE_INSTRUCTION, payload, &analysis_schema(), |_| Ok(()))
+        let instruction = instruction_for(ANALYZE_INSTRUCTION, ANALYZE_PROMPTS_SUPPLEMENT, payload);
+        self.ask(&instruction, payload, &analysis_schema(), |_| Ok(()))
             .await
     }
 
@@ -522,6 +567,7 @@ mod tests {
                 baseline_hash: "hash-of-baseline-text".into(),
                 candidate_hash: "hash-of-candidate-text".into(),
             }],
+            prompts: Vec::new(),
             affected_roles: vec!["worker".into()],
         }
     }
@@ -567,6 +613,100 @@ mod tests {
                     .all(|key| !key.contains("baseline") && !key.contains("candidate"))
             );
         }
+    }
+
+    fn prompt_change() -> Changes {
+        let model = crate::roles::ModelRef {
+            profile: "p".into(),
+            provider_type: None,
+            model: "m".into(),
+            attributes: Default::default(),
+        };
+        Changes {
+            prompts: vec![crate::changes::PromptChange {
+                target: "role:worker".into(),
+                source: "inline".into(),
+                baseline_hash: "hash-of-baseline-prompt".into(),
+                candidate_hash: "hash-of-candidate-prompt".into(),
+                baseline_models: vec![model.clone()],
+                candidate_models: vec![model],
+            }],
+            affected_roles: vec!["worker".into()],
+            ..Changes::default()
+        }
+    }
+
+    #[test]
+    fn a_replaced_prompt_is_told_only_by_its_target_and_the_hashes_in_presented_order() {
+        // Given: a replaced prompt, shown with each configuration first in turn.
+        let changes = prompt_change();
+
+        // When: the judge's view of the changes is built for both orders.
+        let baseline_first = comparison_changes(&changes, Order::BaselineFirst);
+        let candidate_first = comparison_changes(&changes, Order::CandidateFirst);
+
+        // Then: the hashes follow the order, and no source, model or side is told.
+        assert_eq!(
+            baseline_first["prompts"],
+            serde_json::json!([{
+                "target": "role:worker",
+                "prompt_hash_A": "hash-of-baseline-prompt",
+                "prompt_hash_B": "hash-of-candidate-prompt",
+            }])
+        );
+        assert_eq!(
+            candidate_first["prompts"],
+            serde_json::json!([{
+                "target": "role:worker",
+                "prompt_hash_A": "hash-of-candidate-prompt",
+                "prompt_hash_B": "hash-of-baseline-prompt",
+            }])
+        );
+    }
+
+    #[test]
+    fn without_a_replaced_prompt_the_payload_instructions_and_identity_are_the_earlier_ones() {
+        // Given: changes that replace no prompt, as an earlier manifest records them.
+        let changes = description_change();
+        let told = serde_json::to_string(&changes).unwrap();
+
+        // Then: neither the record nor the payload has the key, and both identities are
+        // built from the instruction alone, as before prompts could be replaced.
+        assert!(!told.contains("prompts"), "{told}");
+        assert!(comparison_changes(&changes, Order::BaselineFirst)["prompts"].is_null());
+        let names = aspects(false);
+        assert_eq!(
+            compare_identity(&names, &changes, None),
+            identity(&[COMPARE_INSTRUCTION, &names.join(","), &told, "no sample"])
+        );
+        assert_eq!(
+            analysis_identity(&changes, None),
+            identity(&[ANALYZE_INSTRUCTION, &told, "no sample"])
+        );
+        let payload =
+            serde_json::json!({ "changes": comparison_changes(&changes, Order::BaselineFirst) });
+        assert_eq!(
+            instruction_for(COMPARE_INSTRUCTION, COMPARE_PROMPTS_SUPPLEMENT, &payload),
+            COMPARE_INSTRUCTION
+        );
+
+        // And: with one, the supplement follows the instruction and enters the identity.
+        let replaced = prompt_change();
+        let told = serde_json::to_string(&replaced).unwrap();
+        let payload =
+            serde_json::json!({ "changes": comparison_changes(&replaced, Order::BaselineFirst) });
+        assert_eq!(
+            instruction_for(COMPARE_INSTRUCTION, COMPARE_PROMPTS_SUPPLEMENT, &payload),
+            format!("{COMPARE_INSTRUCTION}\n\n{COMPARE_PROMPTS_SUPPLEMENT}")
+        );
+        assert_ne!(
+            compare_identity(&names, &replaced, None),
+            identity(&[COMPARE_INSTRUCTION, &names.join(","), &told, "no sample"])
+        );
+        assert_ne!(
+            analysis_identity(&replaced, None),
+            identity(&[ANALYZE_INSTRUCTION, &told, "no sample"])
+        );
     }
 
     #[test]

@@ -6,6 +6,8 @@ use super::*;
 use crate::source::tests::Recorded;
 use crate::test_support::{ScriptedModel, Step, decision, text, tool};
 
+mod prompts;
+
 #[tokio::test]
 async fn only_production_replay_with_a_host_budget_gets_cpu_placement() {
     let fixture = Fixture::new().await;
@@ -1566,10 +1568,12 @@ async fn the_common_overlay_is_pinned_on_both_sides_and_the_manifest_records_wha
     let candidate = Overlay {
         text: WORKER_TEMPERATURE.into(),
         value: toml::from_str(WORKER_TEMPERATURE).unwrap(),
+        eval_candidate: None,
     };
     let common = Overlay {
         text: common.into(),
         value: toml::from_str(common).unwrap(),
+        eval_candidate: None,
     };
     let sample = manifest["pins"]["inputs"]["sample_hash"]
         .as_str()
@@ -1772,6 +1776,7 @@ async fn the_project_layer_is_read_from_the_rebuilt_start_not_the_live_checkout(
     let candidate = Overlay {
         text: WORKER_TEMPERATURE.into(),
         value: toml::from_str(WORKER_TEMPERATURE).unwrap(),
+        eval_candidate: None,
     };
     let sample = manifest["pins"]["inputs"]["sample_hash"]
         .as_str()
@@ -2071,6 +2076,7 @@ fn pin(fixture: &Fixture, args: &mut EvalArgs) -> Box<pins::PinnedRun> {
     let text = std::fs::read_to_string(args.candidate.as_ref().unwrap()).unwrap();
     let candidate = Overlay {
         value: toml::from_str(&text).unwrap(),
+        eval_candidate: None,
         text,
     };
     let user = load_config(Some(dir), None, None).unwrap();

@@ -4,6 +4,7 @@ fn overlay(text: &str) -> Overlay {
     Overlay {
         text: text.into(),
         value: toml::from_str(text).unwrap(),
+        eval_candidate: None,
     }
 }
 

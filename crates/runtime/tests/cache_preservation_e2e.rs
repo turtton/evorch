@@ -19,8 +19,12 @@ mod compactor_summary_cache;
 mod delegation_question_cache;
 #[path = "encrypted_reasoning_cache/mod.rs"]
 mod encrypted_reasoning_cache;
+#[path = "cache_preservation_e2e/evaluation_candidate.rs"]
+mod evaluation_candidate_cache;
 #[path = "evaluator_report_fixture/mod.rs"]
 mod evaluator_report_fixture;
+#[path = "evaluator_start_candidate_fixture/mod.rs"]
+mod evaluator_start_candidate_fixture;
 mod file_touch_cache;
 #[path = "cache_preservation_e2e/final_review.rs"]
 mod final_review;

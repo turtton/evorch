@@ -250,11 +250,20 @@ pub async fn run_with_cleanup(
         .as_deref()
         .map(|path| read_common(path, user_config_dir.as_deref(), held))
         .transpose()?;
-    let candidate = args
-        .candidate
-        .as_deref()
-        .map(|path| read_overlay(path, user_config_dir.as_deref(), held))
-        .transpose()?;
+    let candidate = match args.candidate.as_deref() {
+        Some(path) => {
+            let (mut overlay, section) = read_overlay(path, user_config_dir.as_deref(), held)?;
+            // A held run takes what the start resolved, from its pinned configuration.
+            if let Some(section) = section.filter(|_| !held) {
+                let resolved = crate::candidate::resolve_blocking(section)
+                    .await
+                    .map_err(|error| EvalError::Overlay(format!("{}: {error}", path.display())))?;
+                overlay.eval_candidate = Some(resolved);
+            }
+            Some(overlay)
+        }
+        None => None,
+    };
     let (baseline_overlay, candidate_overlay) = pins::compose(common.as_ref(), candidate.as_ref());
     // Everything below that can refuse the comparison runs before any
     // preflight or replay, so a refused evaluation makes no provider request.
@@ -272,11 +281,19 @@ pub async fn run_with_cleanup(
                 Some(_) => EvalError::Common(error.to_string()),
                 None => EvalError::Config(error),
             })?;
+            let eval_candidate = candidate
+                .as_ref()
+                .and_then(|overlay| overlay.eval_candidate.as_ref());
             let candidate = candidate_overlay
                 .as_ref()
                 .map(|value| {
-                    load_config(user_config_dir.as_deref(), project, Some(value))
-                        .map_err(|error| EvalError::Overlay(error.to_string()))
+                    load_candidate_config(
+                        user_config_dir.as_deref(),
+                        project,
+                        Some(value),
+                        eval_candidate,
+                    )
+                    .map_err(|error| EvalError::Overlay(error.to_string()))
                 })
                 .transpose()?;
             (baseline, candidate)
@@ -284,10 +301,31 @@ pub async fn run_with_cleanup(
     };
     let builtin = BuiltinCatalog::for_evaluation()
         .map_err(|error| EvalError::Comparison(error.to_string()))?;
+    let prompt_diff = match &candidate_config {
+        Some(candidate_config) => {
+            let (baseline, candidate, user) = (
+                baseline_config.clone(),
+                candidate_config.clone(),
+                user_config_dir.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                changes::prompt_changes(&baseline, &candidate, user.as_deref())
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()))
+            .map_err(EvalError::Usage)?
+        }
+        None => None,
+    };
     let (swapped_roles, changes) = match &candidate_config {
         Some(candidate_config) => {
-            let changes = changes::derive(&baseline_config, candidate_config, &builtin)
-                .map_err(EvalError::Comparison)?;
+            let changes = changes::derive(
+                &baseline_config,
+                candidate_config,
+                &builtin,
+                prompt_diff.as_ref(),
+            )
+            .map_err(EvalError::Comparison)?;
             let swapped = roles::swapped_roles(&baseline_config, candidate_config);
             (swapped, changes)
         }
@@ -327,6 +365,13 @@ pub async fn run_with_cleanup(
             inputs
         }
     };
+    // The recorded change must describe the prompt texts the replays are held to.
+    if prompt_diff
+        .as_ref()
+        .is_some_and(|diff| diff.stale_side(&inputs).is_some())
+    {
+        return Err(EvalError::Usage(CHANGED_AFTER_START.into()));
+    }
     let manifest_pins = pins::Pins::new(
         inputs.clone(),
         pins::Build::current(&builtin),
@@ -518,22 +563,41 @@ pub(crate) fn load_config(
     })
 }
 
-/// `held` reads only the overlay's table: the configuration it was checked in
-/// is pinned already, and none is loaded again.
+/// The candidate side's configuration: [`load_config`] with what the overlay's
+/// `[eval_candidate]` table resolved to. This is the only place that sets it.
+pub(crate) fn load_candidate_config(
+    user_config_dir: Option<&Path>,
+    project_dir: Option<&Path>,
+    overlay: Option<&toml::Value>,
+    eval_candidate: Option<&Arc<config::EvalCandidate>>,
+) -> Result<Config, config::ConfigError> {
+    let mut config = load_config(user_config_dir, project_dir, overlay)?;
+    config.eval_candidate = eval_candidate.cloned();
+    Ok(config)
+}
+
+/// The candidate overlay and its unresolved `[eval_candidate]` table. `held`
+/// reads only the overlay's table: the configuration it was checked in is
+/// pinned already, and none is loaded again.
 fn read_overlay(
     path: &Path,
     user_config_dir: Option<&Path>,
     held: bool,
-) -> Result<Overlay, EvalError> {
+) -> Result<(Overlay, Option<toml::Value>), EvalError> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| EvalError::Overlay(format!("{}: {error}", path.display())))?;
-    let value = if held {
+    let (value, section) = if held {
         overlay_table(&text)
     } else {
         parse_overlay(&text, user_config_dir)
     }
     .map_err(|error| EvalError::Overlay(format!("{}: {error}", path.display())))?;
-    Ok(Overlay { text, value })
+    let overlay = Overlay {
+        text,
+        value,
+        eval_candidate: None,
+    };
+    Ok((overlay, section))
 }
 
 /// [`read_overlay`] for the common overlay.
@@ -550,7 +614,11 @@ fn read_common(
         parse_common(&text, user_config_dir)
     }
     .map_err(|error| EvalError::Common(format!("{}: {error}", path.display())))?;
-    Ok(Overlay { text, value })
+    Ok(Overlay {
+        text,
+        value,
+        eval_candidate: None,
+    })
 }
 
 /// A common overlay: a TOML table of only [`COMMON_ALLOWED_KEYS`], which loads
@@ -660,20 +728,22 @@ fn offered_tools(
 }
 
 /// A candidate overlay as `eval run` accepts it: a TOML table that leaves the
-/// keys a candidate cannot change alone and loads over the user's configuration.
+/// keys a candidate cannot change alone and loads over the user's configuration,
+/// apart from its `[eval_candidate]` table, which is returned beside it.
 pub(crate) fn parse_overlay(
     text: &str,
     user_config_dir: Option<&Path>,
-) -> Result<toml::Value, String> {
-    let value = overlay_table(text)?;
+) -> Result<(toml::Value, Option<toml::Value>), String> {
+    let (value, section) = overlay_table(text)?;
     load_config(user_config_dir, None, Some(&value)).map_err(|error| error.to_string())?;
-    Ok(value)
+    Ok((value, section))
 }
 
-fn overlay_table(text: &str) -> Result<toml::Value, String> {
-    let value: toml::Value = toml::from_str(text).map_err(|error| error.to_string())?;
+/// The overlay's configuration part and its `[eval_candidate]` table.
+fn overlay_table(text: &str) -> Result<(toml::Value, Option<toml::Value>), String> {
+    let mut value: toml::Value = toml::from_str(text).map_err(|error| error.to_string())?;
     let table = value
-        .as_table()
+        .as_table_mut()
         .ok_or_else(|| "the overlay must be a TOML table".to_owned())?;
     if let Some(key) = OVERLAY_FORBIDDEN_KEYS
         .iter()
@@ -681,7 +751,8 @@ fn overlay_table(text: &str) -> Result<toml::Value, String> {
     {
         return Err(format!("`{key}` cannot be changed by a candidate"));
     }
-    Ok(value)
+    let section = table.remove(crate::candidate::SECTION);
+    Ok((value, section))
 }
 
 /// The simulated user runs on the user's configuration, never the candidate's,

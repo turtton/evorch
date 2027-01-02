@@ -117,8 +117,16 @@ impl Tool for ApplyConfig {
         let ApplyArgs { overlay: text } = parse(args)?;
         let user = self.0.context.user_config_dir.clone();
         let prepared = tokio::task::spawn_blocking(move || {
-            let overlay = runner::parse_overlay(&text, Some(&user))
+            let (overlay, section) = runner::parse_overlay(&text, Some(&user))
                 .map_err(|error| format!("the overlay is unusable: {error}"))?;
+            // Applying the rest of it would apply something else than was evaluated.
+            if section.is_some() {
+                return Err(
+                    "`eval_candidate` is evaluation-only (it replaces prompt bodies for \
+                     an evaluation) and cannot be applied; apply the agents/routing part alone"
+                        .to_owned(),
+                );
+            }
             prepare_overlay(&user, &overlay, crate::safe::quoted)
         })
         .await

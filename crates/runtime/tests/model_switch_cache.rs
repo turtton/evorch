@@ -34,6 +34,7 @@ const PRIMARY_MODEL: &str = "mock-model";
 const SMALL_MODEL: &str = "small-model";
 const KEY_ENV: &str = "EVORCH_SWITCH_CACHE_KEY";
 const REFUSING_MODEL: &str = "claude-opus-5-5";
+const REPLACED_BASELINE: &str = "Evaluation candidate's worker instructions.";
 
 struct Read;
 
@@ -79,6 +80,8 @@ enum Presets {
     None,
     Entry,
     Mixed,
+    /// An evaluation candidate replaced the Worker's prompt body.
+    Replaced,
 }
 
 async fn switch_preserves_current_note_and_new_prefix(
@@ -263,6 +266,15 @@ summary_idle_timeout_secs = 60
         .unwrap();
         config.agents.worker.base.models[0].preset = Some("entry-a".into());
         config.agents.worker.base.models[1].preset = Some("entry-b".into());
+    }
+    if presets == Presets::Replaced {
+        let body = config::PromptBody::new(REPLACED_BASELINE.into(), config::PromptSource::Inline);
+        config.eval_candidate = Some(Arc::new(config::EvalCandidate {
+            prompts: config::PromptOverrides {
+                roles: [("worker".into(), body)].into(),
+                ..Default::default()
+            },
+        }));
     }
     config.model_tool_descriptions.insert(
         "primary".into(),
@@ -601,7 +613,14 @@ summary_idle_timeout_secs = 60
     // the primary's last one. The new member's frozen preset is the one fixed at run start.
     let last_primary = before.last().unwrap();
     let new_system = after[0]["messages"][0]["content"].as_str().unwrap();
-    if presets != Presets::None {
+    if presets == Presets::Replaced {
+        // The replaced body is not one of the member-dependent sections: both members get it.
+        for request in before.iter().chain(&after) {
+            let system = request["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(system.matches(REPLACED_BASELINE).count(), 1, "{system}");
+        }
+    }
+    if matches!(presets, Presets::Entry | Presets::Mixed) {
         let (old, new) = match presets {
             Presets::Entry => (
                 "\n\nFirst member instructions.".to_owned(),
@@ -616,7 +635,7 @@ summary_idle_timeout_secs = 60
                 ),
                 "",
             ),
-            Presets::None => unreachable!(),
+            Presets::None | Presets::Replaced => unreachable!(),
         };
         let old_system = last_primary["messages"][0]["content"].as_str().unwrap();
         assert_eq!(old_system.matches(&old).count(), 1);
@@ -812,6 +831,14 @@ async fn final_review_fallback_reuses_its_new_prefix_with_and_without_compaction
 async fn frozen_entry_preset_changes_only_at_the_model_switch_boundary() {
     for compacts in [false, true] {
         switch_preserves_current_note_and_new_prefix(compacts, None, false, Presets::Entry).await;
+    }
+}
+
+#[tokio::test]
+async fn fallback_keeps_a_replaced_prompt_and_reuses_the_new_prefix() {
+    for compacts in [false, true] {
+        switch_preserves_current_note_and_new_prefix(compacts, None, false, Presets::Replaced)
+            .await;
     }
 }
 
