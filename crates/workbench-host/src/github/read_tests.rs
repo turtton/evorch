@@ -171,6 +171,7 @@ impl Core {
             run: "run-1".parse().unwrap(),
             thread: thread.into(),
             generation: GithubGeneration::from_u64(row.generation),
+            incarnation: "incarnation".into(),
             live: CallerLive::new(|| true),
         }
     }
