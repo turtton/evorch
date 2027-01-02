@@ -567,8 +567,6 @@ impl LifecycleDriver {
         backend.close();
         let _ = shutdown.send(true);
         while clients.join_next().await.is_some() {}
-        #[cfg(target_os = "linux")]
-        self.restart.wait_for_resolution().await;
         // Connections of the servers that were replaced or stopped; the work they accepted is
         // not waited for here (only a control drain does).
         while let Some(joined) = retiring.join_next().await {

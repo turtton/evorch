@@ -131,7 +131,7 @@ pub(super) fn child(case: &str) -> Result<(), BootstrapError> {
                 mask,
                 signals.clone(),
                 driver.control_drain(),
-                ProductOptions::new(config.clone(), false),
+                ProductOptions::new(config.clone()),
             );
             if case == EXPIRE {
                 tokio::time::pause();

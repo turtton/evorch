@@ -251,7 +251,7 @@ impl RestartCoordinator {
             .service()
             .invocations()
             .clone();
-        let (operation, prior, watchdog) = loop {
+        let (operation, watchdog) = {
             let mut state = self.0.state.lock().unwrap();
             if matches!(
                 state.phase,
@@ -259,23 +259,8 @@ impl RestartCoordinator {
             ) {
                 return Err("another shutdown already owns exit".into());
             }
-            // An owned cancellation runs outside this mutex (#886). Once runtime
-            // has moved its generation, closing admission makes it retire the
-            // queued launches it was about to persist. Let the owner settle,
-            // then take over as before; otherwise do not wait.
-            if state.owned_cancel().is_some() {
-                let changed = self.subscribe();
-                drop(state);
-                #[cfg(test)]
-                self.0.hooks.clean_stop_waits_for_owner();
-                wait_for_change(changed);
-                continue;
-            }
             let operation = CleanStop::new(accepted, signals);
             self.0.runtime.close_clean_stop_admission();
-            // The Update and restart resolver runs on Linux only until ADR 0054 plan step 5.
-            #[cfg(target_os = "linux")]
-            state.cancel_resolution();
             for producer in &self.0.producers {
                 producer.close();
             }
@@ -284,16 +269,10 @@ impl RestartCoordinator {
             self.0
                 .gate
                 .transition(state.generation, HostRestartPhase::ShuttingDown);
-            Self::abort_worker(&mut state);
-            state.sealed = None;
-            state.attempt = None;
-            let prior = state.id.take();
-            // Discard a mark an invalidated owner may have left behind.
-            state.owned_cancel = None;
             state.clean_stop = Some(operation.clone());
             let watchdog = state.shutdown_watchdog.clone();
             self.publish(&mut state, RestartPhase::ShuttingDown);
-            break (operation, prior, watchdog);
+            (operation, watchdog)
         };
         // Exit ownership is settled and the mutex is released (the observer
         // does fd I/O): the ordinary shutdown budget runs from here, before
@@ -350,7 +329,6 @@ impl RestartCoordinator {
                 storage,
                 exit,
                 invocations,
-                prior,
             };
             exit.run().await;
         });
@@ -376,7 +354,6 @@ struct Finalizer {
     storage: storage::StorageConfig,
     exit: CleanStopExit,
     invocations: Arc<workbench_host::invocations::InvocationRegistry>,
-    prior: Option<RestartId>,
 }
 
 impl Finalizer {
@@ -506,17 +483,7 @@ impl Finalizer {
         .await;
 
         let writer = self.exit.writer();
-        let prior_aborted = if let Some(prior) = self.prior {
-            let storage = self.storage.clone();
-            let writer = writer.clone();
-            tokio::task::spawn_blocking(move || abort_planned(&writer, &storage, prior))
-                .await
-                .map_err(text)
-                .and_then(|result| result)
-        } else {
-            Ok(())
-        };
-        let captured = match prepared.and_then(|capture| prior_aborted.map(|()| capture)) {
+        let captured = match prepared {
             Ok((capture, recipes, excluded_cli, metadata, sdk)) if Instant::now() < deadline => {
                 attempted_create = true;
                 let writer = writer.clone();
@@ -626,40 +593,6 @@ impl Finalizer {
     }
 }
 
-fn abort_planned(
-    writer: &storage::StorageHandle,
-    storage: &storage::StorageConfig,
-    prior: RestartId,
-) -> Result<(), String> {
-    let id = prior.public_id().as_str().to_string();
-    let db = storage::Database::open_read_only(&storage.db_path).map_err(text)?;
-    let Some(tx) = db.restart_transaction(&id).map_err(text)? else {
-        return Ok(());
-    };
-    if !matches!(tx.metadata.purpose, RestartPurpose::PlannedExec(_)) {
-        return Err("clean stop cannot repurpose the previous restart transaction".into());
-    }
-    if matches!(tx.phase, DurablePhase::Aborted | DurablePhase::Invalidated) {
-        return Ok(());
-    }
-    let reason = "planned preparation interrupted by clean stop".to_string();
-    let mutation = match tx.phase {
-        DurablePhase::Preparing => RestartMutation::Abort { reason },
-        DurablePhase::Capturing | DurablePhase::Committed => RestartMutation::Invalidate { reason },
-        _ => return Err("prior planned restart may already own execution".into()),
-    };
-    let _ack = writer.mutate_restart(id.clone(), Some(tx.revision), mutation);
-    let readback = db.restart_transaction(&id).map_err(text)?;
-    if !readback.is_some_and(|row| {
-        row.metadata == tx.metadata
-            && row.revision == tx.revision + 1
-            && matches!(row.phase, DurablePhase::Aborted | DurablePhase::Invalidated)
-    }) {
-        return Err("planned preparation disposition unconfirmed".into());
-    }
-    Ok(())
-}
-
 fn seal(
     writer: &storage::StorageHandle,
     storage: &storage::StorageConfig,
@@ -713,25 +646,6 @@ fn seal(
     }
     db.read_clean_stop_seal(&id, tx.metadata.storage_version)
         .map_err(|e| unknown(text(e)))
-}
-
-/// Block this thread until the coordinator publishes again. Clean stop is a
-/// synchronous call that may run on an executor thread; parking the thread
-/// keeps the wait on the existing `Inner.changed` without another primitive.
-/// `unconstrained` keeps an exhausted task budget from turning it into a spin.
-fn wait_for_change(mut changed: tokio::sync::watch::Receiver<u64>) {
-    struct Unpark(std::thread::Thread);
-    impl std::task::Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
-    let mut cx = std::task::Context::from_waker(&waker);
-    let mut change = std::pin::pin!(tokio::task::unconstrained(changed.changed()));
-    while change.as_mut().poll(&mut cx).is_pending() {
-        std::thread::park();
-    }
 }
 
 fn text(error: impl ToString) -> String {

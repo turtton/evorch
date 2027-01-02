@@ -180,7 +180,7 @@ pub(crate) fn run() -> Result<(), BootstrapError> {
                 mask,
                 signals.clone(),
                 driver.control_drain(),
-                ProductOptions::new(config.clone(), false),
+                ProductOptions::new(config.clone()),
             );
             #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             if std::env::var_os(ADMIN_ENV).is_some() {

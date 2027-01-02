@@ -45,7 +45,7 @@ fn context(
         mask,
         signals.clone(),
         driver.control_drain(),
-        product_exit::ProductOptions::new(identity.config_dir().into(), false),
+        product_exit::ProductOptions::new(identity.config_dir().into()),
     );
     (context, signals, backend)
 }

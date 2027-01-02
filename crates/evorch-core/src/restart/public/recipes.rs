@@ -1,5 +1,4 @@
-//! The recipe types a clean stop seals and the public restart reads, on every platform that
-//! seals (Linux and aarch64-darwin). The public restart adapter itself stays in `implementation`.
+//! The recipe types a clean stop seals, on every platform that seals (Linux and aarch64-darwin).
 use runtime::{RunId, quiesce::RecoveryRecipe};
 use std::collections::BTreeMap;
 
@@ -26,9 +25,3 @@ pub struct RecipeThreadState {
     pub superseded: bool,
 }
 pub type RecipeLedgers = BTreeMap<String, RecipeThreadLedger>;
-pub type RecipeLedgerKeys = BTreeMap<String, Option<RunId>>;
-#[derive(Debug)]
-pub enum LedgerVerification {
-    Current(Option<storage::ThreadLedgerObservation>),
-    Changed(RecipeLedgers),
-}
