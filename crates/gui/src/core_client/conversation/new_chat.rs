@@ -81,30 +81,13 @@ pub(super) fn new_chat(
                         .response
                         .rect
                         .height();
+                    // The composer holds a message on its way. Neither a transcript nor a queue
+                    // is drawn on this screen, so no place is looked for either. The page gives
+                    // a refused first message back to the composer and draws nothing here.
                     if io.web_outbox.desktop() {
-                        let held = pane
-                            .held
-                            .as_ref()
-                            .filter(|held| held.thread == *thread)
-                            .map(|held| held.text.as_str());
-                        // Neither a transcript nor a queue is drawn on this screen.
-                        outbox::show_desktop(
-                            ui,
-                            io.web_outbox,
-                            thread,
-                            held,
-                            &|_| outbox::Place::Bubble,
-                            io.frame_at,
-                            effects,
-                        );
-                    } else if io.web_outbox.is_active() {
-                        outbox::show_new_conversation(
-                            ui,
-                            io.web_outbox,
-                            thread,
-                            io.frame_at,
-                            effects,
-                        );
+                        let locked =
+                            super::locked_text(pane.held.as_ref(), io.web_outbox, thread).is_some();
+                        outbox::show_desktop(ui, io.web_outbox, thread, &[], locked, effects);
                     }
                     super::new_conversation_wall(ui);
                     // What /help and a usage error answer, which no transcript is here to show.

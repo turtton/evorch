@@ -1,10 +1,11 @@
 //! What the tab shows of the messages it sent from the composer, until the core has them (plan v3
-//! §2.3), as the page at `/` does: the composer is emptied when a message goes out and its words
-//! wait under the conversation in a bubble that says where it is.
+//! §2.3), as the page at `/` does.
 //!
-//! - **Sending**: the request is under way.
-//! - **Accepted**: the core took the message in, and its row is not drawn yet. It looks as
-//!   Sending does; after [`ACCEPTED_BUBBLE_BOUND`] it says so and offers **Dismiss**.
+//! - **Sending**: the request is under way. The composer of the thread is locked and shows the
+//!   words itself (see `conversation::locked_text`); nothing else draws them.
+//! - **Accepted**: the core took the message in, and its row is not drawn yet. The words are drawn
+//!   as an ordinary row of the person's; after [`ACCEPTED_BUBBLE_BOUND`] a notice above the
+//!   composer says that the row is not shown (see `conversation::send_notice`).
 //! - **Unconfirmed**: no answer came, so whether the core took the message is not known. It is
 //!   never sent again by itself; **Resend** posts the very request that was sent, and only when the
 //!   core that took it answers and has no record of it (see `connection::web::link`).
@@ -13,10 +14,10 @@
 //! - **From another version**: a record this page cannot send again (it was made by a page that
 //!   spoke another protocol). Its words are shown, to copy; only **Dismiss** is left.
 //!
-//! The words of a message are drawn in one place at a time (see [`Place`]): a bubble is hidden
-//! while its row or its queue line draws them. The bubble of a message the core took in goes away
-//! once its row is drawn, or it was withdrawn; Dismiss and Restore to composer remove it too, and
-//! the record of it in storage.
+//! The words of a message are drawn in one place at a time (see [`Place`]): the pending row of an
+//! accepted message is hidden while its row or its queue line draws them. The entry of a message
+//! the core took in goes away once its row is drawn, or it was withdrawn; Dismiss and Restore to
+//! composer remove a bubble's entry too, and the record of it in storage.
 //!
 //! The desktop keeps bubbles too, in its own mode (see [`Outbox::desktop`]): they are found by
 //! the submission of the message only, are drawn by [`show_desktop`], and are never saved.
@@ -24,7 +25,7 @@ use workbench_protocol::ids::{RequestId, ThreadId};
 
 use crate::core_client::conversation::Reattach;
 
-/// How long after the core took a message in its bubble says its row is not shown.
+/// How long after the core took a message in it is said that its row is not shown.
 pub(in crate::core_client) const ACCEPTED_BUBBLE_BOUND: std::time::Duration =
     std::time::Duration::from_secs(30);
 
@@ -184,6 +185,14 @@ impl Outbox {
         {
             entry.state = State::NotSent(reason.to_owned());
         }
+    }
+
+    /// The message of `thread` that is being put to the core now: the composer of the thread is
+    /// locked while there is one. A record recovered from storage is never one.
+    pub fn sending(&self, thread: &ThreadId) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.thread == thread && entry.state == State::Sending)
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -365,57 +374,84 @@ impl Outbox {
     }
 }
 
-/// What a bubble says of where its message is.
-fn status(state: &State, overdue: bool) -> (String, egui::Color32) {
+/// What the core took in and does not show yet, said above the composer after
+/// [`ACCEPTED_BUBBLE_BOUND`].
+pub(in crate::core_client) const NOT_SHOWN_YET: &str = "Sent — not shown yet";
+
+/// What a bubble says of where its message is. A message on its way or taken in has no bubble.
+fn status(state: &State) -> Option<(String, egui::Color32)> {
     let palette = crate::theme::tokens::palette();
     match state {
-        State::Accepted if overdue => ("Sent — not shown yet".to_owned(), palette.TEXT_MUTED),
-        State::Sending | State::Accepted => ("Sending…".to_owned(), palette.TEXT_MUTED),
-        State::Unconfirmed => (
+        State::Sending | State::Accepted => None,
+        State::Unconfirmed => Some((
             "Unconfirmed: no answer came, so it is not known whether the core has this message. \
              It is not sent again by itself."
                 .to_owned(),
             palette.WARNING_FG,
-        ),
-        State::NotSent(reason) => (format!("Not sent: {reason}"), palette.ERROR_FG),
-        State::Foreign => (
+        )),
+        State::NotSent(reason) => Some((format!("Not sent: {reason}"), palette.ERROR_FG)),
+        State::Foreign => Some((
             "Not sent: this message was made by a page of another version and cannot be sent \
              again from this one."
                 .to_owned(),
             palette.ERROR_FG,
-        ),
+        )),
     }
 }
 
-/// Whether the thread view draws a bubble for `entry`: not while its words are drawn
-/// elsewhere. A message the core took in is taken away once its row draws them, or it was
-/// withdrawn.
+/// Where the words of each message of `thread` that the core took in are drawn, by entry. A pass
+/// computes it once: the pending row and the notice above the composer share it.
+pub(in crate::core_client) fn accepted_places(
+    outbox: &Outbox,
+    thread: &ThreadId,
+    place_of: impl Fn(&str) -> Place,
+) -> Vec<(u64, Place)> {
+    outbox
+        .of_thread(thread)
+        .filter(|entry| entry.state == State::Accepted)
+        .filter_map(|entry| Some((entry.id, place_of(entry.submission.as_deref()?))))
+        .collect()
+}
+
+/// Where the accepted message of `entry` is drawn; one no place was found for is drawn here.
+pub(in crate::core_client) fn place_in(places: &[(u64, Place)], entry: &Entry) -> Place {
+    places
+        .iter()
+        .find(|(id, _)| *id == entry.id)
+        .map_or(Place::Bubble, |(_, place)| *place)
+}
+
+/// Whether the thread view draws anything for `entry`: not a message on its way, whose words the
+/// locked composer holds, and not one whose words are drawn elsewhere. A message the core took in
+/// is taken away once its row draws them, or it was withdrawn.
 fn in_bubble(
     entry: &Entry,
-    place_of: &dyn Fn(&str) -> Place,
+    places: &[(u64, Place)],
     effects: &mut Vec<crate::core_client::shell::Effect>,
 ) -> bool {
     use crate::core_client::shell::Effect;
-    let Some(submission) = entry.submission.as_deref() else {
-        return true;
-    };
-    if !matches!(entry.state, State::Sending | State::Accepted) {
-        return true;
-    }
-    let place = place_of(submission);
-    if entry.state == State::Accepted {
-        match place {
-            Place::Row => effects.push(Effect::Outbox(Intent::Shown(entry.id))),
-            Place::Gone => effects.push(Effect::Outbox(Intent::Dismiss(entry.id))),
-            Place::Queue | Place::Bubble => {}
+    match entry.state {
+        State::Sending => false,
+        State::Accepted => {
+            let place = place_in(places, entry);
+            match place {
+                Place::Row => effects.push(Effect::Outbox(Intent::Shown(entry.id))),
+                Place::Gone => effects.push(Effect::Outbox(Intent::Dismiss(entry.id))),
+                Place::Queue | Place::Bubble => {}
+            }
+            place == Place::Bubble
         }
+        State::Unconfirmed | State::NotSent(_) | State::Foreign => true,
     }
-    place == Place::Bubble
 }
 
 /// Whether the deadline of the accepted message of `entry` passed; before it, the frame that
 /// reaches it is asked for.
-fn overdue(ui: &egui::Ui, entry: &Entry, frame_at: web_time::Instant) -> bool {
+pub(in crate::core_client) fn overdue(
+    ui: &egui::Ui,
+    entry: &Entry,
+    frame_at: web_time::Instant,
+) -> bool {
     let Some(at) = entry.accepted_at else {
         return false;
     };
@@ -426,14 +462,49 @@ fn overdue(ui: &egui::Ui, entry: &Entry, frame_at: web_time::Instant) -> bool {
     left.is_zero()
 }
 
-/// Draws the bubbles of the messages of `thread`, under the conversation: the words, where the
-/// message is, and what can be done about it. What is pressed goes to `effects`.
+/// The accessible name of what waits under the conversation.
+const PENDING_MESSAGE: &str = "Message not yet in the conversation";
+
+/// The words of an accepted message, as an ordinary row of the person's, until its own row is
+/// drawn.
+fn pending_row(ui: &mut egui::Ui, entry: &Entry) {
+    // A message of attachments only has no words to show before its row.
+    if entry.text.is_empty() {
+        return;
+    }
+    let group = egui::UiBuilder::new()
+        .id_salt(("pending-message", entry.id))
+        .accessibility_label(PENDING_MESSAGE)
+        .accessibility_role(egui::accesskit::Role::Group);
+    ui.scope_builder(group, |ui| {
+        crate::panes::transcript_widgets::user_bubble(ui, &entry.text, &[], None);
+    });
+}
+
+/// The entries of `thread` that the view draws: the pending rows of accepted messages, and the
+/// bubbles of the others.
+fn drawn<'a>(
+    outbox: &'a Outbox,
+    thread: &'a ThreadId,
+    places: &[(u64, Place)],
+    effects: &mut Vec<crate::core_client::shell::Effect>,
+) -> (Vec<&'a Entry>, Vec<&'a Entry>) {
+    outbox
+        .of_thread(thread)
+        .filter(|entry| in_bubble(entry, places, effects))
+        .partition(|entry| entry.state == State::Accepted)
+}
+
+/// Draws what the page keeps of the messages of `thread`, under the conversation: the pending
+/// rows, then the bubbles of the messages that were not taken in, with where each is and what can
+/// be done about it. `locked` is whether the composer of the thread is locked, which Restore to
+/// composer would write into. What is pressed goes to `effects`.
 pub(in crate::core_client) fn show(
     ui: &mut egui::Ui,
     outbox: &Outbox,
     thread: &ThreadId,
-    place_of: &dyn Fn(&str) -> Place,
-    frame_at: web_time::Instant,
+    places: &[(u64, Place)],
+    locked: bool,
     effects: &mut Vec<crate::core_client::shell::Effect>,
 ) {
     use crate::theme::tokens::*;
@@ -451,45 +522,26 @@ pub(in crate::core_client) fn show(
             .wrap(),
         );
     }
-    for entry in outbox.of_thread(thread) {
-        if in_bubble(entry, place_of, effects) {
-            web_bubble(ui, entry, frame_at, finger, true, effects);
-        }
+    let (rows, bubbles) = drawn(outbox, thread, places, effects);
+    for entry in rows {
+        pending_row(ui, entry);
+    }
+    for entry in bubbles {
+        web_bubble(ui, entry, finger, locked, effects);
     }
 }
 
-/// The bubbles of the screen of a new conversation, which draws neither a transcript nor a
-/// queue: those of the messages on their way. A refused one gives its words back to the
-/// composer, so one that the core has not taken in offers no Dismiss.
-pub(in crate::core_client) fn show_new_conversation(
-    ui: &mut egui::Ui,
-    outbox: &Outbox,
-    thread: &ThreadId,
-    frame_at: web_time::Instant,
-    effects: &mut Vec<crate::core_client::shell::Effect>,
-) {
-    let finger = crate::core_client::web_shell::coarse_pointer(ui.ctx());
-    for entry in outbox.of_thread(thread) {
-        if matches!(entry.state, State::Sending | State::Accepted) {
-            let dismiss = overdue(ui, entry, frame_at);
-            web_bubble(ui, entry, frame_at, finger, dismiss, effects);
-        }
-    }
-}
-
-/// One bubble of the page's; `dismiss` is whether it offers Dismiss.
+/// One bubble of the page's.
 fn web_bubble(
     ui: &mut egui::Ui,
     entry: &Entry,
-    frame_at: web_time::Instant,
     finger: bool,
-    dismiss: bool,
+    locked: bool,
     effects: &mut Vec<crate::core_client::shell::Effect>,
 ) {
     use crate::core_client::shell::Effect;
     use crate::theme::tokens::*;
     let palette = palette();
-    let overdue = overdue(ui, entry, frame_at);
     ui.push_id(("web-outbox", entry.id), |ui| {
         egui::Frame::new()
             .fill(palette.SURFACE_RAISED)
@@ -499,11 +551,12 @@ fn web_bubble(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.add(egui::Label::new(egui::RichText::new(&entry.text)).wrap());
-                let (line, colour) = status(&entry.state, overdue);
-                ui.add(
-                    egui::Label::new(egui::RichText::new(line).size(FONT_SMALL).color(colour))
-                        .wrap(),
-                );
+                if let Some((line, colour)) = status(&entry.state) {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(line).size(FONT_SMALL).color(colour))
+                            .wrap(),
+                    );
+                }
                 if let Some(note) = &entry.note {
                     ui.add(
                         egui::Label::new(
@@ -529,7 +582,7 @@ fn web_bubble(
                             }
                         }
                         State::NotSent(_) => {
-                            if button(ui, "Restore to composer", true) {
+                            if button(ui, "Restore to composer", !locked) {
                                 effects.push(Effect::Outbox(Intent::Restore(entry.id)));
                             }
                         }
@@ -538,7 +591,7 @@ fn web_bubble(
                     if button(ui, "Copy", true) {
                         ui.ctx().copy_text(entry.text.clone());
                     }
-                    if dismiss && button(ui, "Dismiss", !entry.busy) {
+                    if button(ui, "Dismiss", !entry.busy) {
                         effects.push(Effect::Outbox(Intent::Dismiss(entry.id)));
                     }
                 });
@@ -546,60 +599,21 @@ fn web_bubble(
     });
 }
 
-/// The accessible name of a desktop bubble.
-const DESKTOP_BUBBLE: &str = "Message not yet in the conversation";
-
-/// What a desktop bubble shows of one message: the one held until the next pass, or an entry.
-struct DesktopBubble<'a> {
-    /// `None` for the held message, which is not an entry yet.
-    id: Option<u64>,
-    text: &'a str,
-    state: &'a State,
-    /// The core took the message in long ago (see [`overdue`]).
-    overdue: bool,
-}
-
-/// Draws the desktop's bubbles of `thread`, and the message `held` for it until the next pass.
-///
-/// The pane around them is disabled while the window is not connected, and egui cannot enable a
-/// child of a disabled `Ui`: they are drawn into a root `Ui` of their own, on the same layer and
-/// clip, so that Restore to composer and Copy (which send nothing) keep working.
-pub(in crate::core_client) fn show_desktop(
+/// Draws what `add` draws in a root `Ui` of its own, on the same layer and clip: egui cannot
+/// enable a child of a disabled `Ui`, and the pane is disabled (and dimmed) while the window is
+/// not connected.
+pub(in crate::core_client) fn undimmed(
     ui: &mut egui::Ui,
-    outbox: &Outbox,
-    thread: &ThreadId,
-    held: Option<&str>,
-    place_of: &dyn Fn(&str) -> Place,
-    frame_at: web_time::Instant,
-    effects: &mut Vec<crate::core_client::shell::Effect>,
+    id: &str,
+    add: impl FnOnce(&mut egui::Ui),
 ) {
-    let mut bubbles = Vec::new();
-    for entry in outbox.of_thread(thread) {
-        if in_bubble(entry, place_of, effects) {
-            bubbles.push(DesktopBubble {
-                id: Some(entry.id),
-                text: &entry.text,
-                state: &entry.state,
-                overdue: overdue(ui, entry, frame_at),
-            });
-        }
-    }
-    bubbles.extend(held.map(|text| DesktopBubble {
-        id: None,
-        text,
-        state: &State::Sending,
-        overdue: false,
-    }));
-    if bubbles.is_empty() {
-        return;
-    }
     let area = egui::Rect::from_min_size(
         ui.cursor().min,
         egui::vec2(ui.available_width(), f32::INFINITY),
     );
     let mut island = egui::Ui::new(
         ui.ctx().clone(),
-        ui.unique_id().with("desktop-outbox"),
+        ui.unique_id().with(id),
         egui::UiBuilder::new()
             .layer_id(ui.layer_id())
             .style(ui.style().clone())
@@ -607,23 +621,49 @@ pub(in crate::core_client) fn show_desktop(
             .accessibility_parent(ui.unique_id()),
     );
     island.set_clip_rect(ui.clip_rect());
-    for bubble in bubbles {
-        desktop_bubble(&mut island, &bubble, effects);
-    }
+    add(&mut island);
     ui.allocate_rect(island.min_rect(), egui::Sense::hover());
+}
+
+/// Draws what the desktop keeps of the messages of `thread`: the pending rows, then the bubbles of
+/// the messages that were not taken in.
+///
+/// The bubbles are drawn [`undimmed`], so that Restore to composer and Copy (which send nothing)
+/// keep working while the window is not connected.
+pub(in crate::core_client) fn show_desktop(
+    ui: &mut egui::Ui,
+    outbox: &Outbox,
+    thread: &ThreadId,
+    places: &[(u64, Place)],
+    locked: bool,
+    effects: &mut Vec<crate::core_client::shell::Effect>,
+) {
+    let (rows, bubbles) = drawn(outbox, thread, places, effects);
+    for entry in rows {
+        pending_row(ui, entry);
+    }
+    if bubbles.is_empty() {
+        return;
+    }
+    undimmed(ui, "desktop-outbox", |ui| {
+        for entry in bubbles {
+            desktop_bubble(ui, entry, locked, effects);
+        }
+    });
 }
 
 fn desktop_bubble(
     ui: &mut egui::Ui,
-    bubble: &DesktopBubble<'_>,
+    entry: &Entry,
+    locked: bool,
     effects: &mut Vec<crate::core_client::shell::Effect>,
 ) {
     use crate::core_client::shell::Effect;
     use crate::theme::tokens::*;
     let palette = palette();
     let group = egui::UiBuilder::new()
-        .id_salt(("desktop-bubble", bubble.id))
-        .accessibility_label(DESKTOP_BUBBLE)
+        .id_salt(("desktop-bubble", entry.id))
+        .accessibility_label(PENDING_MESSAGE)
         .accessibility_role(egui::accesskit::Role::Group);
     ui.scope_builder(group, |ui| {
         egui::Frame::new()
@@ -635,28 +675,25 @@ fn desktop_bubble(
                 ui.set_width(ui.available_width());
                 // An unconfirmed message is folded to its status: the core may have it, and the
                 // conversation may show it already.
-                if *bubble.state != State::Unconfirmed && !bubble.text.is_empty() {
-                    ui.add(egui::Label::new(egui::RichText::new(bubble.text)).wrap());
+                if entry.state != State::Unconfirmed && !entry.text.is_empty() {
+                    ui.add(egui::Label::new(egui::RichText::new(&entry.text)).wrap());
                 }
-                let (line, colour) = status(bubble.state, bubble.overdue);
-                ui.add(
-                    egui::Label::new(egui::RichText::new(line).size(FONT_SMALL).color(colour))
-                        .wrap(),
-                );
+                if let Some((line, colour)) = status(&entry.state) {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(line).size(FONT_SMALL).color(colour))
+                            .wrap(),
+                    );
+                }
                 ui.horizontal_wrapped(|ui| {
-                    if let (Some(id), State::NotSent(_)) = (bubble.id, bubble.state)
-                        && ui.button("Restore to composer").clicked()
+                    if matches!(entry.state, State::NotSent(_))
+                        && ui
+                            .add_enabled(!locked, egui::Button::new("Restore to composer"))
+                            .clicked()
                     {
-                        effects.push(Effect::Outbox(Intent::Restore(id)));
+                        effects.push(Effect::Outbox(Intent::Restore(entry.id)));
                     }
                     if ui.button("Copy").clicked() {
-                        ui.ctx().copy_text(bubble.text.to_owned());
-                    }
-                    if let Some(id) = bubble.id
-                        && bubble.overdue
-                        && ui.button("Dismiss").clicked()
-                    {
-                        effects.push(Effect::Outbox(Intent::Dismiss(id)));
+                        ui.ctx().copy_text(entry.text.clone());
                     }
                 });
             });
@@ -857,10 +894,10 @@ mod tests {
         assert_eq!(outbox.take_waiting("t", Some("a")), None);
     }
 
-    // Given: the bubbles that gain Dismiss at the deadline, in a wide and a phone-wide column
-    // Then: their buttons stay on one row and the bubble is as tall as before
+    // Given: an accepted message of the desktop and of the page, in a wide and a phone-wide column
+    // Then: it is drawn as a row of the person's words, with no status and no button
     #[test]
-    fn the_deadline_changes_no_height_of_a_bubble() {
+    fn an_accepted_message_is_drawn_as_a_row_with_no_status_or_button() {
         use egui_kittest::kittest::Queryable;
         for width in [1440.0, 360.0] {
             for web in [false, true] {
@@ -877,42 +914,28 @@ mod tests {
                         Reattach::default(),
                     );
                 }
-                let accepted = web_time::Instant::now();
-                outbox.accepted("one", accepted);
-                let clock = std::rc::Rc::new(std::cell::Cell::new(accepted));
-                let frame_at = clock.clone();
+                outbox.accepted("one", web_time::Instant::now());
                 let mut harness = egui_kittest::Harness::builder()
                     .with_size(egui::vec2(width, 400.0))
                     .build_ui(move |ui| {
-                        let (now, mut effects) = (frame_at.get(), Vec::new());
+                        let mut effects = Vec::new();
+                        let thread = thread();
                         if web {
-                            show_new_conversation(ui, &outbox, &thread(), now, &mut effects);
+                            show(ui, &outbox, &thread, &[], false, &mut effects);
                         } else {
-                            let bubble = |_: &str| Place::Bubble;
-                            let thread = thread();
-                            show_desktop(ui, &outbox, &thread, None, &bubble, now, &mut effects);
+                            show_desktop(ui, &outbox, &thread, &[], false, &mut effects);
                         }
                     });
-                // The height from the words to the buttons, and where each button is.
-                let mut measure = |seconds| {
-                    clock.set(accepted + std::time::Duration::from_secs(seconds));
-                    harness.run_steps(2);
-                    let top = harness.get_by_label("words").rect().top();
-                    let copy = harness.get_by_label("Copy").rect();
-                    let dismiss = harness.query_by_label("Dismiss");
-                    (
-                        copy.bottom() - top,
-                        copy.center().y - top,
-                        dismiss.map(|node| node.rect().center().y - top),
-                    )
-                };
-                let (height, copy, dismiss) = measure(29);
-                assert_eq!(dismiss, None, "web {web}, {width}");
-                assert_eq!(
-                    measure(31),
-                    (height, copy, Some(copy)),
-                    "web {web}, {width}"
-                );
+                harness.run_steps(2);
+                harness
+                    .get_by_label(PENDING_MESSAGE)
+                    .get_by_label("You: words");
+                for label in ["Copy", "Dismiss", "Restore to composer", "Sending…"] {
+                    assert!(
+                        harness.query_by_label(label).is_none(),
+                        "{label}, web {web}, {width}"
+                    );
+                }
             }
         }
     }
@@ -948,10 +971,10 @@ mod tests {
         assert!(delay > second / 2 && delay <= second, "{delay:?}");
     }
 
-    // Given: a waiting message and an accepted one
-    // When: the view finds their row drawn, or their withdrawal
-    // Then: the waiting one is only hidden; the accepted one leaves, and only the row's removal
-    //       depends on the pass being shown
+    // Given: a message on its way and an accepted one
+    // When: the view finds the row of the accepted one drawn, or its withdrawal
+    // Then: the one on its way is drawn nowhere and stays; the accepted one leaves, and only the
+    //       row's removal depends on the pass being shown
     #[test]
     fn only_a_drawn_row_waits_for_a_shown_pass() {
         use crate::core_client::shell::Effect;
@@ -963,9 +986,10 @@ mod tests {
         };
         for (place, shown) in [(Place::Row, true), (Place::Gone, false)] {
             let mut effects = Vec::new();
-            assert!(!in_bubble(waiting, &|_| place, &mut effects));
+            let places = [(accepted.id, place)];
+            assert!(!in_bubble(waiting, &places, &mut effects));
             assert!(effects.is_empty());
-            assert!(!in_bubble(accepted, &|_| place, &mut effects));
+            assert!(!in_bubble(accepted, &places, &mut effects));
             let [effect] = effects.as_slice() else {
                 panic!("one effect for {place:?}");
             };

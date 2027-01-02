@@ -452,8 +452,8 @@ async fn unknown_then_a_reconnect_that_rejects_restores_everything() {
         let (tx, mut rx) = mpsc::channel(1);
         let mut s = shared.lock().unwrap();
         let entry = s.web_outbox.entries()[0].id;
-        apply_outbox(&tx, &mut s, Intent::Restore(entry));
-        apply_outbox(&tx, &mut s, Intent::Restore(entry));
+        apply_outbox(&tx, &mut s, None, Intent::Restore(entry));
+        apply_outbox(&tx, &mut s, None, Intent::Restore(entry));
         assert_eq!(s.drafts[id].text, "hello");
         assert_eq!(s.drafts[id].reattach, Reattach::from_counts(1, 2));
         assert!(s.web_outbox.entries().is_empty());

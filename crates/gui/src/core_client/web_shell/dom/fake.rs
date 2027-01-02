@@ -17,6 +17,11 @@ pub struct FieldState {
     pub look: Look,
     /// What the element holds.
     pub value: String,
+    /// The element takes no input (see the page's `Events::locked`).
+    pub read_only: bool,
+    pub faded: bool,
+    /// Grows whenever a paste that has started is to resolve into nothing.
+    pub mount: u64,
     edited: bool,
     composing: bool,
     submitted: bool,
@@ -27,7 +32,36 @@ pub struct FieldState {
 }
 
 impl FieldState {
+    fn drop_pending(&mut self) {
+        self.mount += 1;
+        self.deferred_paste.clear();
+        self.edited = false;
+        self.submitted = false;
+        self.edit_on_hide = None;
+    }
+
+    /// As the page's `lock`; whether an open conversion was closed, which takes the focus.
+    fn lock(&mut self) -> bool {
+        if std::mem::replace(&mut self.read_only, true) {
+            return false;
+        }
+        self.drop_pending();
+        std::mem::take(&mut self.composing)
+    }
+
+    fn unlock(&mut self, value: &str) {
+        if !std::mem::replace(&mut self.read_only, false) {
+            return;
+        }
+        self.drop_pending();
+        self.composing = false;
+        value.clone_into(&mut self.value);
+    }
+
     fn apply_deferred_paste(&mut self) {
+        if self.read_only {
+            self.deferred_paste.clear();
+        }
         if !self.deferred_paste.is_empty() {
             self.value
                 .push_str(&std::mem::take(&mut self.deferred_paste));
@@ -36,6 +70,13 @@ impl FieldState {
     }
 
     fn sync_text(&mut self, current: &str, write_clean: bool) -> Option<String> {
+        if self.read_only {
+            self.edited = false;
+            if write_clean && self.value != current {
+                current.clone_into(&mut self.value);
+            }
+            return None;
+        }
         if !self.composing {
             self.apply_deferred_paste();
         }
@@ -50,7 +91,9 @@ impl FieldState {
     }
 
     fn take_text(&mut self, current: &str) -> Option<String> {
-        if self.live {
+        if self.read_only {
+            None
+        } else if self.live {
             self.sync_text(current, false)
         } else {
             self.edit_on_hide.take().filter(|text| text != current)
@@ -72,6 +115,8 @@ pub struct ButtonState {
     pub danger: bool,
     pub badge: Option<usize>,
     pub target: Option<String>,
+    pub busy: bool,
+    pub faded: bool,
     pressed: bool,
     /// What the button was drawn for when it was pressed (see the page's `Events::pressed_target`).
     pressed_target: Option<String>,
@@ -90,6 +135,8 @@ struct Inner {
     focused: Option<String>,
     focus_requests: Vec<String>,
     clipboard: String,
+    /// Clipboard reads under way: the field, its mount when the read began, and the text.
+    pastes: Vec<(String, u64, String)>,
 }
 
 /// The elements of a page, as a test sees them. Clones share what they hold.
@@ -153,22 +200,26 @@ impl FakeDom {
         self.with(|inner| inner.focused.clone())
     }
 
-    /// The person typed `text` at the end of the field: the element holds it and takes the focus.
+    /// The person typed `text` at the end of the field: the element holds it and takes the
+    /// focus. A read-only element takes the focus and no text.
     pub fn type_text(&self, key: &str, text: &str) {
         self.with(|inner| {
             let field = inner.fields.get_mut(key).expect("the field was drawn");
-            field.value.push_str(text);
-            field.edited = true;
+            if !field.read_only {
+                field.value.push_str(text);
+                field.edited = true;
+            }
             inner.focused = Some(key.to_owned());
         });
     }
 
-    /// The person replaced all of the field's text.
+    /// The person replaced all of the field's text, or a script did: a read-only element holds
+    /// what a script writes, and reports no edit.
     pub fn set_value(&self, key: &str, text: &str) {
         self.with(|inner| {
             let field = inner.fields.get_mut(key).expect("the field was drawn");
             field.value = text.to_owned();
-            field.edited = true;
+            field.edited = !field.read_only;
             inner.focused = Some(key.to_owned());
         });
     }
@@ -189,7 +240,7 @@ impl FakeDom {
     pub fn press_submit(&self, key: &str) {
         self.with(|inner| {
             let field = inner.fields.get_mut(key).expect("the field was drawn");
-            if !field.composing {
+            if !field.composing && !field.read_only {
                 field.submitted = true;
             }
         });
@@ -211,12 +262,50 @@ impl FakeDom {
                 if let Some(target) = &button.paste_into
                     && let Some(field) = inner.fields.get_mut(target)
                     && field.live
+                    && !field.read_only
                     && !inner.clipboard.is_empty()
                 {
                     field.deferred_paste.push_str(&inner.clipboard);
                     if !field.composing {
                         field.apply_deferred_paste();
                         inner.focused = Some(target.clone());
+                    }
+                }
+            }
+        });
+    }
+
+    /// The person pressed the page's Paste button, and the clipboard read does not resolve
+    /// until [`Self::resolve_pastes`].
+    pub fn press_paste_later(&self, key: &str) {
+        self.with(|inner| {
+            let button = &inner.buttons[key];
+            if !button.enabled || button.shown.is_negative() {
+                return;
+            }
+            let Some(target) = button.paste_into.clone() else {
+                return;
+            };
+            let field = &inner.fields[&target];
+            if field.live && !field.read_only {
+                let started = (target, field.mount, inner.clipboard.clone());
+                inner.pastes.push(started);
+            }
+        });
+    }
+
+    /// The clipboard reads under way resolve.
+    pub fn resolve_pastes(&self) {
+        self.with(|inner| {
+            for (target, mount, text) in std::mem::take(&mut inner.pastes) {
+                if let Some(field) = inner.fields.get_mut(&target)
+                    && field.live
+                    && field.mount == mount
+                    && !field.read_only
+                {
+                    field.deferred_paste.push_str(&text);
+                    if !field.composing {
+                        field.apply_deferred_paste();
                     }
                 }
             }
@@ -264,6 +353,27 @@ impl DomHost for FakeDom {
         })
     }
 
+    fn hold(&self, field: &str, send: &str, paste: &str) {
+        self.with(|inner| {
+            if let Some(state) = inner.fields.get_mut(field)
+                && state.lock()
+                && inner.focused.as_deref() == Some(field)
+            {
+                inner.focused = None;
+            }
+            if let Some(button) = inner.buttons.get_mut(send) {
+                button.pressed = false;
+                button.enabled = false;
+                button.busy = true;
+                button.icon = Some(super::Icon::Progress);
+            }
+            if let Some(button) = inner.buttons.get_mut(paste) {
+                button.pressed = false;
+                button.enabled = false;
+            }
+        });
+    }
+
     fn release_field(&self, key: &str, submit: &str, current: &str) -> Option<String> {
         self.with(|inner| {
             if let Some(button) = inner.buttons.get_mut(submit) {
@@ -272,6 +382,8 @@ impl DomHost for FakeDom {
             if inner.focused.as_deref() == Some(key) {
                 inner.focused = None;
             }
+            // A read under way belongs to the element that goes, not to the next one of the key.
+            inner.pastes.retain(|(target, ..)| target != key);
             let mut field = inner.fields.remove(key)?;
             field.composing = false;
             field.take_text(current)
@@ -292,6 +404,9 @@ impl DomHost for FakeDom {
                     label: String::new(),
                     look: spec.look,
                     value: String::new(),
+                    read_only: false,
+                    faded: false,
+                    mount: 0,
                     edited: false,
                     composing: false,
                     submitted: false,
@@ -306,11 +421,18 @@ impl DomHost for FakeDom {
             spec.hint.clone_into(&mut field.hint);
             spec.label.clone_into(&mut field.label);
             field.look = spec.look;
+            field.faded = spec.faded;
             field.drawn = true;
             if !std::mem::replace(&mut field.live, true) {
                 field.edit_on_hide = None;
                 field.edited = false;
                 field.submitted = false;
+            }
+            let mut closed_conversion = false;
+            if spec.read_only {
+                closed_conversion = field.lock();
+            } else {
+                field.unlock(spec.text);
             }
             let mut report = FieldReport {
                 composing: field.composing,
@@ -319,6 +441,9 @@ impl DomHost for FakeDom {
                 ..FieldReport::default()
             };
             report.text = field.sync_text(spec.text, true);
+            if closed_conversion && inner.focused.as_deref() == Some(key.as_str()) {
+                inner.focused = None;
+            }
             if spec.focus {
                 inner.focus_requests.push(key.clone());
                 inner.focused = Some(key.clone());
@@ -345,6 +470,8 @@ impl DomHost for FakeDom {
                     danger: false,
                     badge: None,
                     target: None,
+                    busy: false,
+                    faded: false,
                     pressed: false,
                     pressed_target: None,
                     down_target: None,
@@ -357,8 +484,14 @@ impl DomHost for FakeDom {
             spec.label.clone_into(&mut button.label);
             button.enabled = spec.enabled;
             button.primary = spec.primary;
+            button.busy = spec.busy;
+            button.faded = spec.faded;
             button.paste_into = spec.paste_into.map(str::to_owned);
-            button.icon = spec.icon;
+            button.icon = if spec.busy {
+                spec.icon.map(|_| super::Icon::Progress)
+            } else {
+                spec.icon
+            };
             button.danger = spec.danger;
             button.badge = spec.badge;
             button.target = spec.target.map(str::to_owned);
@@ -366,6 +499,7 @@ impl DomHost for FakeDom {
             let pressed = std::mem::take(&mut button.pressed);
             let pressed_target = button.pressed_target.take();
             pressed
+                && !spec.busy
                 && spec.paste_into.is_none()
                 && button.pressed_as == spec.label
                 && pressed_target.as_deref() == spec.target
@@ -385,7 +519,9 @@ impl DomHost for FakeDom {
                         field.apply_deferred_paste();
                         field.edit_on_hide = Some(field.value.clone());
                     }
-                    field.live = false;
+                    if std::mem::replace(&mut field.live, false) {
+                        field.mount += 1;
+                    }
                     field.composing = false;
                     field.deferred_paste.clear();
                     field.shown = Rect::NOTHING;

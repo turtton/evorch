@@ -19,7 +19,7 @@ use workbench_protocol::ids::ThreadId;
 
 use crate::theme::icons;
 use crate::theme::tokens::*;
-use crate::theme::widgets::{accessible, button_spinner};
+use crate::theme::widgets::{accessible, button_spinner, button_spinner_in};
 
 /// After a message is sent, the button stays off for this long. Queue turns into Stop as soon as
 /// the draft is empty, so a second press of a double tap must not stop the run.
@@ -169,21 +169,29 @@ pub(super) fn locked(ui: &Ui, thread: &ThreadId) -> bool {
 }
 
 /// The button's role changed while the draft stayed as it was, between the roles that act on the
-/// run (Stop became Continue, or the other way round): it is off for a moment, so that a second
-/// press of a double tap, or a click aimed at what was there a moment ago, lands on nothing.
-pub(super) fn lock_on_change(ui: &Ui, thread: &ThreadId, has_content: bool, primary: Primary) {
+/// run (Stop became Continue, or the other way round), or the composer's send just ended: it is
+/// off for a moment, so that a second press of a double tap, or a click aimed at what was there a
+/// moment ago, lands on nothing.
+pub(super) fn lock_on_change(
+    ui: &Ui,
+    thread: &ThreadId,
+    has_content: bool,
+    primary: Primary,
+    sending: bool,
+) {
     let id = egui::Id::unique(("composer-primary-role", thread.as_str()));
     let before = ui.data_mut(|data| {
-        let before = data.get_temp::<(bool, Primary)>(id);
-        data.insert_temp(id, (has_content, primary));
+        let before = data.get_temp::<(bool, Primary, bool)>(id);
+        data.insert_temp(id, (has_content, primary, sending));
         before
     });
     let acts_on_the_run = |primary: Primary| primary.stops() || primary == Primary::Continue;
-    if before.is_some_and(|(was_content, was)| {
-        was_content == has_content
-            && was != primary
-            && acts_on_the_run(was)
-            && acts_on_the_run(primary)
+    if before.is_some_and(|(was_content, was, was_sending)| {
+        (was_sending && !sending)
+            || (was_content == has_content
+                && was != primary
+                && acts_on_the_run(was)
+                && acts_on_the_run(primary))
     }) {
         lock(ui, thread);
     }
@@ -266,15 +274,22 @@ pub(super) fn round_button(
         .on_disabled_hover_text(tooltip)
 }
 
+/// What the button of a composer whose message is on its way says it waits for.
+const SENDING: &str = "Sending the message";
+
 /// The button of the composer for `primary`, as the desktop and the Web's canvas draw it. While
-/// `waiting` names what it waits for, it is off and shows a spinner instead of its picture.
+/// `waiting` names what it waits for, it is off and shows a spinner instead of its picture. While
+/// `sending` the composer's message, it is off and spins in the colours it was pressed in.
 pub(super) fn show(
     ui: &mut Ui,
     primary: Primary,
     (enabled, waiting): (bool, Option<&str>),
+    sending: bool,
     side: f32,
     target: &str,
 ) -> egui::Response {
+    let enabled = enabled && !sending;
+    let waiting = waiting.or(sending.then_some(SENDING));
     let tooltip = waiting.map_or_else(|| primary.tooltip(), str::to_owned);
     let glyph = if waiting.is_some() {
         ""
@@ -287,14 +302,18 @@ pub(super) fn show(
                 ui,
                 side,
                 (glyph, primary.label(), &tooltip),
-                (enabled, primary.stops(), true),
+                (enabled || sending, primary.stops(), true),
                 primary.badge().filter(|_| waiting.is_none()),
                 target,
             )
         })
         .inner;
     if let Some(progress) = waiting {
-        button_spinner(ui, &response, progress);
+        if sending {
+            button_spinner_in(ui, &response, progress, palette().ACCENT_FG);
+        } else {
+            button_spinner(ui, &response, progress);
+        }
     }
     response
 }

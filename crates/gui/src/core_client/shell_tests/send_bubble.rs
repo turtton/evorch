@@ -1,15 +1,20 @@
-//! The desktop's send: a bubble and an empty composer in the frame of the click, which ends
-//! when the core accepts. Waits are frames and the client's queue only.
+//! The desktop's send: the composer keeps the words, locked, from the frame of the click until
+//! the core answers; what was not taken in waits in a bubble. Waits are frames and the client's
+//! queue only.
 use egui::Key;
 use egui_kittest::kittest::{NodeT, Queryable};
-use workbench_protocol::commands::Command;
+use workbench_protocol::commands::{Command, CommandDisposition, CommandReply};
+use workbench_protocol::envelope::{ReplyPayload, ReplyResult};
+use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
 use workbench_protocol::ids::RequestId;
 use workbench_protocol::namespaces::ConversationCommand;
 
 use super::composer::file;
 use super::*;
+use crate::core_client::connection::test_paths;
 use crate::core_client::conversation::{Reattach, layout_probe};
 
+mod lock;
 mod row;
 
 const BUBBLE: &str = "Message not yet in the conversation";
@@ -90,6 +95,102 @@ fn queued_now(screen: &mut Screen) -> Vec<Command> {
         .collect()
 }
 
+/// The next queued command, with the draft it was made from, as the connection takes it.
+fn take_queued(screen: &mut Screen) -> (Command, Option<(String, u64)>) {
+    std::iter::from_fn(|| screen.actions.try_recv().ok())
+        .find_map(|action| match action {
+            Action::Command { command, draft } => Some((command, draft)),
+            _ => None,
+        })
+        .expect("a command was queued")
+}
+
+fn accepted(disposition: CommandDisposition) -> ReplyResult {
+    let mut reply = CommandReply::accepted();
+    reply.disposition = disposition;
+    ReplyResult::Success(ReplyPayload::Command(reply))
+}
+
+fn rejected(reason: &str) -> ReplyResult {
+    ReplyResult::Error(WorkbenchError::new(
+        ErrorCode::Internal,
+        reason,
+        RetryAdvice::Never,
+    ))
+}
+
+fn run<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+/// The connection sends the queued command and the core answers it with `reply`.
+fn answer_queued(screen: &mut Screen, reply: ReplyResult) {
+    let (command, draft) = take_queued(screen);
+    let ctx = screen.harness.ctx.clone();
+    run(test_paths::settle_queued(
+        &screen.shared,
+        &ctx,
+        command,
+        draft,
+        reply,
+    ));
+    screen.harness.run_steps(2);
+}
+
+/// The connection sends the queued command and is cut before the answer.
+fn lose_queued(screen: &mut Screen) {
+    let (command, draft) = take_queued(screen);
+    let ctx = screen.harness.ctx.clone();
+    run(test_paths::lose_queued(
+        &screen.shared,
+        &ctx,
+        command,
+        draft,
+    ));
+    screen.harness.run_steps(2);
+}
+
+/// The colour a painted text has on screen, its opacity included.
+fn text_colour(screen: &Screen, words: &str) -> egui::Color32 {
+    fn colour(shape: &egui::Shape, words: &str) -> Option<egui::Color32> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == words => {
+                // Fading rewrites the painted vertices, not the job the text was laid out from.
+                let painted = text.galley.rows[0].row.visuals.mesh.vertices[0].color;
+                let base =
+                    text.override_text_color
+                        .unwrap_or(if painted == egui::Color32::PLACEHOLDER {
+                            text.fallback_color
+                        } else {
+                            painted
+                        });
+                Some(base.gamma_multiply(text.opacity_factor))
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| colour(shape, words)),
+            _ => None,
+        }
+    }
+    screen
+        .harness
+        .output()
+        .shapes
+        .iter()
+        .find_map(|clipped| colour(&clipped.shape, words))
+        .unwrap_or_else(|| panic!("{words} is painted"))
+}
+
+fn composer_locked(screen: &Screen) -> bool {
+    screen
+        .harness
+        .get_by_label("Message")
+        .accesskit_node()
+        .is_read_only()
+}
+
 /// The texts the last frame put on the clipboard.
 fn copied(screen: &Screen) -> Vec<String> {
     screen
@@ -166,6 +267,7 @@ fn refuse(screen: &mut Screen, thread: &str, reason: &str) {
     shared.web_outbox.desktop_refused(&submission, reason);
     drop(shared);
     screen.harness.run_steps(2);
+    assert!(!composer_locked(screen));
 }
 
 /// What the actor does when the reply to the only waiting message is lost with the connection.
@@ -178,6 +280,7 @@ fn lose_reply(screen: &mut Screen) {
     shared.disconnect();
     drop(shared);
     screen.harness.run_steps(2);
+    assert!(!composer_locked(screen));
 }
 
 fn chats(commands: &[Command]) -> usize {
@@ -196,9 +299,10 @@ fn chats(commands: &[Command]) -> usize {
 
 // Given: a typed message
 // When: Send is clicked, and separately Enter is pressed
-// Then: that frame shows it as sending with an empty composer, and one message is queued
+// Then: that frame keeps it in the composer, read-only, with the button off and spinning; no
+//       bubble says it is sending, and one message is queued
 #[test]
-fn a_sent_message_moves_to_a_sending_bubble_in_the_click_frame() {
+fn a_sent_message_stays_in_the_locked_composer_in_the_click_frame() {
     for by_enter in [false, true] {
         let mut screen = idle();
         type_message(&mut screen, "held words");
@@ -208,11 +312,13 @@ fn a_sent_message_moves_to_a_sending_bubble_in_the_click_frame() {
         } else {
             click_frame(&mut screen, "Send");
         }
-        screen.capture(if by_enter { "enter" } else { "sending" });
-        assert_eq!(bubbles(&screen), 1, "enter: {by_enter}");
-        assert!(bubble_shows(&screen, "held words"));
-        assert!(bubble_shows(&screen, "Sending…"));
-        assert_eq!(composer_text(&screen), "");
+        screen.capture(if by_enter { "enter" } else { "locked" });
+        assert_eq!(bubbles(&screen), 0, "enter: {by_enter}");
+        assert!(!shows_part(&screen, "Sending…"));
+        assert_eq!(composer_text(&screen), "held words");
+        assert!(composer_locked(&screen));
+        assert!(is_off(&screen, "Send"));
+        screen.harness.get_by_label("Sending the message");
         assert_eq!(screen.draft("thr-1"), "");
         let sent = queued_now(&mut screen);
         let [Command::Conversation(ConversationCommand::SendChat(chat))] = sent.as_slice() else {
@@ -224,7 +330,7 @@ fn a_sent_message_moves_to_a_sending_bubble_in_the_click_frame() {
 }
 
 #[test]
-fn a_sent_message_is_at_the_end_of_a_long_followed_conversation_in_the_click_frame() {
+fn a_sent_message_is_at_the_end_of_a_long_followed_conversation_once_accepted() {
     let mut screen = idle_from(|shared| {
         shared.cache.history.insert(
             "thr-1".into(),
@@ -236,11 +342,12 @@ fn a_sent_message_is_at_the_end_of_a_long_followed_conversation_in_the_click_fra
     screen.harness.run_steps(4);
     type_message(&mut screen, "newest words");
     click_frame(&mut screen, "Send");
+    answer_queued(&mut screen, accepted(CommandDisposition::Accepted));
     let log = layout_probe::rect(&screen.harness.ctx, layout_probe::Slot::Log).unwrap();
     let text = screen
         .harness
         .get_by_label(BUBBLE)
-        .get_by_label("newest words")
+        .get_by_label("You: newest words")
         .rect();
     assert!(log.contains_rect(text), "{text:?} in {log:?}");
 }
@@ -254,34 +361,19 @@ fn nothing_is_queued_in_the_pass_that_handles_the_click() {
     click_frame(&mut screen, "Send");
     assert!(queued_now(&mut screen).is_empty());
     assert!(screen.harness.state().conversation.held.is_some());
-    assert!(bubble_shows(&screen, "held words"));
+    // The input was drawn before the send was decided: it holds the words, once.
+    assert_eq!(composer_text(&screen), "held words");
+    assert_eq!(bubbles(&screen), 0);
     screen.harness.step();
     assert_eq!(chats(&queued_now(&mut screen)), 1);
     assert!(screen.harness.state().conversation.held.is_none());
+    assert!(composer_locked(&screen));
+    assert_eq!(composer_text(&screen), "held words");
 }
 
-#[test]
-fn an_accepted_message_keeps_its_bubble_and_new_typing() {
-    let mut screen = idle();
-    type_message(&mut screen, "held words");
-    click_frame(&mut screen, "Send");
-    type_message(&mut screen, "next");
-    let submission = submission(&screen);
-    {
-        let mut shared = screen.shared.lock().unwrap();
-        shared
-            .web_outbox
-            .accepted(&submission, web_time::Instant::now());
-        shared.sending.remove("thr-1");
-    }
-    screen.harness.run_steps(1);
-    assert!(bubble_shows(&screen, "held words"));
-    assert_eq!(composer_text(&screen), "next");
-}
-
-// Given: a sent message the core has not answered, and new words in the composer
-// When: Enter is pressed again, at once and after the button's own lock ran out
-// Then: one message was sent, the new words stay and the button is off
+// Given: a sent message the core has not answered
+// When: more is typed and Enter is pressed again, at once and after the button's own lock ran out
+// Then: nothing more enters the composer, and one message was sent
 #[test]
 fn pressing_send_twice_sends_one_message() {
     let mut screen = idle();
@@ -299,9 +391,9 @@ fn pressing_send_twice_sends_one_message() {
     enter_down(&mut screen);
     enter_up(&mut screen);
     assert_eq!(chats(&queued_now(&mut screen)), 0);
-    assert_eq!(screen.draft("thr-1"), "second");
-    assert_eq!(bubbles(&screen), 1);
-    assert!(bubble_shows(&screen, "first"));
+    assert_eq!(screen.draft("thr-1"), "");
+    assert_eq!(composer_text(&screen), "first");
+    assert_eq!(bubbles(&screen), 0);
 }
 
 fn is_off(screen: &Screen, button: &str) -> bool {
@@ -335,6 +427,7 @@ fn a_message_the_queue_could_not_take_is_not_sent_and_keeps_its_files() {
         "Not sent: The client's send queue is full"
     ));
     assert!(queued_now(&mut screen).is_empty());
+    assert!(!composer_locked(&screen));
     let shared = screen.shared.lock().unwrap();
     assert!(!shared.sending.contains("thr-1"));
     assert_eq!(shared.attachment_drafts["thr-1"].len(), 1);
@@ -361,15 +454,23 @@ fn restore_merges_the_words_and_the_reattach_note_once() {
     assert!(screen.harness.query_by_label(RESTORE).is_none());
 }
 
+// Given: a message on its way in one conversation
+// When: another one is opened, typed in, and the first one is opened again
+// Then: only the first one's composer is locked
 #[test]
-fn a_message_sent_in_one_conversation_waits_only_in_that_conversation() {
+fn the_lock_belongs_to_the_conversation_that_sent() {
     let mut screen = idle();
     type_message(&mut screen, "held words");
     click_frame(&mut screen, "Send");
     screen.select_thread("Refactor storage writer");
     assert_eq!(bubbles(&screen), 0);
+    assert!(!composer_locked(&screen));
+    assert_eq!(composer_text(&screen), "");
+    type_message(&mut screen, "elsewhere");
+    assert_eq!(composer_text(&screen), "elsewhere");
     screen.select_thread("Fix login redirect");
-    assert!(bubble_shows(&screen, "held words"));
+    assert!(composer_locked(&screen));
+    assert_eq!(composer_text(&screen), "held words");
 }
 
 #[test]
@@ -385,14 +486,15 @@ fn a_refusal_after_switching_threads_stays_with_its_thread() {
 }
 
 #[test]
-fn the_first_message_of_a_new_conversation_moves_to_a_bubble_in_the_click_frame() {
+fn the_first_message_of_a_new_conversation_stays_in_the_locked_composer() {
     let (mut screen, thread) = new_conversation();
     type_message(&mut screen, "first words");
     queued_now(&mut screen);
     enter_down(&mut screen);
-    assert!(bubble_shows(&screen, "first words"));
-    assert!(bubble_shows(&screen, "Sending…"));
-    assert_eq!(composer_text(&screen), "");
+    assert_eq!(bubbles(&screen), 0);
+    assert!(!shows_part(&screen, "Sending…"));
+    assert!(composer_locked(&screen));
+    assert_eq!(composer_text(&screen), "first words");
     let painted: Vec<_> = screen
         .harness
         .output()

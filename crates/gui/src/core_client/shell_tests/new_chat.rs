@@ -324,7 +324,7 @@ fn the_new_conversation_becomes_the_thread_only_once_the_core_accepted_it() {
     {
         let mut shared = screen.shared.lock().unwrap();
         shared.new_conversations.clear();
-        shared.sending.remove(&thread);
+        super::composer::accept_message(&mut shared, &thread);
     }
     screen.harness.run_steps(2);
     assert!(screen.harness.query_by_label(HEADING).is_none());
@@ -359,7 +359,7 @@ impl Screen {
         shared
             .new_conversations
             .remove(&ProjectId::new(project).unwrap());
-        shared.sending.remove(thread);
+        super::composer::accept_message(&mut shared, thread);
         shared.drafts.remove(thread);
         drop(shared);
         self.harness.run_steps(2);

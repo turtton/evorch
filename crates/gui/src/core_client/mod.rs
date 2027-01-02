@@ -1770,6 +1770,7 @@ pub fn enqueue(
                 && chat_thread.as_str() == thread
             {
                 shared.web_outbox.begin(chat_thread, text, Some(submission));
+                conversation::hold_web_composer();
                 if let Some(draft) = shared.drafts.get_mut(thread) {
                     draft.clear();
                 }
@@ -2105,8 +2106,9 @@ impl CoreClientScreen {
             shared.flush_held(&self.actions, held);
         }
         if self.web.is_some() {
+            let shared = &mut *shared;
             self.conversation
-                .flush_web_composer(ui.ctx(), &mut shared.drafts);
+                .flush_web_composer(ui.ctx(), &mut shared.drafts, &shared.web_outbox);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if shared
@@ -3098,6 +3100,7 @@ fn waits_for_shown_pass(effect: &shell::Effect) -> bool {
 fn apply_outbox(
     actions: &tokio::sync::mpsc::Sender<Action>,
     shared: &mut Shared,
+    held: Option<&conversation::HeldSend>,
     intent: web_shell::outbox::Intent,
 ) {
     use connection::WebAction;
@@ -3120,7 +3123,12 @@ fn apply_outbox(
             }
         }
         Intent::Restore(id) => {
-            if let Some(entry) = shared.web_outbox.remove(id) {
+            // A press made before the composer was locked, even in the pass that holds the
+            // message, does not write into it.
+            let locked = shared.web_outbox.entry(id).is_some_and(|entry| {
+                conversation::locked_text(held, &shared.web_outbox, &entry.thread).is_some()
+            });
+            if !locked && let Some(entry) = shared.web_outbox.remove(id) {
                 let draft = shared.drafts.entry(entry.thread.to_string()).or_default();
                 if !draft.text.is_empty() {
                     draft.text.push('\n');
@@ -3189,7 +3197,9 @@ fn apply_effect(
                 conversation.decisions.jump(target);
                 shell::focus(dock, shell::CoreTab::Decisions);
             }
-            shell::Effect::Outbox(intent) => apply_outbox(actions, shared, intent),
+            shell::Effect::Outbox(intent) => {
+                apply_outbox(actions, shared, conversation.held.as_ref(), intent);
+            }
             shell::Effect::SnapshotCandidate(_) | shell::Effect::ImageCandidate(_) => {}
             // Taken by the shell right after the conversation is drawn.
             shell::Effect::Inline(_) => {}
@@ -3298,12 +3308,21 @@ fn apply_effect(
             }
             shell::Effect::Queue(intent) => {
                 // Edit and Restore replace the composer from a read: not started on a cut
-                // that is being replaced.
-                if shared.syncing()
-                    && matches!(intent, features::execution::queued_input::Intent::Start(_))
-                {
+                // that is being replaced, nor while the composer is locked.
+                let start = match &intent {
+                    features::execution::queued_input::Intent::Start(request) => Some(request),
+                    _ => None,
+                };
+                if shared.syncing() && start.is_some() {
                     shared.status = NOT_SENT_SYNCING.into();
-                } else {
+                } else if start.is_none_or(|request| {
+                    conversation::locked_text(
+                        conversation.held.as_ref(),
+                        &shared.web_outbox,
+                        &request.thread,
+                    )
+                    .is_none()
+                }) {
                     conversation::start_queue(shared, intent);
                 }
             }

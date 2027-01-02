@@ -36,6 +36,7 @@ use super::ref_chips::CardCandidate;
 use super::run_tabs::RunTab;
 use super::shell::{CoreTab, Effect};
 use super::transcript::{self, Scope, TranscriptView};
+use super::web_shell::outbox;
 use super::{ClientAttachmentDraft, Draft};
 use crate::attachments::{AttachmentIo, Intake};
 use crate::composer_input::CompletionState;
@@ -68,9 +69,11 @@ mod new_chat;
 mod primary_action;
 mod queue;
 mod review;
+mod send_notice;
 mod skills;
 mod slash;
 
+pub(super) use composer::hold_web_composer;
 pub use queue::Reattach;
 pub(super) use queue::{selected as queue_selected, settle as settle_queue, start as start_queue};
 
@@ -336,6 +339,33 @@ impl HeldSend {
     }
 }
 
+/// A composer that is locked: the words it shows meanwhile, and the submission they are found by
+/// among what the screen draws (`None` while the message is held).
+pub(in crate::core_client) struct Locked<'a> {
+    pub text: &'a str,
+    pub submission: Option<&'a str>,
+}
+
+/// The one judgment of whether the composer of `thread` is locked: a message of it is held for
+/// the next pass, or is being put to the core. No state of its own is kept for it, so the lock
+/// ends with the send, whatever it comes to.
+pub(in crate::core_client) fn locked_text<'a>(
+    held: Option<&'a HeldSend>,
+    outbox: &'a super::web_shell::outbox::Outbox,
+    thread: &ThreadId,
+) -> Option<Locked<'a>> {
+    if let Some(held) = held.filter(|held| held.thread == *thread) {
+        return Some(Locked {
+            text: &held.text,
+            submission: None,
+        });
+    }
+    outbox.sending(thread).map(|entry| Locked {
+        text: &entry.text,
+        submission: entry.submission.as_deref(),
+    })
+}
+
 /// The IDs of the files of `thread` that are ready to be sent with a message.
 pub(super) fn ready_files(
     attachment_drafts: &BTreeMap<String, Vec<ClientAttachmentDraft>>,
@@ -551,6 +581,10 @@ pub fn show(
             }
             let conversation_height = ui.available_height();
             let details_max = conversation_height * 0.3;
+            // Where the words of each accepted message are drawn, once for this pass.
+            let places = outbox::accepted_places(io.web_outbox, &thread, |submission| {
+                body_place::place(io, &thread, submission)
+            });
             // The panels are declared bottom first: the composer takes its height before the band,
             // the band before the questions notice and the questions, so that on screen the questions
             // sit above the plan. A window too short for all of them squeezes the questions and the
@@ -743,6 +777,9 @@ pub fn show(
                         .show(ui, |ui| show_header(ui, pane, io, effects));
                 }
             }
+            // After the composer, which may just have taken a message to hold it.
+            let composer_locked =
+                locked_text(pane.held.as_ref(), io.web_outbox, &thread).is_some();
             let band = band.filter(|band| band.thread == &thread);
             let pull_request = pull_request.filter(|bar| bar.thread == &thread);
             let band_shown = progress_shown(io, &thread, band, &queue, pull_request.is_some())
@@ -787,6 +824,7 @@ pub fn show(
                                     io,
                                     &thread,
                                     (band, &queue, pull_request.as_ref()),
+                                    composer_locked,
                                     progress_room,
                                     effects,
                                 );
@@ -813,6 +851,14 @@ pub fn show(
                     ui.ctx().request_repaint();
                 }
             }
+            send_notice::send_notice(
+                ui,
+                io,
+                &thread,
+                &places,
+                (composer_id.with("send-notice"), flush(SP_1 as i8, 0)),
+                lane_question_row,
+            );
             if matches!(&io.cache.legacy_questions, Some(crate::core_client::cache::LegacyQuestions::Loaded(found)) if found.iter().any(|entry| entry.thread.as_ref() == Some(&thread))) {
                 let panel = egui::Panel::bottom(composer_id.with("legacy-questions"))
                     .resizable(false)
@@ -899,6 +945,7 @@ pub fn show(
                         io,
                         &thread,
                         (chips.as_ref(), branch, inline),
+                        &places,
                         effects,
                     )
                 });
@@ -1560,6 +1607,7 @@ fn thread_transcript(
         Option<BranchView<'_>>,
         Option<super::inline_live::InlineHost<'_>>,
     ),
+    places: &[(u64, outbox::Place)],
     effects: &mut Vec<Effect>,
 ) {
     let waiting_on_question = !questions::open_groups(io.cache, thread).is_empty();
@@ -1572,12 +1620,12 @@ fn thread_transcript(
     let held = pane
         .held
         .as_ref()
-        .filter(|held| held.thread == *thread)
-        .map(|held| held.text.as_str());
+        .is_some_and(|held| held.thread == *thread);
+    let locked = locked_text(pane.held.as_ref(), io.web_outbox, thread).is_some();
     let waiting = waiting_on_question
         || !approvals.is_empty()
         || !notices.is_empty()
-        || held.is_some()
+        || held
         || io.web_outbox.of_thread(thread).next().is_some();
     // While older pages exist, the thread may have messages that are not read yet.
     let older = io
@@ -1645,26 +1693,10 @@ fn thread_transcript(
             for notice in notices {
                 event_line(ui, icons::INFO, notice, palette().TEXT_MUTED, None);
             }
-            let place_of = |submission: &str| body_place::place(io, thread, submission);
             if io.web_outbox.desktop() {
-                super::web_shell::outbox::show_desktop(
-                    ui,
-                    io.web_outbox,
-                    thread,
-                    held,
-                    &place_of,
-                    io.frame_at,
-                    effects,
-                );
+                outbox::show_desktop(ui, io.web_outbox, thread, places, locked, effects);
             } else {
-                super::web_shell::outbox::show(
-                    ui,
-                    io.web_outbox,
-                    thread,
-                    &place_of,
-                    io.frame_at,
-                    effects,
-                );
+                outbox::show(ui, io.web_outbox, thread, places, locked, effects);
             }
         },
         effects,
@@ -1856,6 +1888,7 @@ fn progress(
         &QueueView,
         Option<&PullRequestBar<'_>>,
     ),
+    composer_locked: bool,
     room: ProgressRoom,
     effects: &mut Vec<Effect>,
 ) {
@@ -1866,8 +1899,9 @@ fn progress(
         band.goal
             .map(|goal| goal_view(thread, goal, band.goal_press))
     });
-    let queue = queue_shown
-        .then_some(|ui: &mut Ui| queue::queue_rows(ui, io, &receipts, thread, queue_view));
+    let queue = queue_shown.then_some(|ui: &mut Ui| {
+        queue::queue_rows(ui, io, &receipts, thread, queue_view, composer_locked)
+    });
     let output = progress_band(
         ui,
         thread.as_str(),

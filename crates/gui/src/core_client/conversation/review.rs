@@ -212,7 +212,7 @@ pub(super) fn shield_view(
 
 /// The shield: the mode in force, a dot when the thread has a setting of its own. The row
 /// never says where a carried-over setting came from. True when it was pressed.
-pub(super) fn shield(ui: &mut Ui, view: &ShieldView) -> bool {
+pub(super) fn shield(ui: &mut Ui, view: &ShieldView, free: bool) -> bool {
     let current = view.current;
     let (text, accessible) = match current {
         None => (
@@ -242,7 +242,7 @@ pub(super) fn shield(ui: &mut Ui, view: &ShieldView) -> bool {
         }
     }
     let response = ui
-        .add_enabled(current.is_some(), egui::Button::new(caption))
+        .add_enabled(free && current.is_some(), egui::Button::new(caption))
         .on_hover_text("Sandbox review of this thread")
         .on_disabled_hover_text(if view.status.is_empty() {
             "Sandbox review of this thread"
@@ -250,7 +250,7 @@ pub(super) fn shield(ui: &mut Ui, view: &ShieldView) -> bool {
             view.status.as_str()
         });
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, current.is_some(), &accessible)
+        egui::WidgetInfo::labeled(egui::Role::Button, free && current.is_some(), &accessible)
     });
     if current.is_some_and(|now| now.source != Source::Global) {
         ui.label(
@@ -430,7 +430,7 @@ mod tests {
                                     connected: true,
                                     status: String::new(),
                                 };
-                                shield(ui, &view);
+                                shield(ui, &view, true);
                             });
                     for state in ["at rest", "hovered", "focused"] {
                         let button = harness.get_by_label_contains("Sandbox review: Auto");

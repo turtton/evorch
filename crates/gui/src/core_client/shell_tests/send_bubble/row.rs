@@ -13,7 +13,6 @@ use super::super::history_refresh::replace_with_snapshot;
 use super::*;
 
 const WORDS: &str = "zebra crossing words";
-const SENDING: &str = "Sending…";
 const NOT_SHOWN: &str = "Sent — not shown yet";
 const WIDE: egui::Vec2 = egui::vec2(1440.0, 900.0);
 
@@ -30,7 +29,10 @@ fn after() -> Duration {
 enum At {
     Row,
     Queue,
+    /// The pending row of an accepted message.
     Bubble,
+    /// The input of the composer.
+    Composer,
 }
 
 /// A message just sent from the composer, on a clock that stands still.
@@ -96,6 +98,10 @@ impl Sent {
         let mut shared = self.screen.shared.lock().unwrap();
         shared.web_outbox.accepted(&self.submission, self.accepted);
         shared.sending.remove(&self.thread);
+        // The connection takes a new conversation off its screen in the same step.
+        shared
+            .new_conversations
+            .retain(|_, new| new.as_str() != self.thread);
     }
 
     fn receipt(&self, state: &str, preview: bool) {
@@ -202,22 +208,29 @@ fn drawn_at(screen: &Screen) -> Vec<At> {
         texts(&clipped.shape, clipped.clip_rect, &mut found);
     }
     let band = layout_probe::rect(&screen.harness.ctx, layout_probe::Slot::Band);
-    // The group of a bubble has no rectangle of its own: the label of its words stands for it.
+    // The group of a pending row has no rectangle of its own: the label of its words stands for
+    // it.
     let bubbles: Vec<_> = screen
         .harness
         .query_all_by_label(BUBBLE)
         .flat_map(|bubble| {
             bubble
-                .query_all_by_label(WORDS)
+                .query_all_by_label(&format!("You: {WORDS}"))
                 .map(|words| words.rect())
                 .collect::<Vec<_>>()
         })
         .collect();
+    let composer = screen
+        .harness
+        .query_by_label("Message")
+        .map(|input| input.rect());
     found
         .into_iter()
         .map(|at| {
             if band.is_some_and(|band| band.contains(at)) {
                 At::Queue
+            } else if composer.is_some_and(|composer| composer.contains(at)) {
+                At::Composer
             } else if bubbles.iter().any(|bubble| bubble.contains(at)) {
                 At::Bubble
             } else {
@@ -234,7 +247,7 @@ fn has(screen: &Screen, label: &str) -> bool {
 #[test]
 fn reply_then_queue_then_delivery_then_row_shows_the_words_once_in_every_frame() {
     let mut sent = follow_up(false, WIDE);
-    assert_eq!(drawn_at(&sent.screen), [At::Bubble]);
+    assert_eq!(drawn_at(&sent.screen), [At::Composer]);
     sent.reply();
     assert_eq!(sent.frame(), [At::Bubble]);
     sent.receipt("accepted", true);
@@ -273,29 +286,42 @@ fn a_row_that_arrives_while_queued_takes_the_words_from_the_queue() {
     }
 }
 
+// Given: a follow-up on its way
+// When: its receipt arrives before the reply
+// Then: the queue draws the words and the composer stays locked without them; the reply ends
+//       the lock
 #[test]
 fn a_receipt_ahead_of_the_reply_keeps_the_words_in_the_queue_until_the_row() {
     let mut sent = follow_up(false, WIDE);
     sent.receipt("accepted", true);
     assert_eq!(sent.frame(), [At::Queue]);
     assert_eq!(sent.entries(), 1);
+    assert!(composer_locked(&sent.screen));
+    assert_eq!(composer_text(&sent.screen), "");
     sent.reply();
     assert_eq!(sent.frame(), [At::Queue]);
+    assert!(!composer_locked(&sent.screen));
     sent.row(true);
     assert_eq!(sent.frame(), [At::Row]);
     assert_eq!(sent.entries(), 0);
 }
 
 #[test]
-fn a_row_ahead_of_the_reply_hides_the_bubble_until_the_reply_ends_it() {
+fn a_row_ahead_of_the_reply_takes_the_words_from_the_locked_composer() {
     for inline in [true, false] {
         let mut sent = follow_up(false, WIDE);
         sent.row(inline);
-        let waiting = if inline { At::Row } else { At::Bubble };
+        let (waiting, answered) = if inline {
+            (At::Row, At::Row)
+        } else {
+            (At::Composer, At::Bubble)
+        };
         assert_eq!(sent.frame(), [waiting], "inline: {inline}");
         assert_eq!(sent.entries(), 1);
+        assert!(composer_locked(&sent.screen));
         sent.reply();
-        assert_eq!(sent.frame(), [waiting], "inline: {inline}");
+        assert_eq!(sent.frame(), [answered], "inline: {inline}");
+        assert!(!composer_locked(&sent.screen));
         if !inline {
             assert_eq!(sent.entries(), 1);
             sent.body_read();
@@ -464,9 +490,10 @@ fn a_held_row_without_its_body_leaves_the_words_where_they_were() {
 
 // Given: the first message of a new conversation, whose screen draws no transcript and no queue
 // When: its receipt or its row arrives before the reply
-// Then: the bubble holds the words until the conversation is shown, and then one place does
+// Then: the locked composer keeps the words until the core takes them in; then the conversation
+//       is shown and one place there draws them
 #[test]
-fn the_new_conversation_keeps_the_words_in_its_bubble_until_the_conversation_is_shown() {
+fn the_new_conversation_keeps_the_words_in_its_composer_until_the_core_takes_them_in() {
     for web in [false, true] {
         for row_first in [false, true] {
             let mut sent = first_message(web, WIDE);
@@ -475,59 +502,41 @@ fn the_new_conversation_keeps_the_words_in_its_bubble_until_the_conversation_is_
             } else {
                 sent.receipt("accepted", true);
             }
-            assert_eq!(sent.frame().len(), 1, "web {web}, row {row_first}");
-            assert!(has(&sent.screen, SENDING));
+            assert_eq!(sent.frame(), [At::Composer], "web {web}, row {row_first}");
+            assert!(composer_locked(&sent.screen));
             assert!(!has(&sent.screen, "Withdraw"));
-            assert!(!has(&sent.screen, "Dismiss"), "web {web}");
             sent.reply();
-            sent.screen.shared.lock().unwrap().new_conversations.clear();
             let drawn = sent.frame();
-            assert_eq!(drawn.len(), 1, "web {web}, row {row_first}");
+            assert_eq!(drawn.len(), 1, "web {web}, row {row_first}: {drawn:?}");
+            assert_ne!(drawn, [At::Composer]);
             assert_eq!(has(&sent.screen, "Withdraw"), !row_first);
             assert_eq!(sent.entries(), usize::from(!row_first));
         }
     }
 }
 
+// Given: an accepted message of which no row comes
+// Then: after thirty seconds, and not before, a text-only notice above the composer says so; the
+//       pending row stays as it was, and the notice is not dimmed while disconnected
 #[test]
-fn the_web_new_conversation_offers_dismiss_only_after_the_deadline_and_hides_failures() {
-    let mut sent = first_message(true, WIDE);
-    sent.reply();
-    sent.clock(before());
-    sent.frame();
-    assert!(has(&sent.screen, "Copy") && !has(&sent.screen, "Dismiss"));
-    sent.clock(after());
-    sent.frame();
-    assert!(has(&sent.screen, NOT_SHOWN) && has(&sent.screen, "Dismiss"));
-
-    let mut sent = first_message(true, WIDE);
-    let request = RequestId::new("r-1").unwrap();
-    sent.screen
-        .shared
-        .lock()
-        .unwrap()
-        .web_outbox
-        .unconfirmed(&sent.thread, &request);
-    assert_eq!(sent.frame(), []);
-    assert_eq!(sent.entries(), 1);
-}
-
-#[test]
-fn a_bubble_says_after_thirty_seconds_that_its_row_is_not_shown() {
+fn a_notice_above_the_composer_says_after_thirty_seconds_that_the_row_is_not_shown() {
     let mut sent = follow_up(false, WIDE);
     sent.reply();
     sent.clock(before());
-    sent.frame();
-    assert!(bubble_shows(&sent.screen, SENDING));
-    let bubble = sent.screen.harness.get_by_label(BUBBLE);
-    assert!(bubble.query_by_label("Dismiss").is_none());
+    assert_eq!(sent.frame(), [At::Bubble]);
+    assert!(!has(&sent.screen, NOT_SHOWN));
 
     sent.clock(after());
     assert_eq!(sent.frame(), [At::Bubble]);
-    assert!(bubble_shows(&sent.screen, NOT_SHOWN));
-    click_in_bubble(&mut sent.screen, "Dismiss");
+    let notice = sent.screen.harness.get_by_label(NOT_SHOWN).rect();
+    let composer = layout_probe::rect(&sent.screen.harness.ctx, layout_probe::Slot::Composer)
+        .expect("the composer was drawn");
+    assert!(notice.bottom() <= composer.top(), "{notice:?} {composer:?}");
+    assert!(!has(&sent.screen, "Dismiss"));
+    let connected = text_colour(&sent.screen, NOT_SHOWN);
+    sent.screen.shared.lock().unwrap().connected = false;
     sent.screen.harness.run_steps(2);
-    assert_eq!(sent.entries(), 0);
+    assert_eq!(text_colour(&sent.screen, NOT_SHOWN), connected);
     assert!(queued_now(&mut sent.screen).is_empty(), "nothing is resent");
 }
 
@@ -544,7 +553,7 @@ fn an_overdue_bubble_still_gives_way_to_its_row() {
 
 // Given: an accepted message hidden behind its queue line until just before the deadline
 // When: the next frame, past the deadline, no longer has the line
-// Then: that frame says the row is not shown and offers Dismiss; the deadline never moved
+// Then: that frame says the row is not shown; the deadline never moved
 #[test]
 fn a_bubble_hidden_across_its_deadline_is_overdue_in_its_first_frame() {
     for web in [false, true] {
@@ -560,17 +569,13 @@ fn a_bubble_hidden_across_its_deadline_is_overdue_in_its_first_frame() {
         sent.receipt("accepted", true);
         sent.clock(before());
         assert_eq!(sent.frame(), [At::Queue], "web {web}");
-        assert!(!has(&sent.screen, SENDING));
+        assert!(!has(&sent.screen, NOT_SHOWN));
         sent.receipt("delivered", true);
         sent.clock(after());
-        assert_eq!(sent.frame().len(), 1, "web {web}");
+        assert_eq!(sent.frame(), [At::Bubble], "web {web}");
         assert!(has(&sent.screen, NOT_SHOWN));
         assert_eq!(sent.accepted_at(), Some(sent.accepted));
-        let dismiss = sent.screen.harness.get_by_label("Dismiss");
-        assert!(!dismiss.accesskit_node().is_disabled());
-        dismiss.click();
-        sent.screen.harness.step();
-        assert_eq!(sent.entries(), 0);
+        assert!(!has(&sent.screen, "Dismiss"));
     }
 }
 

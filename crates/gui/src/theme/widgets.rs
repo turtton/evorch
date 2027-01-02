@@ -672,6 +672,11 @@ pub fn pending_icon_button(ui: &mut Ui, icon: &str, label: &str, progress: &str)
 /// A spinner inside `over`, which keeps its place and size.
 #[track_caller]
 pub fn button_spinner(ui: &Ui, over: &Response, progress: &str) {
+    button_spinner_in(ui, over, progress, ui.visuals().strong_text_color());
+}
+
+/// [`button_spinner`] in `color`, over a button whose fill the text colour does not read on.
+pub fn button_spinner_in(ui: &Ui, over: &Response, progress: &str, color: egui::Color32) {
     let room = over.rect.height().min(over.rect.width());
     let rect = egui::Rect::from_center_size(
         over.rect.center(),
@@ -693,10 +698,8 @@ pub fn button_spinner(ui: &Ui, over: &Response, progress: &str) {
             rect.center() + radius * egui::vec2(cos as f32, sin as f32)
         })
         .collect();
-    ui.painter().add(egui::Shape::line(
-        arc,
-        Stroke::new(2.0, ui.visuals().strong_text_color()),
-    ));
+    ui.painter()
+        .add(egui::Shape::line(arc, Stroke::new(2.0, color)));
 }
 
 /// A line that says why a press did nothing, or that its outcome is not known.

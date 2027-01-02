@@ -93,6 +93,11 @@ pub struct FieldSpec<'a> {
     /// Measure the text height for a field that grows with its text.
     pub measure_content: bool,
     pub look: Look,
+    /// The element takes no input: its value is `text`, and nothing typed, pasted or submitted
+    /// in it is reported. What was pending on it when it became read-only is dropped.
+    pub read_only: bool,
+    /// Drawn dimmed, as everything is while the window is not connected.
+    pub faded: bool,
 }
 
 /// What the page says of a field since the last frame.
@@ -118,6 +123,8 @@ pub enum Icon {
     Stop,
     Paste,
     Play,
+    /// A turning arc, for a button whose action is under way.
+    Progress,
 }
 
 /// A button of the page that does not take the keyboard from the field that has it (its
@@ -145,6 +152,10 @@ pub struct ButtonSpec<'a> {
     pub target: Option<&'a str>,
     /// How far `rect` reaches past the drawn button on each side: the part that only takes presses.
     pub inset: f32,
+    /// What a press started is under way: the button is off, keeps its colours and spins.
+    pub busy: bool,
+    /// Drawn dimmed: off for a reason other than a send under way.
+    pub faded: bool,
 }
 
 /// A key of an element that a pane asks for.
@@ -158,6 +169,9 @@ pub struct Key {
 pub trait DomHost {
     /// Consumes a pending edit, including a paste committed as the field was hidden.
     fn take_text(&self, key: &str, current: &str) -> Option<String>;
+    /// A message of `field` goes out, now: the field becomes read-only, `send` busy and `paste`
+    /// off, before the next frame draws them so.
+    fn hold(&self, field: &str, send: &str, paste: &str);
     /// Retires a field and any pending submit before reusing their keys.
     /// `submit` is empty for a line without a separate submit button.
     /// Returns any final edit from the old field.
@@ -205,6 +219,13 @@ pub fn sync_text(ctx: &egui::Context, key: &str, current: &str) -> Option<String
         return None;
     }
     host()?.take_text(key, current)
+}
+
+/// See [`DomHost::hold`].
+pub fn hold(field: &str, send: &str, paste: &str) {
+    if let Some(host) = host() {
+        host.hold(field, send, paste);
+    }
 }
 
 pub fn release_field(
@@ -316,6 +337,8 @@ pub struct Field<'a> {
     pub select: bool,
     measure_content: bool,
     pub look: Look,
+    read_only: bool,
+    faded: bool,
 }
 
 impl<'a> Field<'a> {
@@ -329,6 +352,8 @@ impl<'a> Field<'a> {
             select: false,
             measure_content: false,
             look: Look::field(),
+            read_only: false,
+            faded: false,
         }
     }
 
@@ -355,6 +380,20 @@ impl<'a> Field<'a> {
     #[must_use]
     pub fn focus(mut self, focus: bool) -> Self {
         self.focus = focus;
+        self
+    }
+
+    /// See [`FieldSpec::read_only`].
+    #[must_use]
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// See [`FieldSpec::faded`].
+    #[must_use]
+    pub fn faded(mut self, faded: bool) -> Self {
+        self.faded = faded;
         self
     }
 
@@ -385,15 +424,19 @@ impl<'a> Field<'a> {
             select: self.select,
             measure_content: self.measure_content,
             look: self.look,
+            read_only: self.read_only,
+            faded: self.faded,
         });
         let mut changed = false;
-        if let Some(new) = report.text
+        if !self.read_only
+            && let Some(new) = report.text
             && *text != new
         {
             *text = new;
             changed = true;
         }
-        if changed || report.submitted || report.composing != self.composing_before(ui) {
+        let submitted = report.submitted && !self.read_only;
+        if changed || submitted || report.composing != self.composing_before(ui) {
             request_single_repaint(ui.ctx());
         }
         ui.data_mut(|data| data.insert_temp(composing_id(self.key), report.composing));
@@ -401,7 +444,7 @@ impl<'a> Field<'a> {
             response,
             changed,
             focused: report.focused,
-            submitted: report.submitted,
+            submitted,
             composing: report.composing,
             content_height: report.content_height,
         }
@@ -519,6 +562,8 @@ pub fn button(ui: &mut Ui, spec: Button<'_>, size: egui::Vec2) -> bool {
         badge: spec.badge,
         target: spec.target,
         inset,
+        busy: spec.busy,
+        faded: !ui.is_enabled() || (!spec.enabled && !spec.busy && !spec.held),
     })
 }
 
@@ -533,6 +578,10 @@ pub struct Button<'a> {
     pub danger: bool,
     pub badge: Option<usize>,
     pub target: Option<&'a str>,
+    /// See [`ButtonSpec::busy`].
+    pub busy: bool,
+    /// Off only because a send is under way: not dimmed.
+    pub held: bool,
 }
 
 /// The line height of the page's inputs, as a multiple of their font size.
