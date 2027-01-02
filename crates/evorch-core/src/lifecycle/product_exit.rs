@@ -1,7 +1,6 @@
 //! Trusted product owners retained from entry; no second lock or signal reader.
 use super::{OperatorSignals, control::ControlDrainHandle};
 use std::{
-    ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -16,26 +15,14 @@ pub type EntryMask = super::signals::BlockedShutdownSignals;
 /// Allowlisted startup options, never copied from raw argv or management DTOs.
 pub struct ProductOptions {
     config_dir: PathBuf,
-    web: bool,
 }
 impl ProductOptions {
     /// config_dir is the canonical directory obtained from ConfigIdentity.
-    pub fn new(config_dir: PathBuf, web: bool) -> Self {
-        Self { config_dir, web }
+    pub fn new(config_dir: PathBuf) -> Self {
+        Self { config_dir }
     }
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
-    }
-    pub fn successor_args(&self) -> Vec<OsString> {
-        let mut args = vec![
-            "--config-dir".into(),
-            self.config_dir.clone().into_os_string(),
-            "--foreground".into(),
-        ];
-        if self.web {
-            args.push("--web".into());
-        }
-        args
     }
 }
 
@@ -130,27 +117,5 @@ impl ProductExitContext {
             old_effective_tools_fingerprint: None,
             new_effective_tools_fingerprint: None,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn successor_argv_is_allowlisted_and_preserves_os_path_and_web_override() {
-        use std::os::unix::ffi::OsStringExt;
-        let path = PathBuf::from(OsString::from_vec(b"/canonical/config \xff".to_vec()));
-        for web in [false, true] {
-            let options = ProductOptions::new(path.clone(), web);
-            let mut expected: Vec<OsString> = vec![
-                "--config-dir".into(),
-                path.clone().into_os_string(),
-                "--foreground".into(),
-            ];
-            if web {
-                expected.push("--web".into());
-            }
-            assert_eq!(options.successor_args(), expected);
-        }
     }
 }

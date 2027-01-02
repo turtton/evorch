@@ -794,7 +794,7 @@
       "additionalProperties": false
     },
     "ApiProtocolConfig": {
-      "description": "API protocol used to communicate with the model (representation in the config file).\n\nThe serialized identifiers are kebab-case (e.g. `anthropic-messages`).\nLike [`ProviderTypeConfig`], the `OpenAi` variants serialize as identifiers that do not split words\n(`openai-responses`, `openai-completions`, `openai-codex-responses`) (ADR 0004).",
+      "description": "API protocol used to communicate with the model (representation in the config file).\n\nThe serialized identifiers are kebab-case (e.g. `anthropic-messages`).\nLike [`ProviderTypeConfig`], the `OpenAi` variants serialize as identifiers that do not split words\n(`openai-responses`, `openai-completions`, `openai-codex-responses`) (ADR 0030).",
       "oneOf": [
         {
           "description": "Anthropic Messages API.",
@@ -2572,7 +2572,7 @@
       "additionalProperties": false
     },
     "ProviderTypeConfig": {
-      "description": "Provider type (representation in the config file).\n\nThe serialized identifiers are kebab-case (e.g. `anthropic-subscription`).\nThe `OpenAi` variants serialize as identifiers that do not split words (`openai`, `openai-codex`,\n`openai-compatible`), so they are renamed individually (ADR 0004).",
+      "description": "Provider type (representation in the config file).\n\nThe serialized identifiers are kebab-case (e.g. `anthropic-subscription`).\nThe `OpenAi` variants serialize as identifiers that do not split words (`openai`, `openai-codex`,\n`openai-compatible`), so they are renamed individually (ADR 0030).",
       "oneOf": [
         {
           "description": "Anthropic API (pay-as-you-go).",

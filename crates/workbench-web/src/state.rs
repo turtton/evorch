@@ -1,4 +1,4 @@
-use crate::dist::DistFile;
+use crate::dist::Source;
 use crate::security::Shared;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +13,8 @@ pub(crate) struct AppState<B> {
     pub(crate) sse_keepalive: Duration,
     pub(crate) max_request_bytes: usize,
     pub(crate) body_read_timeout: Duration,
-    /// The wasm UI at `/`, empty when it was not built.
-    pub(crate) dist: &'static [DistFile],
+    /// Where the wasm UI at `/` comes from.
+    pub(crate) dist: Source,
     client_counter: AtomicU64,
 }
 
@@ -23,7 +23,7 @@ impl<B> AppState<B> {
         backend: Arc<B>,
         shared: Arc<Shared>,
         config: &crate::config::WebServerConfig,
-        dist: &'static [DistFile],
+        dist: Source,
     ) -> Self {
         Self {
             backend,

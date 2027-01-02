@@ -16,6 +16,18 @@ pub mod offline;
 pub mod reindex;
 pub mod run;
 
+pub const USAGE: &str = concat!(
+    "usage: evorch <command> [args]\n",
+    "\ncommands:\n",
+    "  run --project <dir> --role <role> --prompt <text> [options]\n",
+    "  eval <run|report|clean> [options]\n",
+    "  reindex-threads [options]\n",
+    "  maintenance <command> [options]\n",
+    "  core <command> [options]\n",
+    "  inspect [options]\n",
+    "  cloud <command> [options]\n",
+);
+
 /// The command a command line asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -55,6 +67,11 @@ pub fn route(argv: &[String]) -> Route {
 
 /// Run the command `argv` names and return its exit code.
 pub fn dispatch(argv: Vec<String>) -> ExitCode {
+    if matches!(argv.as_slice(), [arg] if matches!(arg.as_str(), "--help" | "-h")) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+
     match route(&argv) {
         Route::Run => run::main(argv),
         Route::Eval => eval::main(argv),

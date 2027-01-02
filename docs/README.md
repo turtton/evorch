@@ -26,7 +26,6 @@ that are missing belong to removed ADRs.
 
 - [0002](adr/0002-role-capability-boundaries.md) Roles are capability boundaries enforced by permissions, not prompt discipline
 - [0003](adr/0003-cache-first-context-engine.md) Cache-first context engine
-- [0004](adr/0004-provider-routing-separation.md) Separate provider type, provider profile, logical model, and API protocol
 - [0005](adr/0005-headless-kernel-and-gui-separation.md) Headless agent kernel and GUI separation
 - [0007](adr/0007-gui-framework-egui-first.md) GUI framework: egui + egui_dock first, Floem limited to prototypes
 - [0008](adr/0008-threat-model-phased-adoption.md) Threat model — phased adoption of countermeasures

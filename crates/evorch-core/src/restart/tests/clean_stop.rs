@@ -884,53 +884,6 @@ async fn explicit_stop_linearizes_against_clean_capture() {
     );
 }
 
-#[tokio::test]
-async fn clean_stop_takes_over_reversible_planned_preparation_without_reopening() {
-    let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
-    let core = RestartCoordinator::new(&host);
-    let run = chat(&host, "takeover").await;
-    let planned = core.request().unwrap();
-    core.wait_sealed(planned).await.unwrap();
-    let id = planned.public_id().as_str().to_string();
-    let mut old = restart_metadata::metadata();
-    old.restart_id = id.clone();
-    old.capture_id = "planned-capture".into();
-    old.storage_version = *storage::supported_schema_versions().unwrap().end();
-    host.storage_writer()
-        .mutate_restart(
-            id.clone(),
-            None,
-            storage::recovery::restart::RestartMutation::Create(Box::new(old.clone())),
-        )
-        .unwrap();
-    let meta = metadata(&host);
-    let stop = core
-        .request_clean_stop(&mut host, CleanStopOrigin::Signal, 1, meta.clone())
-        .unwrap();
-    let duplicate = core
-        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
-        .unwrap();
-    let result = stop.finished().await;
-    assert!(
-        matches!(result, CleanStopProgress::Sealed { .. }),
-        "{result:?}"
-    );
-    assert_eq!(duplicate.finished().await, result);
-    let db = storage::Database::open_read_only(&host.storage_config().db_path).unwrap();
-    let abandoned = db.restart_transaction(&id).unwrap().unwrap();
-    assert_eq!(abandoned.metadata, old);
-    assert_eq!(
-        abandoned.phase,
-        storage::recovery::restart::RestartPhase::Aborted
-    );
-    assert!(
-        host.runtime
-            .send_message(run, "after takeover".into())
-            .is_err()
-    );
-    assert_eq!(core.0.gate.phase(), HostRestartPhase::ShuttingDown);
-}
-
 #[derive(Default)]
 struct ColdModel(Model, tokio::sync::Notify, std::sync::Mutex<Option<String>>);
 

@@ -24,16 +24,11 @@ echo 'Q2 owner-free authority fixtures passed'
 
 # Real reservation/public bodies are the positive fixture for the live hooks.
 cp crates/runtime/src/runtime/recovery_control.rs "$work/crates/runtime/src/runtime/recovery_control.rs"
-mkdir -p "$work/crates/evorch-core/src/restart/public"
-cp crates/evorch-core/src/restart/public/implementation.rs "$work/crates/evorch-core/src/restart/public/implementation.rs"
 bash "$gate" "$work" >/dev/null
 printf 'no fence before the reservation\n' > "$work/crates/runtime/src/runtime/recovery_control.rs"
 if bash "$gate" "$work" >/dev/null; then echo 'missing live reservation hook accepted'; exit 1; fi
 cp crates/runtime/src/runtime/recovery_control.rs "$work/crates/runtime/src/runtime/recovery_control.rs"
-printf 'self.graphs.admit(revision, &mut || {\n runtime.preflight_restart_capture();\n})?;\n' > "$work/crates/evorch-core/src/restart/public/implementation.rs"
-if bash "$gate" "$work" >/dev/null; then echo 'I/O preflight in commit accepted'; exit 1; fi
-cp crates/evorch-core/src/restart/public/implementation.rs "$work/crates/evorch-core/src/restart/public/implementation.rs"
-echo 'Q2 live admission boundary fixtures passed'
+echo 'Q2 live reservation hook fixtures passed'
 printf 'writer.activate_recovery_claim(request);\n' > "$work/crates/runtime/src/extra.rs"
 if bash "$gate" "$work" >/dev/null; then echo 'unfenced activation writer accepted'; exit 1; fi
 printf 'writer.write_recovery_graph_control(request);\n' > "$work/crates/runtime/src/extra.rs"

@@ -21,11 +21,7 @@ impl PublicRestartCoordinator {
         Self { core, epoch }
     }
 
-    fn status_view(
-        &self,
-        connection: &VerifiedConnection,
-        operation: Option<&AdminId>,
-    ) -> Result<AdminView, AdminFailure> {
+    fn status_view(&self, connection: &VerifiedConnection) -> Result<AdminView, AdminFailure> {
         if !connection.matches(connection.epoch()) {
             return Err(WorkbenchError::new(
                 ErrorCode::Conflict,
@@ -33,7 +29,7 @@ impl PublicRestartCoordinator {
                 RetryAdvice::Never,
             ));
         }
-        let snapshot = self.core.snapshot_for(operation);
+        let snapshot = self.core.snapshot();
         Ok(LifecycleReply::Restart(RestartReply::Status(Box::new(
             RestartManagementStatus {
                 audit: Default::default(),
@@ -41,10 +37,7 @@ impl PublicRestartCoordinator {
                 status: snapshot.to_dto(),
                 resolving: None,
                 refusal: None,
-                diagnostic: snapshot
-                    .diagnostic
-                    .as_ref()
-                    .and_then(crate::restart::AttemptDiagnostic::to_dto),
+                diagnostic: None,
             },
         ))))
     }
@@ -73,9 +66,9 @@ impl AdminFacade for PublicRestartCoordinator {
     ) -> AdminIo<'a, AdminView> {
         Box::pin(async move {
             match query {
-                LifecycleQuery::Restart(RestartQuery::Status) => self.status_view(connection, None),
-                LifecycleQuery::Restart(RestartQuery::StatusFor { operation_id }) => {
-                    self.status_view(connection, Some(operation_id))
+                LifecycleQuery::Restart(RestartQuery::Status) => self.status_view(connection),
+                LifecycleQuery::Restart(RestartQuery::StatusFor { .. }) => {
+                    self.status_view(connection)
                 }
                 _ => Err(unsupported()),
             }
@@ -94,13 +87,13 @@ impl AdminFacade for PublicRestartCoordinator {
         Err(unsupported())
     }
     fn status(&self, connection: &VerifiedConnection) -> Result<AdminView, AdminFailure> {
-        self.status_view(connection, None)
+        self.status_view(connection)
     }
     fn status_for(
         &self,
         connection: &VerifiedConnection,
-        operation: &AdminId,
+        _: &AdminId,
     ) -> Result<AdminView, AdminFailure> {
-        self.status_view(connection, Some(operation))
+        self.status_view(connection)
     }
 }

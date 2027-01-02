@@ -12,7 +12,7 @@ use crate::model_capabilities::{self, Capability, Overrides, Support};
 ///
 /// The serialized identifiers are kebab-case (e.g. `anthropic-subscription`).
 /// The `OpenAi` variants serialize as identifiers that do not split words (`openai`, `openai-codex`,
-/// `openai-compatible`), so they are renamed individually (ADR 0004).
+/// `openai-compatible`), so they are renamed individually (ADR 0030).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderTypeConfig {
@@ -103,7 +103,7 @@ impl ProviderTypeConfig {
 ///
 /// The serialized identifiers are kebab-case (e.g. `anthropic-messages`).
 /// Like [`ProviderTypeConfig`], the `OpenAi` variants serialize as identifiers that do not split words
-/// (`openai-responses`, `openai-completions`, `openai-codex-responses`) (ADR 0004).
+/// (`openai-responses`, `openai-completions`, `openai-codex-responses`) (ADR 0030).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ApiProtocolConfig {

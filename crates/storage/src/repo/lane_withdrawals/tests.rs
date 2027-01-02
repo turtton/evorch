@@ -222,3 +222,66 @@ fn a_failed_notice_leaves_no_partial_write_and_is_sorted() {
         );
     }
 }
+
+#[test]
+fn a_corrupt_remote_peer_row_records_an_unwritten_management_withdrawal() {
+    let f = Fixture::new(&["lane"]);
+    f.execute(
+        "INSERT INTO threads(thread_id,root_run_id,chat_role,source,created_at_ns,updated_at_ns)
+            VALUES ('lead','lead-root','Orchestrator','host',1,1);
+         INSERT INTO run_contexts(run_id,role,name,config_json,checkpoints_json,terminal_phase,restorable,updated_at_ns)
+            VALUES ('lead-root','Orchestrator','chat:Orchestrator:lead','{}','[]','Done',1,1);",
+    );
+    crate::repo::lanes::start_run(f.c(), "lane", 0, "lane-root", 2).unwrap();
+    crate::repo::lane_instructions::apply(
+        f.c(),
+        &crate::lane_instructions::LaneInstructionRequest {
+            operation_id: "instruction".into(),
+            lane_id: "lane".into(),
+            expected_management_revision: 1,
+            expected_brief_revision: 1,
+            action: crate::lane_instructions::LaneInstructionAction::Supplement {
+                message: "continue".into(),
+            },
+        },
+        &crate::lane_instructions::LaneInstructionActor {
+            thread_id: "lead".into(),
+            root_run_id: "lead-root".into(),
+        },
+        2,
+    )
+    .unwrap();
+    f.execute(
+        "INSERT INTO federation_peers(peer_id,proxy_thread_id,registered_at_ns)
+            VALUES ('remote-peer','fed-proxy-remote',1);
+         UPDATE lanes SET lead_thread_id='fed-proxy-remote' WHERE lane_id='lane';
+         UPDATE federation_peers SET peer_id=X'01' WHERE proxy_thread_id='fed-proxy-remote';",
+    );
+
+    let change = crate::repo::lane_management::apply(
+        f.c(),
+        &crate::lane_management::LaneManagementRequest {
+            operation_id: "change".into(),
+            lane_id: "lane".into(),
+            expected_management_revision: 1,
+            action: crate::lane_management::LaneManagementAction::SetPolicy {
+                policy: crate::lane_management::ManagedLanePolicy::Summary,
+            },
+        },
+        &crate::lane_management::LaneManagementActor::User,
+        Some(crate::lane_management::LaneAttachGuard {
+            pinned: false,
+            archived: false,
+        }),
+        9,
+    )
+    .unwrap();
+
+    assert!(change.changed);
+    assert_eq!(change.withdrawn_instructions, Some(1));
+    assert!(!change.local_withdrawal_notice);
+    assert_eq!(
+        f.record("lane"),
+        unreachable("the notice could not be written")
+    );
+}
