@@ -26,14 +26,10 @@ function instrument(threadList, interactionPipeline) {
     if (busy.events.some(event => event.id === id)) resolve();
     else busy.eventWaiters.set(id, resolve);
   });
-  // Resolves in the task that ends the first drawing frame started after `after`, with what the
-  // composer shows then.
+  // Resolves with the first drawing frame started after `after` and what the composer showed at
+  // the end of that frame, also when it ended before this call.
   sample.nextDraw = after => new Promise(resolve => {
-    const answer = frame => {
-      const field = document.querySelector('[data-evorch-field=composer]');
-      const button = document.querySelector('[data-evorch-button=composer-send]');
-      resolve({ start: frame.start, end: frame.end, value: field?.value, enabled: button ? !button.disabled : null });
-    };
+    const answer = frame => resolve({ start: frame.start, end: frame.end, ...frame.composer });
     const drawn = sample.frames.find(f => f.phase === 'input-busy' && f.draws && f.start > after);
     if (drawn) answer(drawn);
     else busy.drawWaiters.push({ after, answer });
@@ -156,6 +152,9 @@ function instrument(threadList, interactionPipeline) {
         sample.frames.push(current);
         if (current.draws && ['verify-scroll', 'observe-flick'].includes(current.phase)) measureMotion(current);
         if (current.draws && current.phase === 'input-busy') {
+          const field = document.querySelector('[data-evorch-field=composer]');
+          const button = document.querySelector('[data-evorch-button=composer-send]');
+          current.composer = { value: field?.value, enabled: button ? !button.disabled : null };
           for (const waiter of busy.drawWaiters.filter(w => current.start > w.after)) {
             busy.drawWaiters.splice(busy.drawWaiters.indexOf(waiter), 1);
             waiter.answer(current);

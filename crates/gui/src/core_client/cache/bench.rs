@@ -197,10 +197,12 @@ impl Bench {
     pub fn report(&mut self, ms: f64) -> String {
         let (rows, mode, sample) = self.scenario;
         let state = self.state.as_mut().expect("prepare comes first");
-        let output = state.output.take().expect("report comes after a frame");
+        let mut output = state.output.take().expect("report comes after a frame");
         let started = Instant::now();
         std::hint::black_box(state.ctx.tessellate(output.shapes, output.pixels_per_point));
         let tessellate_ms = started.elapsed().as_secs_f64() * 1000.0;
+        // Nothing paints: epaint asserts in debug builds that dropped texture deltas were taken.
+        output.textures_delta.clear();
         let totals = take_frame_totals(&state.ctx);
         let markdown = markdown_render::counters::take();
         json!({
