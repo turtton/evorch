@@ -283,6 +283,7 @@ impl Core {
             run: run.parse().unwrap(),
             thread: T.into(),
             generation: GithubGeneration::from_u64(self.generation()),
+            incarnation: "incarnation".into(),
             live: CallerLive::new(|| true),
         }
     }
