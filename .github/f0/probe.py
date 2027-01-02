@@ -4,7 +4,7 @@ from pathlib import Path
 os.environ.update(XDG_RUNTIME_DIR=tempfile.mkdtemp(), WGPU_BACKEND="vulkan",
                   VK_ICD_FILENAMES=glob.glob("/usr/share/vulkan/icd.d/lvp*.json")[0])
 print("lavapipe", os.environ["VK_ICD_FILENAMES"])
-app = Path.cwd() / "AppDir"
+app = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else Path.cwd() / "AppDir"
 config = tempfile.mkdtemp()
 if sys.argv[1] == "smoke":
     os.environ.update(APPDIR=str(app), LD_LIBRARY_PATH=str(app/"gui"))
@@ -30,12 +30,14 @@ if sys.argv[1] == "smoke":
     a.settimeout(30)
     msg = b'{"generation":1,"id":1,"request":{"type":"hello","protocol":3}}'
     a.sendall(struct.pack("<4sHBBII", b"ERIP",3,1,0,len(msg),0)+msg)
-    data = a.recv(16, socket.MSG_WAITALL)
+    stream = a.makefile("rb")
+    data = stream.read(16)
     if not data:
         sys.exit(f"F0-3 renderer closed before Hello: exit {p.wait(timeout=10)}")
     header = struct.unpack("<4sHBBII", data)
-    reply = json.loads(a.recv(header[4], socket.MSG_WAITALL))
+    reply = json.loads(stream.read(header[4]))
     print("F0-3 renderer", reply)
+    stream.close()
     a.close()
     p.wait(timeout=10)
     sys.exit(not (alive and not bad and reply["outcome"]["reply"]["type"] == "hello"))
@@ -62,6 +64,8 @@ if not mounted():
     print("F0-6 FUSE FAIL; F0-5 and F0-7 unavailable", mount, gui.poll())
     sys.exit(1)
 print("F0-6 FUSE PASS", mount)
+rc = sp.call(["timeout", "75", sys.executable, "-u", __file__, "smoke", mount])
+print("F0-3 VM mounted", "PASS" if not rc and gui.poll() is None else "FAIL")
 worker = mount/"bin/evorch-js-worker"
 payload = '{"type":"run","code":"return 6 * 7;","timeout_ms":5000,"memory_limit_bytes":67108864,"tools":[]}\n'
 for cmd in [[worker], ["bwrap","--ro-bind","/","/","--tmpfs","/run","--ro-bind",worker,"/run/worker","/run/worker"]]:

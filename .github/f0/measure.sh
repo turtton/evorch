@@ -40,6 +40,7 @@ test_os() {
     useradd -m spike
     cp -a AppDir /opt/
     cd /opt
+    if runuser -u spike -- unshare -Ur true; then echo F0-3 userns PASS; else echo F0-3 userns FAIL; fi
     runuser -u spike -- xvfb-run -a python3 /src/.github/f0/probe.py smoke
   " || { echo "F0-3 $1 FAIL"; return 1; }
   echo "F0-3 $1 PASS"
@@ -47,12 +48,21 @@ test_os() {
 test_os "$base" 'libgtk-3-0 libasound2' || test_os ubuntu:24.04 'libgtk-3-0t64 libasound2t64' || :
 sudo apt-get update -qq
 sudo apt-get install -y $packages fuse3 squashfs-tools
-if xvfb-run -a python3 -u .github/f0/probe.py smoke; then
-  echo 'F0-3 VM control PASS'
-else echo 'F0-3 VM control FAIL'; fi
 if ./evorch.AppImage --appimage-extract >extract.log; then
   echo "F0-6 extract rc=0 $(stat -c 'uid=%u mode=%a' squashfs-root/bin/evorch-core)"
 else echo "F0-6 extract rc=$?"; fi
+vm_smoke() {
+  echo "F0-3 VM $1 $(sysctl kernel.apparmor_restrict_unprivileged_userns)"
+  if unshare -Ur true; then echo F0-3 VM userns PASS; else echo F0-3 VM userns FAIL; fi
+  if xvfb-run -a python3 -u .github/f0/probe.py smoke squashfs-root; then
+    echo "F0-3 VM extracted $1 PASS"
+  else echo "F0-3 VM extracted $1 FAIL"; fi
+}
+vm_smoke before
+original=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
+trap 'sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns="$original"' EXIT
+sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+vm_smoke after
 offset=$(./evorch.AppImage --appimage-offset)
 unsquashfs -offset "$offset" -lln evorch.AppImage >owners
 awk 'NF {split($2,a,"/");if(a[1]!="0")bad++} END {print "F0-6 uid=0",NR,"entries",bad+0,"exceptions",NR&&!bad?"PASS":"FAIL"}' owners
