@@ -488,7 +488,7 @@ fn every_failure_point_rolls_back_the_brief_text_outbox_and_receipt() {
 }
 
 #[test]
-fn detach_keeps_accepted_instructions_for_the_lane_and_fences_the_old_lead() {
+fn detach_withdraws_queued_instructions_and_fences_the_old_lead() {
     let f = Fixture::started();
     let accepted = apply(
         f.c(),
@@ -524,10 +524,10 @@ fn detach_keeps_accepted_instructions_for_the_lane_and_fences_the_old_lead() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!((state.as_str(), revision), ("pending", 2));
+    assert_eq!((state.as_str(), revision), ("obsolete", 1));
     assert_eq!(
         delivery(f.c(), "lane", 1).unwrap(),
-        Some(LaneInstructionDelivery::Queued)
+        Some(LaneInstructionDelivery::Withdrawn)
     );
     assert_eq!(
         code(

@@ -72,6 +72,16 @@ impl Fixture {
     }
 
     async fn new_with_read(wire: Wire, read: Arc<dyn Tool>) -> Self {
+        Self::build(wire, read, true).await
+    }
+
+    /// A fixture with manual delivery and no delivery host, so that a test makes the first
+    /// bind of `host` itself.
+    async fn new_manual_unbound() -> Self {
+        Self::build(Wire::ChatCompletions, Arc::new(BulkRead), false).await
+    }
+
+    async fn build(wire: Wire, read: Arc<dyn Tool>, bind: bool) -> Self {
         let mut h = harness_with_wire(
             wire,
             vec![text_response("delivery lead idle")],
@@ -90,6 +100,9 @@ impl Fixture {
         h.runtime = h
             .runtime
             .with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
+        if !bind {
+            h.runtime.lane_delivery_test_control(true, None);
+        }
         let lead = h
             .runtime
             .delegate_chat(
@@ -142,7 +155,7 @@ impl Fixture {
         });
         // Abort just the optional timer task before its first poll: explicit drives in
         // this fixture are the lifecycle barriers, while the real driver is unchanged.
-        if let Some(task) = h.runtime.bind_lane_delivery_host(host.clone()) {
+        if bind && let Some(task) = h.runtime.bind_lane_delivery_host(host.clone()) {
             task.abort();
         }
         Self {
@@ -247,6 +260,17 @@ impl Fixture {
             .map(|r| crate::support::flat_tools_body(r.body.clone()))
             .collect()
     }
+    /// [`Self::verify`] over the requests of `run`, which called `tool` and whose requests
+    /// hold `marker`.
+    fn verify_root(&mut self, run: RunId, tool: &'static str, marker: Option<&str>) {
+        let lead = std::mem::replace(&mut self.lead, run);
+        let request_tool = std::mem::replace(&mut self.request_tool, tool);
+        let request_marker = std::mem::replace(&mut self.request_marker, marker.map(str::to_owned));
+        self.verify(0);
+        self.lead = lead;
+        self.request_tool = request_tool;
+        self.request_marker = request_marker;
+    }
     fn verify(&self, compactions: usize) {
         let requests = self.requests();
         // UsageEvent has no run identity, so the shared single-root aggregate
@@ -330,35 +354,24 @@ impl Fixture {
     /// Makes the stored report `seq` of lane `index` undecodable in place, as another build's row
     /// would be: the immutability trigger is dropped and restored in one transaction.
     fn damage_report(&self, index: usize, seq: u64, artifact_refs_json: &str) {
-        let mut conn = rusqlite::Connection::open(&self.config.db_path).unwrap();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        let db = self.store.handle();
+        let trigger: String = db
+            .query_row_for_test("SELECT sql FROM sqlite_schema WHERE name='lane_reports_immutable'")
             .unwrap();
-        let trigger: String = tx
-            .query_row(
-                "SELECT sql FROM sqlite_schema WHERE name='lane_reports_immutable'",
-                [],
-                |row| row.get(0),
-            )
+        let report = format!("lane_id='{}' AND report_seq={seq}", self.lanes[index]);
+        let found: u64 = db
+            .query_row_for_test(&format!("SELECT COUNT(*) FROM lane_reports WHERE {report}"))
             .unwrap();
-        tx.execute_batch("DROP TRIGGER lane_reports_immutable")
-            .unwrap();
-        assert_eq!(
-            tx.execute(
-                "UPDATE lane_reports SET artifact_refs_json=?3 WHERE lane_id=?1 AND report_seq=?2",
-                rusqlite::params![self.lanes[index], seq, artifact_refs_json],
-            )
-            .unwrap(),
-            1
-        );
-        tx.execute_batch(&trigger).unwrap();
-        tx.commit().unwrap();
+        assert_eq!(found, 1);
+        let refs = artifact_refs_json.replace('\'', "''");
+        self.sql(&format!(
+            "DROP TRIGGER lane_reports_immutable;
+             UPDATE lane_reports SET artifact_refs_json='{refs}' WHERE {report};
+             {trigger};"
+        ));
     }
     fn sql(&self, sql: &str) {
-        rusqlite::Connection::open(&self.config.db_path)
-            .unwrap()
-            .execute_batch(sql)
-            .unwrap();
+        self.store.handle().execute_batch_for_test(sql).unwrap();
     }
 }
 #[tokio::test]

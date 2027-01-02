@@ -255,6 +255,8 @@ fn apply_inner(
     let (lead, policy) = next_relation(&tx, &old, r, g, fence)?;
     checkpoint(2)?;
     let changed = old.lead_thread_id != lead || old.policy != policy;
+    let mut withdrawn = 0;
+    let mut local_withdrawal_notice = false;
     if changed {
         // 3. Management CAS. It is not progress, a run restart or a successful close.
         // A detach remembers the policy the lane is leaving, for a later reattach.
@@ -273,6 +275,9 @@ fn apply_inner(
         )?;
         checkpoint(3)?;
         let current = lane(&tx, &old.lane_id)?;
+        // A change of the management revision withdraws the unreceived instructions, before
+        // the notices are carried to the new revision.
+        withdrawn = crate::repo::lane_instructions::withdraw_queued(&tx, &old.lane_id)?;
         // 4. Same question/requester, new responder fence. Already accepted answers stay.
         let moved_questions = effects::questions(&tx, &old, &current, strict)?;
         checkpoint(4)?;
@@ -298,6 +303,19 @@ fn apply_inner(
                     None => return Err(err(LaneManagementError::LeadLiveConfirmationRequired)),
                 }
             }
+        }
+        if withdrawn > 0 {
+            let actor_thread = match a {
+                LaneManagementActor::Lead { thread_id, .. } => Some(thread_id.as_str()),
+                LaneManagementActor::User => None,
+            };
+            local_withdrawal_notice = crate::repo::lane_withdrawals::after_management_change(
+                &tx,
+                &current,
+                actor_thread,
+                withdrawn,
+                at,
+            )?;
         }
         checkpoint(5)?;
         // 6. Historical Ready/verification remain immutable and revision-bound.
@@ -343,8 +361,10 @@ fn apply_inner(
         changed,
         replayed: false,
         family_topology_revision: topology_revision(&tx)?,
+        withdrawn_instructions: (withdrawn > 0).then_some(withdrawn),
+        local_withdrawal_notice,
     };
-    // 8. Durable result doubles as the repair/audit record; no lead notice or wake.
+    // 8. Durable result doubles as the repair/audit record; no wake.
     tx.execute("INSERT INTO lane_management_receipts(operation_id,lane_id,request_json,actor_json,result_json,created_at_ns) VALUES (?1,?2,?3,?4,?5,?6)",params![r.operation_id,r.lane_id,request,actor,json(&result)?,at])?;
     checkpoint(8)?;
     tx.commit()?;

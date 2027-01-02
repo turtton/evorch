@@ -575,3 +575,104 @@ async fn a_target_saved_after_start_is_listed_and_prepared_without_a_restart() {
     let UpdateReply::Targets(listed) = rig.service.targets(&context).await.unwrap();
     assert!(listed.targets.is_empty());
 }
+
+#[tokio::test]
+async fn the_resolver_argv_reaches_the_build_literally_never_through_a_shell() {
+    const UPDATE_AND_PINNED: &str = "[core.restart.targets.nix]\nargv = ['/nonexistent-resolver', '{out_link}']\ngui_suffix = 'bin/gui'\ncore_suffix = 'libexec/core'\nresolve_timeout_secs = 60\n[core.restart.targets.pinned]\npath = '/usr/bin/true'\n";
+    const LITERAL: &str = "literal ; $(exit 99) *";
+    let rig = rig();
+    let (context, _lease) = desktop();
+    // The Update list reads a file that also holds pinned targets, across a save and a restore.
+    rig.write_config(&format!(
+        "{UPDATE_AND_PINNED}[core.restart.targets.saved]\npath = '/usr/bin/false'\n"
+    ));
+    assert!(
+        rig.service.targets(&context).await.is_ok(),
+        "Update and pinned targets with `saved` added"
+    );
+    rig.write_config(UPDATE_AND_PINNED);
+    assert!(
+        rig.service.targets(&context).await.is_ok(),
+        "the restored Update and pinned targets"
+    );
+
+    let out = rig.good_output();
+    rig.resolver(&format!(
+        "[ \"$#\" = 2 ] && [ \"$2\" = '{LITERAL}' ] || exit 1\nln -s '{o}' \"$1\"\nprintf '%s\\n' '{o}'",
+        o = out.display()
+    ));
+    rig.write_config(&format!(
+        "[core.restart.targets.nix]\nargv = ['{}', '{{out_link}}', '{LITERAL}']\ngui_suffix = 'bin/gui'\ncore_suffix = 'libexec/core'\nresolve_timeout_secs = 60\n",
+        rig.root().join("resolve.sh").display()
+    ));
+    rig.prepare(&context).await.unwrap();
+    assert_eq!(rig.starts(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_cancelled_build_kills_and_reaps_its_resolver_and_grandchild() {
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+    use tokio::io::unix::AsyncFd;
+
+    let rig = rig();
+    let pids = rig.root().join("pids");
+    let block = rig.root().join("block");
+    for path in [&pids, &block] {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut started = BufReader::new(Receiver::from_file(fifo(&pids)).unwrap());
+    let mut children = rig.ledger.watch_children();
+    let before = rig.ledger.child_stats();
+    // The grandchild stays in the resolver's group and never returns by itself.
+    rig.resolver(&format!(
+        "( IFS= read -r never < '{}' ) &\nprintf '%s %s\\n' \"$$\" \"$!\" > '{}'\nwait \"$!\"",
+        block.display(),
+        pids.display()
+    ));
+    let (context, _lease) = desktop();
+    let service = rig.service.clone();
+    let building = tokio::spawn(async move { service.prepare(&context, request("nix")).await });
+    let mut line = String::new();
+    started.read_line(&mut line).await.unwrap();
+    let deaths: Vec<_> = line
+        .split_whitespace()
+        .map(|pid| {
+            let pid = Pid::from_raw(pid.parse().unwrap()).unwrap();
+            AsyncFd::new(pidfd_open(pid, PidfdFlags::empty()).unwrap()).unwrap()
+        })
+        .collect();
+    assert_eq!(deaths.len(), 2);
+    loop {
+        children.borrow_and_update();
+        if rig
+            .ledger
+            .children()
+            .iter()
+            .any(|child| child.kind == sandbox::ChildKind::RestartResolver)
+        {
+            break;
+        }
+        children.changed().await.unwrap();
+    }
+
+    rig.service.shutdown().await;
+    let after = rig.ledger.child_stats();
+    assert_eq!(after.registered - before.registered, 1);
+    assert_eq!(after.reaped - before.reaped, 1);
+    assert_eq!(after.unconfirmed, before.unconfirmed);
+    assert!(rig.ledger.children().is_empty());
+    for death in deaths {
+        assert!(death.readable().await.unwrap().ready().is_readable());
+    }
+    assert_eq!(
+        building.await.unwrap().unwrap_err().code,
+        ErrorCode::Conflict
+    );
+}

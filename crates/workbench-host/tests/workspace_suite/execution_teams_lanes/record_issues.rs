@@ -405,3 +405,98 @@ async fn h5_a_withdrawn_instruction_and_a_deleted_senders_instruction_reach_the_
         }
     );
 }
+
+// Given: another lane's damaged notice, and a damaged instruction withdrawn as its lane claims
+//        it while the lead's notice cannot be written
+// When: the lead lists the problems a page at a time, and again after another such withdrawal
+// Then: the record follows the notice issues, the old cursor goes stale, and the wire names
+//       the cause and that the lead was not told
+#[tokio::test(flavor = "multi_thread")]
+async fn withdrawal_records_follow_the_notice_issues_in_one_listing() {
+    use storage::lane_delivery::{
+        LaneClaimRequest, LaneClaimResult, LaneDeliveryOwner, LaneDestinationAction,
+    };
+
+    let f = Fixture::with_manual_delivery().await;
+    let lane = f.started_ledger_lane();
+    let other = f.ledger_lane("lane-01", 1);
+    f.report_with_notice(&other, "ready", "done");
+    let handle = f.storage.handle();
+    handle
+        .execute_batch_for_test(
+            "UPDATE lane_notifications SET payload=X'00' WHERE lane_id='lane-01';
+             CREATE TRIGGER fail_notice BEFORE INSERT ON lane_notifications WHEN NEW.event_kind='instructions_withdrawn' BEGIN SELECT RAISE(ABORT,'injected'); END;",
+        )
+        .unwrap();
+    let owner = LaneDeliveryOwner {
+        root_run_id: lane.run.clone(),
+        generation: 1,
+    };
+    handle
+        .bind_lane_delivery_destination(
+            lane.thread_id.clone(),
+            0,
+            owner.clone(),
+            LaneDestinationAction::Bind,
+        )
+        .unwrap();
+    let withdraw_at_delivery = |operation: &str, now: i64| {
+        let id = f.instruct(&lane, operation);
+        handle
+            .execute_batch_for_test(&format!(
+                "UPDATE lane_notifications SET payload=X'00' WHERE notification_id='{id}'"
+            ))
+            .unwrap();
+        let claimed = handle
+            .claim_lane_deliveries(LaneClaimRequest {
+                destination_thread_id: lane.thread_id.clone(),
+                expected_destination_epoch: 1,
+                owner: owner.clone(),
+                token: operation.into(),
+                now_ns: now,
+                lease_until_ns: now + 100,
+                allow_non_waking: false,
+            })
+            .unwrap();
+        assert_eq!(claimed, LaneClaimResult::Empty);
+    };
+    withdraw_at_delivery("s1", 5_000_000);
+
+    let first = f.record_page("lead", page_request(2, None)).unwrap();
+    assert!(
+        first
+            .items
+            .iter()
+            .all(|item| matches!(item.issue, LaneRecordIssueKind::Notice(_)))
+    );
+    let second = f
+        .record_page("lead", page_request(2, first.next_cursor.clone()))
+        .unwrap();
+    assert_eq!(second.next_cursor, None);
+    assert_eq!(second.snapshot_revision, first.snapshot_revision);
+    assert_eq!(
+        serde_json::to_value(&second.items).unwrap(),
+        serde_json::json!([{
+            "lane_id": "lane-00",
+            "issue": {
+                "type": "instructions_withdrawn",
+                "payload": {
+                    "withdrawn_instructions": 1,
+                    "cause": "update_earlier_management",
+                    "change_revision": "1",
+                    "recorded_at": "5",
+                    "notice": {
+                        "type": "unreachable",
+                        "payload": {"reason": "the notice could not be written"}
+                    }
+                }
+            }
+        }])
+    );
+
+    withdraw_at_delivery("s2", 6_000_000);
+    let stale = f
+        .record_page("lead", page_request(2, first.next_cursor))
+        .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::Conflict);
+}

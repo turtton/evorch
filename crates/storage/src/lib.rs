@@ -187,6 +187,11 @@ pub use writer::{
 #[cfg(feature = "plan-write-gate")]
 pub mod plan_write_gate;
 
+/// The SQL that collects the instructions left over from before they were withdrawn, for tests
+/// that set such rows up at the latest schema.
+#[cfg(feature = "test-support")]
+pub const WITHDRAWAL_COLLECT_SQL: &str = migrations::WITHDRAWAL_COLLECT;
+
 /// Full-body read instrumentation, available only to test consumers.
 #[cfg(feature = "test-support")]
 pub mod test_support;

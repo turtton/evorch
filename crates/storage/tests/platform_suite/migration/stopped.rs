@@ -165,7 +165,7 @@ fn upgrade(version: u32, already_allows_stopped: bool) {
     let db = Database::open_unchecked(&config_for(&path)).unwrap();
     assert_eq!(
         db.pragma_i64("user_version").unwrap(),
-        i64::from(LATEST_SCHEMA)
+        i64::from(latest_schema())
     );
     assert_eq!(db.pragma_i64("foreign_keys").unwrap(), 1);
     let conn = Connection::open(&path).unwrap();
@@ -224,7 +224,7 @@ fn fresh_open_accepts_stopped_and_rejects_invalid_status() {
     let db = Database::open_unchecked(&config_for(&path)).unwrap();
     assert_eq!(
         db.pragma_i64("user_version").unwrap(),
-        i64::from(LATEST_SCHEMA)
+        i64::from(latest_schema())
     );
     let conn = Connection::open(&path).unwrap();
     populate(&conn, true);

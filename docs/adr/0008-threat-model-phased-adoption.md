@@ -33,7 +33,7 @@ Item 3 (a provider-only egress allowlist) was removed. It is no longer needed: t
 
 ### v0.3
 
-7. **untrusted mode**: fs read-only / 一時コピー書き込み / network deny / credential 不可 / project 拡張無効の統合モード
+7. **untrusted mode**: Being implemented as a Codex-style read-only default (unapproved project = read-only, scratch writable, approval enables writes); the temporary-copy approach is dropped. Original goal: fs read-only, network deny, no credentials, and project extensions disabled.
 
 ## Consequences
 

@@ -306,6 +306,8 @@ impl AttemptNote {
 }
 /// Consecutive failed attempts of one destination at which it is reported as stalled.
 const STALL_THRESHOLD: u8 = 3;
+/// The collected withdrawals told in one writer job.
+const WITHDRAWAL_NOTICE_BATCH: usize = 64;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StallCause {
     StorageFailed,
@@ -455,6 +457,33 @@ impl AgentRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+    /// Tells the leads of the withdrawals an update collected. A record that cannot be told
+    /// now stays for the next start.
+    fn send_pending_withdrawal_notices(&self) {
+        let Ok(store) = self.delivery_store() else {
+            return;
+        };
+        let now = crate::run_store::review_time_ns();
+        let mut after = 0;
+        loop {
+            match store.handle.send_pending_lane_withdrawal_notices(
+                after,
+                WITHDRAWAL_NOTICE_BATCH,
+                now,
+            ) {
+                Ok(Some(next)) => after = next,
+                Ok(None) => return,
+                Err(error) => {
+                    self.lane_delivery_diagnostic(
+                        None,
+                        "lane_withdrawal_notice_failed",
+                        &error.to_string(),
+                    );
+                    return;
+                }
+            }
+        }
+    }
     /// Install once host thread bindings are available. Startup scans and expiry
     /// retries are runtime-owned. Binding changes may call schedule directly.
     /// Call inside the host Tokio executor (or its Handle::enter guard). Without
@@ -481,6 +510,7 @@ impl AgentRuntime {
         }
         self.start_lane_monitor();
         self.settle_orphaned_discord_candidates();
+        self.send_pending_withdrawal_notices();
         self.settle_orphaned_github_candidates();
         if self.shared.lanes.delivery.manual_drive() {
             return None;

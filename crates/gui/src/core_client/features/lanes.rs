@@ -45,7 +45,7 @@ use crate::panes::lane_widgets::{
 };
 use crate::theme::widgets::empty_state;
 use workbench_protocol::{
-    commands::{Command, CommandResult},
+    commands::{Command, CommandReply, CommandResult},
     conversation::ConversationEvent,
     errors::ErrorCode,
     events::UiEvent,
@@ -1362,6 +1362,19 @@ fn roots_query(thread: ThreadId, cursor: Option<PageCursor>) -> Query {
     }))
 }
 
+/// What follows "accepted" for a management operation that withdrew undelivered instructions;
+/// empty for any other reply.
+fn withdrawn_note(reply: &CommandReply) -> String {
+    match reply.result.as_deref() {
+        Some(CommandResult::Lanes(LanesResult::Managed(result))) => result
+            .withdrawn_instructions
+            .filter(|count| *count > 0)
+            .map(|count| format!(" — {count} undelivered instructions withdrawn"))
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
 fn failure(label: &str, error: &FeatureError) -> String {
     if error.outcome_unknown {
         format!("{label}: outcome unknown, not resent — {}", error.message)
@@ -1382,9 +1395,9 @@ impl LanesFeature {
                 self.attention_answered(tag, first, generation, reply);
             }
             (Pending::BoardTree { lane }, reply) => self.tree_answered(tag, &lane, reply),
-            (Pending::Reattach { .. }, FeatureReply::Command(Ok(_))) => {
+            (Pending::Reattach { .. }, FeatureReply::Command(Ok(reply))) => {
                 self.clear_unknown_notice(tag);
-                self.status = "Reattach lane: accepted".to_owned();
+                self.status = format!("Reattach lane: accepted{}", withdrawn_note(&reply));
                 self.refresh_after_command();
             }
             (Pending::Reattach { lane, new }, FeatureReply::Command(Err(error))) => {
@@ -1400,15 +1413,16 @@ impl LanesFeature {
                 self.refresh_after_command();
             }
             (Pending::MoveCommand { generation, label }, FeatureReply::Command(result)) => {
-                self.move_command_answered(tag, (generation, label), result.map(|_| ()));
+                let result = result.map(|reply| withdrawn_note(&reply));
+                self.move_command_answered(tag, (generation, label), result);
             }
             (Pending::MoveState { generation }, reply) => {
                 if let Some(state) = move_lane::state_of(reply) {
                     self.move_state_answered(generation, state);
                 }
             }
-            (Pending::Command(label), FeatureReply::Command(Ok(_))) => {
-                self.status = format!("{label}: accepted");
+            (Pending::Command(label), FeatureReply::Command(Ok(reply))) => {
+                self.status = format!("{label}: accepted{}", withdrawn_note(&reply));
                 self.refresh_after_command();
             }
             (Pending::Command(label), FeatureReply::Command(Err(error))) => {
@@ -1420,7 +1434,10 @@ impl LanesFeature {
             }
             (Pending::SidebarCommand(label), FeatureReply::Command(result)) => {
                 self.sidebar_notice = match &result {
-                    Ok(_) => None,
+                    // A change that went through is worth a notice only if it withdrew.
+                    Ok(reply) => Some(withdrawn_note(reply))
+                        .filter(|note| !note.is_empty())
+                        .map(|note| format!("{label}: accepted{note}")),
                     Err(error) => {
                         if error.outcome_unknown {
                             self.pending.insert(tag, Pending::SidebarCommand(label));
@@ -1444,7 +1461,7 @@ impl LanesFeature {
                 }
                 if let Some(card) = self.card.as_mut().filter(|card| card.thread == thread) {
                     card.status = match &result {
-                        Ok(_) => format!("{label}: accepted"),
+                        Ok(reply) => format!("{label}: accepted{}", withdrawn_note(reply)),
                         Err(error) => failure(label, error),
                     };
                     card.detail_stale = true;

@@ -2,7 +2,7 @@
 
 Status: Accepted
 
-The evaluation mechanism, Evaluator role, isolated replay, simulated user, and LLM judgments are implemented. The legacy `evorch benchmark` command and its documentation remain, so section 11.6 is incomplete.
+The evaluation mechanism, Evaluator role, isolated replay, simulated user, and LLM judgments are implemented. The legacy `evorch benchmark` command was removed in #2234, so section 11 is complete.
 
 ## Context
 
@@ -109,14 +109,9 @@ Results from several threads are shown **side by side per thread** (wins, losses
 - Underneath, runs and reports are a CLI, which the Evaluator starts as a separate process. Each output directory keeps the run's database, diff, conversation, metrics, and judgments, and can be inspected with the normal inspect tool. Reports are written per directory, and a multi-directory report prints a per-thread comparison table.
 - **The first version adds no new GUI panel.** Applying a configuration uses the existing approval card. Completion is a conversation notification and a diagnostic. The Evaluator reads progress and reports through its report tool.
 
-### 11. Replacement and removal (ordered steps)
+### 11. Replacement and removal (complete)
 
-1. Remove arena (done in #272): its crate, GUI panel, the evaluation storage API, and its acceptance doc. The `eval_trace` API goes; existing rows stay as unread history. The old panel kind still deserialises, and its tab is removed on load, so old layouts load.
-2. Record the starting state of threads (section 2).
-3. Implement isolated replay and the simulated user as the `eval run` CLI (sections 3 to 6).
-4. Implement judging, costing, and reports (sections 7 to 10).
-5. Implement the Evaluator role, its tools, and the completion notification (section 1).
-6. Remove `evorch benchmark` and its branches, snapshot store, and docs. Do this only after replay works.
+All steps are done: the arena was removed in #272, and `evorch benchmark` in #2234. Their steps are no longer recorded here.
 
 ## Compatibility
 

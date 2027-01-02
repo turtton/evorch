@@ -599,9 +599,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // 84 client refuses an earlier core at the handshake.
 // Version 85 added the lane record issue query and the withdrawal count of a management result, which an earlier
 // peer cannot decode, so a version 85 client refuses an earlier core at the handshake.
+// Version 86 added the count of lessons a memory list left out and longer lesson ids, which an earlier peer
+// refuses, so a version 86 client refuses an earlier core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(85));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(86));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -688,6 +690,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(82),
         ProtocolVersion(83),
         ProtocolVersion(84),
+        ProtocolVersion(85),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];
