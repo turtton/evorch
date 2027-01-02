@@ -482,8 +482,10 @@ impl Tool for GithubCommentTool {
         if weak.upgrade().is_none() {
             return unavailable();
         }
-        let Some(request) = serde_json::from_value::<CommentArgs>(args)
-            .ok()
+        // A derived struct also deserializes from an array of its fields.
+        let Some(request) = Some(args)
+            .filter(serde_json::Value::is_object)
+            .and_then(|args| serde_json::from_value::<CommentArgs>(args).ok())
             .and_then(CommentArgs::request)
         else {
             return Ok(ToolResult::error("invalid arguments"));

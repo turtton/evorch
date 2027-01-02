@@ -1,6 +1,7 @@
 //! An instruction a claim cannot deliver neither holds back the instructions behind it nor
 //! wakes the finished lane root it was for.
-use super::finished_wake::{ask, change_policy, decide, lead_origin};
+use super::finished_wake::{ask, decide, lead_origin};
+use super::move_lane::shutdown_all;
 use super::setup_required::{LaneHost, authority, queue_delivery};
 use super::*;
 use integration::MANUAL_SOURCES;
@@ -31,11 +32,8 @@ fn lane_host(f: &Fixture, lanes: &[&crate::lanes::LaneOpened]) -> Arc<LaneHost> 
     host
 }
 
-fn read<T: rusqlite::types::FromSql>(f: &Fixture, sql: &str) -> T {
-    rusqlite::Connection::open(&f.config.db_path)
-        .unwrap()
-        .query_row(sql, [], |row| row.get(0))
-        .unwrap()
+fn read<T: rusqlite::types::FromSql + Send + 'static>(f: &Fixture, sql: &str) -> T {
+    f.storage.handle().query_row_for_test(sql).unwrap()
 }
 
 /// The notice ID of the lane's instruction `seq`.
@@ -60,7 +58,7 @@ fn row(f: &Fixture, id: &str) -> String {
 }
 
 fn damage(f: &Fixture, id: &str, assignment: &str) {
-    f.sql(&format!(
+    f.writer_sql(&format!(
         "UPDATE lane_notifications SET {assignment} WHERE notification_id='{id}'"
     ));
 }
@@ -144,14 +142,11 @@ async fn a_finished_lane_root_is_woken_once_by_the_instruction_behind_an_unreada
                     "blob" => damage(&f, &first, "destination_thread_id=X'00'"),
                     "unknown" => damage(&f, &first, "event_kind='future_kind'"),
                     "column" => damage(&f, &first, "management_revision=7"),
-                    "stale" => {
-                        change_policy(&f, lane);
-                        damage(
-                            &f,
-                            &first,
-                            "management_revision=1,payload=json_set(payload,'$.management_revision',1)",
-                        );
-                    }
+                    // As a change of an earlier build left it: the revision moved on alone.
+                    "stale" => f.writer_sql(&format!(
+                        "UPDATE lanes SET management_revision=2 WHERE lane_id='{}'",
+                        lane.lane_id
+                    )),
                     _ => {
                         f.report(lane, Some(1), LaneStatus::Ready);
                         let id: String = read(
@@ -296,6 +291,62 @@ async fn withdrawing_alone_neither_wakes_nor_leases() {
                 ),
             );
             assert_eq!(state, "obsolete");
+        })
+        .await;
+}
+
+// Given: a running lead, and a lane of its whose only queued instruction cannot be read
+// When: the lane's delivery is driven, and then the lead's
+// Then: the lead receives one reference line, the notice itself, naming one withdrawal with the
+//       cause of an earlier management
+#[tokio::test]
+async fn the_lead_is_told_of_an_instruction_withdrawn_at_delivery() {
+    MANUAL_SOURCES
+        .scope((), async {
+            let mut f = Fixture::new();
+            let (lead, lead_host) = f.lead().await;
+            let lane = f.lane(lead, "told-at-delivery").await;
+            queue_delivery(&f, lead, &lane, "unreadable");
+            damage(&f, &instruction_id(&f, &lane, 1), "payload='not json'");
+            lane_host(&f, &[&lane]);
+            assert_eq!(drive(&f, &lane).await, LaneDeliveryOutcome::Empty);
+
+            *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(lead_host);
+            let mut published = f.runtime.event_bus().subscribe();
+            assert_eq!(
+                f.drive().await,
+                LaneDeliveryOutcome::Delivered { notifications: 1 }
+            );
+            f.phase(lead, AgentRunPhase::Waiting).await;
+            let (source, text) = published
+                .drain_pending_snapshot()
+                .into_iter()
+                .find_map(|event| match event.kind {
+                    EventKind::Message(event_bus::MessageEvent::InputPresented {
+                        source,
+                        text,
+                        ..
+                    }) => Some((source, text)),
+                    _ => None,
+                })
+                .expect("the notice's row");
+            assert_eq!(source.topic.as_deref(), Some("instructions_withdrawn"));
+            assert_eq!(
+                source.summary.as_deref(),
+                Some("1 undelivered instructions withdrawn (update_earlier_management)")
+            );
+            let lines: Vec<_> = text.lines().collect();
+            assert_eq!(lines.len(), 1, "{text}");
+            let told: event_bus::lane::LaneNotification = serde_json::from_str(lines[0]).unwrap();
+            assert_eq!(
+                told.kind,
+                event_bus::lane::LaneNotificationKind::InstructionsWithdrawn {
+                    withdrawn_instructions: 1,
+                    cause: event_bus::lane::WithdrawalCause::UpdateEarlierManagement,
+                    change_revision: 1,
+                }
+            );
+            shutdown_all(&f, &[lead, lane.root_run_id]).await;
         })
         .await;
 }

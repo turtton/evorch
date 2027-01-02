@@ -2742,3 +2742,71 @@ fn the_lanes_tab_keeps_the_question_and_stall_lines() {
     screen.get_by_label("Question: Which target?");
     screen.get_by_label("Stalled: stall");
 }
+
+// Given: each of the five ways a person's management operation is waited for
+// When: it is answered by a result that withdrew instructions, and by one that withdrew none
+// Then: the place that asked says how many, and says nothing of it otherwise
+#[test]
+fn a_management_result_says_how_many_instructions_were_withdrawn() {
+    let managed = |count: Option<u32>| {
+        FeatureReply::Command(Ok(serde_json::from_value(json!({
+            "disposition": "accepted",
+            "result": {"type": "lanes", "payload": {"type": "managed", "payload": {
+                "operation_id": "op", "lane_id": "l1", "thread_id": "thread-l1",
+                "lead_thread_id": "lead", "policy": "attached", "management_revision": "2",
+                "family_topology_revision": "1", "changed": true, "replayed": false,
+                "projection_pending": false, "withdrawn_instructions": count}}}
+        }))
+        .expect("a management reply")))
+    };
+    for (count, note) in [
+        (Some(2), " — 2 undelivered instructions withdrawn"),
+        (None, ""),
+    ] {
+        let mut feature = LanesFeature::default();
+        let mut answered = |pending: Pending| {
+            feature.status.clear();
+            let tag = feature.tag(pending);
+            feature.answer(tag, managed(count));
+            feature.status.clone()
+        };
+        assert_eq!(
+            answered(Pending::Command("Lane policy")),
+            format!("Lane policy: accepted{note}")
+        );
+        assert_eq!(
+            answered(Pending::Reattach {
+                lane: "lane".into(),
+                new: "lead".into(),
+            }),
+            format!("Reattach lane: accepted{note}")
+        );
+        let moved = answered(Pending::MoveCommand {
+            generation: 1,
+            label: "Move lane",
+        });
+        assert_eq!(
+            moved,
+            count.map_or_else(String::new, |_| format!("Move lane: accepted{note}"))
+        );
+
+        let tag = feature.tag(Pending::SidebarCommand("Detach lane"));
+        feature.answer(tag, managed(count));
+        assert_eq!(
+            feature.sidebar_notice,
+            count.map(|_| format!("Detach lane: accepted{note}"))
+        );
+
+        let thread = ThreadId::new("thread-l1").unwrap();
+        feature.card = Some(Card::new(thread.clone(), ThreadId::new("lead").unwrap()));
+        let tag = feature.tag(Pending::CardCommand {
+            thread,
+            label: "Detach lane",
+        });
+        feature.answer(tag, managed(count));
+        assert_eq!(
+            feature.card.as_ref().map(|card| card.status.as_str()),
+            Some(format!("Detach lane: accepted{note}").as_str())
+        );
+    }
+}

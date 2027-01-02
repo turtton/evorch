@@ -38,8 +38,8 @@ Credentials:
 - Child processes receive an allowlist of environment variables, not the parent environment. Credentials
   are not injected into agents, child processes, or the environment, by construction.
 
-Network egress is denied by default, because bwrap's network namespace is all-or-nothing. Per-endpoint
-allowlists need a proxy and are outside v0.1. Applying an allowlist to provider endpoints is open work.
+Network egress is denied by default, because bwrap's network namespace is all-or-nothing. The host, not the
+sandboxed agent, talks to provider endpoints.
 
 The sandbox is a platform trait. macOS and Windows implementations can be added later (ADR 0009).
 
@@ -51,7 +51,5 @@ The sandbox is a platform trait. macOS and Windows implementations can be added 
 
 - The v0.1 security boundary (two-layer approval, credential isolation, egress denial) is enforced in
   code. Without bwrap, dangerous tools cannot run.
-- Per-endpoint allowlisting of provider endpoints is not enforced in v0.1. It is open work for the
-  routing and profile slice.
-- Seatbelt and ConPTY differ in how egress denial works, so those platforms must be checked again
-  when implemented.
+- Other platforms differ in how egress denial works, so each must be checked again when its sandbox
+  is implemented (macOS: [ADR 0052](0052-macos-seatbelt-tool-sandbox.md)).

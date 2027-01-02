@@ -78,7 +78,7 @@ Amended 2026-12-31 (todo 43, PR #2335): the Linux product no longer offers or ac
 
 既存の hosted `web_search`、model discovery、reasoning/output 上限、quota 手動更新・追加使用料金表示などは、自動的に SDK 同等機能になるわけではない。SDK で安全に提供できない機能は capability を「利用不可／最終観測のみ」とし、既存の明示された host fallback のみ認める。裏で旧 OAuth Messages や別課金経路を呼ばない。利用者に見える差は既定化前に確認する。
 
-**Related：** ADR 0003、0004、0008、0015、0020、0021、0027、0030、0045。採択時に `docs/claude-compatibility.md` の *deferred* を従来の判断・測定条件として残し、本 ADR を現在の方針としてリンクする。
+**Related：** ADR 0003、0008、0015、0021、0027、0030、0045。採択時に `docs/claude-compatibility.md` の *deferred* を従来の判断・測定条件として残し、本 ADR を現在の方針としてリンクする。
 
 ## Subsequent decisions（2026-12-04）
 
@@ -191,20 +191,15 @@ Status は Proposed のまま。上の決定と記録は書き換えず、段階
 
 ### 実測の経緯
 
-1. **1 回目：** socket のパスが長すぎて spawn に失敗した。推論は 0 件。
-2. **2 回目：** A1 は完了したが、通常枠の quota 通知が `allowed_warning` だったため停止条件に当たって止まった。通知にどの枠か・使用率は含まれていなかった。→ #1616（警告を記録のみにする指定）。
-3. **3 回目：** A1・B1 を 2 組完了したが、B1 の read が 2 組とも 0 で、計画の規則により `NoSharedHit` として判定不能になった。原因は、`system[0]` の billing header が session ごとに異なり、session をまたいで共通の prefix が構造上ないこと。→ #1633（3e0ec164）。
-4. **4 回目：** A2 の read は 2498 で、合格線 2469 を超えた。しかし識別子の判定が行全体の完全一致だったため、そこで止まった。→ #1639（a1b572b7）。判定を値で行い（小文字化・空白の正規化の上で、自分の値があり相手の値がない）、記録は本文を含まない bool 2 つにした。
-5. **5 回目：** 全項目を完了。推論の累計は 14 件で、401・429 は 0 件。
+5 回の試行を行った。1 回目は socket のパスが長すぎて spawn に失敗した。2 回目は `allowed_warning` で停止し、警告を記録のみにした（#1616）。3 回目は billing header が session ごとに異なるため `NoSharedHit` となった（#1633、原因は `system[0]`）。4 回目は識別子の行全体の完全一致で止まり、値による判定と、本文を含まない bool 2 つの記録に改めた（#1639、a1b572b7）。5 回目で全項目が完了した（推論 14 件、401・429 なし）。
 
 ### 5 回目の結果（a1b572b7、`claude-sonnet-4-6`）
 
 - **A2・B2：** どちらも総入力 2557、read 2498、合格線 2469 で合格。
 - **並列 A3・B3：** 完了し、混線なし。read 2554／総入力 2622。重なりは host 側で約 0.9 秒。サービス側でも同時に処理されたかは未確認。
-- **TTFT（ms、参考値）：** 初回 2069／3854、warm の 2 回目 953／2246、並列 2021／882。
+- **TTFT：** 参考値のみ。判断には使わない（`-2` B）。
 - **信号：** 通常枠は allowed、seven_day。使用率は届かず、警告は 0 件。overage_status は rejected で、使用の兆候はない。再送の通知もない。
 - **未測定：** サービス側の並列の重なり、native との比較。
-- **測定票：** `~/.local/state/evorch-sdk-stage2/sheets/`。
 
 ### 警告の解釈
 
@@ -262,25 +257,6 @@ Status stays Proposed. Third of the follow-up PRs. User decisions: `question-615
 
 **What is tallied (read only).** Failed SDK requests and their kinds; 401 and 429 counts; cache read against total input; any run or request that went to native without the profile asking for it.
 
-**Commands.** Run the `evorch` of the same build as the running GUI. `inspect` opens the store (default `~/.config/evorch/evorch-events.db`, or `--db <path>`) read-only and never migrates it. On `schema version N is older`, open the current GUI once; do not migrate here (harness-diagnosis skill).
-
-```sh
-S=1797038880000000000 E=1797643680000000000   # 2026-12-12T01:28Z, 2026-12-19T01:28Z (Unix ns)
-M=1797341280000000000                          # midpoint, for --around with --window-ms 302400000
-evorch inspect stats requests --since $S --until $E --format table   # per provider/model: attempts, failed, input_tokens, cache_read_tokens
-evorch inspect stats events   --since $S --until $E --format table   # Provider/RequestFailed, CooldownStarted, FallbackTriggered, ProviderFallback counts
-evorch inspect events --around $M --window-ms 302400000 --limit 500 --contains RateLimited   # 429s
-evorch inspect events --around $M --window-ms 302400000 --limit 500 --contains Http          # Http failures; payload failure.status 401
-evorch inspect events --around $M --window-ms 302400000 --limit 500 --contains Auth          # auth failures
-evorch inspect events --around $M --window-ms 302400000 --limit 500 --contains anthropic-messages   # native or API-key requests
-evorch inspect run <run-id>                    # usage_requests (failure, cache_read_tokens), context.config_json.route_pins
-```
-
-- `--contains` matches one string value, so read `provider`, `profile` and `protocol` in each hit and drop other providers. The SDK backend's requests carry `protocol` `claude-agent-sdk`; native ones carry `anthropic-messages`.
-- *(Superseded by Stage 4: only `agent-sdk` remains.)* A run's backend is the `@backend` entry of `route_pins` in `inspect run`: `native` or `agent-sdk`. The cache read against total input of one run is `usage_requests` there.
-- Baseline for 429: the same `stats requests` call over the 7 days before PR3 merged, `--since 1796316540000000000 --until 1796921340000000000`.
-- Process-level failures that left no event are in `~/.local/state/evorch/logs/`.
-
 **Propose stage 4 only if all hold.**
 
 1. No unresolved failure caused by the SDK backend (each failure is external or transient, or its cause is fixed and merged).
@@ -290,14 +266,7 @@ evorch inspect run <run-id>                    # usage_requests (failure, cache_
 
 **Stop (do not propose) if** any of these fails. The lead then reports the cause to the user and asks whether to fix and restart the 7 days.
 
-**What remains for stage 4** (each needs the previous one; *completed by Stage 4 on 2026-12-19*):
-
-1. Lead reports the observation to the user and asks for approval to start stage 4.
-2. A native-removal plan, including what happens to a run still pinned to native (ask the user before merging, per the compatibility policy in `AGENTS.md`).
-3. Plan-review of that plan.
-4. Implementation PR in a worktree; the native cache gate and the `AGENTS.md` wording "native Claude subscription while it exists" go with it.
-5. Final review (at most 3 rounds, `AGENTS.md`).
-6. Merge, then change this ADR's Status to Accepted.
+The remaining steps for stage 4 (the plan, its plan-review, the implementation, the final review and the merge) were completed by Stage 4 (2026-12-19).
 
 **Outcome (recorded 2026-12-19).** Not available. The lead's report of the 7-day tally is not in the repository, and the thread records searched on 2026-12-19 do not contain it. This ADR therefore states no tally result and no pass or stop decision, and none is estimated. The lead should add them here if available. The user's retirement approval (see Stage 4) is recorded separately and does not state the tally result.
 
@@ -567,6 +536,8 @@ Only `ToolsApplied` is evidence: the execution that produced the results writes 
 
 **Without evidence (PR-1b-iv).** Only the current execution of a child's live direct parent, sending to its child saved mid-run (`Checkpoint`) after a completed batch, continues it without the evidence: it is the one exception to entry rule (2). The summary is the same, with a fixed notice at the head of the carried input saying that the results may already have reached the old session, and the boundary record names `completed_batch:unknown`; both come from that attempt's facts alone. The boundary validation admits that batch only beside the unactivated restore, never beside a planned or cold restart. Every snapshot the run saves while that batch is still its last step keeps the batch's call IDs, the snapshot that commits the summary included, so that a restart activation, which is no human entry, never summarizes it. Once the summary has succeeded the IDs are dropped from the next snapshot, and nothing is written only to drop them; a run that failed or stopped with that batch last keeps them. After the commit, the provider's record (the old session's host position, then the awaiting first request) is what keeps a second summary and a resend out.
 
+**Other restores without evidence (#2358).** Every restore of the same run with no restart activation judges the restart intent it consumes, and the judgement grants nothing: only the entry rule decides what the wake may start. The admission of a delivery (to a root or a child) or of an answered question judges it under the coordinator lock against the record as the restore read it, in the transaction that consumes it (the snapshot revision, the incarnation and the revocation check pin both); a root's chat restore reads it under its restore and stop gates; a graph recovery judges the intent its claim fences. Unless that intent proves `ToolsApplied` for the restored snapshot, when the history ends in a completed batch, no wait is open, no summary of this restore names the batch, no refused summary of this core holds facts for the run, and the run holds an SDK session record (a probe that fails counts as holding one), the run keeps that batch's call IDs like the child above. A later restart activation then never summarizes the batch: it is refused and the run ends in Error with the reason. The root's user's message or Continue, or a child's parent's send, continues it: under case (2) while the run is live, or under case (5) once it has finished. While the saved record keeps the IDs, a finished run's continuation marks its input as a possible duplicate and its boundary record names `last_request_unknown`, and a live restore's boundary record names `completed_batch:unknown`. A new run that inherits the history carries no mark, and a record without the IDs is judged as before.
+
 **The evidence is used up.** It is read before anything is written, under the manual launch, restore and stop gates. Those gates and the single core per configuration directory (ADR 0045) keep another restore or stop out from the read until admission; the admission's compare-and-swap only verifies the predecessor the admission itself read. The durable write that admits the run consumes it: an ordinary admission saves a new intent with no checkpoint, and the recovery Continue of a run that is not a retained wait drops the checkpoint from the successor intent it saves with the snapshot, whoever woke the run. A retained wait keeps its checkpoint. Nothing runs while the stored intent still names the evidence. An intent that cannot be read proves nothing and is logged.
 
 For a child, the parent's send reads the stop evidence under the same gates as the root's restore (the store's restore gate, then the run's stop gate) and holds them until the restored run is admitted and registered. While they are held, no other restore of the run and no writer that takes the run's stop gate (activation, cleanup, disposal, cancellation of a retained wait) can replace its restart intent; a shutdown or an ordinary Stop waits for the gate, and a Stop that targets a retained wait or only stops between turns is refused as busy. The root's admission compares the incarnation it reads at admission time and relies on the gates alone for its evidence. The child's admission also names the incarnation of the intent its evidence came from as its predecessor, so a replacement by another incarnation after that read refuses the send. A rewrite under the same incarnation is not detected by that check and is excluded by the gates alone.
@@ -583,9 +554,9 @@ For a child, a later send of its parent retries it under the same bindings, only
 
 **Cache.** One history-replacement boundary. System, tools and catalog are unchanged; later turns reuse the new prefix.
 
-**Tests.** `crates/runtime/tests/claude_agent_sdk_restart/unactivated_batch.rs` (pinned SDK, input-derived mock cache), `crates/runtime/src/quiesce/stop_evidence_tests.rs`, and unit tests in `runtime` (`sdk_entry`, `deferred_resume`, `sdk_boundary`, `tools_waiting`) and `providers` (staging, boundary and hold tests). Child runs: `crates/runtime/tests/claude_agent_sdk_restart/checkpoint_child.rs` and `crates/runtime/src/runtime/chat_restore/tests/sdk_checkpoint_child.rs`.
+**Tests.** `crates/runtime/tests/claude_agent_sdk_restart/unactivated_batch.rs` (pinned SDK, input-derived mock cache), `crates/runtime/src/quiesce/stop_evidence_tests.rs`, and unit tests in `runtime` (`sdk_entry`, `deferred_resume`, `sdk_boundary`, `tools_waiting`) and `providers` (staging, boundary and hold tests). Child runs: `crates/runtime/tests/claude_agent_sdk_restart/checkpoint_child.rs` and `crates/runtime/src/runtime/chat_restore/tests/sdk_checkpoint_child.rs`. Since #2358: `crates/runtime/src/runtime/chat_restore/tests/sdk_root_evidence.rs` (root chat restore and delivery to a root), `crates/runtime/src/runtime/chat_restore/tests/sdk_checkpoint_child.rs` (admission, other delivery and answered question of a child), `crates/runtime/src/agent_loop/tools_waiting/tests.rs` (a later activation against a mark), and `crates/runtime/tests/claude_agent_sdk_summary/finished_continuation.rs` and `finished_child.rs` (continuation of a marked run).
 
-**Not covered** (#2085): roots and every other trigger without the evidence, `BeforeModelRequest` as evidence, ended runs beyond case (5), and any trigger other than the user's and the parent's send above. A root, or a run restored by another entry, that holds a completed batch with no evidence and is quiesced at a safe point before its request can still be summarized after a restart activation without the mark (unchanged since PR-1a).
+**Not covered** (#2085): roots and every other trigger without the evidence, `BeforeModelRequest` as evidence, ended runs beyond case (5), and any trigger other than the user's and the parent's send above. Since #2358 such a root or run is marked as above, when its conditions hold.
 
 ### Non-human recovery allowance (#2085 PR-1b-i)
 

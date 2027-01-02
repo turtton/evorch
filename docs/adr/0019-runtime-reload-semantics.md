@@ -53,10 +53,9 @@ skill 追加・設定変更を harness 起動後に反映する方法につい�
 - **v0.1 スコープは明示 `/reload` のみ**（pi と同水準。v01-routing-profiles の config 層に載せる）
 - **auto-watch は opt-in で v0.1 以降**。設計上の分岐点:
   - user 配下 `~/.config/evorch/config.d/` の watch は許容候補（validate-then-swap があれば中間状態でも last-good 維持されるため pi の却下理由は緩和される）
-  - **project 配下 `./.evorch/config.toml` の自動適用はしない**（ADR 0008 threat model との整合）。checkout した repo が無確認で harness 挙動を変えられる攻撃面になるため、明示 `/reload` または GUI 確認を必須とする
+  - **project 配下 `.agents/evorch/config.toml` の自動適用はしない**（ADR 0008 threat model との整合）。checkout した repo が無確認で harness 挙動を変えられる攻撃面になるため、明示 `/reload` または GUI 確認を必須とする
 
 ## Consequences
 
-- v01-routing-profiles packet の acceptance criteria に「reload engine + 明示 `/reload` + 失敗時 last-good 維持」が乗る（packet 修正はその slice 着手時に実施）
 - auto-watch の採用判断は v0.1 実装後の運用実績（明示 reload の頻度・ユーザー体験）を見てから別途判断
 - reload 由来の cache miss 率変化は ADR 0012 metrics（tok/s・cache 関連）で継続観測する

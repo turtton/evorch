@@ -183,15 +183,25 @@ pub(crate) fn question_page_first_slot_bytes(
 
 /// The semantic key and outbox row are one write. Returns the original stable ID
 /// on a retry, even when that notification has already been ACKed.
-pub(super) fn enqueue(
+pub(super) fn enqueue(conn: &Connection, notice: LaneNotification) -> Result<String, StorageError> {
+    enqueue_keyed(conn, notice, None)
+}
+
+/// [`enqueue`] with `suffix` appended to the semantic key, for notices of one kind and key that
+/// have to stay apart.
+pub(crate) fn enqueue_keyed(
     conn: &Connection,
     mut notice: LaneNotification,
+    suffix: Option<&str>,
 ) -> Result<String, StorageError> {
     live_thread(conn, &notice.source_thread_id)?;
     live_thread(conn, &notice.destination_thread_id)?;
     let current = lane(conn, &notice.lane_id)?;
     management(current.management_revision, notice.management_revision)?;
     let (event_kind, mut key) = semantic(&notice.kind)?;
+    if let Some(suffix) = suffix {
+        key = format!("{key}:{suffix}");
+    }
     // A remote lead's notices are rows of the federation journal, written in this same
     // transaction, never outbox rows: the peer reads them and acknowledges nothing.
     if crate::repo::federation::peer_of_proxy(conn, &notice.destination_thread_id)?.is_some() {
@@ -287,7 +297,7 @@ fn insert_notice(
     key: &str,
 ) -> Result<String, StorageError> {
     let original: Option<String> = conn.query_row(
-        "SELECT notification_id FROM lane_notifications WHERE lane_id=?1 AND management_revision=?2 AND event_kind=?3 AND semantic_key=?4",
+        "SELECT notification_id FROM lane_notifications WHERE source_kind='lane' AND source_key=?1 AND management_revision=?2 AND event_kind=?3 AND semantic_key=?4",
         params![notice.lane_id, notice.management_revision, event_kind, key], |r| r.get(0)).optional()?;
     if let Some(original) = original {
         return Ok(original);
@@ -1344,3 +1354,6 @@ pub(crate) fn route_open_questions_to_user(
     }
     Ok(())
 }
+#[cfg(test)]
+#[path = "lane_delivery/withdrawal_notice_tests.rs"]
+mod withdrawal_notice_tests;

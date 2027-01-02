@@ -26,9 +26,10 @@ Collection:
 
 Storage:
 
-- A bounded in-memory ring buffer holds raw high-frequency data. Raw data is never persisted.
-- A single writer persists only downsampled aggregates (for example one-minute buckets per
-  provider and model), in batches.
+- A bounded in-memory ring buffer holds raw high-frequency data. Raw high-frequency data is never persisted.
+- A single writer persists downsampled aggregates (for example one-minute buckets per
+  provider and model), in batches. Per-request usage records are also persisted, in the `usage_requests`
+  table (migration v14 and later).
 - Metrics and raw logs are kept apart. Raw SSE, tool output, and full prompts are never written to
   the metrics database.
 - Hard limits apply everywhere: the size of one event, one session, one day, the WAL, and the

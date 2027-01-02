@@ -55,8 +55,4 @@ prefix and discard the thread's prompt cache.
   rely on the root instructions alone.
 - The cache contract requires end-to-end tests: earlier wire prefixes stay intact after a mid-thread change, and the
   prefix established after the change is reused on the next turn.
-
-## Resolved question
-
-Whether the same access rules also apply to direct file tools (`read`, `grep`, `write`, `edit`) was decided in
-[ADR 0033](0033-file-tool-path-boundary.md). Those tools use the same list as the shell sandbox.
+- Direct file tools (`read`, `grep`, `write`, `edit`) use the same list as the shell sandbox ([ADR 0033](0033-file-tool-path-boundary.md)).

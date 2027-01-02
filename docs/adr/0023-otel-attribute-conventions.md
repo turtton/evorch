@@ -32,13 +32,12 @@ Research before the decision found:
 4. **Metrics attribute whitelist.** The set of metrics attributes is closed. Values come from closed
    domains, with unknown values folded into "other". Model and profile names are allowed only from a
    bounded registry fixed at initialization, which comes from the configured profiles (at most 64 each, immutable
-   after initialization). Model names that fail the shape policy (non-empty, at most 128 characters, printable ASCII,
-   no spaces) or are not registry members are folded into "other". Profile names that are not registry members are
-   omitted from the attribute, and the measurement is kept. The model is a required metric dimension, so it is always
-   attached. Session, task,
-   run, and other ID attributes are never metrics labels (high cardinality). They appear only on spans,
-   where they correlate. The delegation depth and role are the only structural evorch axes.
-   Deliberate omissions: the deprecated system attribute, server address, and finish reason.
+   after initialization). Model names that fail the shape policy (checked in code) or are not registry members are folded into
+   "other". Profile names that are not registry members are omitted from the attribute, and the measurement is
+   kept. The model is a required metric dimension, so it is always attached. Session, task, run, and other ID
+   attributes are never metrics labels (high cardinality). They appear only on spans, where they correlate. The
+   delegation depth and role are the only structural evorch axes. Deliberate omissions: the deprecated system
+   attribute, server address, and finish reason.
 5. **Two slices.** Metrics export first, then span export, which depends on the mapping layer.
 6. **Pinned version.** The mapping table names the semantic-conventions release it targets (v1.37.0).
    It is not updated automatically. A version bump is a deliberate step: review the release diff, update
@@ -47,16 +46,14 @@ Research before the decision found:
    enforces the whitelist and blocks IDs from metrics. Each slice's definition of done includes a minimal
    OTLP end-to-end check.
 
-Spans (implemented 2026-09-03): a stateful span mapper builds a fixed tree. The session span and a run without a parent are each an independent root. A run span's parent is its parent run's agent span, and under each agent span the request and tool spans. Run identifiers reach the providers and tools through explicit boundary contexts. Span
-attributes are limited by a closed whitelist and by raw-content denylists.
-Admission is controlled at one point, in this order: run sampling (deterministic FNV-1a, default ratio 1.0; child
-runs inherit the parent's decision); a per-run in-flight limit of 128 (request and tool spans only); a global in-flight
-limit of 4096; an admission window of 10,000 per 60 s; attribute caps (32 attributes, 16 KiB per span, 1 KiB per value;
-excess attributes are dropped, values are not truncated); and eviction of spans open longer than 30 minutes, which end
-with `error.type=span_budget_evicted`. A run span and its agent span are admitted together. If either is refused, both are refused, so no partial run tree is created. Individual request and tool spans are still refused by the limits above. A delegated run is accepted only while its parent agent span is open;
-otherwise its whole subtree is dropped as `UnknownParent`. The run-start rule does not mean every exported tree is complete, because eviction ends spans with an error. Unmappable events and
-refusals are recorded as typed drops (ten kinds), and each kind's warning is rate-limited to once per 60 s. Per-run
-correlation entries are released when the run ends. No session-to-run link exists, so none is invented.
+Spans (implemented 2026-09-03; code in `crates/event-bus/src/otel/span/`): a stateful span mapper builds a
+fixed tree. The session span and a run without a parent are independent roots. A run span hangs under its
+parent run's agent span, and the request and tool spans hang under each agent span. Span attributes are limited by
+a closed whitelist and by raw-content denylists. Admission is decided at one point, and its limits (run sampling,
+in-flight caps, admission window, attribute caps, and eviction of long-open spans) are those in the code. A run span
+and its agent span are admitted together, so no partial run tree is created. A delegated run is accepted only while
+its parent agent span is open; otherwise its subtree is dropped as `UnknownParent`. Unmappable events and refusals are
+typed drops with rate-limited warnings. No session-to-run link exists, so none is invented.
 
 ## Rejected alternatives
 
@@ -69,8 +66,5 @@ correlation entries are released when the run ends. No session-to-run link exist
   affected.
 - The structural evorch axes are for metrics aggregation, such as token use per role and latency per
   depth.
-- The self-improvement feature uses the same local aggregation, which includes the delegation axes.
-- The first version omitted `gen_ai.request.model`. The lead's review made it a required metric dimension, attached
-  through the bounded registry in decision 4.
 - Open: the mapper is not yet subscribed to the event bus at runtime. That wiring waits for the config
   activation path in [ADR 0014](0014-config-architecture.md).

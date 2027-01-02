@@ -3,9 +3,11 @@
 //! Every id is a validated newtype: non-empty, at most
 //! [`MAX_ID_BYTES`](crate::limits::MAX_ID_BYTES) bytes and free of control
 //! characters. Deserialization applies the same check, so a value of one of
-//! these types is always well formed.
+//! these types is always well formed. The one exception to the length is
+//! [`MemoryId`], whose bound is
+//! [`MAX_MEMORY_ID_BYTES`](crate::limits::MAX_MEMORY_ID_BYTES).
 
-use crate::limits::MAX_ID_BYTES;
+use crate::limits::{MAX_ID_BYTES, MAX_MEMORY_ID_BYTES};
 use crate::validation::{ValidationError, check_line};
 use std::fmt;
 
@@ -16,6 +18,9 @@ pub fn validate_id(field: &'static str, value: &str) -> Result<(), ValidationErr
 
 macro_rules! wire_id {
     ($(#[$meta:meta])* $name:ident) => {
+        wire_id!($(#[$meta])* $name, MAX_ID_BYTES);
+    };
+    ($(#[$meta:meta])* $name:ident, $max:expr) => {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash,
                  serde::Serialize, serde::Deserialize)]
@@ -26,7 +31,7 @@ macro_rules! wire_id {
             /// Build an id, rejecting malformed values.
             pub fn new(value: impl Into<String>) -> Result<Self, ValidationError> {
                 let value = value.into();
-                validate_id(stringify!($name), &value)?;
+                check_line(stringify!($name), &value, $max, false)?;
                 Ok(Self(value))
             }
 
@@ -152,7 +157,8 @@ wire_id!(
 );
 wire_id!(
     /// A lesson of the memory area (shared management data, see [`crate::management`]).
-    MemoryId
+    MemoryId,
+    MAX_MEMORY_ID_BYTES
 );
 wire_id!(
     /// A self-improvement candidate (shared management data).

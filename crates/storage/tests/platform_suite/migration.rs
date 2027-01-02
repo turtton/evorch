@@ -12,9 +12,11 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 137;
+fn latest_schema() -> u32 {
+    *storage::supported_schema_versions().unwrap().end()
+}
 
-const EXPECTED_TABLES: [&str; 200] = [
+const EXPECTED_TABLES: [&str; 201] = [
     "cloud_environments",
     "cloud_restores",
     "cloud_incarnations",
@@ -198,6 +200,7 @@ const EXPECTED_TABLES: [&str; 200] = [
     "host_chat_submissions",
     "lane_instructions",
     "lane_instruction_receipts",
+    "lane_instruction_withdrawals",
     "resume_intents",
     "recovery_manifests",
     "recovery_members",
@@ -217,7 +220,7 @@ const EXPECTED_TABLES: [&str; 200] = [
     "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 175] = [
+const EXPECTED_INDICES: [&str; 177] = [
     "cloud_destroy_ops_auto_once",
     "cloud_destroy_ops_env",
     "cloud_destroy_ops_thread",
@@ -393,6 +396,8 @@ const EXPECTED_INDICES: [&str; 175] = [
     "lane_question_routes_lane",
     "lane_routes_responder",
     "lane_instruction_receipts_lane",
+    "lane_instruction_withdrawals_lane",
+    "lane_instruction_withdrawals_not_yet",
 ];
 
 fn database_path(temp_dir: &TempDir) -> std::path::PathBuf {
@@ -430,7 +435,7 @@ fn fresh_open_applies_latest_schema() {
     let connection = Connection::open(path).expect("migrated database must reopen");
     assert_eq!(
         database.pragma_i64("user_version").unwrap(),
-        i64::from(LATEST_SCHEMA)
+        i64::from(latest_schema())
     );
     assert_eq!(
         schema_objects(&connection, "table"),
@@ -564,7 +569,7 @@ fn reopening_latest_database_is_idempotent() {
         connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .expect("user_version must be readable"),
-        LATEST_SCHEMA
+        latest_schema()
     );
     assert_eq!(
         schema_objects(&connection, "table").len(),
@@ -583,7 +588,7 @@ fn newer_schema_version_is_rejected() {
     let path = database_path(&temp_dir);
     let connection = Connection::open(&path).expect("raw database must open");
     connection
-        .pragma_update(None, "user_version", LATEST_SCHEMA + 1)
+        .pragma_update(None, "user_version", latest_schema() + 1)
         .expect("user_version must be writable");
     drop(connection);
 
@@ -594,8 +599,8 @@ fn newer_schema_version_is_rejected() {
     assert_eq!(
         error,
         StorageError::SchemaTooNew {
-            found: LATEST_SCHEMA + 1,
-            supported: LATEST_SCHEMA,
+            found: latest_schema() + 1,
+            supported: latest_schema(),
         }
     );
 }
@@ -642,7 +647,7 @@ fn v2_upgrade_preserves_existing_tasks_and_events() {
     );
     assert_eq!(
         database.pragma_i64("user_version").unwrap(),
-        i64::from(LATEST_SCHEMA)
+        i64::from(latest_schema())
     );
 }
 
@@ -682,7 +687,7 @@ fn v6_upgrade_protects_existing_ledger_rows_from_replace() {
     // Then: the migrated row is protected even without recursive triggers.
     assert_eq!(
         database.pragma_i64("user_version").unwrap(),
-        i64::from(LATEST_SCHEMA)
+        i64::from(latest_schema())
     );
     let connection = Connection::open(&path).unwrap();
     connection
@@ -718,7 +723,7 @@ fn v8_extends_tasks_with_durable_columns_and_widened_check() {
     // Then: all durable columns and statuses are supported.
     assert_eq!(
         database.pragma_i64("user_version").unwrap(),
-        i64::from(LATEST_SCHEMA)
+        i64::from(latest_schema())
     );
     let columns: BTreeSet<String> = connection
         .prepare("PRAGMA table_info(tasks)")
@@ -866,7 +871,7 @@ fn v17_adds_review_storage_to_v16_without_changing_existing_data() {
         let database = Database::open_unchecked(&config_for(&path)).unwrap();
         assert_eq!(
             database.pragma_i64("user_version").unwrap(),
-            i64::from(LATEST_SCHEMA)
+            i64::from(latest_schema())
         );
         assert_eq!(database.run_ledger("existing").unwrap()[0].body, "keep me");
         let connection = Connection::open(&path).unwrap();
@@ -919,7 +924,7 @@ fn v18_adds_assistant_references_without_rewriting_note_revisions() {
     let database = Database::open_unchecked(&config_for(&path)).unwrap();
     assert_eq!(
         database.pragma_i64("user_version").unwrap(),
-        i64::from(LATEST_SCHEMA)
+        i64::from(latest_schema())
     );
     assert_eq!(
         database
@@ -964,7 +969,7 @@ fn v20_adds_thread_start_storage_without_changing_existing_data() {
         // Then: earlier data stays and the thread start schema is complete.
         assert_eq!(
             database.pragma_i64("user_version").unwrap(),
-            i64::from(LATEST_SCHEMA)
+            i64::from(latest_schema())
         );
         assert_eq!(database.run_ledger("existing").unwrap()[0].body, "keep me");
         assert!(database.thread_start_state("missing").unwrap().is_none());
@@ -1013,7 +1018,7 @@ fn v21_adds_head_ref_and_keeps_earlier_thread_starts_without_one() {
         // Then: the earlier start reads back with an unknown head ref.
         assert_eq!(
             database.pragma_i64("user_version").unwrap(),
-            i64::from(LATEST_SCHEMA)
+            i64::from(latest_schema())
         );
         let state = database.thread_start_state("old").unwrap().unwrap();
         let storage::thread_start::ThreadStartCapture::Replayable(snapshot) = state.capture else {
@@ -1056,7 +1061,7 @@ fn v22_adds_eval_samples_without_changing_thread_starts() {
         // Then: the start stays and the sample schema is complete.
         assert_eq!(
             database.pragma_i64("user_version").unwrap(),
-            i64::from(LATEST_SCHEMA)
+            i64::from(latest_schema())
         );
         assert!(database.thread_start_state("old").unwrap().is_some());
         assert!(database.eval_samples().unwrap().is_empty());
@@ -1096,7 +1101,7 @@ fn v23_adds_reopening_metadata_and_drops_task_resume_cursor() {
         let database = Database::open_unchecked(&config_for(&path)).unwrap();
         assert_eq!(
             database.pragma_i64("user_version").unwrap(),
-            i64::from(LATEST_SCHEMA)
+            i64::from(latest_schema())
         );
         let candidate = database.improvement_candidate("existing").unwrap().unwrap();
         assert_eq!(candidate.reopened_count, 0);
@@ -1165,7 +1170,7 @@ fn v24_adds_threads_backfilled_from_v23_runs_and_read_only_needs_the_upgrade() {
         let database = Database::open_unchecked(&config_for(&path)).unwrap();
         assert_eq!(
             database.pragma_i64("user_version").unwrap(),
-            i64::from(LATEST_SCHEMA)
+            i64::from(latest_schema())
         );
     }
 
@@ -1221,7 +1226,7 @@ fn v25_adds_host_input_receipts_and_keeps_v24_run_contexts() {
         let database = Database::open_unchecked(&config_for(&path)).unwrap();
         assert_eq!(
             database.pragma_i64("user_version").unwrap(),
-            i64::from(LATEST_SCHEMA)
+            i64::from(latest_schema())
         );
         // Then: the old snapshot has no host inputs and no receipts.
         let host_inputs: String = Connection::open(&path)
@@ -1486,6 +1491,7 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
         .execute_batch(concat!(
             concat!(
                 include_str!("../../undo/undo_v138.sql"),
+                include_str!("../../undo/undo_v137.sql"),
                 include_str!("../../undo/undo_v135.sql"),
                 include_str!("../../undo/undo_v134.sql"),
                 include_str!("../../undo/undo_v133.sql"),
@@ -1686,6 +1692,7 @@ fn removing_team_ledger_preserves_run_task_and_shared_memory_data() {
     let conn = Connection::open(&previous).unwrap();
     conn.execute_batch(concat!(
         include_str!("../../undo/undo_v138.sql"),
+        include_str!("../../undo/undo_v137.sql"),
         include_str!("../../undo/undo_v135.sql"),
         include_str!("../../undo/undo_v134.sql"),
         include_str!("../../undo/undo_v133.sql"),

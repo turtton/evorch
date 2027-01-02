@@ -1375,12 +1375,12 @@ async fn judged_again_at_the_receipt(change: impl FnOnce(&Lane), reason: &str) -
     lane
 }
 
-// Given: a woken lane root paused before the receipt
-// When: a person closes the lane, which withdraws the input, and the user then presses Continue
-// Then: nothing is received or sent for it, the next drive has nothing to deliver, Continue
-//       sends only its own input, and a later brief revision arrives on the turn after the boundary
-#[tokio::test(flavor = "multi_thread")]
-async fn a_close_before_the_receipt_is_judged_again_and_receives_nothing() {
+/// A woken lane root paused before the receipt, whose input `withdraw` then withdraws; the user
+/// presses Continue, and a brief revision under `report_policy` follows. Returns the lane.
+async fn withdrawn_before_the_receipt(
+    withdraw: impl FnOnce(&Lane) -> Option<u64>,
+    report_policy: event_bus::LanePolicy,
+) -> Lane {
     let lane = finished_lane().await;
     let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
     let start = lane.start();
@@ -1389,8 +1389,7 @@ async fn a_close_before_the_receipt_is_judged_again_and_receives_nothing() {
     lane.gate
         .reached(FinishedLaneBoundary::FinishedLaneRestored)
         .await;
-    lane.close_by_person();
-    assert_eq!(lane.withdrawn_by_current_close(), Some(1));
+    assert_eq!(withdraw(&lane), Some(1));
     let mut events = lane.rig.bus.subscribe();
     lane.gate
         .release(FinishedLaneBoundary::FinishedLaneRestored);
@@ -1425,7 +1424,10 @@ async fn a_close_before_the_receipt_is_judged_again_and_receives_nothing() {
     lane.instruct(
         "r1",
         LaneInstructionAction::ReviseBrief {
-            brief: brief(format!("{LANE_TOKEN} REVISION-AFTER-CLOSE")),
+            brief: event_bus::LaneBrief {
+                report_policy,
+                ..brief(format!("{LANE_TOKEN} REVISION-AFTER-CLOSE"))
+            },
         },
     );
     let texts = lane.continued_then_delivered(&start, false, 1).await;
@@ -1435,19 +1437,48 @@ async fn a_close_before_the_receipt_is_judged_again_and_receives_nothing() {
     assert_eq!(wire.matches("REVISION-AFTER-CLOSE").count(), 1, "{wire}");
     assert_eq!(wire.matches("SUPPLEMENT-ONE").count(), 0, "{wire}");
     assert_eq!(lane.receipts(&id), 0);
-    assert!(!lane.listed().closed, "a changed brief lifts the close");
+    lane
 }
 
 // Given: a woken lane root paused before the receipt
-// When: a person changes the lane's policy
+// When: a person closes the lane, which withdraws the input, and the user then presses Continue
+// Then: nothing is received or sent for it, the next drive has nothing to deliver, Continue
+//       sends only its own input, and a later brief revision arrives on the turn after the boundary
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_before_the_receipt_is_judged_again_and_receives_nothing() {
+    let lane = withdrawn_before_the_receipt(
+        |lane| {
+            lane.close_by_person();
+            lane.withdrawn_by_current_close()
+        },
+        event_bus::LanePolicy::Attached,
+    )
+    .await;
+    assert!(!lane.listed().closed, "a changed brief lifts the close");
+}
+
+// Given: the same pause
+// When: a person changes the lane's policy, which withdraws the input
+// Then: the same
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_change_that_withdraws_before_the_receipt_sends_nothing_of_the_input() {
+    withdrawn_before_the_receipt(Lane::change_policy, event_bus::LanePolicy::Summary).await;
+}
+
+// Given: a woken lane root paused before the receipt
+// When: its input is left behind the lane's management revision
 // Then: the same, with the input judged stale
 #[tokio::test(flavor = "multi_thread")]
 async fn a_policy_change_before_the_receipt_is_judged_again_and_receives_nothing() {
-    judged_again_at_the_receipt(Lane::change_policy, LANE_STALE).await;
+    judged_again_at_the_receipt(
+        |lane| lane.leave_stale_by_sql(&lane.pending_ids(), true),
+        LANE_STALE,
+    )
+    .await;
 }
 
-// Given: a finished lane root, an instruction of its lead, a policy change and a second
-//        instruction of the same lead
+// Given: a finished lane root, an instruction of its lead left behind the lane's management
+//        revision, and a second instruction of the same lead
 // When: the delivery is driven, and the user then presses Continue
 // Then: the wake is refused as stale with both left unreceived; after Continue the two arrive one
 //       per delivery, the earlier first, under the full cache gate
@@ -1455,7 +1486,7 @@ async fn a_policy_change_before_the_receipt_is_judged_again_and_receives_nothing
 async fn a_stale_queued_instruction_refuses_the_wake_until_continue_delivers_in_order() {
     let lane = finished_lane().await;
     let first = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
-    lane.change_policy();
+    lane.leave_stale_by_sql(std::slice::from_ref(&first), true);
     let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
     let start = lane.start();
 
@@ -1485,6 +1516,28 @@ async fn a_stale_queued_instruction_refuses_the_wake_until_continue_delivers_in_
         "{wire}"
     );
     assert_eq!((lane.receipts(&first), lane.receipts(&second)), (1, 1));
+}
+
+// Given: a finished lane root, an instruction of its lead that a policy change then withdraws,
+//        and a later instruction of the same lead
+// When: the delivery is driven
+// Then: the later one continues the root under the full cache gate, and the earlier one is
+//       neither received nor sent
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_change_withdraws_the_earlier_instruction_and_the_later_one_continues_the_root() {
+    let lane = finished_lane().await;
+    let first = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    lane.change_policy();
+    let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
+    let start = lane.start();
+
+    lane.deliver(1).await;
+
+    let texts = lane.assert_continued(&start, false).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 0, "{texts:?}");
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 1, "{texts:?}");
+    assert_eq!(lane.latest_wire().matches("SUPPLEMENT-ONE").count(), 0);
+    assert_eq!((lane.receipts(&first), lane.receipts(&second)), (0, 1));
 }
 
 // Given: a finished lane root whose lane a person closed, and then an instruction of its lead
@@ -1562,6 +1615,7 @@ async fn a_detached_lane_root_is_not_woken_by_an_earlier_instruction_until_conti
     let lane = finished_lane().await;
     let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
     lane.detach_by_person();
+    lane.leave_stale_by_sql(std::slice::from_ref(&id), false);
     let start = lane.start();
     let report_seq = lane.latest_report().map(|report| report.report_seq);
 
@@ -1584,6 +1638,30 @@ async fn a_detached_lane_root_is_not_woken_by_an_earlier_instruction_until_conti
     lane.continued_then_delivered(&start, false, 1).await;
     assert_eq!(lane.latest_wire().matches("SUPPLEMENT-ONE").count(), 1);
     assert_eq!(lane.receipts(&id), 1);
+}
+
+// Given: a finished lane root with an instruction of its lead, which a detach then withdraws
+// When: the delivery is driven, and the user then presses Continue
+// Then: nothing wakes the root, and Continue continues it under the full cache gate without the
+//       instruction
+#[tokio::test(flavor = "multi_thread")]
+async fn a_detached_lane_root_never_receives_the_instruction_the_detach_withdrew() {
+    let lane = finished_lane().await;
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    lane.detach_by_person();
+    assert_eq!(
+        lane.delivery(1),
+        Some(runtime::lane_instructions::LaneInstructionDelivery::Withdrawn)
+    );
+    let start = lane.start();
+    assert_eq!(lane.drive().await, LaneDeliveryOutcome::Empty);
+    lane.assert_nothing_continued(&start, &id);
+
+    lane.continue_by_continue().await;
+
+    assert_eq!(lane.latest_wire().matches("SUPPLEMENT-ONE").count(), 0);
+    assert_eq!(lane.drive().await, LaneDeliveryOutcome::Empty);
+    assert_eq!(lane.receipts(&id), 0);
 }
 
 /// Drives a delivery to a lane root that waits for an explicit input, which is refused as stale:
@@ -1620,7 +1698,7 @@ async fn counted_as_stale(lane: &Lane, start: &Start, id: &str, refused: &sdk::P
 async fn a_stale_instruction_counts_against_a_waiting_lane_root() {
     let (lane, start, _, refused) = refused_then_confirmable().await;
     let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
-    lane.change_policy();
+    lane.leave_stale_by_sql(&lane.pending_ids(), true);
 
     counted_as_stale(&lane, &start, &second, &refused).await;
 }
@@ -1680,7 +1758,7 @@ async fn a_claim_registered_after_a_policy_change_is_judged_by_its_own_notices()
     let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
     lane.advance();
     expire_claim_at_restored(&lane).await;
-    lane.change_policy();
+    lane.leave_stale_by_sql(&lane.pending_ids(), true);
 
     lane.advance();
     // One poll registers B with the live root: it runs up to the wait for the loop's receipt.
@@ -1712,6 +1790,51 @@ async fn a_claim_registered_after_a_policy_change_is_judged_by_its_own_notices()
     assert_eq!((lane.receipts(&first), lane.receipts(&second)), (1, 1));
 }
 
+// Given: a lane root that waits after a refusal with a received instruction, and a resend whose
+//        claim expires before the loop receives it
+// When: a person changes the policy, the loop goes on, and the user presses Continue
+// Then: only the unreceived input is withdrawn; Continue takes the received one up under the
+//       full cache gate and the withdrawn one never reaches the wire
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_change_after_an_expired_claim_withdraws_only_the_unreceived_input() {
+    let lane = finished_lane().await;
+    lane.take_launch_record();
+    let first = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    lane.deliver_refused().await;
+    let refused = lane.pending();
+    let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
+    lane.advance();
+    expire_claim_at_restored(&lane).await;
+    lane.change_policy();
+
+    lane.advance();
+    let mut events = lane.rig.bus.subscribe();
+    lane.gate
+        .release(FinishedLaneBoundary::FinishedLaneRestored);
+    error_reason(&mut events, lane.root).await;
+    sdk::wait_retired().await;
+    lane.assert_nothing_continued(&start, &second);
+    assert_eq!(lane.pending(), refused);
+    assert_eq!(
+        lane.delivery(2),
+        Some(runtime::lane_instructions::LaneInstructionDelivery::Withdrawn)
+    );
+    assert_eq!(lane.drive().await, LaneDeliveryOutcome::Empty);
+
+    let mut events = lane.rig.bus.subscribe();
+    assert_eq!(
+        press_continue_on(&lane.rig.runtime, lane.root),
+        refused.refusal
+    );
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    let texts = lane.assert_continued(&start, false).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 0, "{texts:?}");
+    assert_eq!(lane.latest_wire().matches("SUPPLEMENT-TWO").count(), 0);
+    assert_eq!((lane.receipts(&first), lane.receipts(&second)), (1, 0));
+}
+
 impl Lane {
     fn listed(&self) -> storage::lanes::LaneListItem {
         self.store()
@@ -1727,8 +1850,36 @@ impl Lane {
             .remove(0)
     }
 
-    /// A person changes the lane's policy, which raises its management revision.
-    fn change_policy(&self) {
+    /// The notices `ids` as a management change left them in a build that restamped queued
+    /// instructions instead of withdrawing them: pending and carried to the lane's revision,
+    /// which `bump` raises first. The revision each was accepted under stays.
+    fn leave_stale_by_sql(&self, ids: &[String], bump: bool) {
+        let lane = format!("lane_id='{}'", self.lane_id);
+        let revision = format!("(SELECT management_revision FROM lanes WHERE {lane})");
+        let raise = if bump {
+            format!("UPDATE lanes SET management_revision=management_revision+1 WHERE {lane};")
+        } else {
+            String::new()
+        };
+        assert!(!ids.is_empty(), "a notice to leave behind");
+        let named = ids
+            .iter()
+            .map(|id| format!("'{id}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        self.store()
+            .execute_batch_for_test(&format!(
+                "{raise}
+                 UPDATE lane_notifications SET state='pending', management_revision={revision},
+                     payload=json_set(payload,'$.management_revision',{revision})
+                 WHERE notification_id IN ({named});"
+            ))
+            .unwrap();
+    }
+
+    /// A person changes the lane's policy, which raises its management revision. Returns the
+    /// count of instructions the change withdrew.
+    fn change_policy(&self) -> Option<u64> {
         let revision = self.record().management_revision;
         self.rig
             .runtime
@@ -1745,7 +1896,9 @@ impl Lane {
                     },
                 },
             )
-            .unwrap();
+            .unwrap()
+            .operation
+            .withdrawn_instructions
     }
 
     fn close_by_person(&self) {

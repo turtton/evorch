@@ -413,6 +413,18 @@ impl crate::Database {
         crate::repo::lane_delivery::record_issues(&self.conn, thread_id)
     }
 
+    /// The withdrawal records of the lanes `thread_id` is or leads. Call it in the same
+    /// [`crate::Database::read_snapshot`] as [`Self::lane_record_issues`].
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access fails. A record that cannot be read is listed.
+    pub fn lane_withdrawal_records(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<crate::lane_delivery::LaneWithdrawalRow>, crate::StorageError> {
+        crate::repo::lane_withdrawals::records(&self.conn, thread_id)
+    }
+
     /// One lane, unless its thread was deleted by retention.
     ///
     /// # Errors

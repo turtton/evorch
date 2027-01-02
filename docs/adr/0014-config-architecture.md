@@ -14,8 +14,8 @@ schema, and Nix integration.
 ### Precedence
 
 From highest to lowest: command-line arguments, environment variables, project config, user config,
-built-in defaults. The project config lives under `.evorch/` only. Legacy project-root paths are not
-read. Project config is kept out of git (ignored by this repository) so that local settings stay
+built-in defaults. The project config is `.agents/evorch/config.toml` (`PROJECT_CONFIG_DIR` in
+`crates/config/src/load.rs`). Project config is kept out of git (ignored by this repository) so that local settings stay
 local.
 
 ### Format and schema
@@ -31,10 +31,11 @@ local.
 ### Nix and home-manager
 
 - The loader deep-merges multiple sources. The user layer and the project layer each contain a main
-  file and a `config.d/` directory of drop-ins. Drop-ins are merged in lexical order, and later
-  values win.
-- Generated configuration uses a reserved low-priority drop-in (`00-` prefix). Hand edits go into
-  later drop-ins, so generated and hand-written settings never collide in one file.
+  file. Further files are read only when the main file names them in an `include` list; they are
+  merged in list order, and later values win. A `config.d/` directory is not read by itself
+  (`crates/config/src/include.rs`).
+- The former `00-`-prefixed drop-in convention for generated configuration no longer applies, because
+  `config.d/` is not read unless the include list names it.
 - A home-manager module is out of scope for v0.1. The loader's merge mechanism is what v0.1 needs.
 
 ### Config and domain transforms

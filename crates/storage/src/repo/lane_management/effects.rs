@@ -155,8 +155,8 @@ fn retain(event_kind: &str, destination: &str, new: &LaneRecord, same_lead: bool
     let to_lane = destination == new.thread_id;
     let to_lead = new.lead_thread_id.as_deref() == Some(destination);
     match event_kind {
-        // Accepted instructions outlive the lead relation: they are the lead's
-        // already-committed words to this lane, delivered once and in order.
+        // Accepted answers, and instructions the lane already received, outlive the lead
+        // relation. The change withdrew the unreceived instructions before this.
         "answer" | "instruction" if to_lane => Fate::Restamp,
         "nudge" if same_lead && to_lane => Fate::Restamp,
         "question"
@@ -184,8 +184,10 @@ pub(super) fn notifications(
     new: &LaneRecord,
     strict: bool,
 ) -> Result<(), StorageError> {
-    // Tombstoned destinations are already fenced and must not be updated.
-    let mut s=c.prepare("SELECT notification_id,destination_thread_id,event_kind,receipt_prompt_id FROM lane_notifications WHERE source_kind='lane' AND lane_id=?1 AND state='pending' AND ((source_kind='lane' AND event_kind IN ('answer','instruction')) OR source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) AND destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)")?;
+    // Tombstoned destinations are already fenced and must not be updated. An unreceived
+    // instruction belongs to the lane of its ledger entry: the change of that lane withdrew it
+    // before this, and one still pending is the fence's or another lane's.
+    let mut s=c.prepare("SELECT notification_id,destination_thread_id,event_kind,receipt_prompt_id FROM lane_notifications WHERE source_kind='lane' AND lane_id=?1 AND state='pending' AND ((source_kind='lane' AND event_kind IN ('answer','instruction')) OR source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) AND destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND (receipt_prompt_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM lane_instructions i WHERE i.notification_id=lane_notifications.notification_id))")?;
     let notices = s
         .query_map([&old.lane_id], |r| {
             Ok::<NoticeRow, _>((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -201,7 +203,8 @@ pub(super) fn notifications(
         // Release the entire touched batch so unrelated lanes are immediately
         // retryable. Ownership, destination epoch and Stop are unchanged.
         c.execute("UPDATE lane_delivery_destinations SET claim_epoch=claim_epoch+1,lease_token=NULL,lease_until_ns=NULL WHERE thread_id=?1 AND lease_token IS NOT NULL",[&destination])?;
-        c.execute("UPDATE lane_notifications SET claim_epoch=NULL WHERE destination_thread_id=?1 AND state='pending' AND ((source_kind='lane' AND event_kind IN ('answer','instruction')) OR source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones))",[&destination])?;
+        // The batch holds notices of other lanes too; those of a deleted lane are fenced.
+        c.execute("UPDATE lane_notifications SET claim_epoch=NULL WHERE destination_thread_id=?1 AND state='pending' AND ((source_kind='lane' AND event_kind IN ('answer','instruction')) OR source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) AND NOT EXISTS(SELECT 1 FROM lanes x WHERE x.lane_id=lane_notifications.lane_id AND x.thread_id IN (SELECT thread_id FROM thread_tombstones))",[&destination])?;
         // A receipt the host committed is the lead's, not the notice's: a notice that
         // points at one must be provably received, else this operation cannot know
         // whether the lead already saw it.

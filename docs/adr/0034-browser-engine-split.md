@@ -52,7 +52,7 @@ Candidates were compared with a prototype on the same fixtures. The main results
 
 ### Prerequisites
 
-- Tool results can carry images, with provider differences absorbed by the canonical message normalisation of [ADR 0020](0020-canonical-message-normalization.md). MCP images are passed through, not dropped.
+- Tool results can carry images, with provider differences absorbed by the canonical message normalisation (formerly ADR 0020, now deleted; its rules are in the code). MCP images are passed through, not dropped.
 - Browser session management is split out of the GUI crate, so runtime and tools can use it.
 
 ### Conversation cards
@@ -64,7 +64,7 @@ Candidates were compared with a prototype on the same fixtures. The main results
 ### Amendment 2026-12-01: preview source, and no fallback when CEF is unavailable
 
 - The HTML artifact the user opens is shown and operated in the browser pane. The card shows a static snapshot and opens the pane on demand.
-- The desktop preview is to be drawn by a GUI-owned renderer helper. This was decided on 2026-12-01 and was not yet implemented in the latest version of this ADR; the core owns the helper for now. Its content is fetched from the core through the existing read path. After display, input, resizing, frames, capture, notices, and inspection
+- The desktop preview is drawn by a GUI-owned renderer helper (`crates/gui/src/core_client/local_preview/`). Its content is fetched from the core through the existing read path. After display, input, resizing, frames, capture, notices, and inspection
   do not go through the core. The agent's own artifact inspection still runs on the core-owned helper.
 - If CEF, the helper, or the required bundle is unavailable, the pane shows the reason and a bounded HTML source. **The page is never handed to the desktop portal or an external browser, nor to the core renderer.**
   External apps are outside the containment, so this replaces the portal fallback.
@@ -75,23 +75,18 @@ Candidates were compared with a prototype on the same fixtures. The main results
 
 ### Amendment 2026-12-12: live card in place, and explicit open
 
-- A still image is shown large, at 16:9 with a size limit relative to the transcript, and is not written to disk. Pressing it makes that card's page live in place, through the same helper and the same containment.
-  Only one live page exists per window. Pressing another card returns the previous one to its still image. Scrolling out stops rendering, and switching thread closes it. Opening the pane closes the inline live page first.
-  Wheel input goes to the page only when the page has keyboard focus and the pointer is over it. Stopping is done by a control outside the page. Without a renderer, or on wasm32, the card does not go live.
-- A card can be expanded to a modal. The modal reuses the existing live page and creates no new one. It is closed by Escape, a close button, or a backdrop click. Expansion is allowed only for the user's
-  own conversation cards and only when a renderer is available.
-- An explicit "Open in default app" action sends a verified HTML file to the OS default app for `text/html`. It runs only when the user chooses it, with no confirmation prompt and no automatic fallback.
-  The file is written to a temporary location with exclusive creation and owner-only permissions, is opened read-only, and is handed to the desktop portal's open-file method. Completion is the portal's acceptance of
-  the request. Later results are not tracked. Temporary files are not deleted automatically, because the opened app may read them later.
+- A still image is shown large in the card and is not written to disk. Pressing it makes that card's page live in place, through the same helper and containment. At most one live page exists per window; it stops when scrolled out or when the thread is switched.
+- A card can be expanded to a modal that reuses the live page. Expansion is limited to the user's own conversation cards and to when a renderer is available.
+- An explicit "Open in default app" action sends a verified HTML file to the OS default app. It runs only when the user chooses it, with no confirmation prompt and no automatic fallback. The file is created exclusively with owner-only permissions and handed to the desktop portal. Completion is the portal's acceptance. Temporary files are not deleted automatically, because the opened app may read them later.
 - This explicit action changes the trust boundary: the page then runs outside evorch's containment, with scripts that can reach the network. The user approved this change. The browser pane and the live cards keep their containment.
 - Known limits: some sandboxed browsers cannot read the temporary location, and real display in a browser was not checked.
 
 ### Amendment 2026-12-24: images in the default app
 
-- Scope: the explicit "Open in default app" action also accepts image artifacts of type `image/png`, `image/jpeg`, `image/gif` and `image/webp`. It is offered on the caret menu of an image card (and on the context menu of its row) of the conversation shown in the window, and on the info row of a shown image in the View pane. It is desktop only: the Web build offers no entry. It runs only when the user chooses it, with no confirmation prompt and no automatic fallback. An image that the View pane or the Artifacts pane failed to decode is never handed to the default app on its own.
-- Verification: the bytes are read by reference through the same client data plane the View pane uses, at the same 8 MiB limit, and are handed to the system only if all of these agree: the SHA-256 of the received bytes equals the blob's digest (checked by the connection actor), and that digest equals the SHA-256 digest of the artifact reference (checked by the client); the number of received bytes equals the blob's declared length (`BlobStart.total_bytes`; an artifact reference carries no length); the blob's media type equals the type the card declared; and the first bytes of the content are the signature of that type (PNG, JPEG SOI, GIF87a/GIF89a, RIFF…WEBP). Anything else is refused with one note in the status line, and nothing is handed over. The signature check does not decode the image.
-- File and hand-off: the same rules as for HTML. The file is created exclusively with owner-only permissions, opened again read-only and checked to be the same regular file, and given to the desktop portal's open-file method. Its extension (`.png`, `.jpg`, `.gif`, `.webp`) comes from the verified type, never from the declared type or the title. Completion is the portal's acceptance of the request. Later results are not tracked, and temporary files are not deleted automatically.
-- Trust boundary: the image is then decoded by an external program, outside the limits evorch applies when it decodes an image itself. evorch checks identity and type only, not that the image is well formed. The 2026-12-12 decision for HTML is unchanged, and the View and Artifacts panes keep decoding within their limits. The user approved this change (approval record: question-2f9491eaa925f43abe0a04a37653fc53-0).
+- Scope: the explicit "Open in default app" action also accepts image artifacts of type `image/png`, `image/jpeg`, `image/gif` and `image/webp`, from the image card menu and the View pane. It is desktop only, with no confirmation prompt and no automatic fallback. An image that the View or Artifacts pane failed to decode is never handed over on its own.
+- Verification before hand-off: the bytes are read through the same client data plane and size limit as the View pane. They are handed over only if the received bytes match the artifact digest, the declared length and media type, and the file signature of that type. Anything else is refused with one status note. The signature check does not decode the image.
+- File and hand-off follow the HTML rules. The extension comes from the verified type, never from the declared type or the title.
+- Trust boundary: an external program decodes the image, outside evorch's decoding limits. evorch checks identity and type only, not well-formedness. The 2026-12-12 decision for HTML is unchanged. The user approved this change (approval record: question-2f9491eaa925f43abe0a04a37653fc53-0).
 - Known limits: a damaged or very large image is the external program's to handle; some sandboxed viewers cannot read the temporary location; and real display in a desktop viewer was not checked.
 
 ### Distribution
@@ -113,4 +108,4 @@ Candidates were compared with a prototype on the same fixtures. The main results
 
 - Whether CEF handles Japanese input correctly on the user's compositor and input method (conversion display, candidate window, Enter on commit). The user checks on real hardware.
 - Whether to use the GPU path (dmabuf import). It is to be evaluated after the library mismatch in the development shell is fixed.
-- The question of moving CEF into a sidecar process is resolved: CEF runs in a renderer helper separate from the GUI ([ADR 0045](0045-single-core-and-client-protocol.md), section 3). Whether the desktop preview helper is owned by the GUI is decided (2026-12-01) but not yet implemented; the core owns it today.
+- The question of moving CEF into a sidecar process is resolved: CEF runs in a renderer helper separate from the GUI ([ADR 0045](0045-single-core-and-client-protocol.md), section 3). The desktop preview helper is owned by the GUI (2026-12-01).

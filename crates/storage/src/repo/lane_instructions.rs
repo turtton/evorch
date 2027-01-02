@@ -3,6 +3,7 @@
 //! operation receipt commit together or not at all.
 use crate::{
     StorageError, lane_instructions::*, lane_management::LaneManagementError, lanes::LaneRecord,
+    repo::lane_delivery::queued_head,
 };
 use event_bus::lane::{LaneNotification, LaneNotificationKind};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -253,6 +254,21 @@ pub(crate) fn apply_in(
     )?;
     checkpoint(6)?;
     Ok(result)
+}
+
+/// Withdraws every unreceived instruction of the lane's ledger inside the transaction of a
+/// management change, whatever lane, kind or destination its notice names, and returns how
+/// many. A notice the tombstone fence keeps this build from updating is left as it is.
+pub(crate) fn withdraw_queued(c: &Connection, lane_id: &str) -> Result<u64, StorageError> {
+    let changed = c.execute(
+        concat!(
+            "UPDATE lane_notifications SET state='obsolete' WHERE rowid IN (SELECT n.rowid FROM lane_instructions i JOIN lane_notifications n ON n.notification_id=i.notification_id WHERE i.lane_id=?1 AND ",
+            queued_head!("n"),
+            ")"
+        ),
+        [lane_id],
+    )?;
+    u64::try_from(changed).map_err(|_| StorageError::OutOfRange("withdrawn instructions"))
 }
 
 /// Withdraws every instruction of the lane that is still [`LaneInstructionDelivery::Queued`],
