@@ -84,6 +84,15 @@ dist_is_elf() { # <file>
   [[ $(head -c 4 "$1" | od -An -tx1 | tr -d ' \n') == 7f454c46 ]]
 }
 
+dist_is_script() { # <file>
+  [[ $(head -c 2 "$1" | od -An -tx1 | tr -d ' \n') == 2321 ]]
+}
+
+# What the tree holds as executable: its files have mode 0555, every other file 0444.
+dist_is_program() { # <file>
+  dist_is_elf "$1" || dist_is_script "$1"
+}
+
 dist_fetch() { # <url> <sha256> <out>
   curl --fail --silent --show-error --location --retry 5 --retry-all-errors --output "$3" "$1"
   echo "$2  $3" | sha256sum -c - > /dev/null || dist_die "sha256 mismatch for $1"

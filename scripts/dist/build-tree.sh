@@ -98,7 +98,7 @@ dist_license_documents "$repo" "$CARGO_ABOUT" "$licenses"
 # from a directory that the group or others can write.
 find "$tree" -type d -exec chmod 0755 {} +
 while IFS= read -r -d '' file; do
-  if dist_is_elf "$file" || [[ $(head -c 2 "$file") == '#!' ]]; then
+  if dist_is_program "$file"; then
     chmod 0555 "$file"
   else
     chmod 0444 "$file"

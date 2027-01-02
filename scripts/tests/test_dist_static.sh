@@ -48,6 +48,13 @@ cp "$(type -P true)" "$work/elf/program"
 if scripts/dist/glibc-ceiling.sh 99.0 "$work/elf" > /dev/null; then ok 'an ELF below the ceiling passes'; else bad 'an ELF below the ceiling fails'; fi
 if scripts/dist/glibc-ceiling.sh 2.0 "$work/elf" > /dev/null 2>&1; then bad 'an ELF above the ceiling passes'; else ok 'an ELF above the ceiling fails'; fi
 
+# ---- which files are programs (mode 0555): binary data may start with null bytes
+printf '#!/bin/sh\n' > "$work/script"
+printf '\0\0\0\0data' > "$work/data"
+if dist_is_program "$work/script" && dist_is_program "$work/elf/program"; then ok 'a script and an ELF are programs'; else bad 'a script or an ELF is not a program'; fi
+expect_equal 'binary data is not a program, without a warning' '1:' \
+  "$( { dist_is_program "$work/data" 2>&1 && status=0 || status=$?; echo "$status:"; } )"
+
 # ---- the launchers
 if [[ -x /usr/bin/readlink && -x /usr/bin/dirname ]]; then
   tree=$work/tree

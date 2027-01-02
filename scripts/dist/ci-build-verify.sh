@@ -113,6 +113,7 @@ digest() { # <file>
   printf '%s %s %s\n' "$(basename "$1")" "$(stat -c %s "$1")" "$(sha256sum "$1" | cut -d' ' -f1)"
 }
 before=$(digest "$asset")
+echo "dist: asset (name, bytes, sha256): $before"
 
 stage 'verify on the host'
 DIST_SOURCE_SHA=$sha DIST_PROBES=$work/probes DIST_WEB_DIST=$work/web-ui-dist \

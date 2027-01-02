@@ -97,7 +97,7 @@ check_modes() {
   [[ -z $odd ]] || fail "directories not 0755: $odd"
   while IFS= read -r -d '' file; do
     want=444
-    if dist_is_elf "$file" || [[ $(head -c 2 "$file") == '#!' ]]; then want=555; fi
+    if dist_is_program "$file"; then want=555; fi
     mode_bits=$(stat -c %a "$file")
     [[ $mode_bits == "$want" ]] || fail "$file has mode $mode_bits, not $want"
   done < <(find "$root" -type f -print0)
